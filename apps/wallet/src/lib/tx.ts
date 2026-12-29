@@ -1,28 +1,14 @@
-import type {
-    Amount,
-    ChainId,
-    KnownParty,
-    TxCall,
-    TxDirection,
-    TxEntry,
-} from "@/ipc/bindings.gen.ts"
-import { amountToBigInt, isZeroAmount, pow10 } from "@/lib/amount.ts"
+import type { Amount, ChainId, KnownParty, TxDirection, TxEntry } from "@/ipc/bindings.gen.ts"
+import { isZeroAmount, pow10 } from "@/lib/amount.ts"
 import {
     assetChain,
     assetDecimals,
     assetKey,
-    canAssetCarryData,
+    canCarryData,
     chainMeta,
     formatAssetAmount,
 } from "@/lib/chain.ts"
-import {
-    CURRENCIES,
-    PRICE_DECIMALS,
-    fiatValue,
-    formatFiat,
-    isPriceStale,
-    priceForAsset,
-} from "@/lib/fiat.ts"
+import { PRICE_DECIMALS, fiatValue, formatFiat, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 import { dayKey, formatDay, truncateMiddle } from "@/lib/format.ts"
 
@@ -35,30 +21,15 @@ export const DIRECTION_TITLES: Record<TxDirection, string> = {
     self: "Self transfer",
 }
 
-const CALL_TITLES: Record<TxCall, string> = {
-    approval: "Token approval",
-    revocation: "Approval revoked",
-}
-
-function isContractCall(row: TxEntry): boolean {
-    return (
-        canAssetCarryData(row.asset) &&
-        row.paysFor === null &&
-        row.direction === "outgoing" &&
-        row.outcome === "success" &&
-        row.confirmations > 0 &&
-        isZeroAmount(row.amount)
-    )
-}
-
 export function txTitle(row: TxEntry, symbol: string, shouldNameNative: boolean): string {
     if (row.call !== null) {
-        return CALL_TITLES[row.call]
+        return row.call === "approval" ? "Token approval" : "Approval revoked"
     }
     if (row.isCancel) {
         return "Cancellation"
     }
-    if (isContractCall(row)) {
+    const isSuccess = row.outcome === "success" && row.direction === "outgoing"
+    if (isSuccess && canCarryData(row.asset) && isZeroAmount(row.amount)) {
         return "Contract call"
     }
     const title = row.paysFor === null ? DIRECTION_TITLES[row.direction] : "Speed-up"
@@ -104,8 +75,6 @@ export function txProgress(chain: ChainId, confirmations: number): TxProgress {
     return confirmations < chainMeta(chain).settledConfirmations ? "confirming" : "confirmed"
 }
 
-const PENDING_GROUP = "pending"
-
 type TxListEntry =
     | { kind: "day"; key: string; label: string }
     | { kind: "tx"; key: string; row: TxEntry }
@@ -115,7 +84,7 @@ export function txListEntries(rows: readonly TxEntry[], now: Date): TxListEntry[
     let currentDay: string | null = null
     for (const row of rows) {
         const isPending = isPendingSend(row)
-        const day = isPending ? PENDING_GROUP : dayKey(row.timestampUnixSecs)
+        const day = isPending ? "pending" : dayKey(row.timestampUnixSecs)
         if (day !== currentDay) {
             currentDay = day
             entries.push({
@@ -135,17 +104,13 @@ export function outcomeLabel(row: TxEntry): string | null {
             return "Failed"
         }
         case "replaced": {
-            return isTakenBack(row) ? "Not received" : "Replaced"
+            return row.direction === "incoming" ? "Not received" : "Replaced"
         }
         case "success":
         case "unknown": {
             return null
         }
     }
-}
-
-export function isTakenBack(row: TxEntry): boolean {
-    return row.outcome === "replaced" && row.direction === "incoming"
 }
 
 export function hasNotRun(row: TxEntry): boolean {
@@ -166,8 +131,6 @@ export function shownDirection(row: TxEntry): TxDirection {
 
 export const UNSEEN_LABEL = "Not seen on the network"
 
-export const LOOKALIKE_LABEL = "Lookalike address"
-
 export function isPendingSend(row: TxEntry): boolean {
     return (
         row.confirmations <= 0 &&
@@ -180,43 +143,21 @@ export function canBumpFee(row: TxEntry): boolean {
     return isPendingSend(row) && chainMeta(assetChain(row.asset)).canBumpFee
 }
 
-function isWithinWallet(row: TxEntry, ownAddresses: readonly string[]): boolean {
-    return (
-        row.direction === "self" ||
-        (row.counterparty !== null && ownAddresses.includes(row.counterparty))
-    )
-}
-
-export function canCancel(row: TxEntry, ownAddresses: readonly string[]): boolean {
+export function canCancel(row: TxEntry): boolean {
     const chain = chainMeta(assetChain(row.asset))
-    return (
-        isPendingSend(row) &&
-        chain.canCancel &&
-        !(chain.canPoolSources && isWithinWallet(row, ownAddresses))
-    )
+    const isWithinWallet = row.direction === "self" || row.party?.isOwn === true
+    return isPendingSend(row) && chain.canCancel && !(chain.canPoolSources && isWithinWallet)
 }
 
-function freshValue(row: TxEntry, prices: Prices): bigint | null {
+const CENT = pow10(PRICE_DECIMALS - 2)
+
+export function describeIncomingTx(row: TxEntry, prices: Prices): string | null {
     const price = isPriceStale(row.asset, prices) ? null : priceForAsset(row.asset, prices)
-    return fiatValue(row.amount, assetDecimals(row.asset), price)
-}
-
-export function isWorthAnnouncing(row: TxEntry, prices: Prices): boolean {
-    if (row.direction !== "incoming" || hasNotRun(row) || row.lookalikeOf !== null) {
-        return false
+    const value = fiatValue(row.amount, assetDecimals(row.asset), price)
+    const isDust = value === null ? BigInt(row.amount) <= 1n : value < CENT
+    if (row.direction !== "incoming" || hasNotRun(row) || isDust) {
+        return null
     }
-    const amount = BigInt(row.amount)
-    const isDust =
-        row.asset.kind === "native"
-            ? amount <= 1n || amount <= (amountToBigInt(row.fee) ?? 0n)
-            : amount === 0n
-    const value = freshValue(row, prices)
-    const smallestValue = pow10(PRICE_DECIMALS - CURRENCIES[prices.currency].fractionDigits)
-    return !isDust && (value === null || value >= smallestValue)
-}
-
-export function describeIncomingTx(row: TxEntry, prices: Prices): string {
-    const value = freshValue(row, prices)
     const fiat = value === null ? "" : ` (${formatFiat(value, prices.currency)})`
     const amount = `${formatAssetAmount(row.amount, row.asset)}${fiat}`
     return isBalanceChange(row)

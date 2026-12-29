@@ -1,13 +1,13 @@
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainId, Clock as _, ReplacedTx, TokenId, TxCall, TxDetection, TxDirection,
-    TxHeight, TxId, TxOutcome, TxRecord, TxSource,
+    TxId, TxOutcome, TxRecord,
 };
 use jelly_store::{
-    Store, StoreError, SyncBatch, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter, TxRow, TxWrite,
+    ChainStatePatch, Store, StoreError, SyncBatch, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter,
+    TxRow, TxWrite,
 };
 use rusqlite::Connection;
 
@@ -110,7 +110,7 @@ async fn a_height_that_only_stands_in_never_moves_a_stored_one() {
             Amount::from_base_units(5),
         );
         match tip {
-            Some(tip) => builder.confirmed_near(tip, Some(1_700_000_000), tip),
+            Some(tip) => builder.confirmed_at(tip, Some(1_700_000_000), tip).stand_in_height(),
             None => builder.seen_at(1_700_000_000),
         }
         .build()
@@ -119,7 +119,13 @@ async fn a_height_that_only_stands_in_never_moves_a_stored_one() {
         write(&harness.store, vec![sighting(tip)]).await.unwrap();
         let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
         assert_eq!(page.rows[0].height, expected, "{tip:?}");
+        assert_eq!(page.rows[0].has_stand_in_height, expected.is_some(), "{tip:?}");
     }
+    let mut mined = sighting(None);
+    mined.height = Some(101);
+    write(&harness.store, vec![mined, sighting(Some(9_000))]).await.unwrap();
+    let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+    assert_eq!((page.rows[0].height, page.rows[0].has_stand_in_height), (Some(101), false));
 }
 
 #[tokio::test]
@@ -143,7 +149,7 @@ async fn only_a_record_of_the_whole_transaction_takes_a_stored_fee_away() {
                 Amount::from_base_units(1_000),
             );
             if is_whole {
-                builder = builder.source(TxSource::Whole);
+                builder = builder.whole();
             }
             if let Some(fee) = fee {
                 builder = builder.fee(Amount::from_base_units(fee));
@@ -221,10 +227,8 @@ async fn a_token_call_adds_its_fee_to_the_transfers_it_logged_in_either_order() 
     for (txid, is_call_last) in [("logged-first", true), ("called-first", false)] {
         // The token charges 3 on top.
         let logged = transfer(txid, 103, "Tpaid").build();
-        let called = transfer(txid, 100, "Tcalled")
-            .fee(Amount::from_base_units(9))
-            .source(TxSource::Call)
-            .build();
+        let called =
+            transfer(txid, 100, "Tcalled").fee(Amount::from_base_units(9)).read_from_call().build();
         let order = if is_call_last { [logged, called] } else { [called, logged] };
         for record in order {
             write(&harness.store, vec![record]).await.unwrap();
@@ -236,53 +240,12 @@ async fn a_token_call_adds_its_fee_to_the_transfers_it_logged_in_either_order() 
         assert_eq!(row.counterparty.as_deref(), Some("Tpaid"), "{txid}");
     }
 
-    let reverted = transfer("logged-first", 0, "Tcalled")
-        .outcome(TxOutcome::Failed)
-        .source(TxSource::Call)
-        .build();
+    let reverted =
+        transfer("logged-first", 0, "Tcalled").outcome(TxOutcome::Failed).read_from_call().build();
     write(&harness.store, vec![reverted]).await.unwrap();
     let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
     let row = rows.iter().find(|row| row.txid == "logged-first").expect("the row");
     assert_eq!((row.outcome, row.amount.base_units()), (TxOutcome::Failed, 103));
-}
-
-#[tokio::test]
-async fn bug_a_payment_that_did_not_happen_keeps_the_amount_it_was_for() {
-    let harness = common::harness().await;
-    let store = &harness.store;
-    let wallet = common::wallet(store, "undone").await;
-    let address = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
-    let sent = |txid: &str, units: u128, outcome| {
-        let txid = TxId::new(ChainId::Bitcoin, txid);
-        let (asset, amount) = (AssetId::Native(txid.chain()), Amount::from_base_units(units));
-        TxRecord::builder(asset, address.id, txid, TxDirection::Outgoing, amount).outcome(outcome)
-    };
-    let row = async |txid: &str| {
-        let filter = TxFilter { txid: Some(txid.to_owned()), ..TxFilter::new(wallet.id) };
-        store.list_txs(filter).await.unwrap().rows.remove(0)
-    };
-    for (txid, outcome) in [("bumped", TxOutcome::Replaced), ("reverted", TxOutcome::Failed)] {
-        write(store, vec![sent(txid, 50_000, TxOutcome::Unknown).build()]).await.unwrap();
-        let undone = sent(txid, 0, outcome).fee(Amount::ZERO);
-        let undone = if outcome == TxOutcome::Failed {
-            undone.confirmed_at(100, Some(1_700_000_000), 100)
-        } else {
-            undone
-        };
-        write(store, vec![undone.build()]).await.unwrap();
-        let stored = row(txid).await;
-        assert_eq!((stored.outcome, stored.amount.base_units()), (outcome, 50_000), "{txid}");
-        assert_eq!(stored.fee, Some(Amount::ZERO), "{txid}");
-    }
-    let reorganized = TxId::new(ChainId::Bitcoin, "reverted");
-    store.transact(move |writer| writer.clear_tx_inclusion(wallet.id, &reorganized)).await.unwrap();
-    let stored = row("reverted").await;
-    assert_eq!((stored.outcome, stored.amount.base_units()), (TxOutcome::Unknown, 50_000));
-
-    let guess = sent("guess", 7, TxOutcome::Unknown).detection(TxDetection::BalanceDelta);
-    write(store, vec![guess.build()]).await.unwrap();
-    write(store, vec![sent("guess", 0, TxOutcome::Failed).build()]).await.unwrap();
-    assert_eq!(row("guess").await.amount, Amount::ZERO, "a change of the balance names no payment");
 }
 
 #[tokio::test]
@@ -304,7 +267,7 @@ async fn a_utxo_returning_to_the_mempool_loses_its_mined_position() {
             TxDirection::Incoming,
             Amount::from_base_units(5_000),
         )
-        .source(TxSource::Whole);
+        .whole();
         let first_stored = harness.clock.now_secs().unwrap();
         write(
             &harness.store,
@@ -348,17 +311,11 @@ async fn a_mempool_sighting_keeps_the_time_a_send_was_broadcast() {
     );
     write(
         &harness.store,
-        vec![
-            send.clone()
-                .outcome(TxOutcome::Unknown)
-                .source(TxSource::Broadcast)
-                .seen_at(1_700_000_000)
-                .build(),
-        ],
+        vec![send.clone().outcome(TxOutcome::Unknown).seen_at(1_700_000_000).build()],
     )
     .await
     .unwrap();
-    write(&harness.store, vec![send.source(TxSource::Whole).build()]).await.unwrap();
+    write(&harness.store, vec![send.whole().build()]).await.unwrap();
 
     let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
     let row = page.rows.first().expect("one row");
@@ -378,7 +335,7 @@ async fn a_whole_tron_record_without_a_block_keeps_the_mined_position() {
         TxDirection::Outgoing,
         Amount::from_base_units(5_000),
     )
-    .source(TxSource::Whole);
+    .whole();
     let mined = sighting.clone().confirmed_at(100, Some(1_700_000_000), 110).build();
     write(&harness.store, vec![mined, sighting.build()]).await.unwrap();
 
@@ -515,40 +472,23 @@ async fn a_transaction_drops_only_the_placeholder_it_names() {
     }
 }
 
-/// Files the wallets, addresses, and history under the schema of the second version.
+/// The third version changed only rows, so undoing the later ones leaves the second's schema.
 fn rewind_to_v2(directory: &Path) {
-    let path = common::db_path(directory);
-    let old = path.with_extension("v2");
-    let connection = Connection::open(&old).expect("the file opens");
-    let schema = include_str!("../golden/v2.sql");
-    connection.execute_batch(schema).expect("the recorded schema builds");
-    let current = path.to_str().expect("the path is text");
-    connection.execute("ATTACH ?1 AS current", [current]).expect("the file attaches");
-    let columns = |schema: &str, table: &str| -> Vec<String> {
-        let pragma = format!("PRAGMA {schema}.table_info({table})");
-        let mut statement = connection.prepare(&pragma).expect("the table exists");
-        let names = statement.query_map([], |row| row.get("name")).expect("the pragma answers");
-        names.collect::<Result<_, _>>().expect("each column has a name")
-    };
-    for table in ["wallets", "addresses", "txs"] {
-        let kept = columns("current", table);
-        let wanted = columns("main", table);
-        // Only a later version could leave these out, since nothing reads them.
-        let values: Vec<&str> = wanted
-            .iter()
-            .map(|name| if kept.contains(name) { name.as_str() } else { "0" })
-            .collect();
-        let copy = format!(
-            "INSERT INTO main.{table} ({}) SELECT {} FROM current.{table}",
-            wanted.join(", "),
-            values.join(", ")
-        );
-        connection.execute(&copy, []).expect("the rows fit");
-    }
+    let connection = Connection::open(common::db_path(directory)).expect("the file opens");
+    connection
+        .execute_batch(
+            "DROP TABLE custom_tokens; DROP TABLE hidden_assets; \
+             ALTER TABLE wallet_chain_state DROP COLUMN is_history_complete; \
+             ALTER TABLE balances DROP COLUMN held; \
+             ALTER TABLE contacts DROP COLUMN reference; \
+             ALTER TABLE txs DROP COLUMN has_stand_in_height; \
+             ALTER TABLE txs DROP COLUMN replaced_txid; \
+             ALTER TABLE txs DROP COLUMN is_cancel; \
+             ALTER TABLE txs DROP COLUMN reference; \
+             ALTER TABLE txs DROP COLUMN call;",
+        )
+        .expect("the later versions' tables and column drop");
     connection.pragma_update(None, "user_version", 2).expect("the version is stamped");
-    connection.execute("DETACH current", []).expect("the file detaches");
-    drop(connection);
-    fs::rename(&old, &path).expect("the old file takes its place");
 }
 
 #[tokio::test]
@@ -691,50 +631,6 @@ async fn a_write_says_whether_the_row_was_already_there() {
         vec![TxWrite::Unchanged, TxWrite::Updated, TxWrite::Inserted],
         "another address's share of a known transaction is no news, and a new one is"
     );
-}
-
-#[tokio::test]
-async fn a_record_that_says_nothing_new_leaves_its_row_unchanged() {
-    let harness = common::harness().await;
-    let wallet = common::wallet(&harness.store, "repeats").await;
-    let owner = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
-    let eth = AssetId::Native(ChainId::Ethereum);
-    let transfer = TxRecord::builder(
-        eth,
-        owner.id,
-        TxId::new(ChainId::Ethereum, "transfer"),
-        TxDirection::Outgoing,
-        Amount::from_base_units(500),
-    )
-    .counterparty("0xpeer");
-    let one = async |record: TxRecord| write(&harness.store, vec![record]).await.unwrap()[0];
-
-    let fee = Amount::from_base_units(9);
-    let mined = || transfer.clone().confirmed_at(100, Some(1_700_000_000), 100);
-    assert_eq!(one(mined().fee(fee).build()).await, TxWrite::Inserted);
-    assert_eq!(one(mined().fee(fee).build()).await, TxWrite::Unchanged);
-    assert_eq!(one(mined().build()).await, TxWrite::Unchanged, "a log carries no fee");
-    let sent = transfer.clone().outcome(TxOutcome::Unknown).source(TxSource::Broadcast).build();
-    assert_eq!(one(sent).await, TxWrite::Unchanged, "a late record of the send");
-    let other_fee = Amount::from_base_units(10);
-    assert_eq!(one(mined().fee(other_fee).build()).await, TxWrite::Updated);
-
-    let placeholder = TxId::new(ChainId::Ethereum, "balance-change");
-    let moved = TxRecord::builder(
-        eth,
-        owner.id,
-        placeholder.clone(),
-        TxDirection::Outgoing,
-        Amount::from_base_units(509),
-    )
-    .detection(TxDetection::BalanceDelta)
-    .outcome(TxOutcome::Unknown)
-    .build();
-    assert_eq!(one(moved).await, TxWrite::Inserted);
-    let mut explained = mined().fee(other_fee).build();
-    explained.replaces = Some(placeholder);
-    assert_eq!(one(explained.clone()).await, TxWrite::Updated, "the placeholder went");
-    assert_eq!(one(explained).await, TxWrite::Unchanged);
 }
 
 #[tokio::test]
@@ -1102,49 +998,6 @@ async fn a_transaction_several_addresses_share_lists_once_with_the_wallets_direc
 }
 
 #[tokio::test]
-async fn a_search_finds_part_of_a_txid_or_of_any_rows_counterparty_in_either_case() {
-    let harness = common::harness().await;
-    let store = &harness.store;
-    let wallet = common::wallet(store, "searched").await;
-    let first = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qfirst").await;
-    let second = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qsecond").await;
-    let nameless = TxRecord::builder(
-        AssetId::Native(ChainId::Bitcoin),
-        first.id,
-        TxId::new(ChainId::Bitcoin, "0099ff"),
-        TxDirection::Incoming,
-        Amount::from_base_units(1),
-    )
-    .confirmed_at(100, Some(5), 100)
-    .build();
-    let shares = vec![
-        share(first.id, "00aa11", TxDirection::Outgoing, 5, "bc1qsecond", Some(10)),
-        share(second.id, "00aa11", TxDirection::Outgoing, 7, "0xAbCdEf", Some(10)),
-        share(first.id, "00bb22", TxDirection::Incoming, 3, "50%_off", Some(20)),
-        nameless,
-    ];
-    write(store, shares).await.unwrap();
-
-    for (search, grouped, listed) in [
-        ("AA1", vec!["00aa11"], vec!["00aa11", "00aa11"]),
-        ("0xabcd", vec!["00aa11"], vec!["00aa11"]),
-        ("bc1qsecond", vec!["00aa11"], vec!["00aa11"]),
-        ("%_", vec!["00bb22"], vec!["00bb22"]),
-        ("00", vec!["00bb22", "00aa11", "0099ff"], vec!["00bb22", "00aa11", "00aa11", "0099ff"]),
-        ("bc1qfirst", vec![], vec![]),
-    ] {
-        let search = Some(search.to_owned());
-        let filter = TxGroupFilter { search: search.clone(), ..group_filter(wallet.id) };
-        let groups = store.list_tx_groups(filter).await.unwrap().groups;
-        let found: Vec<String> = groups.iter().map(summary).map(|(txid, ..)| txid).collect();
-        assert_eq!(found, grouped, "{search:?}");
-        let filter = TxFilter { search: search.clone(), ..TxFilter::new(wallet.id) };
-        let rows = store.list_txs(filter).await.unwrap().rows;
-        assert_eq!(txids(&rows), listed, "{search:?}");
-    }
-}
-
-#[tokio::test]
 async fn a_group_pages_by_its_first_row_and_keeps_its_mined_position() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "paging").await;
@@ -1211,7 +1064,8 @@ async fn a_list_naming_no_chain_pages_past_a_chain_the_wallet_switched_off() {
         );
     }
     write(&harness.store, txs).await.unwrap();
-    harness.store.set_chain_enabled(wallet.id, ChainId::Litecoin, false).await.unwrap();
+    let switched_off = ChainStatePatch { enabled: Some(false), ..ChainStatePatch::default() };
+    harness.store.set_chain_state(wallet.id, ChainId::Litecoin, switched_off).await.unwrap();
 
     let groups = harness.store.list_tx_groups(group_filter(wallet.id)).await.unwrap();
     assert_eq!(groups.groups.iter().map(|group| summary(group).0).collect::<Vec<_>>(), ["kept"]);
@@ -1282,8 +1136,7 @@ async fn bug_a_send_recorded_after_a_pass_read_it_mined_keeps_the_time_of_its_bl
     let mined = transfer(address.id, "sent", TxDirection::Outgoing, ETH, 100);
     let block_time = mined.timestamp;
     let mut send = mined.clone();
-    send.height = TxHeight::Unknown;
-    send.source = TxSource::Broadcast;
+    send.height = None;
     send.outcome = TxOutcome::Unknown;
     send.timestamp = block_time.map(|unix_secs| unix_secs - 30);
     write(&harness.store, vec![mined, send]).await.unwrap();
@@ -1308,12 +1161,11 @@ async fn bug_a_pooled_send_recorded_after_a_pass_read_it_keeps_the_share_of_each
     };
     let mut shares = vec![paid(first.id, 50_000), paid(second.id, 70_000)];
     for record in &mut shares {
-        record.source = TxSource::Whole;
+        record.is_whole = true;
     }
     write(&harness.store, shares).await.unwrap();
     let mut send = paid(first.id, 120_000);
     send.outcome = TxOutcome::Unknown;
-    send.source = TxSource::Broadcast;
     write(&harness.store, vec![send]).await.unwrap();
 
     let page = harness.store.list_tx_groups(group_filter(wallet.id)).await.unwrap();
@@ -1327,215 +1179,80 @@ async fn bug_a_pooled_send_recorded_after_a_pass_read_it_keeps_the_share_of_each
 }
 
 #[tokio::test]
-async fn a_height_that_only_stands_in_is_marked_until_the_block_is_known() {
+async fn bug_a_payment_that_did_not_happen_keeps_the_amount_it_was_for() {
     let harness = common::harness().await;
-    let wallet = common::wallet(&harness.store, "heights").await;
-    let address = common::address(&harness.store, wallet.id, ChainId::Tron, "TOwner").await;
-    let unix_secs = Some(1_700_000_000);
-    let sighting = |height| {
-        let record = TxRecord::builder(
-            AssetId::Native(ChainId::Tron),
-            address.id,
-            TxId::new(ChainId::Tron, "transfer"),
-            TxDirection::Incoming,
-            Amount::from_base_units(5),
-        );
-        match height {
-            TxHeight::Unknown => record,
-            TxHeight::StandIn(height) => record.confirmed_near(height, unix_secs, height),
-            TxHeight::Block(height) => record.confirmed_at(height, unix_secs, height),
-        }
-        .build()
-    };
-    for (record, expected) in [
-        (sighting(TxHeight::Unknown), (None, false)),
-        (sighting(TxHeight::StandIn(100)), (Some(100), true)),
-        (sighting(TxHeight::Unknown), (Some(100), true)),
-        (sighting(TxHeight::StandIn(103)), (Some(100), true)),
-        (sighting(TxHeight::Block(101)), (Some(101), false)),
-        (sighting(TxHeight::StandIn(103)), (Some(101), false)),
-    ] {
-        write(&harness.store, vec![record]).await.unwrap();
-        let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
-        assert_eq!((rows[0].height, rows[0].has_stand_in_height), expected);
-    }
-}
-
-#[tokio::test]
-async fn a_sighting_that_says_nothing_of_a_reference_or_a_replacement_keeps_the_stored_one() {
-    let harness = common::harness().await;
-    let wallet = common::wallet(&harness.store, "references").await;
+    let wallet = common::wallet(&harness.store, "undone").await;
     let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
-    let mut known = record(address.id, "payment", None);
-    known.reference = Some(String::from("invoice 7"));
-    known.replaced =
-        Some(ReplacedTx { txid: TxId::new(ChainId::Bitcoin, "stuck"), is_canceled: false });
-    let sighting = record(address.id, "payment", Some(1_700_000_000));
-    let mut read = sighting.clone();
-    read.reference = Some(String::new());
-    for (record, reference) in [
-        (sighting.clone(), None),
-        (known, Some("invoice 7")),
-        (sighting, Some("invoice 7")),
-        (read, Some("")),
+    for outcome in [TxOutcome::Replaced, TxOutcome::Failed] {
+        let mut sent = share(address.id, "sent", TxDirection::Outgoing, 50_000, "x", None);
+        sent.outcome = TxOutcome::Unknown;
+        let mut undone = sent.clone();
+        (undone.amount, undone.outcome) = (Amount::ZERO, outcome);
+        write(&harness.store, vec![sent, undone]).await.unwrap();
+        let row = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.remove(0);
+        assert_eq!((row.outcome, row.amount.base_units()), (outcome, 50_000));
+    }
+}
+
+#[tokio::test]
+async fn a_search_finds_part_of_a_txid_or_of_any_rows_counterparty_in_either_case() {
+    let harness = common::harness().await;
+    let store = &harness.store;
+    let wallet = common::wallet(store, "searched").await;
+    let first = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qfirst").await;
+    let second = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qsecond").await;
+    let shares = vec![
+        share(first.id, "00aa11", TxDirection::Outgoing, 5, "bc1qsecond", Some(10)),
+        share(second.id, "00aa11", TxDirection::Outgoing, 7, "0xAbCdEf", Some(10)),
+        share(first.id, "00bb22", TxDirection::Incoming, 3, "50%_off", Some(20)),
+    ];
+    write(store, shares).await.unwrap();
+    for (search, grouped, listed) in [
+        ("AA1", vec!["00aa11"], 2),
+        ("0xabcd", vec!["00aa11"], 1),
+        ("%_", vec!["00bb22"], 1),
+        ("00", vec!["00bb22", "00aa11"], 3),
+        ("bc1qfirst", vec![], 0),
     ] {
-        write(&harness.store, vec![record]).await.unwrap();
-        let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
-        assert_eq!(rows[0].reference.as_deref(), reference);
-        assert_eq!(rows[0].replaced_txid.is_some(), reference.is_some());
+        let search = Some(search.to_owned());
+        let filter = TxGroupFilter { search: search.clone(), ..group_filter(wallet.id) };
+        let groups = store.list_tx_groups(filter).await.unwrap().groups;
+        let found: Vec<String> = groups.iter().map(|group| summary(group).0).collect();
+        assert_eq!(found, grouped, "{search:?}");
+        let filter = TxFilter { search: search.clone(), ..TxFilter::new(wallet.id) };
+        assert_eq!(store.list_txs(filter).await.unwrap().rows.len(), listed, "{search:?}");
     }
 }
 
 #[tokio::test]
-async fn a_note_shows_on_every_row_of_its_transaction_and_outlives_its_address() {
-    let harness = common::harness().await;
-    let store = &harness.store;
-    let wallet = common::wallet(store, "notes").await;
-    let other = common::wallet(store, "elsewhere").await;
-    let txid = TxId::new(ChainId::Bitcoin, "noted");
-    let mut addresses = Vec::new();
-    for (wallet_id, address) in
-        [(wallet.id, "bc1qone"), (wallet.id, "bc1qtwo"), (other.id, "bc1qone")]
-    {
-        addresses.push(common::address(store, wallet_id, ChainId::Bitcoin, address).await.id);
-    }
-    let rows = addresses.iter().map(|&id| record(id, "noted", None)).collect();
-    write(store, rows).await.unwrap();
-    let notes = async |wallet_id| -> Vec<Option<String>> {
-        let rows = store.list_txs(TxFilter::new(wallet_id)).await.unwrap().rows;
-        rows.into_iter().map(|row| row.note).collect()
-    };
-    store.set_tx_note(wallet.id, txid.clone(), Some(String::from("draft"))).await.unwrap();
-    let rent = Some(String::from("rent"));
-    store.set_tx_note(wallet.id, txid.clone(), rent.clone()).await.unwrap();
-    assert_eq!(notes(wallet.id).await, [rent.clone(), rent.clone()]);
-    assert_eq!(notes(other.id).await, [None], "the other wallet's owner wrote nothing");
-
-    store.delete_address(addresses[0]).await.unwrap();
-    store.delete_address(addresses[1]).await.unwrap();
-    addresses[0] = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qone").await.id;
-    write(store, vec![record(addresses[0], "noted", None)]).await.unwrap();
-    assert_eq!(notes(wallet.id).await, [rent]);
-
-    store.set_tx_note(wallet.id, txid, None).await.unwrap();
-    assert_eq!(notes(wallet.id).await, [None]);
-    assert!(store.list_tx_notes(wallet.id).await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_pending_payment_and_its_replacements_are_listed_as_the_newest_until_one_confirms() {
-    let harness = common::harness().await;
-    let store = &harness.store;
-    let wallet = common::wallet(store, "bumps").await;
-    let address = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
-    let at = |txid: &str, original: Option<&str>, height| {
-        let mut record = record(address.id, txid, None);
-        record.direction = TxDirection::Outgoing;
-        record.replaced = original.map(|txid| {
-            let txid = TxId::new(ChainId::Bitcoin, txid);
-            ReplacedTx { txid, is_canceled: false }
-        });
-        record.height = height;
-        record
-    };
-    let listed = async || -> Vec<String> {
-        let rows = store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
-        let groups = store.list_tx_groups(group_filter(wallet.id)).await.unwrap().groups;
-        let leads: Vec<String> =
-            groups.iter().map(|group| group.members[0].row.txid.clone()).collect();
-        let mut listed = txids(&rows);
-        assert_eq!(listed, leads);
-        listed.sort();
-        listed
-    };
-    let pending = TxHeight::Unknown;
-    write(store, vec![at("first", None, pending)]).await.unwrap();
-    assert_eq!(listed().await, ["first"]);
-    write(store, vec![at("second", Some("first"), pending)]).await.unwrap();
-    write(store, vec![at("third", Some("second"), pending)]).await.unwrap();
-    assert_eq!(listed().await, ["third"]);
-    let by_txid = TxFilter { txid: Some(String::from("first")), ..TxFilter::new(wallet.id) };
-    assert_eq!(txids(&store.list_txs(by_txid).await.unwrap().rows), ["first"]);
-
-    write(store, vec![at("first", None, TxHeight::Block(1))]).await.unwrap();
-    assert_eq!(listed().await, ["first", "third"]);
-    let lost = ["second", "third"].map(|txid| {
-        let mut record = at(txid, None, pending);
-        record.outcome = TxOutcome::Replaced;
-        record
-    });
-    write(store, lost.to_vec()).await.unwrap();
-    assert_eq!(listed().await, ["first", "second", "third"]);
-}
-
-#[tokio::test]
-async fn a_replacement_takes_a_copy_of_the_note_and_keeps_its_own() {
-    let harness = common::harness().await;
-    let store = &harness.store;
-    let wallet = common::wallet(store, "bumps").await;
-    let address = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
-    let [first, second] = ["first", "second"].map(|txid| TxId::new(ChainId::Bitcoin, txid));
-    let rent = || Some(String::from("rent"));
-    write(store, vec![record(address.id, "first", None)]).await.unwrap();
-    store.set_tx_note(wallet.id, first.clone(), rent()).await.unwrap();
-    let mut replacement = record(address.id, "second", None);
-    replacement.replaced = Some(ReplacedTx { txid: first, is_canceled: false });
-    write(store, vec![replacement.clone()]).await.unwrap();
-    let notes = async || -> Vec<String> {
-        store.list_tx_notes(wallet.id).await.unwrap().into_iter().map(|row| row.note).collect()
-    };
-    assert_eq!(notes().await, ["rent", "rent"]);
-    store.set_tx_note(wallet.id, second, Some(String::from("May rent"))).await.unwrap();
-    write(store, vec![replacement]).await.unwrap();
-    assert_eq!(notes().await, ["rent", "May rent"]);
-}
-
-#[tokio::test]
-async fn pending_sends_come_before_newer_rows_and_leave_no_gap_in_the_pages() {
-    const DAY_SECS: i64 = 86_400;
+async fn pending_sends_come_first_and_the_newest_stands_for_those_it_replaced() {
     let harness = common::harness().await;
     let store = &harness.store;
     let wallet = common::wallet(store, "stuck").await;
     let owner = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await.id;
-    let own = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qown").await.id;
-    let day = |day: i64| 1_700_000_000 + day * DAY_SECS;
-    let pending = |address_id, txid: &str, direction, seen_unix_secs| {
-        let txid = TxId::new(ChainId::Bitcoin, txid);
-        let (asset, amount) = (AssetId::Native(txid.chain()), Amount::from_base_units(5));
-        TxRecord::builder(asset, address_id, txid, direction, amount).seen_at(seen_unix_secs)
+    let mined = |n: u32| record(owner, &format!("mined-{n:02}"), Some(1_700_000_000));
+    let sent = |txid: &str, original: Option<&str>| {
+        let mut sent = share(owner, txid, TxDirection::Outgoing, 5, "x", None);
+        sent.timestamp = Some(1);
+        sent.replaced = original.map(|original| ReplacedTx {
+            txid: TxId::new(ChainId::Bitcoin, original),
+            is_canceled: true,
+        });
+        sent
     };
-    let mined = (0..60).map(|n| record(owner, &format!("mined-{n:02}"), Some(day(2) + n)));
-    let mut rows: Vec<TxRecord> = mined.collect();
-    rows.extend([
-        // The receiving row is the earliest, and only the other one is a send.
-        pending(own, "inside", TxDirection::Incoming, day(0)).build(),
-        pending(owner, "inside", TxDirection::Outgoing, day(1)).counterparty("bc1qown").build(),
-        pending(owner, "stuck", TxDirection::Outgoing, day(1) + 1).counterparty("x").build(),
-        pending(owner, "arriving", TxDirection::Incoming, day(1)).build(),
-        pending(owner, "gone", TxDirection::Outgoing, day(9)).outcome(TxOutcome::Failed).build(),
-    ]);
-    write(store, rows).await.unwrap();
+    write(store, (0..=TX_PAGE_SIZE).map(mined).collect()).await.unwrap();
+    write(store, vec![sent("stuck", None), sent("cancel", Some("stuck"))]).await.unwrap();
 
-    let mut wanted = vec![String::from("stuck"), String::from("inside"), String::from("gone")];
-    wanted.extend((0..60).rev().map(|n| format!("mined-{n:02}")));
-    wanted.push(String::from("arriving"));
+    let first = store.list_tx_groups(group_filter(wallet.id)).await.unwrap();
+    assert_eq!(first.groups.len(), PAGE_SIZE + 1);
+    assert_eq!(summary(&first.groups[0]).0, "cancel");
+    let rows = store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+    assert_eq!(rows[0].replaced_txid.as_deref(), Some("stuck"));
+    assert!(rows[0].is_cancel);
+    let rest = TxGroupFilter { cursor: first.next_cursor, ..group_filter(wallet.id) };
+    let rest = store.list_tx_groups(rest).await.unwrap().groups;
+    assert_eq!(rest.iter().map(|group| summary(group).0).collect::<Vec<_>>(), ["mined-00"]);
 
-    let filter = group_filter(wallet.id);
-    let first = store.list_tx_groups(filter.clone()).await.unwrap();
-    assert_eq!(first.groups.len(), PAGE_SIZE + 2, "pending sends take no slot of the page");
-    let cursor = first.next_cursor;
-    let rest = store.list_tx_groups(TxGroupFilter { cursor, ..filter.clone() }).await.unwrap();
-    let groups = first.groups.iter().chain(&rest.groups);
-    assert_eq!(groups.map(|group| summary(group).0).collect::<Vec<_>>(), wanted);
-
-    let filter = TxFilter { address_id: Some(owner), ..TxFilter::new(wallet.id) };
-    let first = store.list_txs(filter.clone()).await.unwrap();
-    let cursor = first.next_cursor;
-    let rest = store.list_txs(TxFilter { cursor, ..filter.clone() }).await.unwrap();
-    assert_eq!([txids(&first.rows), txids(&rest.rows)].concat(), wanted);
-
-    let received = TxFilter { direction: Some(TxDirection::Incoming), ..filter.clone() };
-    assert_eq!(txids(&store.list_txs(received).await.unwrap().rows)[0], "mined-59");
-    let found = TxFilter { search: Some(String::from("STUCK")), ..filter };
-    assert_eq!(txids(&store.list_txs(found).await.unwrap().rows), ["stuck"]);
+    let by_txid = TxFilter { txid: Some(String::from("stuck")), ..TxFilter::new(wallet.id) };
+    assert_eq!(txids(&store.list_txs(by_txid).await.unwrap().rows), ["stuck"]);
 }

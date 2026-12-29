@@ -1,89 +1,166 @@
 use crate::wire_enum;
 
-macro_rules! coins {
-    (
-        $(#[$outer:meta])*
-        pub enum Coin {
-            $( $coin:ident => $wire:literal, $symbol:literal, $name:literal $(, $kind:ident)?; )+
-        }
-    ) => {
-        wire_enum! {
-            $(#[$outer])*
-            pub enum Coin {
-                $( $coin => $wire, )+
-            }
-        }
-
-        impl Coin {
-            pub const fn symbol(self) -> &'static str {
-                match self {
-                    $( Self::$coin => $symbol, )+
-                }
-            }
-
-            pub const fn display_name(self) -> &'static str {
-                match self {
-                    $( Self::$coin => $name, )+
-                }
-            }
-
-            pub const fn is_real_world_asset(self) -> bool {
-                match self {
-                    $( Self::$coin => is_real_world!($($kind)?), )+
-                }
-            }
-        }
-    };
-}
-
-macro_rules! is_real_world {
-    () => {
-        false
-    };
-    (real_world) => {
-        true
-    };
-}
-
-coins! {
+wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
     /// The same on every chain that carries it, such as USDT on every network Tether issues
     /// it on.
     pub enum Coin {
-        Btc => "btc", "BTC", "Bitcoin";
-        Ltc => "ltc", "LTC", "Litecoin";
-        Doge => "doge", "DOGE", "Dogecoin";
-        Bch => "bch", "BCH", "Bitcoin Cash";
-        Zec => "zec", "ZEC", "Zcash";
-        Eth => "eth", "ETH", "Ethereum";
-        Bnb => "bnb", "BNB", "BNB";
-        Pol => "pol", "POL", "Polygon";
-        Avax => "avax", "AVAX", "Avalanche";
-        Sol => "sol", "SOL", "Solana";
-        Trx => "trx", "TRX", "TRON";
-        Xrp => "xrp", "XRP", "XRP";
-        Gram => "gram", "GRAM", "Gram";
-        Xmr => "xmr", "XMR", "Monero";
-        Link => "link", "LINK", "Chainlink";
-        Wbtc => "wbtc", "WBTC", "Wrapped Bitcoin";
-        Weth => "weth", "WETH", "Wrapped Ether";
-        Uni => "uni", "UNI", "Uniswap";
-        Shib => "shib", "SHIB", "Shiba Inu";
-        Ena => "ena", "ENA", "Ethena";
-        Aave => "aave", "AAVE", "Aave";
-        Ondo => "ondo", "ONDO", "Ondo";
-        Pepe => "pepe", "PEPE", "Pepe";
-        Arb => "arb", "ARB", "Arbitrum";
-        Op => "op", "OP", "Optimism";
-        Pump => "pump", "PUMP", "Pump.fun";
-        Jup => "jup", "JUP", "Jupiter";
-        Usdt => "usdt", "USDT", "Tether USD", real_world;
-        Usdc => "usdc", "USDC", "USD Coin", real_world;
-        Usds => "usds", "USDS", "USDS", real_world;
-        Dai => "dai", "DAI", "Dai", real_world;
-        Usdg => "usdg", "USDG", "Global Dollar", real_world;
-        Pyusd => "pyusd", "PYUSD", "PayPal USD", real_world;
-        Xaut => "xaut", "XAUT", "Tether Gold", real_world;
-        Paxg => "paxg", "PAXG", "PAX Gold", real_world;
+        Btc => "btc",
+        Ltc => "ltc",
+        Doge => "doge",
+        Bch => "bch",
+        Zec => "zec",
+        Eth => "eth",
+        Bnb => "bnb",
+        Pol => "pol",
+        Avax => "avax",
+        Sol => "sol",
+        Trx => "trx",
+        Xrp => "xrp",
+        Gram => "gram",
+        Xmr => "xmr",
+        Link => "link",
+        Wbtc => "wbtc",
+        Weth => "weth",
+        Uni => "uni",
+        Shib => "shib",
+        Ena => "ena",
+        Aave => "aave",
+        Ondo => "ondo",
+        Pepe => "pepe",
+        Arb => "arb",
+        Op => "op",
+        Pump => "pump",
+        Jup => "jup",
+        Usdt => "usdt",
+        Usdc => "usdc",
+        Usds => "usds",
+        Dai => "dai",
+        Usdg => "usdg",
+        Pyusd => "pyusd",
+        Xaut => "xaut",
+        Paxg => "paxg",
+    }
+}
+
+impl Coin {
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Btc => "BTC",
+            Self::Ltc => "LTC",
+            Self::Doge => "DOGE",
+            Self::Bch => "BCH",
+            Self::Zec => "ZEC",
+            Self::Eth => "ETH",
+            Self::Bnb => "BNB",
+            Self::Pol => "POL",
+            Self::Avax => "AVAX",
+            Self::Sol => "SOL",
+            Self::Trx => "TRX",
+            Self::Xrp => "XRP",
+            Self::Gram => "GRAM",
+            Self::Xmr => "XMR",
+            Self::Link => "LINK",
+            Self::Wbtc => "WBTC",
+            Self::Weth => "WETH",
+            Self::Uni => "UNI",
+            Self::Shib => "SHIB",
+            Self::Ena => "ENA",
+            Self::Aave => "AAVE",
+            Self::Ondo => "ONDO",
+            Self::Pepe => "PEPE",
+            Self::Arb => "ARB",
+            Self::Op => "OP",
+            Self::Pump => "PUMP",
+            Self::Jup => "JUP",
+            Self::Usdt => "USDT",
+            Self::Usdc => "USDC",
+            Self::Usds => "USDS",
+            Self::Dai => "DAI",
+            Self::Usdg => "USDG",
+            Self::Pyusd => "PYUSD",
+            Self::Xaut => "XAUT",
+            Self::Paxg => "PAXG",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Btc => "Bitcoin",
+            Self::Ltc => "Litecoin",
+            Self::Doge => "Dogecoin",
+            Self::Bch => "Bitcoin Cash",
+            Self::Zec => "Zcash",
+            Self::Eth => "Ethereum",
+            Self::Bnb => "BNB",
+            Self::Pol => "Polygon",
+            Self::Avax => "Avalanche",
+            Self::Sol => "Solana",
+            Self::Trx => "TRON",
+            Self::Xrp => "XRP",
+            Self::Gram => "Gram",
+            Self::Xmr => "Monero",
+            Self::Link => "Chainlink",
+            Self::Wbtc => "Wrapped Bitcoin",
+            Self::Weth => "Wrapped Ether",
+            Self::Uni => "Uniswap",
+            Self::Shib => "Shiba Inu",
+            Self::Ena => "Ethena",
+            Self::Aave => "Aave",
+            Self::Ondo => "Ondo",
+            Self::Pepe => "Pepe",
+            Self::Arb => "Arbitrum",
+            Self::Op => "Optimism",
+            Self::Pump => "Pump.fun",
+            Self::Jup => "Jupiter",
+            Self::Usdt => "Tether USD",
+            Self::Usdc => "USD Coin",
+            Self::Usds => "USDS",
+            Self::Dai => "Dai",
+            Self::Usdg => "Global Dollar",
+            Self::Pyusd => "PayPal USD",
+            Self::Xaut => "Tether Gold",
+            Self::Paxg => "PAX Gold",
+        }
+    }
+
+    pub const fn is_real_world_asset(self) -> bool {
+        match self {
+            Self::Usdt
+            | Self::Usdc
+            | Self::Usds
+            | Self::Dai
+            | Self::Usdg
+            | Self::Pyusd
+            | Self::Xaut
+            | Self::Paxg => true,
+            Self::Btc
+            | Self::Ltc
+            | Self::Doge
+            | Self::Bch
+            | Self::Zec
+            | Self::Eth
+            | Self::Bnb
+            | Self::Pol
+            | Self::Avax
+            | Self::Sol
+            | Self::Trx
+            | Self::Xrp
+            | Self::Gram
+            | Self::Xmr
+            | Self::Link
+            | Self::Wbtc
+            | Self::Weth
+            | Self::Uni
+            | Self::Shib
+            | Self::Ena
+            | Self::Aave
+            | Self::Ondo
+            | Self::Pepe
+            | Self::Arb
+            | Self::Op
+            | Self::Pump
+            | Self::Jup => false,
+        }
     }
 }

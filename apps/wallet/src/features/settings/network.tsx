@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { Fragment, useState } from "react"
 
 import type {
@@ -7,15 +7,18 @@ import type {
     EndpointRecord,
     ProbeFailure,
     ProbeReport,
+    ProxySetting,
     Transport,
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { allChains, chainName } from "@/lib/chain.ts"
 import { endpointQueries } from "@/query/endpoint.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
+import { settingKeys, settingQueries } from "@/query/setting.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Checkbox } from "@/ui/checkbox.tsx"
+import { Dialog, DialogBody, DialogHeader, DialogPopup, DialogTitle } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
@@ -25,8 +28,8 @@ import { SectionHeader } from "@/ui/section-header.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Switch } from "@/ui/switch.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
-import { ConnectionForm } from "@/widgets/connection.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
+import { ProxyEditor } from "@/widgets/proxy-editor.tsx"
 
 const ORIGIN_LABELS: Record<EndpointOrigin, string> = {
     pinned: "Pinned",
@@ -65,7 +68,7 @@ const PROBE_FAILURE_OUTCOMES: Record<ProbeFailure, ProbeOutcome> = {
     },
     login_required: {
         ...UNUSABLE_ANSWER,
-        detail: "The endpoint asks for a login. Put the user name and password in the URL. A Monero node started with a login of its own accepts only a kind Jelly does not support.",
+        detail: "The endpoint asks for a login. Put the user name and password in the URL.",
     },
     dropped: { ...NO_ANSWER, detail: "The connection closed before the endpoint answered." },
     http_status: { ...UNUSABLE_ANSWER, detail: "The endpoint answered with an error." },
@@ -104,7 +107,7 @@ function describeProbe(report: ProbeReport): ProbeOutcome {
             return {
                 tone: "danger",
                 heading: "Endpoint has a new key",
-                detail: "This server used to have another key. That happens after a reinstall, but also when someone intercepts the connection. Trust the new key only if you know why it changed.",
+                detail: "A reinstall changes the key, but so does someone who intercepts the connection. Trust the new key only if you know why it changed.",
             }
         }
         case "unreachable": {
@@ -113,42 +116,58 @@ function describeProbe(report: ProbeReport): ProbeOutcome {
     }
 }
 
-interface EndpointTarget {
-    chain: ChainId
-    url: string
-}
-
-interface NewKeyProps {
-    target: EndpointTarget
-    spkiSha256: string
-    onTrusted: () => void
-}
-
-function NewKey({ target, spkiSha256, onTrusted }: NewKeyProps) {
-    const trust = useIpcMutation<null>({
-        mutationFn: () => ipc.trustEndpointKey(target.chain, target.url, spkiSha256),
-        successToast: "New key trusted",
-        errorTitle: "Could not trust the new key",
-        onDone: onTrusted,
+function ProxyForm() {
+    const settings = useSuspenseQuery(settingQueries.all())
+    const save = useIpcMutation<null, ProxySetting | null>({
+        mutationFn: ipc.setProxy,
+        invalidates: [settingKeys.root],
+        successToast: "Proxy settings saved",
+        errorTitle: "Could not save the proxy settings",
     })
 
     return (
-        <div className="flex items-center justify-between gap-3 px-2">
-            <span className="flex min-w-0 flex-col">
-                <span className="text-caption text-fg-faint">SHA-256 of the new key</span>
-                <Mono value={spkiSha256} className="text-caption" />
-            </span>
+        <ProxyEditor
+            key={JSON.stringify(settings.data.proxy)}
+            proxy={settings.data.proxy}
+            onSave={(proxy) => {
+                save.mutate(proxy)
+            }}
+            isPending={save.isPending}
+        />
+    )
+}
+
+interface NetworkSettingsButtonProps {
+    className?: string | undefined
+}
+
+export function NetworkSettingsButton({ className }: NetworkSettingsButtonProps) {
+    const [isOpen, setIsOpen] = useState(false)
+
+    return (
+        <>
             <Button
-                variant="secondary"
+                variant="ghost"
                 size="sm"
-                isLoading={trust.isPending}
+                className={className}
                 onClick={() => {
-                    trust.mutate()
+                    setIsOpen(true)
                 }}
             >
-                Trust new key
+                <Icon name="settings" />
+                Network settings
             </Button>
-        </div>
+            <Dialog open={isOpen} onOpenChange={setIsOpen}>
+                <DialogPopup size="lg">
+                    <DialogHeader>
+                        <DialogTitle>Network settings</DialogTitle>
+                    </DialogHeader>
+                    <DialogBody hasFooter={false}>
+                        <ProxyForm />
+                    </DialogBody>
+                </DialogPopup>
+            </Dialog>
+        </>
     )
 }
 
@@ -295,6 +314,11 @@ function AddEndpointForm({ chain }: AddEndpointFormProps) {
 
 const SKELETON_ROWS = 3
 
+interface EndpointTarget {
+    chain: ChainId
+    url: string
+}
+
 interface EnableEndpoint extends EndpointTarget {
     isEnabled: boolean
 }
@@ -341,6 +365,16 @@ function ChainEndpoints() {
         errorTitle: "Could not probe the endpoint",
     })
 
+    const trust = useIpcMutation<null, EndpointTarget & { spkiSha256: string }>({
+        mutationFn: (target) => ipc.trustEndpointKey(target.chain, target.url, target.spkiSha256),
+        successToast: "New key trusted",
+        errorTitle: "Could not trust the new key",
+        onDone: () => {
+            probe.reset()
+        },
+    })
+
+    const newKey = probe.data?.kind === "key_changed" ? probe.data.spkiSha256 : null
     const rows = endpoints.data ?? []
     const probedUrl = probe.variables?.chain === chain ? probe.variables.url : null
     const probingUrl = probe.isPending ? probedUrl : null
@@ -403,15 +437,24 @@ function ChainEndpoints() {
                                     {outcome.detail}
                                 </Callout>
                             ) : null}
-                            {probe.data?.kind === "key_changed" && probedUrl === endpoint.url ? (
-                                <NewKey
-                                    key={probe.data.spkiSha256}
-                                    target={{ chain, url: probedUrl }}
-                                    spkiSha256={probe.data.spkiSha256}
-                                    onTrusted={() => {
-                                        probe.reset()
-                                    }}
-                                />
+                            {newKey !== null && probedUrl === endpoint.url ? (
+                                <div className="flex items-center gap-3 px-2">
+                                    <Mono value={newKey} className="min-w-0 flex-1 text-caption" />
+                                    <Button
+                                        variant="secondary"
+                                        size="sm"
+                                        isLoading={trust.isPending}
+                                        onClick={() => {
+                                            trust.mutate({
+                                                chain,
+                                                url: endpoint.url,
+                                                spkiSha256: newKey,
+                                            })
+                                        }}
+                                    >
+                                        Trust new key
+                                    </Button>
+                                </div>
                             ) : null}
                         </Fragment>
                     ))}
@@ -432,7 +475,7 @@ export function NetworkView() {
                 description="Choose how Jelly connects and which endpoints it uses for each chain."
             />
 
-            <ConnectionForm />
+            <ProxyForm />
             <ChainEndpoints />
         </>
     )

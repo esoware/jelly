@@ -7,7 +7,7 @@ use jelly_core::{
     test_util::{FakeClock, MemoryCursorStore},
 };
 use jelly_net::test_util::{FakeWs, WsAnswer};
-use jelly_solana::{SolanaAdapter, SolanaIdentity};
+use jelly_solana::{SolanaAdapter, SolanaConfig, SolanaIdentity};
 use tokio::time::timeout;
 
 use crate::common::{
@@ -31,13 +31,16 @@ fn watched_accounts(owner: &str) -> Vec<String> {
 
 fn adapter(fake: &FakeWs) -> SolanaAdapter {
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
+    let pushes = fake.pool(ChainId::Solana, Arc::clone(&clock), Arc::new(SolanaIdentity));
+    let cursors = Arc::new(MemoryCursorStore::new());
     SolanaAdapter::new(
         FakeNode::new(),
-        Arc::new(MemoryCursorStore::new()),
-        Arc::clone(&clock),
+        cursors,
+        clock,
         Vec::new(),
+        Some(pushes),
+        SolanaConfig::default(),
     )
-    .pushes(Some(fake.pool(ChainId::Solana, Arc::clone(&clock), Arc::new(SolanaIdentity))))
 }
 
 #[tokio::test(start_paused = true)]

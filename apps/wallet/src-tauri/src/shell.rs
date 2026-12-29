@@ -1,12 +1,3 @@
-use std::ffi::OsStr;
-#[cfg(unix)]
-use std::fs::{self, Permissions};
-#[cfg(unix)]
-use std::io;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-#[cfg(unix)]
-use std::path::Path;
 use std::sync::Arc;
 
 use jelly_core::SystemClock;
@@ -63,18 +54,14 @@ pub fn run() -> Result<(), AppError> {
     Ok(())
 }
 
-/// The Windows webview reads these at startup, so another program could set them to open a
-/// remote debugging port or load another runtime.
-pub fn is_webview2_override(name: &OsStr) -> bool {
-    name.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_")
-}
-
 /// Windows keeps a user's folder from other users by itself.
 #[cfg(unix)]
-fn make_private(directory: &Path) -> io::Result<()> {
-    const OWNER_ONLY: u32 = 0o700;
-    fs::DirBuilder::new().recursive(true).mode(OWNER_ONLY).create(directory)?;
-    fs::set_permissions(directory, Permissions::from_mode(OWNER_ONLY))
+fn make_private(directory: &std::path::Path) -> std::io::Result<()> {
+    use std::fs::{Permissions, create_dir_all, set_permissions};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    create_dir_all(directory)?;
+    set_permissions(directory, Permissions::from_mode(0o700))
 }
 
 fn start_services(app: &App) -> Result<(), AppError> {
@@ -130,36 +117,4 @@ fn shutdown(handle: &AppHandle) {
         }
     });
     tracing::info!(target: TARGET, "jelly stopped");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn bug_only_the_user_can_open_the_data_directory() {
-        let scratch = tempfile::tempdir().unwrap();
-        let existing = scratch.path().join("existing");
-        fs::DirBuilder::new().mode(0o755).create(&existing).unwrap();
-        for directory in [existing, scratch.path().join("new")] {
-            make_private(&directory).unwrap();
-            let mode = fs::metadata(&directory).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o700, "{}", directory.display());
-        }
-    }
-
-    #[test]
-    fn only_webview2_variables_are_overrides() {
-        for name in [
-            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            "webview2_browser_executable_folder",
-            "WebView2_User_Data_Folder",
-        ] {
-            assert!(is_webview2_override(OsStr::new(name)), "{name} would reach the webview");
-        }
-        for name in ["PATH", "MY_WEBVIEW2_NOTE", "WEBVIEW"] {
-            assert!(!is_webview2_override(OsStr::new(name)), "{name} would be lost");
-        }
-    }
 }

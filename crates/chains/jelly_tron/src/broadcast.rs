@@ -85,32 +85,14 @@ impl BroadcastCode {
         }
     }
 
-    /// Whether java-tron can answer this after it took the transaction into its pool. It does so when
-    /// it finds no peer to relay to, or when anything throws.
-    const fn can_be_held(self) -> bool {
-        match self {
-            Self::NotEnoughEffectiveConnection | Self::OtherError | Self::Unclassified => true,
-            Self::Success
-            | Self::SigError
-            | Self::ContractValidateError
-            | Self::ContractExeError
-            | Self::BandwidthError
-            | Self::DupTransactionError
-            | Self::TaposError
-            | Self::TooBigTransactionError
-            | Self::TransactionExpirationError
-            | Self::ServerBusy
-            | Self::NoConnection
-            | Self::BlockUnsolidified => false,
-        }
-    }
-
     fn into_rejection(self, message: Option<&str>) -> Rejection {
         let mut detail = self.as_str().to_owned();
         let words = message.map_or_default(read_message);
-        let is_balance_low =
-            self == Self::ContractValidateError && words.contains("balance is not sufficient");
-        let kind = if is_balance_low { RejectionKind::InsufficientFunds } else { self.kind() };
+        let kind = if words.contains("balance is not sufficient") {
+            RejectionKind::InsufficientFunds
+        } else {
+            self.kind()
+        };
         if !words.is_empty() {
             detail.push_str(" (");
             detail.push_str(&words);
@@ -122,16 +104,8 @@ impl BroadcastCode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BroadcastReply {
-    /// `is_repeat` when the node had seen the ID before. It notes one before it judges the
-    /// transaction, so it can have refused it then.
-    Accepted {
-        txid: Option<String>,
-        is_repeat: bool,
-    },
-    Refused {
-        rejection: Rejection,
-        can_be_held: bool,
-    },
+    Accepted { txid: Option<String> },
+    Refused(Rejection),
 }
 
 impl BroadcastReply {
@@ -139,17 +113,19 @@ impl BroadcastReply {
     /// set it false beside a success code.
     pub(crate) fn read(answer: &Answered) -> Result<Self, TronError> {
         let reply: Response = answer.decode()?;
-        let code = match (reply.result, reply.code.as_deref()) {
-            (_, Some(code)) => BroadcastCode::classify(code),
-            (Some(true), None) => BroadcastCode::Success,
-            (_, None) => BroadcastCode::OtherError,
-        };
-        if code.is_accepted() {
-            let is_repeat = code == BroadcastCode::DupTransactionError;
-            return Ok(Self::Accepted { txid: reply.txid, is_repeat });
+        match (reply.result, reply.code.as_deref()) {
+            (_, Some(code)) => {
+                let code = BroadcastCode::classify(code);
+                if code.is_accepted() {
+                    return Ok(Self::Accepted { txid: reply.txid });
+                }
+                Ok(Self::Refused(code.into_rejection(reply.message.as_deref())))
+            }
+            (Some(true), None) => Ok(Self::Accepted { txid: reply.txid }),
+            (_, None) => Ok(Self::Refused(
+                BroadcastCode::OtherError.into_rejection(reply.message.as_deref()),
+            )),
         }
-        let rejection = code.into_rejection(reply.message.as_deref());
-        Ok(Self::Refused { rejection, can_be_held: code.can_be_held() })
     }
 }
 
@@ -168,15 +144,7 @@ pub(crate) async fn deliver(
     let (raw_data, signature) = raw::signed_parts(signed)?;
     let json = json_body(&raw_data, &signature)?;
     let answer = client.broadcast(signed, json).await?;
-    Ok(match BroadcastReply::read(&answer)? {
-        BroadcastReply::Refused { rejection, can_be_held }
-            if answer.can_be_held() && rejection.retry.proves_absent() =>
-        {
-            let rejection = Rejection { retry: RetryPolicy::TryAnotherEndpoint, ..rejection };
-            BroadcastReply::Refused { rejection, can_be_held }
-        }
-        reply @ (BroadcastReply::Accepted { .. } | BroadcastReply::Refused { .. }) => reply,
-    })
+    BroadcastReply::read(&answer)
 }
 
 /// Fallback for a gateway without `broadcasthex`.
@@ -286,16 +254,23 @@ mod tests {
             r#"{"result":false,"code":"CONTRACT_EXE_ERROR","message":"524556455254206f70636f6465"}"#,
         )
         .expect("an answer");
-        let BroadcastReply::Refused { rejection, .. } = reverted else {
+        let BroadcastReply::Refused(rejection) = reverted else {
             panic!("a refusal is an answer");
         };
         assert_eq!(rejection.kind, RejectionKind::Reverted);
+
+        let low = hex::encode("Validate TransferContract error, balance is not sufficient.");
+        let short = format!(r#"{{"code":"CONTRACT_VALIDATE_ERROR","message":"{low}"}}"#);
+        let BroadcastReply::Refused(rejection) = reply(&short).expect("an answer") else {
+            panic!("a refusal is an answer");
+        };
+        assert_eq!(rejection.kind, RejectionKind::InsufficientFunds);
     }
 
     #[test]
     fn an_empty_body_is_a_refusal() {
         let empty = reply("{}").expect("an answer");
-        assert!(matches!(empty, BroadcastReply::Refused { can_be_held: true, .. }), "{empty:?}");
+        assert!(matches!(empty, BroadcastReply::Refused(_)), "{empty:?}");
     }
 
     #[test]

@@ -3,6 +3,8 @@ use jelly_core::{AssetId, CustomToken, Token, TokenId};
 use crate::config::CHAIN;
 use crate::error::TronError;
 
+const LISTED: [TokenId; 2] = [TokenId::WbtcTrc20, TokenId::UsdtTrc20];
+
 /// A custom token's contract is spelled as the codec writes it, since the engine stores it that
 /// way.
 #[derive(Debug)]
@@ -12,7 +14,7 @@ pub(crate) struct TokenTable {
 
 impl TokenTable {
     pub(crate) fn new(custom: &[CustomToken]) -> Self {
-        let listed = TokenId::on(CHAIN).map(Token::Listed);
+        let listed = LISTED.into_iter().map(Token::Listed);
         Self { tokens: listed.chain(custom.iter().copied().map(Token::Custom)).collect() }
     }
 

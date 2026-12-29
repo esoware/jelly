@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
+    TokenId,
 };
 use jelly_evm::{EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
@@ -22,7 +23,14 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 8_453,
-    custom_fee: SPEC.custom_fee,
+    // Issuer deployments, not the bridged USDbC. WETH is the OP Stack predeploy.
+    tokens: &[
+        TokenId::LinkBase,
+        TokenId::WethBase,
+        TokenId::EnaBase,
+        TokenId::UsdcBase,
+        TokenId::UsdsBase,
+    ],
     token_standard: "ERC-20",
     weth9: Some("0x4200000000000000000000000000000000000006"),
     // Since the Denim upgrade of 5 November 2026.
@@ -31,14 +39,12 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 300,
     // The tip op-geth suggests when blocks have room.
     min_priority_fee_wei: 1_000_000,
-    max_priority_fee_wei: 10_000_000_000,
-    new_slot_gas: 20_000,
+    max_priority_fee_wei: Some(10_000_000_000),
     max_tx_gas: Some(16_777_216),
     // Covers a public node lagging the one that reported the tip. Base's nodes run reth, which
     // keeps the state a nonce read this deep needs.
     confirmations_target: 100,
     reads_balances_at_tip: true,
-    max_rescan_blocks: None,
     // Every shipped endpoint that serves old logs accepts this width.
     log_window_blocks: 10_000,
     // The WETH predeploy is in genesis.

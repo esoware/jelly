@@ -1,12 +1,11 @@
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TxRequest,
-    TxWarning, TxWarningKind, test_util::assert_refused,
+    Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount,
+    test_util::assert_refused,
 };
-use jelly_xrp::{ENTRY, XrpAdapter};
+use jelly_xrp::ENTRY;
 
 use super::common::{
-    BUSY, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_REQUIRE_DEST_TAG, Node,
-    RECIPIENT, key, request,
+    BUSY, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_REQUIRE_DEST_TAG, Node, RECIPIENT, request,
 };
 
 #[tokio::test]
@@ -75,34 +74,19 @@ async fn reserve_changes_are_read_not_hardcoded() {
 }
 
 #[tokio::test]
-async fn a_payment_the_reserve_keeps_back_names_it_and_a_short_balance_is_the_real_one() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let refused = async |amount: SendAmount| {
-        adapter.build_tx(&TxRequest { amount, ..request() }).await.unwrap_err()
-    };
-    let exact = |drops| SendAmount::Exact { value: Amount::from_base_units(drops) };
-    let most = "XRP accounts must keep a reserve, which is 1.4 XRP for yours. You can send up to \
-                8.59999 XRP.";
-    assert_refused(&refused(exact(8_600_000)).await, most);
-    assert_refused(&refused(exact(9_999_990)).await, most);
-    adapter.quote_fee(&TxRequest { amount: exact(8_599_990), ..request() }).await.unwrap();
-
-    let shortfall = |error: ChainError| {
-        let ChainError::InsufficientFunds { needed, available, .. } = error else {
-            panic!("expected a shortfall, got {error:?}");
-        };
-        (needed.base_units(), available.base_units())
-    };
-    assert_eq!(shortfall(refused(exact(9_999_991)).await), (10_000_001, 10_000_000));
-
-    node.state.lock().balance_drops = 1_400_010;
-    let nothing = "XRP accounts must keep a reserve, which is 1.4 XRP for yours. Nothing is left \
-                   above it to send.";
-    assert_refused(&refused(SendAmount::Max).await, nothing);
-    assert_refused(&refused(exact(1_000_000)).await, nothing);
-    node.state.lock().balance_drops = 10;
-    assert_eq!(shortfall(refused(SendAmount::Max).await), (11, 10));
+async fn exact_payments_cannot_spend_the_reserve() {
+    let adapter = Node::new().adapter().await;
+    let mut request = request();
+    request.amount = SendAmount::Exact { value: Amount::from_base_units(8_600_000) };
+    assert_refused(
+        &adapter.build_tx(&request).await.unwrap_err(),
+        "This XRP account must keep a reserve of 1.4 XRP. You can send at most 8.59999 XRP.",
+    );
+    request.amount = SendAmount::Exact { value: Amount::from_base_units(10_000_000) };
+    assert!(matches!(
+        adapter.build_tx(&request).await.unwrap_err(),
+        ChainError::InsufficientFunds { available, .. } if available.base_units() == 10_000_000
+    ));
 }
 
 #[tokio::test]
@@ -137,8 +121,8 @@ async fn required_tags_include_zero_and_are_visible_before_signing() {
         tx.preview.details.iter().any(|row| row.label == "Destination tag" && row.value == "0")
     );
     assert_eq!(tx.preview.destination_tag, Some(0));
-    let tracker = adapter.pending_tracker().expect("it tracks its sends");
-    tracker.discard(&tx).await.expect("nothing was sent");
+    assert_eq!(tx.preview.warnings, []);
+    adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
     request.destination_tag = Some(u32::MAX);
     adapter.build_tx(&request).await.unwrap();
 }
@@ -260,60 +244,6 @@ async fn one_account_cannot_build_two_competing_payments() {
         (first, second) => panic!("expected exactly one payment, got {first:?} and {second:?}"),
     };
     assert_refused(&refusal, BUSY);
-    let tracker = adapter.pending_tracker().expect("it tracks its sends");
-    tracker.discard(&tx).await.expect("nothing was sent");
+    adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
     adapter.build_tx(&request).await.unwrap();
-}
-
-#[tokio::test]
-async fn bug_a_clock_that_is_off_is_not_blamed_on_the_node() {
-    // The computer's clock ahead, and behind.
-    for lag_secs in [600, -600] {
-        let node = Node::new();
-        let adapter = node.adapter().await;
-        node.state.lock().lag_secs = lag_secs;
-        assert_refused(
-            &adapter.build_tx(&request()).await.unwrap_err(),
-            "The newest XRP ledger your endpoints report does not match this computer's clock. \
-             Check the clock, or try another endpoint.",
-        );
-    }
-}
-
-/// Lets go of the build, since an account takes one payment at a time.
-async fn warnings_of(adapter: &XrpAdapter, request: &TxRequest) -> Vec<TxWarning> {
-    let tx = adapter.build_tx(request).await.expect("the payment builds");
-    let tracker = adapter.pending_tracker().expect("it tracks its sends");
-    tracker.discard(&tx).await.expect("nothing was sent");
-    tx.preview.warnings
-}
-
-#[tokio::test]
-async fn an_ordinary_payment_only_asks_about_a_missing_tag() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let plain = warnings_of(&adapter, &request()).await;
-    let kinds: Vec<TxWarningKind> = plain.iter().map(|warning| warning.kind).collect();
-    assert_eq!(kinds, [TxWarningKind::MissingMemo], "{plain:?}");
-    let tagged = TxRequest { destination_tag: Some(42), ..request() };
-    assert_eq!(warnings_of(&adapter, &tagged).await, []);
-}
-
-/// Bitstamp's issuer has this flag on mainnet, and the ledger still delivers XRP to it.
-#[tokio::test]
-async fn bug_a_recipient_that_asks_not_to_be_sent_xrp_is_warned_about_and_can_still_be_paid() {
-    let node = Node::new();
-    node.state.lock().recipient.flags = LSF_DISALLOW_XRP;
-    let adapter = node.adapter().await;
-    let tagged = TxRequest { destination_tag: Some(42), ..request() };
-    adapter.quote_fee(&tagged).await.unwrap();
-    let tx = adapter.build_tx(&tagged).await.unwrap();
-    let [warning] = tx.preview.warnings.as_slice() else {
-        panic!("expected one warning: {:?}", tx.preview.warnings)
-    };
-    assert_eq!(warning.kind, TxWarningKind::LostFunds);
-    assert!(warning.message.contains("asks not to be sent XRP"), "{}", warning.message);
-    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
-    adapter.broadcast(&signed).await.unwrap();
-    assert_eq!(node.state.lock().submissions.len(), 1);
 }

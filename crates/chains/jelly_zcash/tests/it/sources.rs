@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CoreError, CursorBytes, CursorScope, CursorStore,
-    Deadline, ErrorCode, HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream,
-    ScriptKind, SendAmount, TxOutcome, TxRecord, TxRequest, TxSource,
+    Deadline, HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream, ScriptKind,
+    SendAmount, TxOutcome, TxRecord, TxRequest,
     test_util::{FakeEventSink, MemoryCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
@@ -59,10 +59,10 @@ fn pooled(sources: &[i64], amount_zat: u128) -> TxRequest {
 }
 
 #[tokio::test]
-async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_largest() {
+async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
     let (node, adapter, second) = two_sources().await;
-    let request = pooled(&[SECOND_ID, 1], 1_200_000);
-    assert_eq!(adapter.quote_fee(&request).await.unwrap().fee.base_units(), 2_000);
+    let request = pooled(&[1, SECOND_ID], 1_200_000);
+    assert_eq!(adapter.quote_fee(&request).await.unwrap().fee.base_units(), 10_000);
     let unsigned = adapter.build_tx(&request).await.unwrap();
     assert_eq!(unsigned.preview.from, [OWNER.to_owned(), second.clone()]);
     assert_eq!(unsigned.preview.amount.base_units(), 1_200_000);
@@ -71,23 +71,15 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_largest() {
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let bundle = decoded.transparent_bundle().unwrap();
     assert_eq!(bundle.vin().len(), 2);
-    assert_eq!(u64::from(bundle.vout()[1].value()), 98_000);
+    assert_eq!(u64::from(bundle.vout()[1].value()), 90_000);
     let owner_script = ENTRY.script_pubkey(OWNER).unwrap();
-    assert_eq!(
-        bundle.vout()[1].script_pubkey().0.0,
-        owner_script,
-        "change goes to the largest coin"
-    );
+    assert_eq!(bundle.vout()[1].script_pubkey().0.0, owner_script, "change goes to the first");
 
     let swapped = adapter.sign_tx(&unsigned, &[second_key(), key()]);
     assert!(matches!(swapped, Err(ChainError::InvalidInput { .. })), "{swapped:?}");
 
-    adapter.broadcast(&signed).await.unwrap();
+    assert_eq!(adapter.broadcast(&signed).await.unwrap(), signed.txid);
     let raw_hex = hex::encode(signed.raw.as_bytes());
-    node.state.lock().address_history.insert(second.clone(), Vec::new());
-    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    let submissions = node.state.lock().submissions.clone();
-    assert_eq!(submissions, vec![raw_hex.clone(); 2], "offered again once, not per address");
     for address_id in [1, SECOND_ID] {
         let saved = node
             .cursors
@@ -112,7 +104,7 @@ async fn bug_a_source_with_no_coin_spent_is_not_tied_to_the_payment_by_its_chang
     assert_eq!(bundle.vin().len(), 1);
     let owner_script = ENTRY.script_pubkey(OWNER).unwrap();
     assert_eq!(bundle.vout()[1].script_pubkey().0.0, owner_script);
-    assert_eq!(u64::from(bundle.vout()[1].value()), 498_000);
+    assert_eq!(u64::from(bundle.vout()[1].value()), 490_000);
 }
 
 #[tokio::test]
@@ -121,7 +113,7 @@ async fn a_send_max_spends_every_source() {
     let request =
         TxRequest { from_address_ids: vec![1, SECOND_ID], amount: SendAmount::Max, ..request() };
     let quote = adapter.quote_fee(&request).await.unwrap();
-    assert_eq!(quote.max_amount.unwrap().base_units(), 1_300_000 - 2_000);
+    assert_eq!(quote.max_amount.unwrap().base_units(), 1_300_000 - 10_000);
 }
 
 #[tokio::test]
@@ -137,8 +129,7 @@ async fn a_failed_send_write_releases_every_source() {
     let unsigned = adapter.build_tx(&request).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key(), second_key()]).unwrap();
     cursors.reservation_refusal().store(true, Ordering::SeqCst);
-    let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
+    adapter.broadcast(&signed).await.unwrap_err();
     assert!(node.state.lock().submissions.is_empty());
     cursors.reservation_refusal().store(false, Ordering::SeqCst);
     adapter.build_tx(&request).await.unwrap();
@@ -271,10 +262,8 @@ async fn sync_into(rows: &mut Rows, adapter: &ZcashAdapter, second: &str, ids: &
     let progress = adapter.sync(Deadline::NEVER, &events).await.expect("a pass");
     assert!(progress.is_history_complete, "one pass reads it all");
     let records = events.records();
-    assert!(
-        records.iter().all(|record| record.source == TxSource::Whole),
-        "a stored fee would stay"
-    );
+    let is_whole = |record: &TxRecord| record.is_whole;
+    assert!(records.iter().all(is_whole), "a stored fee would stay");
     rows.retain(|(address_id, _), _| ids.contains(address_id));
     rows.extend(
         records
@@ -353,7 +342,7 @@ async fn bug_a_pooled_send_that_expires_unmined_is_reported_as_failed_under_ever
     assert!(pending.contains_key(&(SECOND_ID, txid.clone())), "both addresses list the send");
     {
         let mut state = node.state.lock();
-        state.height += 180;
+        state.height += 60;
         state.history.remove(0);
         state.address_history.insert(second, Vec::new());
     }

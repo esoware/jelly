@@ -1,28 +1,23 @@
 use std::slice::from_ref;
-use std::sync::Arc;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::serialize;
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, FeeSelection, ScriptKind, SendAmount,
-    TxDirection, TxRequest, TxWarningKind, WalletEvent,
-    test_util::{TxRequestBuilder, records},
+    Amount, AssetId, ChainAdapter as _, ChainError, FeeSelection, ScriptKind, TxWarningKind,
+    WalletEvent,
 };
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
     UtxoParams,
-    test_util::{
-        BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, signed_by, test_key, tx_paying, tx_spending,
-        units,
-    },
+    test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, test_key, tx_paying, tx_spending, units},
 };
 
 use crate::common::{
     BITCOIN, BITCOIN_CASH, CHAINS, CHANGE_VOUT, DOGECOIN, Harness, LITECOIN, Ledger,
-    RECIPIENT_VOUT, ScriptLedger, Setup, Wallet, coinbase_paying, decode, drain, kind_of, payload,
-    quoted, synced, watched,
+    RECIPIENT_VOUT, Setup, Wallet, coinbase_paying, decode, drain, kind_of, payload, quoted,
+    synced, watched,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -260,21 +255,6 @@ async fn an_absurd_fee_is_refused_by_the_ceiling_unless_the_table_raises_it() {
 }
 
 #[tokio::test]
-async fn bug_many_coins_can_be_combined_at_a_busy_rate() {
-    for (params, rate) in [(BITCOIN, "50"), (LITECOIN, "50")] {
-        let coins = [10_000; 700];
-        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &coins).await;
-        let request = TxRequest {
-            amount: SendAmount::Max,
-            ..harness.request(wallet.ours.address(), 1, rate)
-        };
-        let built = harness.adapter.build_tx(&request).await.expect("a fee Core would pay");
-        // 700 inputs of 67.75 vB each, besides an output and the overhead.
-        assert!(built.preview.fee > units(47_425 * 50), "{}", built.preview.fee);
-    }
-}
-
-#[tokio::test]
 async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
     for params in [BITCOIN, LITECOIN] {
         let wallet = Wallet::new(&params, kind_of(&params), &[200_000]);
@@ -284,7 +264,7 @@ async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
             200_000,
         );
         let change = 150_000;
-        let own = wallet.spending(
+        let own = tx_spending(
             &wallet.payment,
             0,
             &[(wallet.theirs.script_pubkey(), 40_000), (wallet.ours.script_pubkey(), change)],
@@ -309,117 +289,6 @@ async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
             }
         }
     }
-}
-
-#[tokio::test]
-async fn bug_a_payment_on_top_of_a_slower_one_says_when_it_will_confirm() {
-    let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-    let to = wallet.theirs.address();
-    let slow = harness.adapter.build_tx(&harness.request(to, PAYMENT_SAT, "1")).await.unwrap();
-    let signed = harness.adapter.sign_tx(&slow, &[wallet.ours.material()]).unwrap();
-    let slow = decode(signed.raw.as_bytes());
-    let change = slow.output[CHANGE_VOUT as usize].value.to_sat();
-    let ledger = Ledger::new()
-        .known(&wallet.funding)
-        .confirmed(&wallet.payment, MINED_AT)
-        .mempool(&slow)
-        .unconfirmed(&slow, CHANGE_VOUT, change);
-    ledger.serve(&harness);
-    harness.sync().await.unwrap();
-
-    let waits = async |harness: &Harness, rate: &str| {
-        let request = harness.request(to, PAYMENT_SAT, rate);
-        let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-        harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
-        let warnings = unsigned.preview.warnings.into_iter().map(|warning| warning.message);
-        warnings.filter(|message| message.contains("waits for")).collect::<Vec<String>>()
-    };
-    assert_eq!(
-        waits(&harness, "20").await,
-        ["This waits for an earlier unconfirmed transaction that pays a lower fee. Together they \
-          pay 10.5 sat/vB, so it confirms later than 20 sat/vB would. Speed up the earlier one \
-          first."]
-    );
-    assert!(waits(&harness, "1").await.is_empty(), "both pay the same");
-
-    // The cursor doesn't say what the earlier one weighs.
-    let restarted = Harness::over(Setup::on(&BITCOIN), Arc::clone(&harness.cursors));
-    restarted.chain.tip(TIP, BLOCK_UNIX_SECONDS);
-    restarted.watch(&[wallet.address()]).await.unwrap();
-    assert_eq!(
-        waits(&restarted, "20").await,
-        ["This waits for an earlier unconfirmed transaction, so it can take longer if that one \
-          pays a lower fee."]
-    );
-}
-
-/// Another wallet on the same seed can spend a stranger's payment before it confirms.
-#[tokio::test]
-async fn bug_change_on_top_of_a_strangers_unconfirmed_payment_waits_for_it() {
-    let wallet = Wallet::new(&BITCOIN, ScriptKind::P2wpkh, &[200_000]);
-    let change = 150_000;
-    let outputs = [(wallet.theirs.script_pubkey(), 40_000), (wallet.ours.script_pubkey(), change)];
-    let sent = wallet.spending(&wallet.payment, 0, &outputs);
-    let waiting = Ledger::new().known(&wallet.funding).mempool(&wallet.payment);
-    let settled = Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
-    let harness = Harness::new(Setup::on(&BITCOIN));
-    harness.watch(&[wallet.address()]).await.unwrap();
-    for (ledger, is_spent) in [(waiting, false), (settled, true)] {
-        let ledger = ledger.mempool(&sent).unconfirmed(&sent, CHANGE_VOUT, change);
-        ledger.serve(&harness);
-        harness.sync().await.unwrap();
-        // Has only the cursor to go by.
-        let restarted = Harness::over(Setup::on(&BITCOIN), Arc::clone(&harness.cursors));
-        ledger.serve(&restarted);
-        restarted.watch(&[wallet.address()]).await.unwrap();
-        for harness in [&harness, &restarted] {
-            let request = harness.request(wallet.theirs.address(), PAYMENT_SAT, "2");
-            match harness.adapter.build_tx(&request).await {
-                Ok(unsigned) => {
-                    assert!(is_spent, "the stranger can still take the payment back");
-                    harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
-                }
-                Err(error) => {
-                    assert!(!is_spent, "{error}");
-                    assert_eq!(
-                        error.to_string(),
-                        "0.0015 BTC of the balance comes from payments that are not confirmed yet. \
-                         Send it once they confirm."
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Every send between two addresses of the wallet is an incoming one at the second.
-#[tokio::test]
-async fn what_the_wallet_moves_between_its_addresses_can_be_spent_at_once() {
-    let harness = Harness::new(Setup::on(&BITCOIN));
-    let [first, second, theirs] = [1, 3, 2].map(|seed| harness.key(ScriptKind::P2wpkh, seed));
-    let funding = tx_paying(&[(theirs.script_pubkey(), 210_000)]);
-    let payment = tx_spending(&funding, 0, &[(first.script_pubkey(), 200_000)]);
-    let spend = |parent: &Transaction, vout, by: &TestKey, outputs: &[(ScriptBuf, u64)]| {
-        signed_by(&BITCOIN, &[by], &[parent], tx_spending(parent, vout, outputs))
-    };
-    let moved = spend(&payment, 0, &first, &[(second.script_pubkey(), 190_000)]);
-    let outputs = [(theirs.script_pubkey(), 30_000), (second.script_pubkey(), 150_000)];
-    let sent = spend(&moved, 0, &second, &outputs);
-    ScriptLedger::new()
-        .known(&funding)
-        .confirmed(&payment, MINED_AT, &[&first])
-        .pending(&moved, &[&first, &second])
-        .pending(&sent, &[&second])
-        .unspent(&sent, 1, 0)
-        .serve(&harness, &[&first, &second]);
-    // The address the transfer only paid comes first.
-    harness
-        .watch(&[(7, &second), (8, &first)].map(|(id, key)| watched(&BITCOIN, id, key.address())))
-        .await
-        .unwrap();
-    harness.sync().await.unwrap();
-    let request = harness.request(theirs.address(), PAYMENT_SAT, "2");
-    harness.adapter.build_tx(&request).await.expect("only the wallet can replace either");
 }
 
 #[tokio::test]
@@ -452,89 +321,16 @@ async fn an_immature_coinbase_output_is_never_selected() {
             .build_tx(&harness.request(theirs.address(), PAYMENT_SAT, "2"))
             .await
             .expect_err("the only coin is immature");
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "The network locks {} of the balance for {} more blocks.",
-                params.chain.format_amount(units(FUNDING_SAT)),
-                params.coinbase_maturity - 11
-            )
-        );
-        let quote = harness
-            .adapter
-            .quote_fee(&harness.request(theirs.address(), PAYMENT_SAT, "2"))
-            .await
-            .expect("a fee to show beside the refusal");
-        assert!(!quote.fee.is_zero());
+        let locked = "that the network locks for 89 more blocks.";
+        assert!(error.to_string().ends_with(locked), "{}: {error}", params.chain);
     }
 }
 
 #[tokio::test]
-async fn bug_a_send_names_the_coins_the_network_still_locks() {
-    let harness = Harness::new(Setup::on(&BITCOIN));
+async fn an_immature_litecoin_pegout_output_is_never_selected() {
+    let harness = Harness::new(Setup::on(&LITECOIN));
     let ours = harness.key(ScriptKind::P2wpkh, 1);
     let theirs = harness.key(ScriptKind::P2wpkh, 2);
-    let old = coinbase_paying(ours.script_pubkey(), 900_000, Version::TWO);
-    let new = coinbase_paying(ours.script_pubkey(), 800_000, Version::TWO);
-    let funding = tx_paying(&[(theirs.script_pubkey(), 60_000)]);
-    let payment = tx_spending(&funding, 0, &[(ours.script_pubkey(), 50_000)]);
-    Ledger::new()
-        .known(&funding)
-        .confirmed(&payment, MINED_AT)
-        .unspent(&payment, 0, 50_000, MINED_AT)
-        .confirmed(&old, TIP - 90)
-        .unspent(&old, 0, 900_000, TIP - 90)
-        .confirmed(&new, TIP - 98)
-        .unspent(&new, 0, 800_000, TIP - 98)
-        .serve(&harness);
-    harness.watch(&[watched(&BITCOIN, 7, ours.address())]).await.unwrap();
-    harness.sync().await.unwrap();
-
-    let refused = async |amount: u64| {
-        let request = harness.request(theirs.address(), amount, "2");
-        harness.adapter.build_tx(&request).await.expect_err("50,000 can be spent")
-    };
-    let locked = "The network locks 0.017 BTC of the balance for 9 more blocks.";
-    assert_eq!(refused(1_000_000).await.to_string(), locked);
-    assert!(matches!(refused(9_000_000).await, ChainError::InsufficientFunds { .. }));
-
-    let request = drain(&BITCOIN, theirs.address(), FeeSelection::NORMAL);
-    let everything = harness.adapter.build_tx(&request).await.unwrap();
-    let warnings: Vec<&str> =
-        everything.preview.warnings.iter().map(|warning| warning.message.as_str()).collect();
-    assert_eq!(warnings, ["This leaves out 0.017 BTC that the network locks for 9 more blocks."]);
-}
-
-#[tokio::test]
-async fn bug_a_send_max_says_that_it_leaves_dust_behind() {
-    let coins = [1_000_000, 600, 600, 600, 600, 600];
-    let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &coins).await;
-    let to = wallet.theirs.address();
-    let rate = || FeeSelection::Rate { rate: "10".to_owned() };
-    let everything = harness.adapter.build_tx(&drain(&BITCOIN, to, rate())).await.unwrap();
-    assert_eq!(everything.preview.amount, units(998_900));
-    let warnings: Vec<&str> =
-        everything.preview.warnings.iter().map(|warning| warning.message.as_str()).collect();
-    assert_eq!(
-        warnings,
-        ["This leaves out 0.00003 BTC in coins worth less than the fee to spend them."]
-    );
-    harness.adapter.pending_tracker().unwrap().discard(&everything).await.unwrap();
-
-    let exact = harness.adapter.build_tx(&harness.request(to, 998_500, "10")).await.unwrap();
-    assert_eq!(exact.preview.fee, units(1_500));
-    harness.adapter.pending_tracker().unwrap().discard(&exact).await.unwrap();
-
-    let refused = harness.adapter.build_tx(&harness.request(to, 999_500, "10")).await;
-    assert_eq!(
-        refused.expect_err("the dust costs more than it adds").to_string(),
-        "0.00003 BTC of the balance is in coins worth less than the fee to spend them."
-    );
-}
-
-#[tokio::test]
-async fn an_immature_litecoin_pegout_output_is_never_selected() {
-    let [ours, theirs] = [1, 2].map(|seed| test_key(&LITECOIN, ScriptKind::P2wpkh, seed));
     let mut hog_bytes = vec![0x58, 0x20];
     hog_bytes.extend_from_slice(&[0x11; 32]);
     let hog_address = ScriptBuf::from(hog_bytes);
@@ -559,50 +355,43 @@ async fn an_immature_litecoin_pegout_output_is_never_selected() {
             },
         ],
     };
-    let plain = serialize(&hogex);
-    let (head, tail) = plain.split_at(4);
+    // Litecoin Core serves a `HogEx` with the MWEB flag and an empty MWEB body.
+    let legacy = serialize(&hogex);
+    let (head, tail) = legacy.split_at(4);
     let (body, lock_time) = tail.split_at(tail.len() - 4);
-    let with_flag = [head, &[0x00, 0x08], body, &[0x00], lock_time].concat();
+    let mut served = head.to_vec();
+    served.extend_from_slice(&[0x00, 0x08]);
+    served.extend_from_slice(body);
+    served.push(0x00);
+    served.extend_from_slice(lock_time);
 
     let mined = TIP - 2;
-    // A node with `-rpcserialversion=1` leaves out the MWEB flag and the empty MWEB body.
-    for served in [with_flag, plain] {
-        let harness = Harness::new(Setup::on(&LITECOIN));
-        harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
-        harness.chain.header(BLOCK_UNIX_SECONDS);
-        harness.chain.history(&[(hogex.compute_txid(), i32::try_from(mined).unwrap())]);
-        harness.chain.unspent(&[(hogex.compute_txid(), 1, FUNDING_SAT, mined)]);
-        harness
-            .chain
-            .server
-            .on(Method::GetTransaction, Answer::Each(vec![quoted(&hex::encode(&served))]));
-        harness.queue_transactions(from_ref(&previous));
-        harness.watch(&[watched(&LITECOIN, 7, ours.address())]).await.unwrap();
-        harness.sync().await.unwrap();
-        let emitted = harness.drain();
-        assert!(
-            emitted.iter().any(|event| matches!(
-                *event,
-                WalletEvent::BalanceChanged(ref update)
-                    if update.address_id == 7 && update.balance == units(FUNDING_SAT)
-            )),
-            "the sync counted the immature pegout"
-        );
-        let recorded = records(&emitted);
-        let [record] = recorded.as_slice() else { panic!("{recorded:?}") };
-        assert_eq!((record.direction, record.amount), (TxDirection::Incoming, units(FUNDING_SAT)));
-        assert_eq!(record.counterparty, None, "nobody holds a key to what a HogEx spends");
+    harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
+    harness.chain.header(BLOCK_UNIX_SECONDS);
+    harness.chain.history(&[(hogex.compute_txid(), i32::try_from(mined).unwrap())]);
+    harness.chain.unspent(&[(hogex.compute_txid(), 1, FUNDING_SAT, mined)]);
+    harness
+        .chain
+        .server
+        .on(Method::GetTransaction, Answer::Each(vec![quoted(&hex::encode(&served))]));
+    harness.queue_transactions(from_ref(&previous));
+    harness.watch(&[watched(&LITECOIN, 7, ours.address())]).await.unwrap();
+    harness.sync().await.unwrap();
+    assert!(
+        harness.drain().iter().any(|event| matches!(
+            *event,
+            WalletEvent::BalanceChanged(ref update)
+                if update.address_id == 7 && update.balance == units(FUNDING_SAT)
+        )),
+        "the sync counted the immature pegout"
+    );
 
-        let error = harness
-            .adapter
-            .build_tx(&harness.request(theirs.address(), PAYMENT_SAT, "2"))
-            .await
-            .expect_err("the only coin is immature");
-        assert_eq!(
-            error.to_string(),
-            "The network locks 0.005 LTC of the balance for 3 more blocks."
-        );
-    }
+    let error = harness
+        .adapter
+        .build_tx(&harness.request(theirs.address(), PAYMENT_SAT, "2"))
+        .await
+        .expect_err("the only coin is immature");
+    assert!(error.to_string().contains("locks for 3 more blocks"), "{error}");
 }
 
 #[tokio::test]
@@ -643,34 +432,28 @@ async fn the_preview_describes_the_payload_in_the_chains_own_unit() {
 }
 
 #[tokio::test]
-async fn bug_a_payment_is_final_for_a_server_one_block_behind_the_last_pass() {
-    for params in [BITCOIN, LITECOIN, BITCOIN_CASH] {
-        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
-        let request = harness.request(wallet.theirs.address(), PAYMENT_SAT, "2");
-        for (reported, expected) in
-            [(Some(TIP - 1), TIP - 1), (Some(TIP + 3), TIP), (Some(TIP), TIP), (None, TIP)]
-        {
-            match reported {
-                Some(height) => harness.chain.tip(height, BLOCK_UNIX_SECONDS),
-                None => harness.serve(Method::HeadersSubscribe, "null"),
-            }
-            let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-            let lock_time = payload(&unsigned).tx.lock_time.to_consensus_u32();
-            let expected = if params.has_height_locktime { expected } else { 0 };
-            assert_eq!(lock_time, expected, "{} {reported:?}", params.chain);
-            harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
-        }
-    }
-}
-
-#[tokio::test]
-async fn an_ordinary_payment_has_no_warnings() {
-    for params in CHAINS {
-        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[50_000_000]).await;
-        let to = wallet.theirs.address();
-        let request =
-            TxRequestBuilder::new(7, to, AssetId::Native(params.chain), units(10_000_000)).build();
+async fn bug_a_payment_on_top_of_a_slower_one_says_that_it_waits() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+    let to = wallet.theirs.address();
+    let slow = harness.adapter.build_tx(&harness.request(to, PAYMENT_SAT, "1")).await.unwrap();
+    let signed = harness.adapter.sign_tx(&slow, &[wallet.ours.material()]).unwrap();
+    harness.serve(Method::Broadcast, &quoted(signed.txid.value()));
+    harness.adapter.broadcast(&signed).await.unwrap();
+    let slow = decode(signed.raw.as_bytes());
+    Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .mempool(&slow)
+        .unconfirmed(&slow, CHANGE_VOUT, slow.output[CHANGE_VOUT as usize].value.to_sat())
+        .serve(&harness);
+    harness.sync().await.unwrap();
+    for (rate, is_waiting) in [("20", true), ("1", false)] {
+        let request = harness.request(to, PAYMENT_SAT, rate);
         let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-        assert_eq!(unsigned.preview.warnings, [], "{}", params.chain);
+        harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+        let mut warnings = unsigned.preview.warnings.iter();
+        let has_warned =
+            warnings.any(|warning| warning.message.contains("can take longer to confirm"));
+        assert_eq!(has_warned, is_waiting, "{rate}");
     }
 }

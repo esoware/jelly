@@ -26,7 +26,6 @@ pub fn account_resource(free_used: u64, staked_limit: u64, energy_limit: u64) ->
     )
 }
 
-/// The bytes that a signature will cover.
 pub fn raw_data_hex(unsigned: &UnsignedTx) -> String {
     hex::encode(TronPayload::of(unsigned).expect("a payment this crate built").raw_data())
 }

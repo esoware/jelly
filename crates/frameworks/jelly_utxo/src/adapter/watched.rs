@@ -1,4 +1,3 @@
-use bitcoin::Script;
 use jelly_core::WatchedAddress;
 
 use crate::build::Source;
@@ -6,7 +5,6 @@ use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::UtxoParams;
 use crate::script::SpendableScript;
-use crate::verify::{Commitment, is_signed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Watched {
@@ -35,22 +33,6 @@ pub(super) fn sources_of(watched: &[Watched]) -> Vec<Source<'_>> {
     watched.iter().map(|entry| Source { address: &entry.address, script: &entry.script }).collect()
 }
 
-/// A server can make up a transaction that spends the wallet's coins, and the txid of a real one
-/// doesn't cover its witness.
-pub(super) fn check_signed(
-    watched: &[Watched],
-    original: &Original,
-    commitment: Commitment,
-) -> Result<(), UtxoError> {
-    let own_scripts: Vec<&Script> =
-        watched.iter().map(|entry| entry.script.script_pubkey()).collect();
-    if is_signed(original.tx(), original.prevouts(), &own_scripts, commitment) {
-        Ok(())
-    } else {
-        Err(UtxoError::UnsignedOriginal { txid: original.txid() })
-    }
-}
-
 pub(super) fn spenders(
     watched: &[Watched],
     original: &Original,
@@ -68,13 +50,6 @@ pub(super) fn spenders(
         return Err(UtxoError::NotOurs { txid: original.txid() });
     }
     Ok(spenders)
-}
-
-/// What a send of the wallet paid somebody else.
-pub(super) fn first_unwatched(watched: &[Watched], original: &Original) -> Option<usize> {
-    original.tx().output.iter().position(|txout| {
-        !watched.iter().any(|entry| entry.script.script_pubkey() == txout.script_pubkey.as_script())
-    })
 }
 
 pub(super) fn sources_led_by(first: Option<&Watched>, spenders: Vec<Watched>) -> Vec<Watched> {

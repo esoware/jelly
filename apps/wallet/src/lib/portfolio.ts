@@ -1,59 +1,26 @@
 import type {
-    AddressRecord,
-    Amount,
     AssetId,
     AssetTotal,
     BalanceRecord,
     ChainId,
     FiatCurrency,
-    HeldAmount,
     HeldReason,
 } from "@/ipc/bindings.gen.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
-import { assetChain, assetDecimals, assetKey, isSameAsset, nativeAsset } from "@/lib/chain.ts"
+import { assetChain, assetDecimals, isSameAsset, nativeAsset } from "@/lib/chain.ts"
 import { fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 
-interface Position {
-    asset: AssetId
-    amount: Amount | null
-    held: readonly HeldAmount[]
+export const HELD_LABELS: Record<HeldReason, string> = {
+    confirming: "waiting for confirmations",
+    maturing: "locked by the network for some blocks",
+    with_tokens: "on coins with tokens, which Jelly never spends",
+    sending: "being sent",
+    reserve: "kept as the account reserve",
+    staked: "staked",
 }
 
-interface HeldCopy {
-    label: string
-    explanation: string
-}
-
-export const HELD_COPY: Record<HeldReason, HeldCopy> = {
-    confirming: {
-        label: "confirming",
-        explanation:
-            "You can spend this once the payment that brought it has enough confirmations.",
-    },
-    maturing: {
-        label: "maturing",
-        explanation: "The network locks these coins for a number of blocks.",
-    },
-    with_tokens: {
-        label: "on coins with tokens",
-        explanation: "These coins also hold tokens, so Jelly never spends them.",
-    },
-    sending: {
-        label: "being sent",
-        explanation: "A payment that is on its way takes this.",
-    },
-    reserve: {
-        label: "in reserve",
-        explanation: "The network asks the account to keep this.",
-    },
-    staked: {
-        label: "staked",
-        explanation: "Unstake this in the wallet you staked it with to spend it.",
-    },
-}
-
-export function spendableAmount({ amount, held }: Pick<BalanceRecord, "amount" | "held">): bigint {
+export function spendableAmount({ amount, held }: BalanceRecord): bigint {
     return held.reduce((left, entry) => left - BigInt(entry.amount), BigInt(amount))
 }
 
@@ -63,8 +30,9 @@ const TENTHS_PER_PERCENT = 10n
 
 const TENTHS_PER_WHOLE = 1000n
 
-export interface Holdings extends Position {
+export interface Holdings extends AssetTotal {
     chain: ChainId
+    isUnread: boolean
     tokens: readonly AssetTotal[]
 }
 
@@ -74,19 +42,20 @@ export function holdingsFor(chain: ChainId, totals: readonly AssetTotal[]): Hold
     return {
         chain,
         asset,
-        amount: native?.amount ?? null,
+        amount: native?.amount ?? "0",
         held: native?.held ?? [],
+        isUnread: native === null,
         tokens: totals.filter(
             (row) => row.asset.kind === "token" && assetChain(row.asset) === chain,
         ),
     }
 }
 
-export function positionOf(holdings: Holdings, asset: AssetId): Position {
+export function positionOf(holdings: Holdings, asset: AssetId): AssetTotal {
     const held = [holdings, ...holdings.tokens].find((position) =>
         isSameAsset(position.asset, asset),
     )
-    return held ?? { asset, amount: holdings.amount === null ? null : "0", held: [] }
+    return held ?? { asset, amount: "0", held: [] }
 }
 
 export function addressBalance(
@@ -97,50 +66,6 @@ export function addressBalance(
     return balances.find((row) => row.addressId === addressId && isSameAsset(row.asset, asset))
 }
 
-export function balancesByAddress(
-    balances: readonly BalanceRecord[],
-    asset: AssetId,
-): ReadonlyMap<number, BalanceRecord> {
-    const key = assetKey(asset)
-    return new Map(
-        balances.filter((row) => assetKey(row.asset) === key).map((row) => [row.addressId, row]),
-    )
-}
-
-type LoadingChains = Partial<Record<ChainId, number | null>>
-
-export type BalanceCoverage = "pending" | "no_addresses" | "none" | "some" | "all"
-
-export function balanceCoverage(
-    rows: readonly AddressRecord[],
-    balances: readonly BalanceRecord[],
-    loadingChains: LoadingChains,
-): BalanceCoverage {
-    if (rows.length === 0) {
-        return "no_addresses"
-    }
-    const readIds = new Set(
-        balances.filter((row) => row.asset.kind === "native").map((row) => row.addressId),
-    )
-    const readRows = rows.filter(
-        (row) =>
-            readIds.has(row.id) && (row.chain !== "monero" || loadingChains.monero === undefined),
-    )
-    if (readRows.length === rows.length) {
-        return "all"
-    }
-    return readRows.length === 0 ? "none" : "some"
-}
-
-export function canSpendAsset(
-    balances: readonly BalanceRecord[],
-    addressId: number,
-    asset: AssetId,
-): boolean {
-    const balance = addressBalance(balances, addressId, asset)
-    return balance !== undefined && !isZeroAmount(spendableAmount(balance))
-}
-
 export function holdsFunds(
     balances: readonly BalanceRecord[],
     addressIds: readonly number[],
@@ -148,7 +73,7 @@ export function holdsFunds(
     return balances.some((row) => addressIds.includes(row.addressId) && !isZeroAmount(row.amount))
 }
 
-export interface AssetValue extends Pick<AssetTotal, "asset" | "amount"> {
+export interface AssetValue extends AssetTotal {
     value: bigint
     isPriced: boolean
     isStale: boolean
@@ -164,16 +89,14 @@ export interface Allocation {
 
 export function allocate(holdings: readonly Holdings[], prices: Prices): Allocation {
     const assets = holdings
-        .flatMap(({ asset, amount, tokens }) => [
-            ...(amount === null ? [] : [{ asset, amount }]),
-            ...tokens,
-        ])
+        .flatMap((entry) => [entry, ...entry.tokens])
         .filter((position) => !isZeroAmount(position.amount))
-        .map(({ asset, amount }): AssetValue => {
+        .map(({ asset, amount, held }): AssetValue => {
             const value = fiatValue(amount, assetDecimals(asset), priceForAsset(asset, prices))
             return {
                 asset,
                 amount,
+                held,
                 value: value ?? 0n,
                 isPriced: value !== null,
                 isStale: value !== null && isPriceStale(asset, prices),

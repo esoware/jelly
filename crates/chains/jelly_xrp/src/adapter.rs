@@ -2,16 +2,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Address, AddressSearch, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock,
-    CursorStore, Deadline, EventSink, FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee,
-    PendingTracker, SendAmount, SignedTx, TxPayload, TxRequest, Undelivered, UnsignedTx,
-    WatchedAddress, sole_key,
+    Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
+    FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
+    TxId, TxPayload, TxRequest, Undelivered, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
 
 use crate::client::{Submission, XrpClient};
-use crate::config::CHAIN;
 use crate::error::XrpError;
 use crate::node::XrpNode;
 use crate::payload::{Payment, SendKind};
@@ -28,7 +26,7 @@ pub struct XrpAdapter {
     states: States,
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
-    pass: Mutex<()>,
+    gate: Mutex<()>,
 }
 
 impl XrpAdapter {
@@ -42,7 +40,7 @@ impl XrpAdapter {
             states: States::new(cursors),
             clock,
             watch: RwLock::new(Arc::from([])),
-            pass: Mutex::new(()),
+            gate: Mutex::new(()),
         }
     }
 
@@ -59,8 +57,7 @@ impl XrpAdapter {
 #[async_trait]
 impl ChainAdapter for XrpAdapter {
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
-        let _pass = self.pass.lock().await;
-        self.states.sends.ensure_readable()?;
+        let _guard = self.gate.lock().await;
         let resolved = watched::resolve(addresses)?;
         let address_ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
         let current = self.watch_set();
@@ -69,9 +66,7 @@ impl ChainAdapter for XrpAdapter {
             .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
-        if !admitted.is_empty() {
-            self.states.sends.load(&admitted).await?;
-        }
+        self.states.sends.load(&admitted).await?;
         self.states.sends.retain(&address_ids);
         *self.watch.write() = Arc::from(resolved);
         Ok(())
@@ -82,7 +77,7 @@ impl ChainAdapter for XrpAdapter {
         deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
-        let _pass = self.pass.lock().await;
+        let _guard = self.gate.lock().await;
         let watched = self.watch_set();
         let clock = self.clock.as_ref();
         Ok(sync::run(&self.client, &self.states, &watched, clock, deadline, events).await?)
@@ -110,40 +105,22 @@ impl ChainAdapter for XrpAdapter {
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let Resolved { source_id, payment, .. } = self.resolve(request).await?;
-        let tx = UnsignedTx {
-            preview: preview::of(&payment),
-            payload: TxPayload::new(payment.clone()),
-            replaces: None,
-        };
-        if !self.states.sends.hold_alone(source_id, payment) {
+        if !self.states.sends.hold_alone(source_id, payment.clone()) {
             return Err(XrpError::Busy.into());
         }
-        Ok(tx)
+        let preview = preview::of(&payment);
+        Ok(UnsignedTx { preview, payload: TxPayload::new(payment), replaces: None })
     }
 
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
         self.states.sends.ensure_readable()?;
-        let payment = Payment::of(tx)?;
-        let signed = sign::sign(payment, &tx.preview, key)?;
-        if !self.states.sends.attach_signed(payment, &signed)? {
-            return Err(XrpError::Busy.into());
-        }
+        let (payment, signed) = sign::sign(tx, key)?;
+        self.states.sends.attach_signed(&payment, &signed)?;
         Ok(signed)
     }
 
-    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
-        if tx.chain() != CHAIN || sign::txid(tx.raw.as_bytes()) != tx.txid.value() {
-            return Err(XrpError::Invalid("The signed XRP payment is not valid.").into());
-        }
-        let sends = &self.states.sends;
-        // Without an answer the payment still goes out, and a pass finds out how it ends.
-        if let Some(held) = sends.find(&tx.txid).filter(|held| !held.is_sent())
-            && self.client.ledger().await.is_ok_and(|ledger| ledger.seq >= held.payment.last_ledger)
-        {
-            sends.release_unsent(|other| other.payment == held.payment);
-            return Err(XrpError::Expired.into());
-        }
+    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let attempt = async |payment: Payment| match self.client.submit(&tx.raw, payment.kind).await
         {
             Ok(Submission::Accepted) => Ok(()),
@@ -153,11 +130,7 @@ impl ChainAdapter for XrpAdapter {
             }
             Err(error) => Err(Undelivered { is_absent: error.is_unsent(), error: error.into() }),
         };
-        sends.submit(tx, attempt).await
-    }
-
-    fn address_search(&self) -> Option<&dyn AddressSearch> {
-        Some(self)
+        self.states.sends.submit(tx, attempt).await
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
@@ -166,28 +139,10 @@ impl ChainAdapter for XrpAdapter {
 }
 
 #[async_trait]
-impl AddressSearch for XrpAdapter {
-    /// The ledger keeps an account until its owner deletes it.
-    async fn search(
-        &self,
-        addresses: &[Address],
-        found: &(dyn Fn(Address) + Send + Sync),
-    ) -> Result<(), ChainError> {
-        let ledger = self.client.ledger().await?;
-        for address in addresses {
-            if self.client.account(address.value(), &ledger).await?.is_some() {
-                found(address.clone());
-            }
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
 impl PendingTracker for XrpAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        let payment = Payment::of(tx)?;
-        self.states.sends.release_unsent(|held| held.payment == *payment);
+        let payment = Payment::of(&tx.payload)?;
+        self.states.sends.release_unsent(|held| held.payment == payment);
         Ok(())
     }
 }

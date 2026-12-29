@@ -1,6 +1,4 @@
-use std::ops::Not;
-
-use jelly_core::UnsignedTx;
+use jelly_core::TxPayload;
 use serde::{Deserialize, Serialize};
 
 use crate::address::classic_account;
@@ -33,9 +31,6 @@ pub(crate) struct Payment {
     pub(crate) reserve_drops: u64,
     pub(crate) base_reserve_drops: u64,
     pub(crate) is_activation: bool,
-    /// Whether the recipient asks not to be sent XRP.
-    #[serde(default, skip_serializing_if = "Not::not")]
-    pub(crate) is_unwanted: bool,
 }
 
 impl Payment {
@@ -66,8 +61,9 @@ impl Payment {
         Ok(())
     }
 
-    /// The one that `build_tx` made.
-    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, XrpError> {
-        tx.payload.read().ok_or(XrpError::Invalid(INVALID_PAYMENT))
+    pub(crate) fn of(payload: &TxPayload) -> Result<Self, XrpError> {
+        let payment: &Self = payload.read().ok_or(XrpError::Invalid(INVALID_PAYMENT))?;
+        payment.validate()?;
+        Ok(payment.clone())
     }
 }

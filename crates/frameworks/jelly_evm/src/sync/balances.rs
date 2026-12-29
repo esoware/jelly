@@ -41,7 +41,7 @@ impl Explained {
 /// for the balance to show it.
 const CREDIT_WINDOW: Duration = Duration::from_secs(120);
 
-/// A node that lags catches up in this time. If none does, the earlier height or nonce was wrong.
+/// A node that lags catches up in this time. If none does, the judged height or nonce was wrong.
 const OUTDATED_WINDOW: Duration = Duration::from_secs(600);
 
 /// Coin on its way from another of the wallet's addresses, which no judged balance counts yet.
@@ -112,17 +112,12 @@ pub(super) struct Sheets {
     pub(super) height: u64,
     /// The height no sheet is older than.
     pub(super) since: u64,
-    /// Read only while a send is pending.
-    base_fee_wei_per_gas: Option<u128>,
 }
 
-/// `missing_until` is when a tip whose balances no endpoint has counts as one no chain has. Until
-/// then, the newest balances a node does have may be older than the ones reported last.
 pub(super) async fn read_sheets(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
     tip: u64,
-    missing_until: &mut Option<Deadline>,
 ) -> Result<Sheets, EvmError> {
     let table = inputs.tokens.all();
     let mut reads = Vec::with_capacity(watched.len() * (table.len() + 2));
@@ -134,16 +129,7 @@ pub(super) async fn read_sheets(
         reads.push(BalanceRead::Nonce { owner: entry.owner });
     }
     let at = inputs.params.reads_balances_at_tip.then_some(tip);
-    let mut read = inputs.client.balances(&reads, at).await;
-    if at.is_some() && read.is_err() {
-        let until = missing_until.get_or_insert_with(|| inputs.clock.deadline_in(OUTDATED_WINDOW));
-        if until.is_expired(inputs.clock) {
-            read = inputs.client.balances(&reads, None).await;
-        }
-    } else {
-        *missing_until = None;
-    }
-    let (answers, height) = read?;
+    let (answers, height) = inputs.client.balances(&reads, at).await?;
     let mut answers = answers.into_iter();
     let mut next = || answers.next().expect("the balance read answers every read");
     let rows = watched
@@ -157,9 +143,7 @@ pub(super) async fn read_sheets(
             nonce: narrowed(next(), |word| units::to_u64("account nonce", word)),
         })
         .collect();
-    let has_sent = inputs.ledger.lock().has_sent();
-    let base_fee_wei_per_gas = if has_sent { inputs.client.base_fee().await } else { None };
-    Ok(Sheets { rows, height, since: tip.min(height), base_fee_wei_per_gas })
+    Ok(Sheets { rows, height, since: tip.min(height) })
 }
 
 /// A contract can answer any word, so one too wide leaves the entry unknown instead of
@@ -220,21 +204,15 @@ pub(super) fn judge_balances(
         reported_since.insert(entry.address_id, sheets.since);
         let report = |asset: AssetId, balance: u128| {
             // The nonce of the same sheet says which sends its balances count already.
-            let sending = sheet.nonce.map_or(Ok(0), |mined| {
-                inputs.ledger.lock().expected(
-                    entry.owner,
-                    asset,
-                    mined,
-                    sheets.base_fee_wei_per_gas,
-                )
+            let outgoing = sheet.nonce.and_then(|mined| {
+                inputs.ledger.lock().outgoing(entry.owner, asset, mined, u64::MAX).ok()
             });
-            let sending = sending.unwrap_or_else(|error| {
-                tracing::warn!(target: TARGET, %error, "a pending send has no price");
-                0
+            let sending = outgoing.map_or(0, |outgoing| match asset {
+                AssetId::Native(_) => outgoing.native_wei,
+                AssetId::Token(_) => outgoing.token_units,
             });
-            let balance = Amount::from_base_units(balance);
             inputs.events.try_emit(WalletEvent::BalanceChanged(
-                BalanceUpdate::new(entry.address_id, asset, balance)
+                BalanceUpdate::new(entry.address_id, asset, Amount::from_base_units(balance))
                     .holding(HeldReason::Sending, Amount::from_base_units(sending)),
             ));
         };

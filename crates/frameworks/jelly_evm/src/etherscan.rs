@@ -90,8 +90,6 @@ pub enum HistoryRefusal {
     ChainNotCovered,
     #[error("the service is over its rate limit or too busy to answer")]
     RateLimited,
-    #[error("the api key's calls for now are spent")]
-    QuotaSpent,
     #[error("the service refused the query")]
     BadQuery,
     #[error("the service reported a failure it did not explain")]
@@ -100,15 +98,15 @@ pub enum HistoryRefusal {
 
 impl HistoryRefusal {
     /// Key checks come first, because a message naming the key is about the key even
-    /// when it mentions a rate. A spent day's quota mentions one too.
+    /// when it mentions a rate.
     fn classify(detail: &str) -> Self {
         let text = detail.to_ascii_lowercase();
         if text.contains("invalid api key") || text.contains("missing api key") {
             Self::InvalidKey
         } else if text.contains("not supported for this chain") {
             Self::ChainNotCovered
-        } else if ["api limit reached", "daily rate limit"].iter().any(|part| text.contains(part)) {
-            Self::QuotaSpent
+        } else if text.contains("daily rate limit") {
+            Self::Unclassified
         } else if ["rate limit", "too many", "too busy", "try again later"]
             .iter()
             .any(|part| text.contains(part))
@@ -452,14 +450,6 @@ mod tests {
             (
                 "Unexpected err, timeout occurred or server too busy. Please try again later",
                 HistoryRefusal::RateLimited,
-            ),
-            (
-                "NOTOK Community Free API limit reached. Resets 2026-06-24 12:00:00 UTC.",
-                HistoryRefusal::QuotaSpent,
-            ),
-            (
-                "NOTOK Max daily rate limit reached. 110000 (100%) of 100000 day/limit",
-                HistoryRefusal::QuotaSpent,
             ),
             ("Error! Invalid address format", HistoryRefusal::BadQuery),
             (

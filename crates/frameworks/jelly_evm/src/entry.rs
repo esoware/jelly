@@ -1,18 +1,16 @@
 use std::fmt;
 
-use alloy::primitives::{Address as EvmAddress, eip191_hash_message, hex};
+use alloy::primitives::Address as EvmAddress;
 use jelly_core::{
     AddressError, Amount, ChainEntry, ChainId, ChainSpec, CursorBytes, ImportedKey, KeyError,
     KeyMaterial, PaymentRequest, PaymentUri, RequestedAsset, ScriptKind, SecretText, payment_uri,
-    requested_units,
 };
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
 
-use crate::abi;
-use crate::address;
 use crate::cursor::ScanCursor;
 use crate::params::EvmParams;
+use crate::{abi, address};
 
 pub struct EvmEntry {
     pub spec: &'static ChainSpec,
@@ -36,8 +34,6 @@ impl ChainEntry for EvmEntry {
         self.default_endpoints
     }
 
-    /// Refuses the zero address, which explorers name as the sender of every minted token, so it
-    /// gets copied by mistake.
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         let chain = self.params.chain;
         let Some(uri) = payment_uri(self.spec.uri_scheme, value) else {
@@ -45,25 +41,20 @@ impl ChainEntry for EvmEntry {
         };
         uri.check(chain)?;
         let (target, function) = request_target(self.params, &uri)?;
-        let unsupported = AddressError::UnsupportedRequest { chain };
         let amount = |name| uri.param(name).map(|text| units_of(text, chain)).transpose();
-        match function {
-            None if target.is_empty() => Err(unsupported),
-            None => Ok(PaymentRequest::to(payee(chain, target)?).of_coin(amount("value")?)),
+        match (function, uri.param("address")) {
+            (None, _) if !target.is_empty() => {
+                Ok(PaymentRequest::to(payee(chain, target)?).of_coin(amount("value")?))
+            }
             // The call moves tokens of the contract, and its `address` is who gets them.
-            Some("transfer") if uri.param("value").is_none() => {
-                let recipient = uri.param("address").map_or_default(str::trim);
-                if recipient.is_empty() {
-                    return Err(unsupported);
-                }
-                let contract = self.token_contract(target)?;
+            (Some("transfer"), Some(recipient)) if uri.param("value").is_none() => {
                 Ok(PaymentRequest {
-                    asset: Some(RequestedAsset::Token { contract }),
+                    asset: Some(RequestedAsset::Token { contract: self.token_contract(target)? }),
                     amount: amount("uint256")?,
                     ..PaymentRequest::to(payee(chain, recipient)?)
                 })
             }
-            Some(_) => Err(unsupported),
+            _ => Err(AddressError::UnsupportedRequest { chain }),
         }
     }
 
@@ -106,27 +97,23 @@ impl ChainEntry for EvmEntry {
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
         export_web3_key(key)
     }
-
-    /// EIP-191, as `personal_sign` returns it.
-    fn sign_message(
-        &self,
-        key: &KeyMaterial,
-        _script: Option<ScriptKind>,
-        text: &str,
-    ) -> Result<String, KeyError> {
-        let digest = eip191_hash_message(text);
-        let [signature @ .., recovery_id] =
-            Secp256k1Key::try_from(key)?.sign_prehash_recoverable(&digest);
-        Ok(format!("0x{}{:02x}", hex::encode(signature), recovery_id + 27))
-    }
 }
 
+/// Refuses the zero address, which explorers name as the sender of every minted token, so it gets
+/// copied by mistake.
 fn payee(chain: ChainId, value: &str) -> Result<String, AddressError> {
     let address = address::parse(chain, value)?;
     if address.is_zero() {
         return Err(AddressError::Invalid { chain });
     }
     Ok(address.to_checksum(None))
+}
+
+/// EIP-681 numbers are in base units and can have a fraction and an exponent, as in `2.014e18`.
+fn units_of(text: &str, chain: ChainId) -> Result<Amount, AddressError> {
+    let (number, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let amount = exponent.parse().ok().and_then(|exponent| Amount::parse(number, exponent).ok());
+    amount.filter(|amount| !amount.is_zero()).ok_or(AddressError::RequestedAmount { chain })
 }
 
 /// The address that an EIP-681 request names, and the function it calls there.
@@ -150,23 +137,6 @@ fn request_target<'a>(
         None => target,
     };
     Ok((address.trim(), function))
-}
-
-/// Of a `u128`.
-const MAX_UNIT_DIGITS: usize = 39;
-
-/// EIP-681 numbers are in base units and can have a fraction and an exponent, as in `2.014e18`.
-fn units_of(text: &str, chain: ChainId) -> Result<Amount, AddressError> {
-    let (number, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
-    let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
-    let zeros = exponent
-        .parse::<usize>()
-        .ok()
-        .and_then(|exponent| exponent.checked_sub(fraction.trim_end_matches('0').len()))
-        .filter(|zeros| *zeros <= MAX_UNIT_DIGITS && !fraction.is_empty() && !whole.is_empty())
-        .ok_or(AddressError::RequestedAmount { chain })?;
-    let digits = format!("{whole}{}{}", fraction.trim_end_matches('0'), "0".repeat(zeros));
-    requested_units(&digits, chain)
 }
 
 /// EIP-681 writes the chain id in decimal, and some wallets write it in hex.

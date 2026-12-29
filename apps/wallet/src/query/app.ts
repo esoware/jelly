@@ -20,7 +20,6 @@ export const appQueries = {
             queryKey: ["app", "system-route"] as const,
             queryFn: () => ipc.getSystemRoute(),
             staleTime: 0,
-            gcTime: 0,
         }),
 
     windowBackdrop: () =>

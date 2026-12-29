@@ -58,8 +58,6 @@ impl From<StoreError> for StartupError {
             | StoreError::Rejected { .. }
             | StoreError::Decode { .. }
             | StoreError::Overflow { .. }
-            | StoreError::DiskFull
-            | StoreError::ReadOnly
             | StoreError::Clock(_)
             | StoreError::Sqlite { .. }
             | StoreError::Internal { .. }

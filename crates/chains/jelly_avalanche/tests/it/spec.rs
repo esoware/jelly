@@ -1,5 +1,5 @@
 use jelly_avalanche::{ENTRY, PARAMS};
-use jelly_core::{TokenId, Transport};
+use jelly_core::Transport;
 use jelly_net::DefaultEndpoints;
 
 #[test]
@@ -10,7 +10,7 @@ fn no_token_is_a_bridged_or_wrapped_copy() {
         "0xd586E7F844cEa2F87f50152665BCbc2C279D8d70",
         "0x142cdc44890978B506e745bB3Bd11607B7f7faEf",
     ];
-    for token in TokenId::on(PARAMS.chain) {
+    for token in PARAMS.tokens {
         assert!(!bridged_or_wrapped.contains(&token.contract()), "{token:?} is not the issuer's");
     }
 }

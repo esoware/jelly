@@ -3,8 +3,8 @@ use std::error::Error as _;
 use std::io;
 
 use jelly_core::{
-    Amount, AssetId, BoxedSource, ChainError, ChainId, CoreError, ErrorCode, PendingTxId,
-    Rejection, RejectionKind, RetryPolicy, TxId,
+    Amount, AssetId, ChainError, ChainId, CoreError, ErrorCode, PendingTxId, Rejection,
+    RejectionKind, RetryPolicy, TxId,
 };
 
 fn chain_errors() -> Vec<(ChainError, ErrorCode)> {
@@ -41,10 +41,6 @@ fn chain_errors() -> Vec<(ChainError, ErrorCode)> {
     ]
 }
 
-fn cause(message: &'static str) -> BoxedSource {
-    Box::new(io::Error::other(message))
-}
-
 fn core_errors() -> Vec<(CoreError, ErrorCode)> {
     vec![
         (CoreError::Locked, ErrorCode::Locked),
@@ -67,7 +63,7 @@ fn core_errors() -> Vec<(CoreError, ErrorCode)> {
         (
             CoreError::Unresolved {
                 txid: TxId::new(ChainId::Bitcoin, "ab"),
-                source: Box::new(ChainError::rpc("it never answered")),
+                source: Box::new(ChainError::rpc("no answer")),
             },
             ErrorCode::Unresolved,
         ),
@@ -75,10 +71,10 @@ fn core_errors() -> Vec<(CoreError, ErrorCode)> {
         (CoreError::AddressMismatch { address_id: 3 }, ErrorCode::AddressMismatch),
         (CoreError::storage("open", io::Error::other("disk")), ErrorCode::Storage),
         (CoreError::keychain("read", io::Error::other("locked")), ErrorCode::Keychain),
-        (CoreError::VaultMissing(cause("gone")), ErrorCode::VaultMissing),
-        (CoreError::VaultUnreadable(cause("damaged")), ErrorCode::VaultUnreadable),
-        (CoreError::VaultTooNew(cause("version 4")), ErrorCode::VaultTooNew),
-        (CoreError::MasterKeyMissing(cause("no entry")), ErrorCode::MasterKeyMissing),
+        (CoreError::VaultMissing("gone".into()), ErrorCode::VaultMissing),
+        (CoreError::VaultUnreadable("damaged".into()), ErrorCode::VaultUnreadable),
+        (CoreError::VaultTooNew("version 4".into()), ErrorCode::VaultTooNew),
+        (CoreError::MasterKeyMissing("no entry".into()), ErrorCode::MasterKeyMissing),
         (CoreError::internal_without_source("a bug"), ErrorCode::Internal),
         (CoreError::internal("a bug with a cause", io::Error::other("disk")), ErrorCode::Internal),
     ]

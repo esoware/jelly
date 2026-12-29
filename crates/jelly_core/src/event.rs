@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use crate::amount::Amount;
 use crate::asset::AssetId;
 use crate::chain::ChainId;
-use crate::control::ControlUpdate;
 use crate::record::TxRecord;
 use crate::txid::TxId;
 use crate::wire_enum;
@@ -18,8 +17,8 @@ pub struct ChainSyncProgress {
     pub tip_height: Option<u64>,
     /// For a chain that is read block by block from the wallet's birthday, which can take hours.
     pub blocks_left: Option<u64>,
-    /// False while any of a watched address's history is still unread. Only a finished pass's
-    /// counts.
+    /// False while any of a watched address's history is still unread. The heights can't say so,
+    /// because some adapters reach the tip before they walk back. Only a finished pass's counts.
     pub is_history_complete: bool,
 }
 
@@ -51,9 +50,8 @@ wire_enum! {
 pub struct BalanceUpdate {
     pub address_id: i64,
     pub asset: AssetId,
-    /// With all that is held.
+    /// With what is held.
     pub balance: Amount,
-    /// Never more than `balance` together, and none of them zero.
     pub held: BTreeMap<HeldReason, Amount>,
 }
 
@@ -86,9 +84,6 @@ pub struct TxRetraction {
 pub enum WalletEvent {
     /// Coalesced by `(address_id, asset)`.
     BalanceChanged(BalanceUpdate),
-    /// Coalesced by address. Emitted once per change, so never with
-    /// [`try_emit`](EventSink::try_emit).
-    ControlChanged(ControlUpdate),
     /// Lossless and in order. Adapters emit every transaction they read, and the engine
     /// passes on only those the store never held.
     TxDetected(TxRecord),

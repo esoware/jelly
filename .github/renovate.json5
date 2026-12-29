@@ -12,8 +12,7 @@
     lockFileMaintenance: {
         enabled: true,
         commitMessageAction: "Refresh lock files",
-        // Renovate knows no age for a refresh, so its check would stay pending. Cargo and pnpm hold
-        // young releases back themselves.
+        // Renovate knows no age for a refresh, so its check would stay pending.
         minimumReleaseAge: null,
     },
     prBodyTemplate: "{{{table}}}{{{warnings}}}{{{notes}}}{{{controls}}}",

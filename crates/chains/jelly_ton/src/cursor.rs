@@ -7,8 +7,6 @@ use crate::error::TonError;
 use crate::history::{JettonWallet, Returns};
 
 const SCAN_VERSION: u8 = 3;
-/// Its rows were read without their comments.
-const UNCOMMENTED_SCAN_VERSION: u8 = 2;
 
 /// The next endpoint can answer from an earlier block.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -26,10 +24,9 @@ impl Seen {
         tip < self.tip && lt < self.lt && utime <= self.utime
     }
 
-    /// Whether `lt` is of a later block and still lower than `head_lt`. The logical time of an
-    /// account only grows, so a node made up the head. A deleted account has none.
-    const fn disproves(self, head_lt: u64, tip: u64, lt: u64, utime: u32) -> bool {
-        (tip > self.tip || utime > self.utime) && lt > 0 && lt < head_lt
+    pub(crate) fn can_follow(self, tip: u64, account: &Account, clock: &dyn Clock) -> bool {
+        let lt = account.last_transaction_id.lt;
+        account.is_timely(clock) && !self.is_newer_than(tip, lt, account.sync_utime)
     }
 
     fn advanced_to(self, tip: u64, lt: u64, utime: u32) -> Self {
@@ -192,10 +189,6 @@ impl JettonCursor {
             .map_err(|_| TonError::Internal("a stored jetton wallet does not parse"))
     }
 
-    pub(crate) fn wallet(&self) -> &str {
-        &self.wallet
-    }
-
     pub(crate) fn jetton_wallet(&self) -> Result<JettonWallet, TonError> {
         Ok(JettonWallet { token: self.token, address: self.address()? })
     }
@@ -261,24 +254,6 @@ pub(crate) struct Cursor {
     pub(crate) returns: Returns,
 }
 
-/// What a payment needs of a cursor.
-#[derive(Debug, Clone)]
-pub(crate) struct Known {
-    seen: Seen,
-    wallets: Vec<(Token, String)>,
-}
-
-impl Known {
-    pub(crate) const fn is_ahead_of(&self, tip: u64, account: &Account) -> bool {
-        self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
-    }
-
-    pub(crate) fn has_wallet(&self, token: Token, wallet: &TonAddress) -> bool {
-        let wallet = wallet.to_hex();
-        self.wallets.iter().any(|(known, address)| *known == token && *address == wallet)
-    }
-}
-
 impl Default for Cursor {
     fn default() -> Self {
         Self {
@@ -293,26 +268,16 @@ impl Default for Cursor {
 
 impl Cursor {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, TonError> {
-        let mut cursor: Self = serde_json::from_slice(bytes)
+        let cursor: Self = serde_json::from_slice(bytes)
             .map_err(|_| TonError::Internal("stored ton history is unreadable"))?;
-        match cursor.version {
-            SCAN_VERSION => {}
-            UNCOMMENTED_SCAN_VERSION => {
-                cursor.version = SCAN_VERSION;
-                cursor.start_over();
-            }
-            _ => return Err(TonError::Internal("stored ton history has an unsupported format")),
+        if cursor.version != SCAN_VERSION {
+            return Err(TonError::Internal("stored ton history has an unsupported format"));
         }
         Ok(cursor)
     }
 
     pub(crate) fn encode(&self) -> CursorBytes {
         CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
-    }
-
-    pub(crate) fn known(&self) -> Known {
-        let wallets = self.jettons.iter().map(|known| (known.token, known.wallet.clone()));
-        Known { seen: self.seen, wallets: wallets.collect() }
     }
 
     /// Drops the tokens the user removed, and reads the whole history again without them. The
@@ -332,31 +297,16 @@ impl Cursor {
         }
     }
 
+    pub(crate) const fn seen(&self) -> Seen {
+        self.seen
+    }
+
     pub(crate) const fn is_ahead_of(&self, tip: u64, account: &Account) -> bool {
         self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
     }
 
-    pub(crate) fn can_follow(&self, tip: u64, account: &Account, clock: &dyn Clock) -> bool {
-        account.is_timely(clock) && !self.is_ahead_of(tip, account)
-    }
-
     pub(crate) fn mark_seen(&mut self, tip: u64, lt: u64, utime: u32) {
         self.seen = self.seen.advanced_to(tip, lt, utime);
-    }
-
-    /// Reads every history again once a later block shows that a walk began at a head the account
-    /// never had.
-    pub(crate) fn drop_false_head(&mut self, stream: Stream, tip: u64, account: &Account) {
-        let (seen, head_lt) = match stream {
-            Stream::Wallet => (self.seen, self.wallet.head_lt),
-            Stream::Jetton(index) => {
-                let jetton = &self.jettons[index];
-                (jetton.seen(), jetton.walk.head_lt)
-            }
-        };
-        if seen.disproves(head_lt, tip, account.last_transaction_id.lt, account.sync_utime) {
-            self.start_over();
-        }
     }
 
     pub(crate) fn has_wallet(&self, token: Token, wallet: &TonAddress) -> bool {
@@ -422,17 +372,10 @@ impl Cursor {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use jelly_core::{ChainId, TokenId};
-    use proptest::prelude::*;
-    use proptest::sample::Index;
-    use proptest::test_runner::RngSeed;
     use serde_json::{Value, json};
 
     use super::*;
-
-    const PROPERTY_SEED: u64 = 20_261_021;
 
     #[test]
     fn a_cursor_round_trips_and_one_of_another_or_no_version_is_refused() {
@@ -443,23 +386,6 @@ mod tests {
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
-    }
-
-    /// As Jelly 0.5.0 stored one.
-    #[test]
-    fn a_history_read_without_its_comments_is_read_again_and_keeps_the_rest() {
-        let walk = json!({"latest_lt":9,"head_lt":9,"stop_lt":0,"next":null});
-        let wallet = TonAddress::new(0, [7; 32].into());
-        let stored = json!({"version":2,"wallet":walk,"returns":{"sends":[],"orphans":[]},
-            "jettons":[{"token":"usdt_jetton","wallet":wallet.to_hex(),"is_confirmed":true,
-                "balance":"5","balance_lt":7,"walk":walk}]});
-        let mut cursor = Cursor::decode(&serde_json::to_vec(&stored).unwrap()).unwrap();
-        assert_eq!(cursor.version, SCAN_VERSION);
-        for stream in [Stream::Wallet, Stream::Jetton(0)] {
-            assert!(!cursor.walk_mut(stream).is_at(9), "{stream:?}");
-        }
-        assert!(cursor.known().has_wallet(TokenId::UsdtJetton.into(), &wallet));
-        assert_eq!(cursor.jettons[0].balance(), Amount::from_base_units(5));
     }
 
     #[test]
@@ -544,6 +470,18 @@ mod tests {
     }
 
     #[test]
+    fn bug_a_walk_that_is_given_up_leaves_the_gap_it_would_have_read() {
+        let at = |lt| Position { lt, hash: [1; 32] };
+        let mut walk = Walk::default();
+        walk.begin(&at(100), None);
+        walk.mark_read(at(50), 1);
+        assert!(walk.pass_over(&at(200), Some(0)));
+        assert!(walk.pass_over(&at(300), None));
+        walk.mark_read(at(100), 1);
+        assert_eq!(walk.unread(), Some((at(50), 0)));
+    }
+
+    #[test]
     fn a_walk_starts_once_and_reaches_back_to_a_pending_floor() {
         let head = Position { lt: 900, hash: [1; 32] };
         let mut walk = Walk { latest_lt: 500, ..Walk::default() };
@@ -554,110 +492,5 @@ mod tests {
         let mut idle = Walk { latest_lt: 900, ..Walk::default() };
         idle.begin(&head, None);
         assert!(idle.is_at(900));
-    }
-
-    /// One pass over an account that got new transactions.
-    #[derive(Debug, Clone)]
-    struct Pass {
-        /// The gaps between their logical times.
-        new_rows: Vec<u64>,
-        /// A head the account never had, which no node can serve a page under.
-        has_false_head: bool,
-        /// The rows of each page, or a page no node serves.
-        pages: Vec<Option<usize>>,
-        /// Reads down to a payment again, as after it went out, by how many rows it is down.
-        floor: Option<Index>,
-    }
-
-    fn passes() -> impl Strategy<Value = Vec<Pass>> {
-        let pass = (
-            prop::collection::vec(1..50u64, 0..8),
-            prop::bool::weighted(0.15),
-            prop::collection::vec(
-                prop_oneof![3 => (1..5usize).prop_map(Some), 1 => Just(None)],
-                0..4,
-            ),
-            prop::option::weighted(0.3, any::<Index>()),
-        )
-            .prop_map(|(new_rows, has_false_head, pages, floor)| Pass {
-                new_rows,
-                has_false_head,
-                pages,
-                floor,
-            });
-        prop::collection::vec(pass, 1..14)
-    }
-
-    fn position(lt: u64) -> Position {
-        Position { lt, hash: [1; 32] }
-    }
-
-    /// The way `sync` walks a stream. `history` is oldest first.
-    fn run(
-        walk: &mut Walk,
-        head_lt: u64,
-        floor: Option<u64>,
-        pages: &[Option<usize>],
-        history: &[u64],
-        recorded: &mut HashSet<u64>,
-    ) {
-        let head = position(head_lt);
-        walk.begin(&head, floor);
-        for page in pages {
-            walk.mark_head(head.lt, 1);
-            let Some((from, stop_lt)) = walk.unread() else { break };
-            let served = page.filter(|_| history.contains(&from.lt));
-            let Some(limit) = served else {
-                if walk.pass_over(&head, floor) {
-                    continue;
-                }
-                break;
-            };
-            let mut below = history.iter().rev().copied().skip_while(|lt| *lt > from.lt);
-            recorded.extend(below.by_ref().take(limit).filter(|lt| *lt > stop_lt));
-            let previous = below.next().unwrap_or(0);
-            walk.mark_read(position(previous), 1);
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig {
-            cases: 512,
-            rng_seed: RngSeed::Fixed(PROPERTY_SEED),
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        })]
-
-        #[test]
-        fn a_walk_over_any_history_records_every_row(passes in passes()) {
-            let mut walk = Walk::default();
-            let mut history: Vec<u64> = Vec::new();
-            let mut recorded = HashSet::new();
-            for pass in &passes {
-                for gap in &pass.new_rows {
-                    history.push(history.last().map_or(100, |last| last + gap));
-                }
-                let Some(&newest) = history.last() else { continue };
-                let head_lt = if pass.has_false_head { newest + 1_000 } else { newest };
-                let floor = pass.floor.map(|index| *index.get(&history));
-                run(&mut walk, head_lt, floor, &pass.pages, &history, &mut recorded);
-                if let Some(unread_lt) = walk.unread_below(newest) {
-                    let is_claimed_and_lost =
-                        |lt: &&u64| **lt > unread_lt && !recorded.contains(*lt);
-                    prop_assert_eq!(history.iter().find(is_claimed_and_lost), None);
-                }
-                walk = serde_json::from_value(serde_json::to_value(&walk).expect("it encodes"))
-                    .expect("what it stored reads back");
-            }
-
-            let newest = history.last().copied().unwrap_or_default();
-            let most_passes = 2 + history.len();
-            for _ in 0..most_passes {
-                run(&mut walk, newest, None, &[Some(3); 3], &history, &mut recorded);
-            }
-            prop_assert!(walk.is_at(newest), "{:?}", walk);
-            let lost: Vec<&u64> = history.iter().filter(|lt| !recorded.contains(lt)).collect();
-            prop_assert!(lost.is_empty(), "{:?} of {:?}", lost, history);
-        }
     }
 }

@@ -1,32 +1,24 @@
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use jelly_core::{
-    FeeLevel, FeeRate, KeyMaterial, ReplacedTx, SendAmount, TxId, TxPayload, TxRequest, TxWarning,
+    FeeLevel, FeeRate, KeyMaterial, ReplacedTx, SendAmount, TxPayload, TxRequest, TxWarning,
     UnsignedTx,
 };
-use tokio::time::timeout;
 
 use crate::adapter::client::UtxoClient;
 use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
 use crate::adapter::watched::{Watched, sources_of};
 use crate::build::{BuildRequest, BuiltTx, build_tx};
-use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
-use crate::preview::{
-    PreviewQuote, conflict_warning, contested_warning, given_up_warning, preview,
-};
+use crate::preview::{PreviewQuote, conflict_warning, contested_warning, preview};
 use crate::script::SpendableScript;
 use crate::sign::sign_tx;
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
-
-/// A payment doesn't wait long for a height it can do without.
-const TIP_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
@@ -36,7 +28,7 @@ pub(super) struct Plan {
     to_script: ScriptBuf,
     amount: SendAmount,
     holdings: Holdings,
-    pub(super) tip_height: u32,
+    tip_height: u32,
 }
 
 impl Plan {
@@ -60,19 +52,12 @@ impl Plan {
     pub(super) fn contested_warnings(
         &self,
         params: &UtxoParams,
-        conflicts: BTreeSet<Txid>,
+        conflicts: &BTreeSet<Txid>,
     ) -> Vec<TxWarning> {
-        let Holdings { ref contested, ref unsettled, .. } = self.holdings;
-        let (given_up, live): (BTreeSet<Txid>, BTreeSet<Txid>) =
-            conflicts.into_iter().partition(|txid| unsettled.is_given_up(txid));
-        let mut warnings: Vec<TxWarning> =
-            if self.is_send_max() && live.is_empty() && !contested.is_empty() {
-                vec![contested_warning(params, Utxo::total(contested))]
-            } else {
-                live.into_iter().map(conflict_warning).collect()
-            };
-        warnings.extend(given_up_warning(&given_up));
-        warnings
+        if self.is_send_max() && conflicts.is_empty() && !self.holdings.contested.is_empty() {
+            return vec![contested_warning(params, Utxo::total(&self.holdings.contested))];
+        }
+        conflicts.iter().copied().map(conflict_warning).collect()
     }
 
     pub(super) fn to_script(&self) -> &Script {
@@ -92,20 +77,6 @@ pub(super) async fn tip_height(client: &UtxoClient, known: Option<u32>) -> Resul
     match known {
         Some(height) => Ok(height),
         None => client.tip_height().await,
-    }
-}
-
-/// The lower of `tip_height` and what the server that would take the payment states now, since a
-/// node refuses a locktime at a block it hasn't seen.
-///
-/// A step back for every payment would let one be mined again in the block it guards.
-pub(super) async fn lock_height(params: &UtxoParams, client: &UtxoClient, tip_height: u32) -> u32 {
-    if !params.has_height_locktime {
-        return tip_height;
-    }
-    match timeout(TIP_WAIT, client.tip_height()).await {
-        Ok(Ok(stated)) => stated.min(tip_height),
-        Ok(Err(_)) | Err(_) => tip_height,
     }
 }
 
@@ -148,26 +119,22 @@ pub(super) fn unsigned(
     built: &BuiltTx,
     fee_context: &FeeContext,
     evicted: usize,
-    waiting: Waiting,
+    waits_for_slower: bool,
 ) -> Result<UnsignedTx, UtxoError> {
     let quote = PreviewQuote {
         fast: fee_context.level(FeeLevel::Fast),
         slow_market: fee_context.slow_market,
         is_market_read: fee_context.is_market_read,
         evicted,
-        waiting,
+        waits_for_slower,
         left_out: built.left_out,
     };
     let preview = preview(params, &built.payload, quote)?;
-    let replaces = built.payload.intent().replaces;
-    Ok(UnsignedTx {
-        preview,
-        payload: TxPayload::new(built.payload.clone()),
-        replaces: replaces.map(|original| ReplacedTx {
-            txid: TxId::new(params.chain, original.txid.to_string()),
-            is_canceled: original.is_canceled,
-        }),
-    })
+    let replaces = built.payload.intent().replaces.map(|replaced| ReplacedTx {
+        txid: params.txid(replaced.txid),
+        is_canceled: replaced.is_canceled,
+    });
+    Ok(UnsignedTx { preview, payload: TxPayload::new(built.payload.clone()), replaces })
 }
 
 pub(super) fn payload_of<'a>(

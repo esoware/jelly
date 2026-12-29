@@ -7,7 +7,7 @@ use crate::address::{Address, AddressError};
 use crate::amount::Amount;
 use crate::cursor::CursorBytes;
 use crate::error::KeyError;
-use crate::request::{PaymentRequest, RequestedAsset};
+use crate::request::PaymentRequest;
 use crate::script::ScriptKind;
 use crate::secret::{KeyMaterial, SecretText};
 use crate::spec::ChainSpec;
@@ -19,13 +19,6 @@ pub struct ImportedKey {
     pub named_script: Option<ScriptKind>,
 }
 
-#[derive(Debug)]
-pub struct ImportedAccount {
-    pub key: KeyMaterial,
-    /// Set when the words carry one.
-    pub birthday_unix_secs: Option<i64>,
-}
-
 /// How other wallets read the public key of an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountKeyFormat {
@@ -33,10 +26,6 @@ pub enum AccountKeyFormat {
     Xpub { version: [u8; 4] },
     /// SLIP-132 has none for taproot.
     TaprootDescriptor,
-}
-
-impl AccountKeyFormat {
-    pub const BIP32: Self = Self::Xpub { version: [0x04, 0x88, 0xb2, 0x1e] };
 }
 
 /// No network access.
@@ -55,19 +44,14 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
     /// can't do.
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError>;
 
-    /// The link that [`Self::payment_request`] reads as `amount` of the coin for `address`, on a chain
-    /// with [`ChainSpec::has_payment_links`]. Refuses an amount that no payment can have.
+    /// For a chain with [`ChainSpec::has_payment_links`]. Refuses an amount that no payment can have.
     fn payment_link(&self, _address: &str, _amount: Amount) -> Result<String, AddressError> {
         Err(AddressError::UnsupportedRequest { chain: self.spec().chain })
     }
 
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        let chain = self.spec().chain;
         let request = self.payment_request(value)?;
-        if matches!(request.asset, Some(RequestedAsset::Token { .. })) {
-            return Err(AddressError::UnsupportedRequest { chain });
-        }
-        Ok(Address::assume_canonical(chain, request.address))
+        Ok(Address::assume_canonical(self.spec().chain, request.address))
     }
 
     /// The form of `address` that carries `tag`, on a chain that has one.
@@ -105,7 +89,7 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
 
     /// For the account of an address of type `script`.
     fn account_key_format(&self, _script: Option<ScriptKind>) -> AccountKeyFormat {
-        AccountKeyFormat::BIP32
+        AccountKeyFormat::Xpub { version: [0x04, 0x88, 0xb2, 0x1e] }
     }
 
     /// Names the key format of `input` without decoding or decrypting a secret.
@@ -134,45 +118,16 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         Err(KeyError::NoSubaddresses { chain: self.spec().chain })
     }
 
-    /// Reads the seed words of the chain's own wallets. Every passphrase opens an account, so a
-    /// mistyped one opens another.
-    fn import_account(
-        &self,
-        _words: &str,
-        _passphrase: Option<&SecretText>,
-    ) -> Result<ImportedAccount, KeyError> {
-        Err(KeyError::NoSeedWords { chain: self.spec().chain })
-    }
-
     fn account_seed_words(&self, _account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
         Err(KeyError::NoSeedWords { chain: self.spec().chain })
     }
 
-    /// Shows every payment into the account and spends none.
-    fn account_view_key(&self, _account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Err(KeyError::NoViewKey { chain: self.spec().chain })
-    }
-
-    /// Signs `text` behind the prefix that keeps it from being a transaction. It takes no bytes and
-    /// reads no hex, since a hash passed off as a message can be a payment. `script` comes resolved
-    /// as in [`Self::address`].
-    fn sign_message(
-        &self,
-        _key: &KeyMaterial,
-        _script: Option<ScriptKind>,
-        _text: &str,
-    ) -> Result<String, KeyError> {
-        Err(KeyError::NoMessages { chain: self.spec().chain })
-    }
-
-    /// The scan cursor to read the history again with, where passes need more of the old one than
-    /// how far it got. `None` keeps nothing.
+    /// What to keep of a scan cursor when the user has the history read again.
     fn rewind_scan(&self, _cursor: &CursorBytes) -> Option<CursorBytes> {
         None
     }
 
-    /// What the chain's height can have been at a time. Its start is a safe restore height for a
-    /// wallet first used then. Override where a scan has to start somewhere.
+    /// What the chain's height can have been at a time, for a chain with a restore height.
     fn height_range_at(&self, _unix_secs: i64) -> Option<RangeInclusive<u64>> {
         None
     }

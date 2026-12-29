@@ -5,9 +5,15 @@ use jelly_core::Amount;
 
 use crate::utxo::{sum, value_of};
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct PrevoutMap {
     known: HashMap<OutPoint, TxOut>,
+}
+
+impl FromIterator<(OutPoint, TxOut)> for PrevoutMap {
+    fn from_iter<T: IntoIterator<Item = (OutPoint, TxOut)>>(iter: T) -> Self {
+        Self { known: iter.into_iter().collect() }
+    }
 }
 
 impl PrevoutMap {
@@ -22,20 +28,6 @@ impl PrevoutMap {
             })
             .collect();
         Self { known }
-    }
-
-    pub(crate) fn extend(&mut self, other: &Self) {
-        self.known.extend(other.known.iter().map(|(outpoint, txout)| (*outpoint, txout.clone())));
-    }
-
-    pub(crate) fn spent_by(&self, tx: &Transaction) -> Self {
-        let spent = tx.input.iter().map(|txin| txin.previous_output);
-        let known = spent.filter_map(|outpoint| Some((outpoint, self.get(outpoint)?.clone())));
-        Self { known: known.collect() }
-    }
-
-    pub(crate) fn of(spent: impl IntoIterator<Item = (OutPoint, TxOut)>) -> Self {
-        Self { known: spent.into_iter().collect() }
     }
 
     pub(crate) fn get(&self, outpoint: OutPoint) -> Option<&TxOut> {

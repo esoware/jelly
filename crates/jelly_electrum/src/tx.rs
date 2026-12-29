@@ -29,17 +29,14 @@ fn decode_mweb(bytes: &[u8]) -> Option<Transaction> {
         return None;
     }
     reader = rest;
-    let mut input = Vec::<TxIn>::consensus_decode_from_finite_reader(&mut reader).ok()?;
-    let output = Vec::<TxOut>::consensus_decode_from_finite_reader(&mut reader).ok()?;
+    let mut inputs = Vec::<TxIn>::consensus_decode_from_finite_reader(&mut reader).ok()?;
+    let outputs = Vec::<TxOut>::consensus_decode_from_finite_reader(&mut reader).ok()?;
     if flag & WITNESS_FLAG != 0 {
-        for txin in &mut input {
+        for txin in &mut inputs {
             txin.witness = Witness::consensus_decode_from_finite_reader(&mut reader).ok()?;
         }
     }
     let (body, lock_time) = reader.split_last_chunk::<4>()?;
-    if body.is_empty() {
-        return None;
-    }
     let lock_time = LockTime::from_consensus(u32::from_le_bytes(*lock_time));
-    Some(Transaction { version, lock_time, input, output })
+    (!body.is_empty()).then_some(Transaction { version, lock_time, input: inputs, output: outputs })
 }

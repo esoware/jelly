@@ -3,7 +3,6 @@
 mod adapter;
 mod address;
 mod build;
-mod cancel;
 mod claim;
 mod cpfp;
 mod cursor;
@@ -14,7 +13,6 @@ mod fee_api;
 #[cfg(test)]
 mod fixtures;
 mod legacy;
-mod message;
 mod original;
 mod params;
 mod pass;
@@ -34,7 +32,6 @@ mod token;
 mod unsettled;
 mod unspent;
 mod utxo;
-mod verify;
 mod weight;
 mod wif;
 mod wiring;
@@ -46,7 +43,7 @@ pub use crate::error::UtxoError;
 pub use crate::fee_api::{FeeApi, MempoolFeeApi, RecommendedFees};
 pub use crate::legacy::{Base58Versions, Legacy, decode_base58};
 pub use crate::params::{
-    AddressNote, Auction, BlockProof, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
+    AddressNote, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
 pub use crate::select::HeldCoins;
 pub use crate::wif::WifFormat;

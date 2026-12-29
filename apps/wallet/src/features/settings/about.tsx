@@ -12,6 +12,7 @@ export function AboutView() {
     const [version, dataDir] = useSuspenseQueries({
         queries: [appQueries.version(), appQueries.dataDir()],
     })
+
     const openDownloads = useIpcMutation({
         mutationFn: ipc.openDownloadPage,
         errorTitle: "Could not open the browser",
@@ -34,26 +35,19 @@ export function AboutView() {
                 />
 
                 <p className="text-caption text-fg-faint">
-                    Jelly stores wallet files and logs here.
+                    Jelly stores wallet files and logs here. It does not check for updates.
                 </p>
 
-                <div className="flex items-center justify-between gap-3">
-                    <p className="text-caption text-fg-muted">
-                        Jelly does not check for updates. The download page shows the newest
-                        version.
-                    </p>
-                    <Button
-                        variant="secondary"
-                        size="sm"
-                        isLoading={openDownloads.isPending}
-                        onClick={() => {
-                            openDownloads.mutate()
-                        }}
-                    >
-                        <Icon name="external" />
-                        Open download page
-                    </Button>
-                </div>
+                <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                        openDownloads.mutate()
+                    }}
+                >
+                    <Icon name="external" />
+                    Open download page
+                </Button>
             </div>
         </>
     )

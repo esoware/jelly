@@ -35,7 +35,7 @@ pub(crate) async fn list_loading_chains(
     with_engine(&state, async move |engine| Ok(engine.loading_chains().borrow().clone())).await
 }
 
-/// The chains that keep failing to sync, or whose results the database refuses.
+/// The chains that keep failing to sync.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn list_stale_chains(

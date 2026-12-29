@@ -5,16 +5,14 @@ use std::sync::Weak;
 
 use futures_util::FutureExt as _;
 use jelly_core::{
-    AddressControl, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes,
-    CursorScope, ScanAdvance, ScanStream, TxId, TxRecord, TxRetraction, WalletEvent,
+    AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes, CursorScope,
+    ScanAdvance, ScanStream, TxId, TxRecord, TxRetraction, WalletEvent,
 };
-use jelly_store::{Refusal, SyncBatch, SyncWrites, TxWrite};
+use jelly_store::{SyncBatch, SyncWrites, TxWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use crate::WalletEngine;
-use crate::address::own_spelling;
 use crate::config::EngineConfig;
 use crate::engine::Inner;
 use crate::events::{Emitted, Events, Inbound, announcement};
@@ -39,7 +37,6 @@ struct Carry {
     balances: Vec<BalanceUpdate>,
     scans: Scans,
     secrets: SecretScans,
-    refusal: Option<Refusal>,
 }
 
 impl Carry {
@@ -54,12 +51,12 @@ impl Carry {
     /// cursors still queued behind it, so the next pass rescans from the last committed
     /// position.
     fn bounded(mut self, capacity: usize, events: &Events) -> Self {
-        let lost = drop_oldest(&mut self.events, capacity);
+        let has_lost = drop_oldest(&mut self.events, capacity);
         drop_oldest(&mut self.balances, capacity);
-        if !lost.is_empty() {
+        if has_lost {
             self.scans.clear();
             self.secrets.clear();
-            events.record_loss(lost.iter().filter_map(address_of));
+            events.record_loss();
         }
         self
     }
@@ -71,12 +68,8 @@ impl Carry {
     /// to reconcile.
     async fn abandon(self, inner: &Inner, attempts: u32, capacity: usize) {
         let mut lost = Vec::new();
-        for (chain, rows) in self.by_chain() {
-            let refused = Flush::carrying(rows).apply(inner, capacity).await;
-            if refused.refusal == Some(Refusal::Unwritable) {
-                inner.session.while_open(|| inner.chains.status.set_lost_rows(chain, true));
-            }
-            lost.extend(refused.events);
+        for rows in self.by_chain() {
+            lost.extend(Flush::carrying(rows).apply(inner, capacity).await.events);
         }
         tracing::error!(
             target: TARGET,
@@ -84,11 +77,11 @@ impl Carry {
             events = lost.len(),
             "giving up on a window of sync results the database refused"
         );
+        if !lost.is_empty() {
+            inner.events.record_loss();
+        }
         let address_ids: BTreeSet<i64> = lost.iter().filter_map(address_of).collect();
         let address_ids = Vec::from_iter(address_ids);
-        if !lost.is_empty() {
-            inner.events.record_loss(address_ids.iter().copied());
-        }
         if !address_ids.is_empty()
             && let Err(error) = inner.store.forget_reconstructible_scans(address_ids).await
         {
@@ -101,7 +94,7 @@ impl Carry {
     }
 
     /// Leaves out the cursors, which may only commit together with every row of their window.
-    fn by_chain(self) -> impl Iterator<Item = (ChainId, Self)> {
+    fn by_chain(self) -> impl Iterator<Item = Self> {
         let mut chains: BTreeMap<ChainId, Self> = BTreeMap::new();
         for emitted in self.events {
             chains.entry(chain_of(&emitted.event)).or_default().events.push(emitted);
@@ -109,7 +102,7 @@ impl Carry {
         for balance in self.balances {
             chains.entry(balance.asset.chain()).or_default().balances.push(balance);
         }
-        chains.into_iter()
+        chains.into_values()
     }
 }
 
@@ -120,7 +113,6 @@ const fn address_of(emitted: &Emitted) -> Option<i64> {
         }
         WalletEvent::TxRetracted(ref retraction) => Some(retraction.address_id),
         WalletEvent::BalanceChanged(ref update) => Some(update.address_id),
-        WalletEvent::ControlChanged(update) => Some(update.address_id),
         WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_) | WalletEvent::SyncProgress(_) => {
             None
         }
@@ -135,21 +127,23 @@ const fn chain_of(event: &WalletEvent) -> ChainId {
         WalletEvent::TxRetracted(ref retraction) => retraction.txid.chain(),
         WalletEvent::TxConfirmed(ref txid) | WalletEvent::TxDropped(ref txid) => txid.chain(),
         WalletEvent::BalanceChanged(ref update) => update.asset.chain(),
-        WalletEvent::ControlChanged(update) => update.chain,
         WalletEvent::SyncProgress(progress) => progress.chain,
     }
 }
 
-fn drop_oldest<T>(values: &mut Vec<T>, capacity: usize) -> Vec<T> {
+fn drop_oldest<T>(values: &mut Vec<T>, capacity: usize) -> bool {
     let over = values.len().saturating_sub(capacity);
-    values.drain(..over).collect()
+    if over == 0 {
+        return false;
+    }
+    values.drain(..over);
+    true
 }
 
 #[derive(Debug, Default)]
 struct Flush {
     balances: BTreeMap<(i64, AssetId), BalanceUpdate>,
     progress: BTreeMap<ChainId, ChainSyncProgress>,
-    controls: BTreeMap<i64, AddressControl>,
     lossless: Vec<Emitted>,
     scans: Scans,
     secrets: SecretScans,
@@ -171,27 +165,9 @@ impl Flush {
         flush
     }
 
-    fn next(inner: &Inner, carry: Carry, buffer: &mut Vec<Inbound>) -> Self {
-        let losses = inner.events.losses();
-        let mut flush = Self::carrying(carry);
-        for item in buffer.drain(..) {
-            if item.is_stale(losses) {
-                tracing::debug!(
-                    target: TARGET,
-                    "a scan cursor read before sync results were dropped was refused; that \
-                     window is scanned again"
-                );
-                continue;
-            }
-            flush.absorb(item);
-        }
-        flush
-    }
-
     fn is_empty(&self) -> bool {
         self.balances.is_empty()
             && self.progress.is_empty()
-            && self.controls.is_empty()
             && self.lossless.is_empty()
             && self.scans.is_empty()
             && self.secrets.is_empty()
@@ -222,9 +198,6 @@ impl Flush {
             WalletEvent::SyncProgress(progress) => {
                 self.progress.insert(progress.chain, progress);
             }
-            WalletEvent::ControlChanged(update) => {
-                self.controls.insert(update.address_id, update.control);
-            }
             WalletEvent::TxDetected(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxConfirmed(_)
@@ -251,7 +224,6 @@ impl Flush {
                     corrections.push(Correction { preceding: take(&mut txs), fix });
                 }
                 WalletEvent::BalanceChanged(_)
-                | WalletEvent::ControlChanged(_)
                 | WalletEvent::TxConfirmed(_)
                 | WalletEvent::SyncProgress(_) => {}
             }
@@ -271,16 +243,6 @@ impl Flush {
             .collect()
     }
 
-    /// Those with a row to write.
-    fn chains(&self) -> BTreeSet<ChainId> {
-        self.lossless
-            .iter()
-            .filter(|emitted| address_of(emitted).is_some())
-            .map(|emitted| chain_of(&emitted.event))
-            .chain(self.balances.keys().map(|(_, asset)| asset.chain()))
-            .collect()
-    }
-
     fn address_ids(&self) -> BTreeSet<i64> {
         self.lossless
             .iter()
@@ -295,27 +257,22 @@ impl Flush {
         if self.is_empty() {
             return Carry::default();
         }
-        for Emitted { event, wallet_id } in &mut self.lossless {
+        // History finds the wallet's own payments by text, and one address can have several forms.
+        for Emitted { event, .. } in &mut self.lossless {
             if let WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) = event
-                && let Some(named) = record.counterparty.take()
+                && let Some(address) = &mut record.counterparty
             {
-                let named = own_spelling(inner, *wallet_id, record.txid.chain(), named).await;
-                record.counterparty = Some(named);
+                *address = inner.table.entry(record.txid.chain()).listed_spelling(address);
             }
         }
         for progress in self.progress.values() {
             inner.chains.status.record_progress(*progress);
-        }
-        if !self.controls.is_empty() {
-            let controls = take(&mut self.controls);
-            inner.session.while_open(|| inner.chains.status.record_controls(controls));
         }
 
         let balances = self.balance_updates();
         let (corrections, txs) = self.txs();
         let mut batch = SyncBatch { txs, balances: balances.clone(), scans: self.advances() };
         let address_ids = self.address_ids();
-        let chains = self.chains();
         let Self { progress, lossless, scans, secrets, .. } = self;
         let written = if corrections.is_empty() && batch.is_empty() {
             Ok(Written::default())
@@ -358,13 +315,9 @@ impl Flush {
                 tracing::warn!(target: TARGET, %error, "a window of sync results was not persisted");
                 // The cursors go back with their rows, so the next attempt commits both or
                 // neither.
-                let refusal = Some(error.refusal());
-                Carry { events: lossless, balances, scans, secrets, refusal }
+                Carry { events: lossless, balances, scans, secrets }
             }
             Ok(written) => {
-                for chain in chains {
-                    inner.chains.status.set_lost_rows(chain, false);
-                }
                 rebroadcast(inner, lossless, written);
                 Carry { secrets: write_secrets(inner, secrets).await, ..Carry::default() }
             }
@@ -427,7 +380,6 @@ fn rebroadcast(inner: &Inner, lossless: Vec<Emitted>, written: Written) {
                 event
             }
             WalletEvent::BalanceChanged(_)
-            | WalletEvent::ControlChanged(_)
             | WalletEvent::TxConfirmed(_)
             | WalletEvent::TxDropped(_)
             | WalletEvent::SyncProgress(_) => event,
@@ -465,25 +417,9 @@ async fn write_secrets(inner: &Inner, secrets: SecretScans) -> SecretScans {
     retries
 }
 
-/// A pump that panicked isn't started again, since its receiver went with it.
-pub(crate) async fn supervise(
-    weak: Weak<Inner>,
-    receiver: mpsc::Receiver<Inbound>,
-    config: EngineConfig,
-    cancel: CancellationToken,
-) {
-    let pump = AssertUnwindSafe(run(Weak::clone(&weak), receiver, config, cancel));
-    if pump.catch_unwind().await.is_err()
-        && let Some(inner) = weak.upgrade()
-    {
-        tracing::error!(target: TARGET, "sync results can't be stored until a restart");
-        WalletEngine { inner }.lock_for_good().await;
-    }
-}
-
 /// The engine holds a sender for its whole life, so shutdown relies on the cancellation
 /// arm.
-async fn run(
+pub(crate) async fn run(
     weak: Weak<Inner>,
     mut receiver: mpsc::Receiver<Inbound>,
     config: EngineConfig,
@@ -542,16 +478,32 @@ async fn run(
         let Some(inner) = weak.upgrade() else {
             break;
         };
-        let mut flush = Flush::next(&inner, take(&mut carry), &mut buffer);
+        let losses = inner.events.losses();
+        let mut flush = Flush::carrying(take(&mut carry));
+        #[expect(clippy::iter_with_drain, reason = "the buffer is reused across flush windows")]
+        for item in buffer.drain(..) {
+            if item.is_stale(losses) {
+                tracing::debug!(
+                    target: TARGET,
+                    "a scan cursor read before sync results were dropped was refused; that \
+                     window is scanned again"
+                );
+                continue;
+            }
+            flush.absorb(item);
+        }
         waiters.append(&mut flush.waiters);
-        carry = flush.apply(&inner, capacity).await;
+        let flushed = AssertUnwindSafe(flush.apply(&inner, capacity)).catch_unwind().await;
+        carry = flushed.unwrap_or_else(|_panic| {
+            inner.events.record_loss();
+            Carry::default()
+        });
 
         if carry.is_empty() {
             failures = 0;
         } else {
             failures += 1;
-            // Every chain waits behind a retry, which a row the database never takes can't pass.
-            if failures >= attempts || carry.refusal == Some(Refusal::Final) {
+            if failures >= attempts {
                 take(&mut carry).abandon(&inner, failures, capacity).await;
                 failures = 0;
             }
@@ -562,44 +514,22 @@ async fn run(
             }
         }
     }
-
-    let Some(inner) = weak.upgrade() else { return };
-    receiver.close();
-    loop {
-        while buffer.len() < capacity
-            && let Ok(item) = receiver.try_recv()
-        {
-            buffer.push(item);
-        }
-        if buffer.is_empty() && carry.is_empty() {
-            break;
-        }
-        let is_last = buffer.is_empty();
-        carry = Flush::next(&inner, carry, &mut buffer).apply(&inner, capacity).await;
-        if is_last {
-            break;
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::num::{NonZeroU32, NonZeroUsize};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use jelly_core::{
-        Amount, Clock, ClockError, EventSink as _, TxDirection, test_util::FakeClock,
-    };
+    use jelly_core::{Amount, EventSink as _, TxDirection};
     use jelly_store::TxFilter;
     use tokio::sync::broadcast::{self, error::RecvError};
-    use tokio::time::timeout;
 
     use super::*;
-    use crate::fixtures::{deps, harness, password, seed_wallet};
+    use crate::fixtures::{deps, harness, seed_wallet};
     use crate::test_util::{BreakableClock, config};
-    use crate::{EngineDeps, LockReason, LockState};
+    use crate::{EngineDeps, WalletEngine};
 
     fn record(txid: &str) -> TxRecord {
         TxRecord::builder(
@@ -649,7 +579,6 @@ mod tests {
             .filter_map(|emitted| match emitted.event {
                 WalletEvent::TxDetected(ref record) => Some(record.txid.value().to_owned()),
                 WalletEvent::BalanceChanged(_)
-                | WalletEvent::ControlChanged(_)
                 | WalletEvent::TxUpdated(_)
                 | WalletEvent::TxConfirmed(_)
                 | WalletEvent::TxDropped(_)
@@ -901,7 +830,7 @@ mod tests {
         let sink = engine.inner.events.sink(wallet.id);
         let cursors = engine.cursors(wallet.id);
         let mut published = engine.subscribe();
-        engine.inner.events.record_loss([]);
+        engine.inner.events.record_loss();
 
         cursors.advance(scope, stream, CursorBytes::copied(b"unread")).await.unwrap();
         let refused = progress_at(1);
@@ -920,52 +849,5 @@ mod tests {
             stored.first().is_some_and(|row| row.cursor.with_bytes(|bytes| bytes == b"reread")),
             "a scope read since the loss must commit its cursor"
         );
-    }
-
-    #[derive(Debug, Default)]
-    struct PanickingClock {
-        clock: FakeClock,
-        should_panic: AtomicBool,
-    }
-
-    impl Clock for PanickingClock {
-        fn now_millis(&self) -> Result<u64, ClockError> {
-            assert!(!self.should_panic.load(Ordering::SeqCst), "the fake clock broke");
-            self.clock.now_millis()
-        }
-
-        fn elapsed_millis(&self) -> u64 {
-            self.clock.elapsed_millis()
-        }
-    }
-
-    #[tokio::test]
-    async fn bug_a_wallet_never_stays_open_over_a_pump_that_panicked() {
-        let directory = tempfile::tempdir().unwrap();
-        let clock = Arc::new(PanickingClock::default());
-        let deps =
-            EngineDeps { clock: Arc::<PanickingClock>::clone(&clock), ..deps(directory.path()) };
-        let engine = WalletEngine::start(config(), deps).await.unwrap().engine;
-        let wallet = seed_wallet(&engine, "broken").await;
-        let added = engine.create_imported_address(ChainId::Bitcoin, None, None).await.unwrap();
-        let mut states = engine.lock_state();
-
-        let mut row = record("unstored");
-        row.address_id = added.id;
-        // Only the pump reads the wall clock from here on.
-        clock.should_panic.store(true, Ordering::SeqCst);
-        engine.inner.events.sink(wallet.id).emit(WalletEvent::TxDetected(row)).await;
-        let failed = LockState::Locked { reason: LockReason::Failed };
-        timeout(Duration::from_secs(30), states.wait_for(|state| *state == failed))
-            .await
-            .expect("the wallet locks")
-            .unwrap();
-        clock.should_panic.store(false, Ordering::SeqCst);
-
-        let refused = engine.unlock_wallet(wallet.id, password(), None).await;
-        assert!(matches!(refused, Err(CoreError::Internal { .. })), "{refused:?}");
-        assert_eq!(engine.lock_state_now(), failed);
-        assert_eq!(engine.list_wallets().await.unwrap().len(), 1);
-        engine.shutdown().await.unwrap();
     }
 }

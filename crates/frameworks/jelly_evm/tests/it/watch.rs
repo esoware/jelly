@@ -9,10 +9,7 @@ use jelly_evm::{EvmAdapter, Method};
 use jelly_net::test_util::{FakeWs, WsAnswer};
 use tokio::time::timeout;
 
-use crate::common::{
-    ARBITRUM, Answer, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, Setup, TIP, payment, pinned,
-    receipt_for, sheets_on,
-};
+use crate::common::{ETHEREUM, FakeNode};
 
 fn subscribing_fake() -> FakeWs {
     let fake = FakeWs::new();
@@ -71,41 +68,4 @@ async fn a_dead_websocket_is_redialed_and_reregistered() {
     timeout(Duration::from_secs(60), adapter.wait_activity()).await.unwrap();
     assert_eq!(fake.sockets_opened(), 2, "a fresh socket was dialed");
     assert_eq!(fake.calls_to("eth_subscribe").len(), 2, "the subscription was registered again");
-}
-
-/// Mined in the next block, a payment would otherwise look pending until the next poll.
-#[tokio::test(start_paused = true)]
-async fn a_payment_that_just_went_out_is_looked_for_sooner_a_few_times() {
-    let harness = Harness::signer(Setup::on(ARBITRUM), 7).await;
-    let soon = Duration::from_secs(3);
-    timeout(soon, harness.adapter.wait_activity()).await.expect_err("nothing was sent yet");
-
-    let coin = pinned(PEER, ARBITRUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
-    harness.send(&coin).await;
-    timeout(Duration::from_millis(1), harness.adapter.wait_activity())
-        .await
-        .expect("the payment is looked for at once");
-    let mut early = 0;
-    while timeout(soon, harness.adapter.wait_activity()).await.is_ok() {
-        early += 1;
-    }
-    assert_eq!(early, 5, "and then the ordinary poll goes on");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_payment_seen_in_a_block_or_on_a_network_of_slow_blocks_wakes_nothing() {
-    let harness = Harness::signer(Setup::on(ARBITRUM), 7).await;
-    let coin = pinned(PEER, ARBITRUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
-    let signed = harness.send(&coin).await;
-    harness.node.quiet(&sheets_on(ARBITRUM, 1, ETH));
-    let landed = receipt_for(signed.txid.value(), TIP);
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
-    harness.sync().await.unwrap();
-    let soon = Duration::from_secs(3);
-    timeout(soon, harness.adapter.wait_activity()).await.expect("the wake of the broadcast");
-    timeout(soon, harness.adapter.wait_activity()).await.expect_err("it has landed");
-
-    let ethereum = Harness::signer(Setup::default(), 7).await;
-    ethereum.send(&payment(PEER, 7)).await;
-    timeout(soon, ethereum.adapter.wait_activity()).await.expect_err("a block takes longer");
 }

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use jelly_core::{ChainId, ChainSyncProgress, PassphrasePolicy, WalletColor};
-use jelly_store::{ChainStateRow, NewWallet, Store, StoreError, WalletRow};
+use jelly_core::{ChainId, PassphrasePolicy, WalletColor};
+use jelly_store::{ChainStatePatch, ChainStateRow, NewWallet, Patch, Store, StoreError, WalletRow};
 
 use crate::common;
 
@@ -97,65 +97,76 @@ async fn wallet_settings_go_with_their_wallet() {
 }
 
 #[tokio::test]
-async fn each_chain_setting_leaves_the_others_alone() {
-    const CHAIN: ChainId = ChainId::Monero;
+async fn chain_state_tells_keeping_a_column_from_clearing_it() {
     let harness = common::harness().await;
-    let store = &harness.store;
-    let id = common::wallet(store, "chains").await.id;
-    let mut expected = ChainStateRow {
-        chain: CHAIN,
-        enabled: true,
-        poll_secs: Some(30),
-        restore_height: None,
-        tip_height: None,
-        is_history_complete: false,
-    };
-    store.set_poll_secs(id, CHAIN, Some(30)).await.unwrap();
-    assert_eq!(only_state(store, id).await, expected, "a new row starts from the defaults");
+    let wallet = common::wallet(&harness.store, "chains").await;
 
-    store.set_chain_progress(id, ChainSyncProgress::at_tip(CHAIN, 2_999_999, true)).await.unwrap();
-    expected = ChainStateRow { tip_height: Some(2_999_999), is_history_complete: true, ..expected };
-    assert_eq!(only_state(store, id).await, expected);
-    store.set_restore_height(id, CHAIN, Some(3_000_000)).await.unwrap();
-    expected.restore_height = Some(3_000_000);
-    assert_eq!(only_state(store, id).await, expected);
-    store.set_chain_enabled(id, CHAIN, false).await.unwrap();
-    expected.enabled = false;
-    assert_eq!(only_state(store, id).await, expected);
+    harness
+        .store
+        .set_chain_state(
+            wallet.id,
+            ChainId::Monero,
+            ChainStatePatch {
+                enabled: Some(true),
+                poll_secs: Patch::Set(30),
+                restore_height: Patch::Set(3_000_000),
+                synced_height: Some(2_999_999),
+                is_history_complete: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    let row = only_state(&harness.store, wallet.id).await;
+    assert_eq!(row.chain, ChainId::Monero);
+    assert!(row.enabled);
+    assert_eq!(row.poll_secs, Some(30));
+    assert_eq!(row.restore_height, Some(3_000_000));
+    assert_eq!(row.synced_height, Some(2_999_999));
+    assert!(row.is_history_complete);
 
-    store.set_poll_secs(id, CHAIN, None).await.unwrap();
-    store.set_restore_height(id, CHAIN, None).await.unwrap();
-    expected = ChainStateRow { poll_secs: None, restore_height: None, ..expected };
-    assert_eq!(only_state(store, id).await, expected);
-}
+    harness
+        .store
+        .set_chain_state(
+            wallet.id,
+            ChainId::Monero,
+            ChainStatePatch { enabled: Some(false), ..ChainStatePatch::default() },
+        )
+        .await
+        .unwrap();
+    let kept = only_state(&harness.store, wallet.id).await;
+    assert!(!kept.enabled);
+    assert_eq!(kept.poll_secs, Some(30));
+    assert_eq!(kept.restore_height, Some(3_000_000));
+    assert!(kept.is_history_complete);
 
-#[tokio::test]
-async fn progress_without_a_tip_keeps_the_last_one() {
-    let harness = common::harness().await;
-    let id = common::wallet(&harness.store, "tips").await.id;
-    let seen = ChainSyncProgress::at_tip(ChainId::Bitcoin, 900_000, false);
-    let unseen = ChainSyncProgress { tip_height: None, is_history_complete: true, ..seen };
-    for progress in [seen, unseen] {
-        harness.store.set_chain_progress(id, progress).await.unwrap();
-    }
-    let state = only_state(&harness.store, id).await;
-    assert_eq!((state.tip_height, state.is_history_complete), (Some(900_000), true));
+    harness
+        .store
+        .set_chain_state(
+            wallet.id,
+            ChainId::Monero,
+            ChainStatePatch {
+                poll_secs: Patch::Clear,
+                restore_height: Patch::Set(4_000_000),
+                ..ChainStatePatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cleared = only_state(&harness.store, wallet.id).await;
+    assert_eq!(cleared.poll_secs, None);
+    assert_eq!(cleared.restore_height, Some(4_000_000));
+    assert!(!cleared.enabled);
 }
 
 #[tokio::test]
 async fn chain_state_under_a_wallet_that_is_not_there_is_refused() {
     let harness = common::harness().await;
-    let store = &harness.store;
-    let progress = ChainSyncProgress::at_tip(ChainId::Bitcoin, 900_000, true);
-    for outcome in [
-        store.set_chain_enabled(404, ChainId::Bitcoin, true).await,
-        store.set_poll_secs(404, ChainId::Bitcoin, Some(30)).await,
-        store.set_restore_height(404, ChainId::Bitcoin, Some(1)).await,
-        store.set_chain_progress(404, progress).await,
-    ] {
-        let error = outcome.expect_err("no such wallet");
-        assert!(matches!(error, StoreError::NotFound { entity: "wallet", .. }), "{error:?}");
-    }
+    let error = harness
+        .store
+        .set_chain_state(404, ChainId::Bitcoin, ChainStatePatch::default())
+        .await
+        .expect_err("no such wallet");
+    assert!(matches!(error, StoreError::NotFound { entity: "wallet", .. }), "{error:?}");
 }
 
 #[tokio::test]
@@ -164,9 +175,13 @@ async fn chain_states_list_for_one_wallet_only() {
     let mine = common::wallet(&harness.store, "mine").await;
     let other = common::wallet(&harness.store, "other").await;
     for chain in [ChainId::Bitcoin, ChainId::Solana] {
-        harness.store.set_chain_enabled(mine.id, chain, true).await.unwrap();
+        harness.store.set_chain_state(mine.id, chain, ChainStatePatch::default()).await.unwrap();
     }
-    harness.store.set_chain_enabled(other.id, ChainId::Tron, true).await.unwrap();
+    harness
+        .store
+        .set_chain_state(other.id, ChainId::Tron, ChainStatePatch::default())
+        .await
+        .unwrap();
 
     let chains: Vec<ChainId> = harness
         .store

@@ -24,10 +24,6 @@ export function truncateMiddle(value: string, head: number, tail: number): strin
     return `${value.slice(0, head)}${ELLIPSIS}${value.slice(-tail)}`
 }
 
-export function withoutPrefix(address: string): string {
-    return address.slice(address.indexOf(":") + 1)
-}
-
 export const WHOLE_NUMBER = /^\d+$/u
 
 export const MAX_U32 = 4_294_967_295
@@ -115,22 +111,6 @@ export function formatDay(unixSeconds: number | null, now = new Date()): string 
 export function formatClock(unixSeconds: number | null): string {
     const at = dateOf(unixSeconds)
     return at === null ? NONE : clockText(at)
-}
-
-const DATE_SHAPE = /^\d{4}-\d{2}-\d{2}$/u
-
-export function parsePastDate(raw: string): Parsed<number | null> {
-    const text = raw.trim()
-    if (text === "") {
-        return { isOk: true, value: null }
-    }
-    const atMs = DATE_SHAPE.test(text) ? Date.parse(`${text}T00:00:00Z`) : Number.NaN
-    if (Number.isNaN(atMs) || !new Date(atMs).toISOString().startsWith(text)) {
-        return { isOk: false, error: "Enter a date such as 2023-05-31." }
-    }
-    return atMs > Date.now()
-        ? { isOk: false, error: "Enter a date that has passed." }
-        : { isOk: true, value: unixSecondsOf(atMs) }
 }
 
 const WORD_SEPARATOR = /[\s,;]+/u

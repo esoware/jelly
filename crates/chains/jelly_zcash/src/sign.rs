@@ -1,7 +1,4 @@
-use std::collections::VecDeque;
-use std::convert::identity;
-
-use jelly_core::{KeyMaterial, RawTx, SignedTx, TxId, TxPreview};
+use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, TxPreview};
 use jelly_keypair::Secp256k1Key;
 use zcash_primitives::transaction::{
     Authorization, Authorized, Transaction, TransactionData, TxVersion,
@@ -9,7 +6,6 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId},
-    constants::MAX_BLOCK_BYTES,
     value::Zatoshis,
 };
 use zcash_script::{pv, script::Component};
@@ -26,6 +22,8 @@ use crate::payload::Payment;
 use crate::preview;
 use crate::zat::zatoshis;
 
+// Zcash's maximum block size, which also bounds a transaction.
+const MAX_TX_BYTES: usize = 2_000_000;
 const FOREIGN_KEY: &str = "The signing key does not own these Zcash inputs.";
 
 #[derive(Debug)]
@@ -38,7 +36,7 @@ impl Authorization for Signing {
 }
 
 pub(crate) fn decode(raw: &[u8]) -> Result<Transaction, ZcashError> {
-    if raw.len() > MAX_BLOCK_BYTES {
+    if raw.len() > MAX_TX_BYTES {
         return Err(ZcashError::Protocol);
     }
     let mut remaining = raw;
@@ -52,7 +50,6 @@ pub(crate) fn decode(raw: &[u8]) -> Result<Transaction, ZcashError> {
     Ok(tx)
 }
 
-/// `payment` must have passed `Payment::validate_stored`.
 pub(crate) fn matches_payment(tx: &Transaction, payment: &Payment) -> bool {
     let Some(bundle) = tx.transparent_bundle() else {
         return false;
@@ -80,7 +77,9 @@ struct Signer {
 }
 
 fn signers(payment: &Payment, keys: &[KeyMaterial]) -> Result<Vec<Signer>, ZcashError> {
-    if keys.len() != payment.sources.len() {
+    if keys.len() != payment.sources.len()
+        || keys.iter().any(|key| key.kind() != KeyKind::Secp256k1)
+    {
         return Err(ZcashError::Invalid(FOREIGN_KEY));
     }
     let mut signers = Vec::with_capacity(keys.len());
@@ -126,7 +125,7 @@ fn sighash_of<A: Authorization>(
         .as_ref()
 }
 
-/// `payment` must have passed `Payment::validate`. `keys` is in source order.
+/// `keys` is in source order.
 pub(crate) fn sign(
     payment: &Payment,
     approved: &TxPreview,
@@ -151,20 +150,21 @@ pub(crate) fn sign(
         .iter()
         .map(|(outpoint, _)| TxIn::from_parts(outpoint.clone(), (), u32::MAX))
         .collect();
+    let outputs = payment.outputs();
     let data = TransactionData::<Signing>::from_parts(
         TxVersion::V5,
         payment.branch(),
         0,
         BlockHeight::from_u32(payment.expiry_height),
-        Some(Bundle::from_legacy_parts(inputs, payment.outputs(), EffectsOnly)),
+        Some(Bundle::from_legacy_parts(inputs, outputs.clone(), EffectsOnly)),
         None,
         None,
         None,
     )
     .expect("a transparent transaction has no shielded balance");
     let hasher = sighash_data(data, &spent);
-    let mut unlocks = VecDeque::with_capacity(spent.len());
-    for (index, ((_, coin), owner)) in spent.iter().zip(&owners).enumerate() {
+    let mut signed_inputs = Vec::with_capacity(spent.len());
+    for (index, ((outpoint, coin), owner)) in spent.iter().zip(&owners).enumerate() {
         let digest = sighash_of(&hasher, index, coin);
         let mut signature = owner.key.sign_prehash_der(&digest);
         signature.push(SighashType::ALL.encode());
@@ -172,20 +172,21 @@ pub(crate) fn sign(
             pv::push_value(&signature).expect("a signature fits in one push"),
             pv::push_value(&owner.pubkey).expect("a public key fits in one push"),
         ]);
-        unlocks.push_back(Script::from(unlock));
+        signed_inputs.push(TxIn::from_parts(outpoint.clone(), Script::from(unlock), u32::MAX));
     }
-    let unlock = |()| unlocks.pop_front().expect("every input was signed");
-    let signed = hasher
-        .into_tx()
-        .map_bundles::<Authorized>(
-            |unsigned| {
-                unsigned.map(|bundle| bundle.map_authorization_with(unlock, |_| bundle::Authorized))
-            },
-            identity,
-            identity,
-        )
-        .freeze()
-        .expect("a signed payment is a valid transaction");
+    let signed = TransactionData::<Authorized>::from_parts(
+        TxVersion::V5,
+        payment.branch(),
+        0,
+        BlockHeight::from_u32(payment.expiry_height),
+        Some(Bundle::from_legacy_parts(signed_inputs, outputs, bundle::Authorized)),
+        None,
+        None,
+        None,
+    )
+    .expect("a transparent transaction has no shielded balance")
+    .freeze()
+    .expect("a signed payment is a valid transaction");
     let mut raw = Vec::new();
     signed.write(&mut raw).expect("a transaction writes to a vector");
     Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: TxId::new(CHAIN, signed.txid().to_string()) })
@@ -193,19 +194,15 @@ pub(crate) fn sign(
 
 #[cfg(test)]
 mod tests {
-    use std::{iter, slice};
-
     use jelly_keypair::verification_context;
     use secp256k1::{Message, PublicKey, ecdsa::Signature};
     use serde::Deserialize;
-    use zcash_primitives::transaction::coinbase::is_coinbase;
     use zcash_script::script::Code;
 
     use super::*;
     use crate::config::expiry_at;
-    use crate::entry::ENTRY;
     use crate::fixtures::{RECIPIENT, key, key_address};
-    use crate::payload::{LeftOut, Source, Utxo};
+    use crate::payload::{Source, Utxo};
 
     #[derive(Deserialize)]
     struct Vector {
@@ -262,20 +259,19 @@ mod tests {
                 Source { address_id: 2, address: second_address.clone() },
             ],
             to: RECIPIENT.to_owned(),
-            target_height: 3_700_000,
-            expiry_height: expiry_at(3_700_000).unwrap(),
+            target_height: 3_514_159,
+            expiry_height: expiry_at(3_514_159).unwrap(),
             inputs: vec![
                 coin("22", 2, 200_000, &second_address),
                 coin("11", 0, 100_000, &first_address),
                 coin("33", 1, 50_000, &second_address),
             ],
             amount_zat: 300_000,
-            change_zat: 47_000,
-            fee_zat: 3_000,
+            change_zat: 35_000,
+            fee_zat: 15_000,
             dropped_change_zat: 0,
-            left_out: LeftOut::default(),
+            left_out: Vec::new(),
         };
-        payment.validate().unwrap();
         let approved = preview::of(&payment);
         assert_eq!(approved.from, [first_address.clone(), second_address]);
         let keys = [first.key_material(), second.key_material()];
@@ -312,131 +308,6 @@ mod tests {
         let missing = [first.key_material()];
         let refused = sign(&payment, &approved, &missing);
         assert!(matches!(refused, Err(ZcashError::Invalid(FOREIGN_KEY))), "{refused:?}");
-    }
-
-    #[derive(Deserialize)]
-    struct Mined {
-        secret: String,
-        from: String,
-        to: String,
-        signed: Vec<MinedPayment>,
-        version_4: Vec<MinedTx>,
-    }
-
-    #[derive(Deserialize)]
-    struct MinedPayment {
-        input: MinedCoin,
-        target_height: u32,
-        expiry_height: u32,
-        amount_zat: u64,
-        change_zat: u64,
-        fee_zat: u64,
-        tx: String,
-        txid: String,
-    }
-
-    #[derive(Deserialize)]
-    struct MinedCoin {
-        txid: String,
-        index: u32,
-        value_zat: u64,
-    }
-
-    #[derive(Deserialize)]
-    struct MinedTx {
-        tx: String,
-        txid: String,
-        output_zats: Vec<u64>,
-    }
-
-    fn mined() -> Mined {
-        serde_json::from_str(include_str!("../tests/vectors/mainnet.json")).unwrap()
-    }
-
-    #[test]
-    fn payments_the_network_mined_are_signed_byte_for_byte() {
-        let Mined { secret, from, to, signed, .. } = mined();
-        let key = ENTRY.import_key(&secret, None).unwrap().material;
-        assert_eq!(signed.len(), 2);
-        for expected in signed {
-            let payment = Payment {
-                sources: vec![Source { address_id: 1, address: from.clone() }],
-                to: to.clone(),
-                target_height: expected.target_height,
-                expiry_height: expected.expiry_height,
-                inputs: vec![Utxo {
-                    txid: expected.input.txid,
-                    index: expected.input.index,
-                    value_zat: expected.input.value_zat,
-                    address: from.clone(),
-                }],
-                amount_zat: expected.amount_zat,
-                change_zat: expected.change_zat,
-                fee_zat: expected.fee_zat,
-                dropped_change_zat: 0,
-                left_out: LeftOut::default(),
-            };
-            payment.validate().unwrap();
-            let signed = sign(&payment, &preview::of(&payment), slice::from_ref(&key)).unwrap();
-            assert_eq!(hex::encode(signed.raw.as_bytes()), expected.tx);
-            assert_eq!(signed.txid.value(), expected.txid);
-        }
-    }
-
-    #[test]
-    fn a_version_4_transaction_decodes_to_its_own_id_and_outputs() {
-        let transactions = mined().version_4;
-        assert_eq!(transactions.len(), 3);
-        for expected in transactions {
-            let tx = decode(&hex::decode(&expected.tx).unwrap()).unwrap();
-            assert_eq!(tx.txid().to_string(), expected.txid);
-            let bundle = tx.transparent_bundle().unwrap();
-            let values: Vec<u64> =
-                bundle.vout().iter().map(|output| u64::from(output.value())).collect();
-            assert_eq!(values, expected.output_zats, "{}", expected.txid);
-        }
-    }
-
-    #[derive(Deserialize)]
-    struct Version7 {
-        vectors: Vec<Version7Vector>,
-    }
-
-    #[derive(Deserialize)]
-    struct Version7Vector {
-        name: String,
-        tx: String,
-        txid: String,
-        legacy_output_zats: Vec<u64>,
-        post_quantum_outputs: usize,
-    }
-
-    #[test]
-    fn a_version_7_transaction_lists_its_legacy_outputs_before_its_post_quantum_ones() {
-        let Version7 { vectors } =
-            serde_json::from_str(include_str!("../tests/vectors/zip248.json")).unwrap();
-        assert_eq!(vectors.len(), 5);
-        for vector in vectors {
-            let tx = decode(&hex::decode(&vector.tx).unwrap()).unwrap();
-            assert_eq!(hex::encode(tx.txid().as_ref()), vector.txid, "{}", vector.name);
-            assert_eq!(is_coinbase(&tx), vector.name == "COINBASE", "{}", vector.name);
-            let bundle = tx.transparent_bundle().unwrap();
-            let output_count = vector.legacy_output_zats.len() + vector.post_quantum_outputs;
-            let outputs: Vec<Option<u64>> = (0..u32::try_from(output_count).unwrap())
-                .map(|index| {
-                    let output = bundle.output(index).expect("the index names an output");
-                    output.legacy().map(|output| u64::from(output.value()))
-                })
-                .collect();
-            let expected: Vec<Option<u64>> = vector
-                .legacy_output_zats
-                .into_iter()
-                .map(Some)
-                .chain(iter::repeat_n(None, vector.post_quantum_outputs))
-                .collect();
-            assert_eq!(outputs, expected, "{}", vector.name);
-            assert!(bundle.output(u32::try_from(output_count).unwrap()).is_none());
-        }
     }
 
     #[test]

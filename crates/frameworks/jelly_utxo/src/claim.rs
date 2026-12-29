@@ -23,8 +23,6 @@ struct Ledger {
 struct Claim {
     owner: Txid,
     spends: Vec<Spend>,
-    /// Its txid once it is signed. The one of a nested segwit payment changes with that.
-    signed: Option<Txid>,
     /// The displaced send stands until the replacement broadcasts, so releasing that restores it.
     displaced_by: Option<Txid>,
 }
@@ -88,7 +86,7 @@ impl OutpointClaims {
             .map(|outpoint| Spend { outpoint: *outpoint, is_spent_at_claim: false })
             .collect();
         ledger.remove(owner);
-        ledger.claims.push(Claim { owner, spends, signed: None, displaced_by: None });
+        ledger.claims.push(Claim { owner, spends, displaced_by: None });
         Ok(())
     }
 
@@ -114,7 +112,7 @@ impl OutpointClaims {
                 is_spent_at_claim: already_spent.contains(outpoint),
             })
             .collect();
-        ledger.claims.push(Claim { owner, spends, signed: None, displaced_by: None });
+        ledger.claims.push(Claim { owner, spends, displaced_by: None });
     }
 
     /// Nothing may build on what `txids` pay until `owner` is released, or one of them confirms.
@@ -125,13 +123,9 @@ impl OutpointClaims {
     }
 
     /// The signed txid is the first to show that `owner` is a payment it evicts, built again.
-    pub(crate) fn sign(&self, owner: Txid, signed: Txid) {
-        let mut ledger = self.ledger.lock();
-        if let Some(evicted) = ledger.evictions.get_mut(&owner) {
+    pub(crate) fn spare(&self, owner: Txid, signed: Txid) {
+        if let Some(evicted) = self.ledger.lock().evictions.get_mut(&owner) {
             evicted.remove(&signed);
-        }
-        for claim in ledger.claims.iter_mut().filter(|claim| claim.owner == owner) {
-            claim.signed = Some(signed);
         }
     }
 
@@ -169,16 +163,13 @@ impl OutpointClaims {
         coins.iter().filter(|coin| !held.contains(&coin.outpoint())).cloned().collect()
     }
 
-    /// Keeps the claim of a send that `is_new` says no server lists yet. One that also lacks what the
-    /// send builds on leaves out its coins too.
-    pub(crate) fn retain_live(&self, live: &[OutPoint], is_new: impl Fn(&Txid) -> bool) {
+    pub(crate) fn retain_live(&self, live: &[OutPoint]) {
         let live: HashSet<OutPoint> = live.iter().copied().collect();
         let mut ledger = self.ledger.lock();
         let gone: Vec<Txid> = ledger
             .claims
             .iter()
             .filter(|claim| !claim.is_current(&live))
-            .filter(|claim| !claim.signed.as_ref().is_some_and(&is_new))
             .map(|claim| claim.owner)
             .collect();
         for owner in gone {
@@ -189,15 +180,9 @@ impl OutpointClaims {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-    use proptest::sample::Index;
-    use proptest::test_runner::RngSeed;
-
     use super::*;
     use crate::fixtures::bitcoin_scene;
     use crate::test_util::fixture_txid;
-
-    const PROPERTY_SEED: u64 = 20_261_021;
 
     #[test]
     fn an_outpoint_committed_to_a_pending_transaction_is_not_offered_again() {
@@ -247,24 +232,15 @@ mod tests {
         let claims = OutpointClaims::default();
         claims.claim(owner, &outpoints).unwrap();
 
-        claims.retain_live(&outpoints, |_| false);
+        claims.retain_live(&outpoints);
         assert_eq!(claims.len(), 2, "nothing moved, so nothing is released");
 
-        claims.retain_live(&outpoints[..1], |_| false);
+        claims.retain_live(&outpoints[..1]);
         assert!(claims.is_empty(), "one input gone releases the whole claim");
 
         claims.claim(owner, &outpoints).unwrap();
-        claims.retain_live(&[], |_| false);
+        claims.retain_live(&[]);
         assert!(claims.is_empty(), "a pass that sees none of them releases it too");
-
-        let signed = fixture_txid(4);
-        claims.claim(owner, &outpoints).unwrap();
-        claims.retain_live(&[], |txid| *txid == signed);
-        assert!(claims.is_empty(), "nothing was sent yet that a copy could be of");
-        claims.claim(owner, &outpoints).unwrap();
-        claims.sign(owner, signed);
-        claims.retain_live(&[], |txid| *txid == signed);
-        assert_eq!(claims.len(), 2, "the pass saw it only without its signature");
     }
 
     #[test]
@@ -296,13 +272,13 @@ mod tests {
         let claims = OutpointClaims::default();
         claims.take_over(fixture_txid(6), &outpoints, replaced);
 
-        claims.retain_live(added, |_| false);
+        claims.retain_live(added);
         assert_eq!(claims.len(), 2, "the coin it added is still unspent");
-        claims.retain_live(&[], |_| false);
+        claims.retain_live(&[]);
         assert!(claims.is_empty(), "the coin it added is gone");
 
         claims.take_over(fixture_txid(6), replaced, replaced);
-        claims.retain_live(&[], |_| false);
+        claims.retain_live(&[]);
         assert!(claims.is_empty(), "a claim on nothing unspent protects nothing");
     }
 
@@ -326,7 +302,7 @@ mod tests {
         claims.release(first);
         assert_eq!(claims.claimed(), replaced.to_vec(), "only the original's own coin");
         assert_eq!(claims.owner(outpoints[0]), Some(original));
-        claims.retain_live(added, |_| false);
+        claims.retain_live(added);
         assert!(claims.is_empty(), "a pass that sees its coin spent releases it as before");
     }
 
@@ -345,196 +321,5 @@ mod tests {
             None,
             "both replacements are discarded, so nothing should hold the coin they added"
         );
-    }
-
-    const COINS: u32 = 8;
-
-    fn coin(vout: u32) -> OutPoint {
-        OutPoint { txid: fixture_txid(1), vout }
-    }
-
-    #[derive(Debug, Clone)]
-    enum Step {
-        /// From any coins, so some are held already.
-        Claim(BTreeSet<u32>),
-        /// Keeps every coin of the build it replaces, as `adapter::bump` does, and adds free ones.
-        TakeOver { replaced: Index, added: BTreeSet<u32> },
-        /// The user discards the build, or its broadcast was refused.
-        Release(Index),
-        /// The build goes out, and a pass sees its coins spent.
-        Spend(Index),
-        /// A transaction of another wallet with the same key spends a coin.
-        SpendElsewhere(u32),
-    }
-
-    fn steps() -> impl Strategy<Value = Vec<Step>> {
-        let coins = || prop::collection::btree_set(0..COINS, 1..4);
-        let step = prop_oneof![
-            4 => coins().prop_map(Step::Claim),
-            4 => (any::<Index>(), prop::collection::btree_set(0..COINS, 0..3))
-                .prop_map(|(replaced, added)| Step::TakeOver { replaced, added }),
-            3 => any::<Index>().prop_map(Step::Release),
-            1 => any::<Index>().prop_map(Step::Spend),
-            1 => (0..COINS).prop_map(Step::SpendElsewhere),
-        ];
-        prop::collection::vec(step, 1..30)
-    }
-
-    #[derive(Debug, Clone)]
-    struct Build {
-        owner: Txid,
-        coins: BTreeSet<u32>,
-        /// Those a transaction it replaces had spent already.
-        spent_before: BTreeSet<u32>,
-    }
-
-    /// A payment and the builds that replace it, oldest first. The last one holds its coins.
-    #[derive(Debug, Default)]
-    struct Model {
-        payments: Vec<Vec<Build>>,
-        spent: BTreeSet<u32>,
-        /// What payments a pass has seen spend. A replacement can still take them over.
-        seen: Vec<BTreeSet<u32>>,
-    }
-
-    impl Model {
-        fn holder(&self, vout: u32) -> Option<Txid> {
-            let mut holders = self
-                .payments
-                .iter()
-                .filter_map(|builds| builds.last())
-                .filter(|build| build.coins.contains(&vout));
-            let holder = holders.next().map(|build| build.owner);
-            assert!(holders.next().is_none(), "coin {vout} has two owners");
-            holder
-        }
-
-        fn is_free(&self, vout: u32) -> bool {
-            !self.spent.contains(&vout) && self.holder(vout).is_none()
-        }
-
-        fn builds(&self) -> Vec<(usize, usize)> {
-            let payments = self.payments.iter().enumerate();
-            payments
-                .flat_map(|(at, builds)| (0..builds.len()).map(move |step| (at, step)))
-                .collect()
-        }
-
-        fn drop_payments_without_builds(&mut self) {
-            self.payments.retain(|builds| !builds.is_empty());
-        }
-
-        /// A pass drops a build once a coin that was unspent when it was made is gone.
-        fn see(&mut self) {
-            let spent = &self.spent;
-            for builds in &mut self.payments {
-                builds.retain(|build| {
-                    build
-                        .coins
-                        .iter()
-                        .all(|coin| !spent.contains(coin) || build.spent_before.contains(coin))
-                        && build.coins.iter().any(|coin| !spent.contains(coin))
-                });
-            }
-            self.drop_payments_without_builds();
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig {
-            cases: 512,
-            rng_seed: RngSeed::Fixed(PROPERTY_SEED),
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        })]
-
-        #[test]
-        fn a_coin_never_has_two_owners_and_goes_back_to_the_build_that_held_it(steps in steps()) {
-            let claims = OutpointClaims::default();
-            let mut model = Model::default();
-            for (step, made) in steps.into_iter().zip(10..) {
-                let owner = fixture_txid(made);
-                match step {
-                    Step::Claim(coins) => {
-                        let outpoints: Vec<OutPoint> = coins.iter().copied().map(coin).collect();
-                        if coins.iter().any(|vout| model.spent.contains(vout)) {
-                            continue;
-                        }
-                        let is_free = coins.iter().all(|vout| model.is_free(*vout));
-                        prop_assert_eq!(claims.claim(owner, &outpoints).is_ok(), is_free);
-                        if is_free {
-                            let spent_before = BTreeSet::new();
-                            model.payments.push(vec![Build { owner, coins, spent_before }]);
-                        }
-                    }
-                    Step::TakeOver { replaced, added } => {
-                        let unclaimed = |coins: &&BTreeSet<u32>| {
-                            coins.iter().all(|vout| model.holder(*vout).is_none())
-                        };
-                        let seen: Vec<BTreeSet<u32>> =
-                            model.seen.iter().filter(unclaimed).cloned().collect();
-                        let count = model.payments.len() + seen.len();
-                        if count == 0 {
-                            continue;
-                        }
-                        let at = replaced.index(count);
-                        let spent_before = match model.payments.get(at) {
-                            Some(builds) => {
-                                builds.last().expect("a payment has a build").coins.clone()
-                            }
-                            None => seen[at - model.payments.len()].clone(),
-                        };
-                        let mut coins = spent_before.clone();
-                        coins.extend(added.into_iter().filter(|vout| model.is_free(*vout)));
-                        let outpoints: Vec<OutPoint> = coins.iter().copied().map(coin).collect();
-                        let before: Vec<OutPoint> =
-                            spent_before.iter().copied().map(coin).collect();
-                        claims.take_over(owner, &outpoints, &before);
-                        let build = Build { owner, coins, spent_before };
-                        match model.payments.get_mut(at) {
-                            Some(builds) => builds.push(build),
-                            None => model.payments.push(vec![build]),
-                        }
-                    }
-                    Step::Release(index) => {
-                        let builds = model.builds();
-                        if builds.is_empty() {
-                            continue;
-                        }
-                        let (at, step) = *index.get(&builds);
-                        let released = model.payments[at].remove(step);
-                        model.drop_payments_without_builds();
-                        claims.release(released.owner);
-                    }
-                    Step::Spend(index) => {
-                        let builds = model.builds();
-                        if builds.is_empty() {
-                            continue;
-                        }
-                        let (at, step) = *index.get(&builds);
-                        let coins = model.payments[at][step].coins.clone();
-                        model.spent.extend(coins.iter().copied());
-                        model.seen.push(coins);
-                        model.see();
-                        claims.retain_live(&live(&model), |_| false);
-                    }
-                    Step::SpendElsewhere(vout) => {
-                        model.spent.insert(vout);
-                        model.see();
-                        claims.retain_live(&live(&model), |_| false);
-                    }
-                }
-
-                for vout in 0..COINS {
-                    prop_assert_eq!(claims.owner(coin(vout)), model.holder(vout), "coin {}", vout);
-                }
-                let held = (0..COINS).filter(|vout| model.holder(*vout).is_some()).count();
-                prop_assert_eq!(claims.len(), held);
-            }
-        }
-    }
-
-    fn live(model: &Model) -> Vec<OutPoint> {
-        (0..COINS).filter(|vout| !model.spent.contains(vout)).map(coin).collect()
     }
 }

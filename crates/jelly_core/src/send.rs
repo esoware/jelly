@@ -47,7 +47,6 @@ wire_enum! {
         Replacement => "replacement",
         ChildPays => "child_pays",
         Estimated => "estimated",
-        /// Another payment of the same amount to the same recipient is still pending.
         RepeatedPayment => "repeated_payment",
     }
 }
@@ -87,7 +86,7 @@ pub struct TxRequest {
     /// XRP only. Every other chain refuses a request that carries one.
     pub destination_tag: Option<u32>,
     pub comment: Option<String>,
-    /// From a payment link that must not be paid later. A chain whose payments expire keeps to it.
+    /// From a payment link that must not be paid later.
     pub expires_at_unix_secs: Option<i64>,
     /// Pays the recipient everything less the deletion fee. Needs spec support and
     /// [`SendAmount::Max`].
@@ -121,7 +120,6 @@ pub struct TxPreview {
     pub from: Vec<String>,
     pub to: String,
     pub destination_tag: Option<u32>,
-    /// Sent along with the payment, where anyone can read it.
     pub comment: Option<String>,
     pub amount: Amount,
     pub fee: Amount,
@@ -132,8 +130,7 @@ pub struct TxPreview {
     pub warnings: Vec<TxWarning>,
 }
 
-/// Opaque to everything but the adapter that produced it. Another chain of the same framework reads
-/// it too, so an adapter still checks the chain.
+/// Opaque to everything but the adapter that produced it.
 #[derive(Clone)]
 pub struct TxPayload(Arc<dyn Any + Send + Sync>);
 

@@ -65,10 +65,6 @@ impl FakeHistory {
         *self.refusal.lock() = Some(body.to_owned());
     }
 
-    pub fn accept(&self) {
-        *self.refusal.lock() = None;
-    }
-
     pub fn reads(&self) -> Vec<(Address, u64)> {
         self.reads.lock().clone()
     }
@@ -230,5 +226,5 @@ pub async fn assert_one_pass_lists(
 
 /// What a signature will cover.
 pub fn unsigned_tx(tx: &UnsignedTx) -> TxEip1559 {
-    EvmPayload::of(tx).expect("a payment this crate built").tx().clone()
+    tx.payload.read::<EvmPayload>().expect("a payment this crate built").tx().clone()
 }

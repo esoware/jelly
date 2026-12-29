@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use bitcoin::{Script, Transaction, Txid};
-use jelly_core::{Amount, AssetId, TxDirection, TxRecord, TxSource};
+use jelly_core::{Amount, AssetId, TxDirection, TxRecord};
 
 use crate::params::{BumpMethod, UtxoParams};
 use crate::prevout::PrevoutMap;
@@ -157,7 +157,7 @@ pub(crate) fn tx_record(
 ) -> (TxRecord, Option<Amount>) {
     let Viewpoint { address_id, script_pubkey, own_scripts, heights } = *viewpoint;
     let summary = summarize(params, tx, script_pubkey, own_scripts, prevouts);
-    // Where Jelly replaces instead, one like that is a cancel.
+    // Where Jelly replaces instead, one like that is a cancel or combines coins.
     let can_be_speed_up = params.bump_method == Some(BumpMethod::ChildPaysForParent)
         && can_be_speed_up(params, tx, own_scripts, prevouts);
     let parent = if can_be_speed_up { unconfirmed_parent(tx, confirmed, heights) } else { None };
@@ -172,7 +172,7 @@ pub(crate) fn tx_record(
         direction,
         amount,
     )
-    .source(TxSource::Whole);
+    .whole();
     if !can_be_speed_up {
         builder = builder.not_a_speed_up();
     }

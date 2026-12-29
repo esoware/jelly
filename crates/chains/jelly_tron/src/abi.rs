@@ -87,9 +87,8 @@ pub(crate) fn decode_label(returned_hex: &str) -> Option<String> {
     if let Ok(text) = ITRC20::nameCall::abi_decode_returns(&returned) {
         return Some(text);
     }
-    let word: [u8; WORD_BYTES] = returned.try_into().ok()?;
-    let end = word.iter().position(|byte| *byte == 0).unwrap_or(word.len());
-    str::from_utf8(&word[..end]).ok().map(str::to_owned)
+    let word = str::from_utf8(returned.get(..WORD_BYTES)?).ok()?;
+    Some(word.trim_end_matches('\0').to_owned())
 }
 
 fn returned(text: &str) -> Option<Vec<u8>> {
@@ -121,22 +120,11 @@ mod tests {
     }
 
     #[test]
-    fn bug_a_label_is_read_as_text_or_as_a_padded_word_and_nonsense_as_nothing() {
+    fn a_label_is_read_as_text_or_as_a_padded_word() {
         let word = |label: &str| format!("{:0<64}", hex::encode(label));
-        let number = |value: u32| format!("{value:064x}");
-        let text = [number(32), number(10), word("Tether USD")].concat();
-        for (returned, label) in [
-            (text, "Tether USD"),
-            (word("MKR"), "MKR"),
-            (word("Legacy Token"), "Legacy Token"),
-            (word("LEG"), "LEG"),
-            ("00".repeat(32), ""),
-            ("00".repeat(40), ""),
-            (number(4_096), ""),
-            ([number(32), number(4_096)].concat(), ""),
-        ] {
-            assert_eq!(decode_label(&returned).unwrap_or_default(), label, "{returned}");
-        }
+        let text = [format!("{:064x}{:064x}", 32, 10), word("Tether USD")].concat();
+        assert_eq!(decode_label(&text).as_deref(), Some("Tether USD"));
+        assert_eq!(decode_label(&word("MKR")).as_deref(), Some("MKR"));
     }
 
     #[test]

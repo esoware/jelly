@@ -1,14 +1,12 @@
-import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
 import { hasCode, ipc } from "@/ipc/client.ts"
-import { MONERO_SEED_NOTE } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MAX_U32, parseWhole } from "@/lib/format.ts"
-import { weakPasswordHint } from "@/lib/password.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { settingQueries, useSettingMutation } from "@/query/setting.ts"
-import { useActiveWallet, useHasOwnMoneroSeed, walletKeys } from "@/query/wallet.ts"
+import { useActiveWallet } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { useDialogPayload } from "@/ui/dialog.tsx"
@@ -18,7 +16,6 @@ import type { IconName } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
-import { DetailList } from "@/widgets/copyable.tsx"
 import { SecretRevealDialog } from "@/widgets/secret-reveal.tsx"
 
 interface PasswordErrors {
@@ -43,8 +40,7 @@ function ChangePasswordForm() {
     const change = useIpcMutation<null, PasswordChange>({
         mutationFn: (variables) => ipc.changePassword(variables.current, variables.next),
         successToast: "Password changed",
-        errorTitle: (error) =>
-            hasCode(error, "wrong_password") ? null : "Could not change the password",
+        errorTitle: "Could not change the password",
         onDone: () => {
             setCurrent("")
             setNext("")
@@ -53,7 +49,6 @@ function ChangePasswordForm() {
         },
     })
 
-    const passwordWarning = weakPasswordHint(next)
     const wrongPasswordError = hasCode(change.error, "wrong_password")
         ? describeFailure(change.error)
         : null
@@ -99,16 +94,7 @@ function ChangePasswordForm() {
                 />
             </Field>
 
-            <Field
-                label="New password"
-                error={errors.next}
-                hint={
-                    passwordWarning === null ? undefined : (
-                        <span className="text-warn">{passwordWarning}</span>
-                    )
-                }
-                className="max-w-56"
-            >
+            <Field label="New password" error={errors.next} className="max-w-56">
                 <PasswordInput
                     size="sm"
                     autoComplete="new-password"
@@ -201,14 +187,11 @@ function AutoLockForm() {
 }
 
 interface SecretExport {
-    id: "phrase" | "passphrase" | "entropy" | "monero" | "monero-view-key"
+    id: "phrase" | "passphrase" | "entropy" | "monero"
     label: string
     icon: IconName
     title: string
-    description?: string | undefined
     warning: string
-    warningHeading?: string | undefined
-    moneroNote?: string | undefined
     isWordGrid: boolean
     fetchSecret: (password: string) => Promise<string>
 }
@@ -251,54 +234,15 @@ const EXPORTS: readonly SecretExport[] = [
         title: "Export Monero seed",
         warning:
             "These 25 words restore your Monero account and all its subaddresses in the official wallet or Feather. Anyone with them can spend your Monero.",
-        moneroNote: "Enter this height with the words, or the other wallet scans the whole chain.",
         isWordGrid: true,
         fetchSecret: (password) => ipc.exportAccountSeed("monero", password),
     },
-    {
-        id: "monero-view-key",
-        label: "Monero view key...",
-        icon: "reveal",
-        title: "Export Monero view key",
-        description: "Give this only to someone who may see your whole Monero history.",
-        warningHeading: "This shows all your Monero payments",
-        warning:
-            "Whoever has this key sees every past and future payment to your Monero account, on every subaddress. It cannot spend. A balance built from it ignores what you spend, so it reads too high after your first payment.",
-        moneroNote:
-            "A view-only wallet also needs your address at subaddress 0/0. Enter this height, or it scans the whole chain.",
-        isWordGrid: false,
-        fetchSecret: (password) => ipc.exportAccountViewKey("monero", password),
-    },
 ]
 
-const FIRST_MONERO_HEIGHT = 1_600_000
-
-const FIRST_RINGCT_HEIGHT = 1_220_516
-
-function restoresFromPhrase(secretExport: SecretExport): boolean {
-    return secretExport.id === "phrase" || secretExport.id === "entropy"
-}
-
-interface MoneroRestoreHeightProps {
-    height: number
-    note: string
-}
-
-function MoneroRestoreHeight({ height, note }: MoneroRestoreHeightProps) {
-    return (
-        <>
-            <DetailList items={[{ label: "Restore height", value: String(height) }]} />
-            <p className="text-caption text-fg-muted">{note}</p>
-        </>
-    )
-}
-
 function ExportSecrets() {
-    const client = useQueryClient()
     const { wallet } = useActiveWallet()
-    const hasOwnMoneroSeed = useHasOwnMoneroSeed()
+    const moneroHeight = wallet?.restoreHeights.monero
     const exportDialog = useDialogPayload<SecretExport>()
-    const { payload } = exportDialog
     const canHaveStoredPassphrase = wallet === null || wallet.passphrasePolicy === "stored"
     const offeredExports = EXPORTS.filter(
         (secretExport) => secretExport.id !== "passphrase" || canHaveStoredPassphrase,
@@ -309,8 +253,7 @@ function ExportSecrets() {
             <SectionHeader level="subsection" title="Export secrets" />
 
             <Callout tone="danger" heading="Keep your keys private">
-                Anyone with an export can spend your funds. Only the Monero view key cannot spend,
-                but it shows every payment to your Monero account.
+                Anyone with an export can spend your funds.
             </Callout>
 
             <div className="flex flex-wrap gap-2">
@@ -329,69 +272,21 @@ function ExportSecrets() {
                 ))}
             </div>
 
-            {payload === null ? null : (
+            {exportDialog.payload === null ? null : (
                 <SecretRevealDialog
                     key={exportDialog.key}
                     {...exportDialog.props}
-                    title={payload.title}
-                    description={payload.description}
-                    warning={
-                        hasOwnMoneroSeed && restoresFromPhrase(payload)
-                            ? `${payload.warning} ${MONERO_SEED_NOTE}`
-                            : payload.warning
+                    title={exportDialog.payload.title}
+                    warning={exportDialog.payload.warning}
+                    isWordGrid={exportDialog.payload.isWordGrid}
+                    note={
+                        exportDialog.payload.id === "monero" && moneroHeight !== undefined
+                            ? `Enter the restore height ${String(moneroHeight)} with the words, or the other wallet scans the whole chain.`
+                            : undefined
                     }
-                    warningHeading={payload.warningHeading}
-                    isWordGrid={payload.isWordGrid}
-                    details={
-                        payload.moneroNote === undefined ? null : (
-                            <MoneroRestoreHeight
-                                note={payload.moneroNote}
-                                height={
-                                    wallet?.restoreHeights.monero ??
-                                    (hasOwnMoneroSeed ? FIRST_RINGCT_HEIGHT : FIRST_MONERO_HEIGHT)
-                                }
-                            />
-                        )
-                    }
-                    fetchSecret={async (password) => {
-                        const secret = await payload.fetchSecret(password)
-                        void client.invalidateQueries({ queryKey: walletKeys.root })
-                        return secret
-                    }}
+                    fetchSecret={exportDialog.payload.fetchSecret}
                 />
             )}
-        </div>
-    )
-}
-
-interface SaveFileProps {
-    title: string
-    description: string
-    icon: IconName
-    save: () => Promise<string>
-}
-
-function SaveFile({ title, description, icon, save }: SaveFileProps) {
-    const saveFile = useIpcMutation<string>({
-        mutationFn: save,
-        errorTitle: "Could not save the file",
-        successToast: (name) => `Saved ${name}`,
-    })
-
-    return (
-        <div className="space-y-3 pt-3">
-            <SectionHeader level="subsection" title={title} description={description} />
-            <Button
-                variant="secondary"
-                size="sm"
-                isLoading={saveFile.isPending}
-                onClick={() => {
-                    saveFile.mutate()
-                }}
-            >
-                <Icon name={icon} />
-                Save to a file
-            </Button>
         </div>
     )
 }
@@ -402,29 +297,13 @@ export function SecurityView() {
             <SectionHeader
                 level="page"
                 title="Security"
-                description="Opening this wallet requires your password and this device's system keychain."
+                description="Opening this wallet requires your password and this device's system keychain. A copy of Jelly's files does not open on another computer, so back up your keys instead."
             />
 
             <div className="space-y-3">
                 <ChangePasswordForm />
                 <AutoLockForm />
-                <Callout heading="Copied files are not a backup">
-                    A copy of Jelly&apos;s files does not open on another computer. Export the seed
-                    phrase and each standalone key instead.
-                </Callout>
                 <ExportSecrets />
-                <SaveFile
-                    title="Contacts and labels"
-                    description="Save this wallet's contacts and address labels to a file. It holds no keys, and Jelly cannot read it back in."
-                    icon="contacts"
-                    save={ipc.saveContactsFile}
-                />
-                <SaveFile
-                    title="Transaction history"
-                    description="Save every confirmed transaction of this wallet to a CSV file, with those on switched-off chains and of hidden tokens. Pending transactions and fiat values are left out."
-                    icon="tokens"
-                    save={ipc.saveHistoryFile}
-                />
             </div>
         </>
     )

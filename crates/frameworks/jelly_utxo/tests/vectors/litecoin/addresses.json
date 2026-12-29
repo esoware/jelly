@@ -1,0 +1,67 @@
+{
+    "_recorded": "The canonical rows are Litecoin addresses of the BIP-39 test phrase, abandon eleven times then about, with an empty passphrase, at SLIP-44 coin type 2.",
+    "canonical": [
+        {
+            "input": "LTC1QJMXNZ78NMC8NQ77WUXH25N2ES7RZM5C2RKK4WH",
+            "output": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh",
+            "note": "bech32 is case insensitive on the wire and lowercase in canonical form"
+        },
+        {
+            "input": "  LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez  ",
+            "output": "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez",
+            "note": "surrounding whitespace is trimmed"
+        },
+        {
+            "input": "31jkZShyVAMkVz5cQpu4qp73DrAXtFP3rZ",
+            "output": "31jkZShyVAMkVz5cQpu4qp73DrAXtFP3rZ",
+            "note": "the deprecated 3... script-hash form, the same script hash as M7wtsL7wSHDBJVMWWhtQfTMSYYkyooAAXM under version byte 0x05; read as written and never produced"
+        }
+    ],
+    "invalid": [
+        { "address": "", "note": "empty" },
+        {
+            "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+            "note": "bitcoin segwit, whose human-readable part is not litecoin's"
+        },
+        {
+            "address": "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+            "note": "bitcoin pay-to-public-key-hash, whose version byte is not litecoin's"
+        },
+        {
+            "address": "tltc1qw508d6qejxtdg4y5r3zarvary0c5xw7klfsuq0",
+            "note": "litecoin testnet, which this build never talks to"
+        },
+        {
+            "address": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            "note": "an ethereum address"
+        },
+        {
+            "address": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wx",
+            "note": "the bech32 checksum does not match"
+        },
+        {
+            "address": "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ex",
+            "note": "the base58check checksum does not match"
+        },
+        { "address": "not an address", "note": "not an encoding at all" }
+    ],
+    "refused": [
+        {
+            "address": "ltcmweb1qqfyxdrgtqzrsfsjtlnywsn6vswdla2wsuqw4vfhkq0nug5xy0enq8q",
+            "reason": "mweb",
+            "note": "a MimbleWimble stealth address: not an output script, and invisible to a scripthash index"
+        }
+    ],
+    "payable": [
+        {
+            "address": "ltc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzywff7",
+            "scriptPubkey": "51200000000000000000000000000000000000000000000000000000000000000000",
+            "note": "a well formed segwit version one address over an all-zero program: litecoin relays taproot, so it is paid, and no key is ever derived under the flavor"
+        },
+        {
+            "address": "ltc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqgnwq3z",
+            "scriptPubkey": "00200000000000000000000000000000000000000000000000000000000000000000",
+            "note": "a well formed segwit v0 pay-to-witness-script-hash address: paid like any other script, and never an input a single-key wallet signs for, so it is a recipient and never a watched row"
+        }
+    ]
+}

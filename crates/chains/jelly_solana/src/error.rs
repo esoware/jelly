@@ -1,6 +1,8 @@
+use std::borrow::Cow;
+
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError,
-    Rejection, SendBookError, Token,
+    Rejection, Token,
 };
 use jelly_net::{NetError, Outcome};
 
@@ -15,7 +17,7 @@ pub(crate) const SIGNATURE_VERIFY_FAILED: i64 = -32003;
 const SIGNATURE_LENGTH_MISMATCH: i64 = -32013;
 const UNSUPPORTED_TRANSACTION_VERSION: i64 = -32015;
 pub(crate) const NODE_UNHEALTHY: i64 = -32005;
-pub(crate) const MIN_CONTEXT_SLOT_NOT_REACHED: i64 = -32016;
+const MIN_CONTEXT_SLOT_NOT_REACHED: i64 = -32016;
 /// Agave's `FilterTransactionNotFound`.
 pub(crate) const ANCHOR_NOT_FOUND: i64 = -32020;
 
@@ -28,7 +30,7 @@ pub enum SolanaError {
     #[error("{0}")]
     Rejected(Rejection),
     #[error("{0}")]
-    Invalid(&'static str),
+    Invalid(Cow<'static, str>),
     /// No `#[from]`, so no other [`CoreError`] passes as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),
@@ -39,28 +41,26 @@ pub enum SolanaError {
     ForeignAsset { asset: AssetId },
     #[error("that fee selection does not belong to solana")]
     ForeignFeeSelection,
+    #[error("This address is no longer available in this wallet.")]
+    NotWatched { address_id: i64 },
+    #[error("Choose one address to send from.")]
+    NotOneSource,
+    #[error("The sending address is no longer available in this wallet.")]
+    PayerNotWatched,
+    #[error("This address now belongs to a program, so it cannot send or pay a network fee.")]
+    PayerNotAWallet,
     /// Safe to show, since the codec's messages never quote their input.
     #[error("Enter a valid Solana address for {field}. {reason}")]
     InvalidAddress { field: &'static str, reason: AddressError },
 
+    #[error("Enter an amount above zero.")]
+    AmountZero,
+    #[error("The amount exceeds Solana's limit.")]
+    AmountTooLarge,
     #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
-    #[error(
-        "This leaves {}, below the {} rent minimum. The network will reject this transfer.",
-        sol_text(*lamports),
-        sol_text(*minimum)
-    )]
-    LeftoverBelowRent { lamports: u64, minimum: u64 },
-    #[error(
-        "The recipient needs a new account. The network will reject {} because it is below the {} rent minimum.",
-        sol_text(*lamports),
-        sol_text(*minimum)
-    )]
-    NewAccountBelowRent { lamports: u64, minimum: u64 },
     #[error("This token has transfer settings that Jelly does not support.")]
     TokenConfiguration,
-    #[error("The issuer has paused transfers of this token. Try again later.")]
-    TokenPaused,
     #[error("the account at an associated address of {} is not its token account", token.contract())]
     UnreadableTokenAccount { token: Token },
     #[error(
@@ -78,20 +78,20 @@ pub enum SolanaError {
         ticker(*token)
     )]
     MemoRequired { token: Token },
+    #[error("This address is a token account for a different token.")]
+    ForeignMint,
     #[error(
         "This address belongs to a program, not a wallet. Paste the recipient's {}token account address instead.",
         ticker(*token)
     )]
     OffCurveRecipient { token: Token },
     #[error(
-        "This address has no private key and holds nothing yet. If it is a multisig vault, send it some SOL first. Otherwise, paste the recipient's wallet address."
-    )]
-    MissingVault,
-    #[error(
         "This address belongs to a program, and tokens sent to it would be lost. Paste the recipient's wallet or {}token account address instead.",
         ticker(*token)
     )]
     ProgramRecipient { token: Token },
+    #[error("This address is a token record such as a mint, not a wallet or a token account.")]
+    NotARecipient,
     #[error(
         "The recipient's {}token account belongs to another address. Tokens sent to it would not reach the recipient.",
         ticker(*token)
@@ -117,10 +117,6 @@ pub enum SolanaError {
     Signing(#[source] KeyError),
     #[error("the signing key does not own the account this transaction pays from")]
     KeyNotOwner,
-    #[error("this build signs exactly one signature and this message requires {required}")]
-    SignerCount { required: u8 },
-    #[error(transparent)]
-    Sends(#[from] SendBookError),
     #[error("{endpoint}: the node echoed a signature that is not the one it was sent")]
     SignatureEcho { endpoint: EndpointLabel },
 }
@@ -133,30 +129,18 @@ fn ticker(token: Token) -> String {
     }
 }
 
-impl SolanaError {
-    /// No endpoint can have acted on the request.
-    pub(crate) const fn is_unsent(&self) -> bool {
-        matches!(self, Self::Net(inner) if inner.is_unsent())
-    }
-}
-
-/// The documents are known to be valid, so a host that calls one invalid is speaking of itself, such
-/// as of a key it misses.
-const fn code_outcome(code: i64) -> Outcome {
+/// A broadcast refusal never reaches this, since [`crate::BroadcastReply::read`] returns
+/// it as a value.
+pub(crate) const fn classify(error: &NetError) -> Outcome {
+    let NetError::Rpc { code, .. } = *error else { return Outcome::Rotate };
     match code {
         SIGNATURE_VERIFY_FAILED | SIGNATURE_LENGTH_MISMATCH | UNSUPPORTED_TRANSACTION_VERSION => {
             Outcome::Fail
         }
-        // Agave answers its own storage errors with it.
-        INVALID_PARAMS => Outcome::Skip,
+        // Agave answers its own storage errors with the first.
+        INVALID_PARAMS | MIN_CONTEXT_SLOT_NOT_REACHED => Outcome::Skip,
         _ => Outcome::Rotate,
     }
-}
-
-/// A broadcast refusal never reaches this, since [`crate::BroadcastReply::read`] returns
-/// it as a value.
-pub(crate) const fn classify(error: &NetError) -> Outcome {
-    if let NetError::Rpc { code, .. } = *error { code_outcome(code) } else { Outcome::Rotate }
 }
 
 impl From<SolanaError> for ChainError {
@@ -165,7 +149,6 @@ impl From<SolanaError> for ChainError {
             SolanaError::Net(inner) => inner.into(),
             SolanaError::Rejected(rejection) => Self::Rejected(rejection),
             SolanaError::Cursor(source) => source.into(),
-            SolanaError::Sends(source) => source.into(),
             SolanaError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }
@@ -179,27 +162,30 @@ impl From<SolanaError> for ChainError {
 
             error @ SolanaError::InvalidAddress { .. } => Self::invalid_address(error),
 
-            error @ (SolanaError::Invalid(_)
-            | SolanaError::LeftoverBelowRent { .. }
-            | SolanaError::NewAccountBelowRent { .. }
+            error @ (SolanaError::NotWatched { .. }
+            | SolanaError::NotOneSource
+            | SolanaError::PayerNotWatched
+            | SolanaError::PayerNotAWallet
+            | SolanaError::AmountZero
+            | SolanaError::AmountTooLarge
+            | SolanaError::Invalid(_)
             | SolanaError::NotAnInteger { .. }
             | SolanaError::Overflow { .. }
             | SolanaError::PriorityFeeAboveMaximum
             | SolanaError::TransactionTooLarge { .. }
             | SolanaError::TokenConfiguration
-            | SolanaError::TokenPaused
             | SolanaError::FrozenSource { .. }
             | SolanaError::FrozenDestination { .. }
             | SolanaError::MemoRequired { .. }
+            | SolanaError::ForeignMint
             | SolanaError::OffCurveRecipient { .. }
-            | SolanaError::MissingVault
             | SolanaError::ProgramRecipient { .. }
+            | SolanaError::NotARecipient
             | SolanaError::ForeignTokenAccount { .. }) => Self::invalid_input(error),
 
-            error @ (SolanaError::Payload
-            | SolanaError::Signing(_)
-            | SolanaError::KeyNotOwner
-            | SolanaError::SignerCount { .. }) => Self::signing(error),
+            error @ (SolanaError::Payload | SolanaError::Signing(_) | SolanaError::KeyNotOwner) => {
+                Self::signing(error)
+            }
         }
     }
 }
@@ -219,7 +205,9 @@ mod tests {
         for code in [-32003, -32013, -32015] {
             assert_eq!(classify(&rpc(code, "whatever")), Outcome::Fail, "{code}");
         }
-        assert_eq!(classify(&rpc(-32602, "BlockCleanedUp")), Outcome::Skip);
+        for code in [-32602, -32016] {
+            assert_eq!(classify(&rpc(code, "whatever")), Outcome::Skip, "{code}");
+        }
         for code in [-32700, -32600, -32601, -32005, -32004, -32010, -32011, -32603, 429] {
             assert_eq!(classify(&rpc(code, "whatever")), Outcome::Rotate, "{code}");
         }
@@ -229,7 +217,7 @@ mod tests {
     #[test]
     fn a_failure_reaches_the_engine_in_the_class_that_describes_it() {
         assert!(matches!(
-            ChainError::from(SolanaError::PriorityFeeAboveMaximum),
+            ChainError::from(SolanaError::PayerNotWatched),
             ChainError::InvalidInput { .. }
         ));
         let unreadable = SolanaError::Net(NetError::protocol(&endpoint(), "not json"));
@@ -240,19 +228,11 @@ mod tests {
         ));
         assert!(matches!(ChainError::from(SolanaError::KeyNotOwner), ChainError::Signing(_)));
         assert!(matches!(
-            ChainError::from(SolanaError::SignerCount { required: 2 }),
-            ChainError::Signing(_)
-        ));
-        assert!(matches!(
             ChainError::from(SolanaError::InvalidAddress {
                 field: "recipient",
                 reason: AddressError::WrongLength { chain: ChainId::Solana },
             }),
             ChainError::InvalidAddress(_)
-        ));
-        assert!(matches!(
-            ChainError::from(SolanaError::from(SendBookError::NotHeld)),
-            ChainError::Expired
         ));
         let net = SolanaError::Net(NetError::NoEndpoints { chain: ChainId::Solana });
         assert!(matches!(ChainError::from(net), ChainError::EndpointsDown { .. }));

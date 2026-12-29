@@ -1,26 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::slice;
 use std::sync::Arc;
 
 use jelly_core::{
     ChainId, CoreError, KeySource, PassphrasePolicy, PhraseLength, SecretText, WalletColor,
 };
-use jelly_store::{AddressRow, ChainStateRow, NewWallet, WalletRow};
-use jelly_vault::{BlobKind, Vault, VaultPassword, remove_leftovers};
+use jelly_store::{ChainStatePatch, NewWallet, Patch, WalletRow};
+use jelly_vault::{BlobKind, Vault, VaultPassword};
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::sync::MutexGuard;
 use zeroize::Zeroizing;
 
-use crate::account::AccountInput;
 use crate::chains::{enabled_chains, poll_overrides, restore_heights};
 use crate::error::{blocking, derivation_slot};
-use crate::seed::{self, NewSeed, OpenedSeed, SeedSource};
+use crate::seed::{self, NewSeed, SeedSource};
 use crate::session::{LockReason, LockState, Session};
-use crate::{WalletEngine, derive, secret_cursor};
+use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::wallet";
 
@@ -44,12 +43,6 @@ pub struct WalletRecord {
     pub restore_heights: BTreeMap<ChainId, u64>,
     pub poll_secs: BTreeMap<ChainId, u32>,
     pub enabled_chains: Vec<ChainId>,
-    /// False only for a wallet that Jelly made, or found without its entry, and whose phrase nobody
-    /// has confirmed or exported since.
-    pub is_backed_up: bool,
-    /// Keys that the seed phrase does not restore. Those without an address count only while the
-    /// wallet is open.
-    pub standalone_key_count: u32,
 }
 
 pub struct CreatedWallet {
@@ -93,24 +86,6 @@ pub(crate) fn vault_path(data_dir: &Path, wallet_id: i64) -> PathBuf {
     data_dir.join(VAULT_DIR).join(format!("wallet-{wallet_id}.vault"))
 }
 
-fn vault_ids(data_dir: &Path) -> io::Result<BTreeSet<i64>> {
-    let entries = match fs::read_dir(data_dir.join(VAULT_DIR)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(error) => return Err(error),
-    };
-    let mut ids = BTreeSet::new();
-    for entry in entries {
-        let name = entry?.file_name();
-        let id = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("wallet-")?.strip_suffix(".vault"))
-            .and_then(|id| id.parse::<i64>().ok());
-        ids.extend(id.filter(|&id| id > 0));
-    }
-    Ok(ids)
-}
-
 impl WalletEngine {
     pub async fn list_wallets(&self) -> Result<Vec<WalletRecord>, CoreError> {
         let rows = self.inner.store.list_wallets().await?;
@@ -121,41 +96,19 @@ impl WalletEngine {
         Ok(wallets)
     }
 
-    pub(crate) async fn sweep_leftovers(&self) {
-        let data_dir = self.inner.data_dir.clone();
-        let swept = blocking(move || {
-            // The settings hold API keys, and their leftovers are in the directory itself.
-            for directory in [data_dir.join(VAULT_DIR), data_dir.clone()] {
-                remove_leftovers(&directory)
-                    .map_err(|error| CoreError::storage("the data directory", error))?;
-            }
-            Ok::<_, CoreError>(())
-        });
-        if let Err(error) = swept.await {
-            tracing::warn!(target: TARGET, %error, "could not remove what a crash left behind");
-        }
-    }
-
-    /// A vault can outlive its row, as when the database is lost, and it holds the only copy of
-    /// its standalone keys. A row under the same id makes it open, rename, and delete like any
-    /// other wallet.
-    ///
-    /// A file that isn't a whole vault stays where it is, unlisted, since only its row could be
-    /// deleted again.
-    pub(crate) async fn adopt_stray_vaults(&self) {
-        if let Err(error) = self.try_adopt_stray_vaults().await {
-            tracing::warn!(
-                target: TARGET,
-                %error,
-                "could not look for vaults that the database doesn't name"
-            );
-        }
-    }
-
-    async fn try_adopt_stray_vaults(&self) -> Result<(), CoreError> {
-        let data_dir = self.inner.data_dir.clone();
-        let mut strays = blocking(move || {
-            vault_ids(&data_dir).map_err(|error| CoreError::storage("the vault directory", error))
+    /// A vault can outlive its row, as when the database was lost. Listed again, its password opens
+    /// it.
+    pub(crate) async fn list_stray_vaults(&self) -> Result<(), CoreError> {
+        let directory = self.inner.data_dir.join(VAULT_DIR);
+        let mut strays: BTreeSet<i64> = blocking(move || match fs::read_dir(directory) {
+            Ok(files) => Ok(files
+                .filter_map(|file| {
+                    let name = file.ok()?.file_name();
+                    name.to_str()?.strip_prefix("wallet-")?.strip_suffix(".vault")?.parse().ok()
+                })
+                .collect()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeSet::new()),
+            Err(error) => Err(CoreError::storage("the vault directory", error)),
         })
         .await?;
         for wallet in self.inner.store.list_wallets().await? {
@@ -163,25 +116,20 @@ impl WalletEngine {
         }
         for wallet_id in strays {
             let handle = self.vault_handle(wallet_id);
-            match blocking(move || handle.check()).await {
-                // Without its master key a vault only opens on the computer it came from, and
-                // unlocking it says so.
-                Ok(()) | Err(CoreError::MasterKeyMissing(_) | CoreError::VaultTooNew(_)) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        target: TARGET,
-                        wallet_id,
-                        %error,
-                        "a vault that the database doesn't name was left alone"
-                    );
-                    continue;
-                }
+            let checked = blocking(move || {
+                let checked = handle.authorize_destruction();
+                handle.forget_scan().and(checked)
+            });
+            if matches!(checked.await, Err(CoreError::VaultUnreadable(_))) {
+                continue;
             }
-            // Which passphrase opens it is known once the password has.
-            let name = format!("Recovered wallet {wallet_id}");
-            let policy = PassphrasePolicy::Prompt;
-            self.inner.store.adopt_wallet(wallet_id, name, policy).await?;
-            tracing::warn!(target: TARGET, wallet_id, "a vault without a database row was listed");
+            let wallet = NewWallet {
+                name: format!("Recovered wallet {wallet_id}"),
+                color: WalletColor::default(),
+                // Nothing says whether it has a passphrase, and a blank one opens it if not.
+                passphrase_policy: PassphrasePolicy::Prompt,
+            };
+            self.inner.store.insert_wallet_at(wallet_id, wallet).await?;
         }
         Ok(())
     }
@@ -190,66 +138,45 @@ impl WalletEngine {
         &self,
         name: &str,
         color: WalletColor,
-        password: SecretText,
+        password: SecretString,
         words: PhraseLength,
         passphrase: PassphraseInput,
-        account: Option<AccountInput>,
     ) -> Result<CreatedWallet, CoreError> {
-        let source = SeedSource::Generate(words);
-        self.create_seed(name, color, password, source, passphrase, account).await
+        self.create_seed(name, color, password, SeedSource::Generate(words), passphrase).await
     }
 
     pub async fn import_seed_wallet(
         &self,
         name: &str,
         color: WalletColor,
-        password: SecretText,
+        password: SecretString,
         phrase: SecretText,
         passphrase: PassphraseInput,
-        account: Option<AccountInput>,
     ) -> Result<WalletRecord, CoreError> {
-        let source = SeedSource::Phrase(phrase);
-        Ok(self.create_seed(name, color, password, source, passphrase, account).await?.wallet)
-    }
-
-    /// The user has written down the phrase that [`WalletEngine::create_seed_wallet`] returned.
-    pub async fn finish_backup(&self) -> Result<(), CoreError> {
-        let session = self.require_session().await?;
-        Ok(self.inner.store.set_wallet_backed_up(session.wallet_id()).await?)
-    }
-
-    /// The chain whose own wallets could have made `phrase` too. One BIP-39 phrase of 24 words in
-    /// 128 has such a second reading, and restoring it as a wallet opens other addresses.
-    pub async fn second_reading(&self, phrase: SecretText) -> Result<Option<ChainId>, CoreError> {
-        let table = self.inner.table;
-        blocking(move || Ok::<_, CoreError>(seed::chain_of_phrase(&phrase, table))).await
+        let created =
+            self.create_seed(name, color, password, SeedSource::Phrase(phrase), passphrase).await?;
+        Ok(created.wallet)
     }
 
     pub async fn unlock_wallet(
         &self,
         wallet_id: i64,
-        password: SecretText,
+        password: SecretString,
         passphrase: Option<SecretText>,
     ) -> Result<(), CoreError> {
-        let _transition = self.begin_opening().await?;
+        let _transition = self.begin_transition().await?;
         let row = self.inner.store.get_wallet(wallet_id).await?;
         let settings = self.inner.store.get_wallet_settings(wallet_id).await?;
         self.lock_inner(LockReason::Requested).await;
 
-        let listed_policy = settings.passphrase_policy;
-        let opened = seed::unlock_vault_and_keys(
+        let (vault, keys) = seed::unlock_vault_and_keys(
             self.vault_handle(wallet_id),
             VaultPassword::new(password),
             settings,
             passphrase,
             self.inner.table,
         )
-        .await;
-        if matches!(opened, Err(CoreError::PassphraseRequired)) {
-            // The interface asks for a passphrase only where the listed policy says so.
-            self.heal_policy(wallet_id, listed_policy, PassphrasePolicy::Prompt).await;
-        }
-        let OpenedSeed { vault, keys, policy } = opened?;
+        .await?;
 
         let session = Arc::new(Session::new(
             row.id,
@@ -260,27 +187,33 @@ impl WalletEngine {
         ));
         // Checked before the session is installed, so a wrong passphrase never opens
         // anything.
-        self.verify_passphrase(&session, policy).await?;
-        self.heal_policy(wallet_id, listed_policy, policy).await;
-        if let Err(error) = self.forget_scans_without_history(&session).await {
-            tracing::warn!(
-                target: TARGET,
-                %error,
-                "could not reset a scan whose history is gone; older payments may stay unlisted"
-            );
-        }
+        self.verify_passphrase(&session).await?;
 
-        self.install_session(Arc::clone(&session), row.name);
+        self.install_session(session, row.name);
         self.remember_opened(wallet_id).await;
         self.publish_adapters().await;
-        self.resume_script_checks(&session);
         Ok(())
+    }
+
+    /// The chain whose own wallets could have made `phrase` too. One BIP-39 phrase of 24 words in
+    /// 128 has such a second reading, and restoring it as a wallet opens other addresses.
+    pub async fn second_reading(&self, phrase: SecretText) -> Result<Option<ChainId>, CoreError> {
+        let table = self.inner.table;
+        blocking(move || Ok::<_, CoreError>(seed::chain_of_phrase(&phrase, table))).await
+    }
+
+    async fn remember_opened(&self, wallet_id: i64) {
+        let written =
+            self.inner.settings.update(|settings| settings.last_wallet_id = Some(wallet_id));
+        if let Err(error) = written.await {
+            tracing::warn!(target: TARGET, %error, "could not remember the opened wallet");
+        }
     }
 
     pub async fn change_password(
         &self,
-        current: SecretText,
-        new: SecretText,
+        current: SecretString,
+        new: SecretString,
     ) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         require_new_password(&new)?;
@@ -327,51 +260,32 @@ impl WalletEngine {
         }
         let handle = self.vault_handle(wallet_id);
         blocking(move || handle.destroy()).await?;
-        self.inner.store.delete_copies().await?;
         self.inner.store.delete_wallet(wallet_id).await?;
         tracing::warn!(target: TARGET, wallet_id, "wallet deleted");
         Ok(())
     }
 
-    /// Drops a wallet whose vault file is gone or damaged from the list. No key could be deleted
-    /// with it, and whatever is left on disk and in the keychain stays, so a file that comes back
-    /// is found again at the next start.
+    /// Takes a wallet whose vault file is gone or damaged off the list. Whatever is left of it stays.
     pub async fn forget_wallet(&self, wallet_id: i64, confirmation: &str) -> Result<(), CoreError> {
         let _transition = self.begin_transition().await?;
         let row = self.inner.store.get_wallet(wallet_id).await?;
         if confirmation != row.name {
             return Err(CoreError::ConfirmationRequired { expected: row.name });
         }
-        if self.inner.session.current().is_some_and(|session| session.wallet_id() == wallet_id) {
-            return Err(CoreError::Unsupported("an open wallet can still write its vault again"));
-        }
         let handle = self.vault_handle(wallet_id);
-        match blocking(move || handle.check()).await {
-            Err(CoreError::VaultMissing(_) | CoreError::VaultUnreadable(_)) => {}
-            Err(error) => return Err(error),
-            Ok(()) => {
-                return Err(CoreError::Unsupported("this wallet is deleted along with its vault"));
+        match blocking(move || handle.authorize_destruction()).await {
+            Err(CoreError::VaultMissing(_) | CoreError::VaultUnreadable(_)) => {
+                Ok(self.inner.store.delete_wallet(wallet_id).await?)
             }
+            Err(error) => Err(error),
+            Ok(()) => Err(CoreError::Unsupported("this wallet is deleted along with its vault")),
         }
-        self.inner.store.delete_wallet(wallet_id).await?;
-        tracing::warn!(target: TARGET, wallet_id, "wallet forgotten; what is left of its vault stays");
-        Ok(())
     }
 
     async fn begin_transition(&self) -> Result<MutexGuard<'_, ()>, CoreError> {
         let transition = self.inner.session.transition.lock().await;
         if self.inner.cancel.is_cancelled() {
             return Err(CoreError::Locked);
-        }
-        Ok(transition)
-    }
-
-    async fn begin_opening(&self) -> Result<MutexGuard<'_, ()>, CoreError> {
-        let transition = self.begin_transition().await?;
-        if self.inner.events.is_stopped() {
-            return Err(CoreError::internal_without_source(
-                "sync results can't be stored until a restart",
-            ));
         }
         Ok(transition)
     }
@@ -430,45 +344,22 @@ impl WalletEngine {
         &self,
         name: &str,
         color: WalletColor,
-        password: SecretText,
+        password: SecretString,
         source: SeedSource,
         passphrase: PassphraseInput,
-        account: Option<AccountInput>,
     ) -> Result<CreatedWallet, CoreError> {
         require_new_password(&password)?;
-        let new = NewWallet {
-            name: wallet_name(name)?,
-            color,
-            passphrase_policy: passphrase.policy(),
-            is_backed_up: matches!(source, SeedSource::Phrase(_)),
+        let new =
+            NewWallet { name: wallet_name(name)?, color, passphrase_policy: passphrase.policy() };
+        // Nobody was paid on a new seed before now.
+        let birthday_unix_secs = match source {
+            SeedSource::Generate(_) => self.inner.clock.now_secs().ok(),
+            SeedSource::Phrase(_) => None,
         };
-        let mut birthdays = match source {
-            SeedSource::Generate(_) => self.birthdays(),
-            SeedSource::Phrase(_) => BTreeMap::new(),
-        };
-        let account = match account {
-            Some(input) => Some(self.open_account(input).await?),
-            None => None,
-        };
-        if let Some(account) = &account {
-            self.note_birthday(&mut birthdays, account);
-        }
-        let (phrase, seed) =
-            seed::derive_seed(source, passphrase, account, self.inner.table).await?;
+        let (phrase, seed) = seed::derive_seed(source, passphrase, self.inner.table).await?;
         let password = VaultPassword::new(password);
-        let wallet = self.create_wallet(&new, password, seed, &birthdays).await?;
+        let wallet = self.create_wallet(&new, password, seed, birthday_unix_secs).await?;
         Ok(CreatedWallet { wallet, phrase })
-    }
-
-    /// Where each chain that scans can start for a seed no one was paid on before now.
-    fn birthdays(&self) -> BTreeMap<ChainId, u64> {
-        let Ok(now_secs) = self.inner.clock.now_secs() else { return BTreeMap::new() };
-        let entries = self.inner.table.entries().iter();
-        entries
-            .filter_map(|entry| {
-                Some((entry.spec().chain, *entry.height_range_at(now_secs)?.start()))
-            })
-            .collect()
     }
 
     async fn create_wallet(
@@ -476,9 +367,9 @@ impl WalletEngine {
         new: &NewWallet,
         password: VaultPassword,
         seed: NewSeed,
-        birthdays: &BTreeMap<ChainId, u64>,
+        birthday_unix_secs: Option<i64>,
     ) -> Result<WalletRecord, CoreError> {
-        let _transition = self.begin_opening().await?;
+        let _transition = self.begin_transition().await?;
         self.lock_inner(LockReason::Requested).await;
         let row = self.allocate_wallet(new).await?;
         let wallet_id = row.id;
@@ -492,11 +383,13 @@ impl WalletEngine {
             }
         };
 
-        let recorded = match self.store_birthdays(wallet_id, birthdays).await {
-            Ok(()) => self.wallet_record(row).await,
-            Err(error) => Err(error),
+        let recording = async {
+            if let Some(birthday) = birthday_unix_secs {
+                self.start_scans_at(wallet_id, birthday).await?;
+            }
+            self.wallet_record(row).await
         };
-        let record = match recorded {
+        let record = match recording.await {
             Ok(record) => record,
             Err(error) => {
                 drop(vault);
@@ -512,22 +405,13 @@ impl WalletEngine {
         Ok(record)
     }
 
-    /// Logged and not reported, since the wallet is open either way.
-    async fn remember_opened(&self, wallet_id: i64) {
-        let written =
-            self.inner.settings.update(|settings| settings.last_wallet_id = Some(wallet_id));
-        if let Err(error) = written.await {
-            tracing::warn!(target: TARGET, %error, "could not remember the opened wallet");
-        }
-    }
-
-    async fn store_birthdays(
-        &self,
-        wallet_id: i64,
-        birthdays: &BTreeMap<ChainId, u64>,
-    ) -> Result<(), CoreError> {
-        for (&chain, &height) in birthdays {
-            self.inner.store.set_restore_height(wallet_id, chain, Some(height)).await?;
+    async fn start_scans_at(&self, wallet_id: i64, unix_secs: i64) -> Result<(), CoreError> {
+        for entry in self.inner.table.entries() {
+            if let Some(heights) = entry.height_range_at(unix_secs) {
+                let restore_height = Patch::Set(*heights.start());
+                let patch = ChainStatePatch { restore_height, ..ChainStatePatch::default() };
+                self.inner.store.set_chain_state(wallet_id, entry.spec().chain, patch).await?;
+            }
         }
         Ok(())
     }
@@ -544,79 +428,39 @@ impl WalletEngine {
         }
     }
 
-    /// A wrong passphrase opens a different wallet, so the seed is checked against the verifier
-    /// that the vault got with it. The database can be damaged or another wallet's, so no address
-    /// in it speaks against the vault.
-    async fn verify_passphrase(
-        &self,
-        session: &Arc<Session>,
-        policy: PassphrasePolicy,
-    ) -> Result<(), CoreError> {
-        let verifier =
-            session.vault_read(|vault| Ok(vault.read_first(BlobKind::PassphraseVerifier)))?;
-        if let Some(verifier) = verifier {
-            let is_match = verifier.with_bytes(|tag| seed::is_verifier_match(session.seed(), tag));
-            return if is_match { Ok(()) } else { Err(CoreError::WrongPassphrase) };
-        }
-        // Releases through 0.4.0 could die between saving the seed and its verifier, then
-        // opened that wallet with any passphrase. Its subaddresses can come from several,
-        // and a refusal could lock away the standalone keys it holds.
+    /// A wrong passphrase opens a different wallet, so the seed is checked against the
+    /// first derived address, or against the verifier stored at creation if there's none.
+    async fn verify_passphrase(&self, session: &Arc<Session>) -> Result<(), CoreError> {
         let rows = self.inner.store.list_addresses(session.wallet_id(), None).await?;
-        let mismatched_id = session
-            .derive(move |session| {
-                let is_derived =
-                    |row: &&AddressRow| matches!(row.source, KeySource::Derived { .. });
-                let checked = match rows.iter().find(is_derived) {
-                    Some(derived) => slice::from_ref(derived),
-                    None => rows.as_slice(),
-                };
-                let is_match = checked.is_empty()
-                    || checked.iter().any(|row| {
-                        matches!(row.source, KeySource::Imported { .. })
-                            || derive::verify_row(session, row).is_ok()
-                    });
-                Ok::<_, CoreError>(checked.first().filter(|_| !is_match).map(|row| row.id))
-            })
-            .await?;
-        match (mismatched_id, policy) {
-            (None, _) => Ok(()),
-            (Some(_), PassphrasePolicy::Prompt) => Err(CoreError::WrongPassphrase),
-            // Nobody typed a passphrase that could be wrong.
-            (Some(address_id), PassphrasePolicy::None | PassphrasePolicy::Stored) => {
-                Err(CoreError::AddressMismatch { address_id })
-            }
-        }
-    }
-
-    /// A failure costs one more question at the next unlock.
-    async fn heal_policy(
-        &self,
-        wallet_id: i64,
-        listed: PassphrasePolicy,
-        actual: PassphrasePolicy,
-    ) {
-        if listed != actual
-            && let Err(error) = self.inner.store.set_passphrase_policy(wallet_id, actual).await
+        let derived = rows.iter().find(|row| matches!(row.source, KeySource::Derived { .. }));
+        let is_match = if let Some(row) = derived.cloned() {
+            session
+                .derive(move |session| {
+                    Ok::<_, CoreError>(derive::expected_address(session, &row)? == row.address)
+                })
+                .await?
+        } else if let Some(stored) =
+            session.vault_read(|vault| Ok(vault.read_first(BlobKind::PassphraseVerifier)))?
         {
-            tracing::warn!(target: TARGET, %error, "could not correct a passphrase policy");
-        }
-    }
-
-    /// A scan that lives in the vault would go on from where it was, past the history that the
-    /// database lost.
-    async fn forget_scans_without_history(&self, session: &Session) -> Result<(), CoreError> {
-        let states = self.inner.store.list_chain_states(session.wallet_id()).await?;
-        let table = self.inner.table;
-        let is_scanned_from_the_vault =
-            |state: &ChainStateRow| table.spec(state.chain).needs_account_key;
-        if states
-            .iter()
-            .filter(|state| is_scanned_from_the_vault(state))
-            .any(ChainStateRow::has_lost_history)
-        {
-            secret_cursor::forget_scans(session).await?;
-        }
-        Ok(())
+            stored.with_bytes(|tag| seed::is_verifier_match(session.seed(), tag))
+        } else {
+            // Releases through 0.4.0 could die between saving the seed and its verifier, then
+            // opened that wallet with any passphrase. Its subaddresses can come from several,
+            // and a refusal could lock away the standalone keys it holds.
+            session
+                .derive(move |session| {
+                    for row in &rows {
+                        if matches!(row.source, KeySource::Imported { .. })
+                            || derive::expected_address(session, row)? == row.address
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok::<_, CoreError>(rows.is_empty())
+                })
+                .await?
+        };
+        if is_match { Ok(()) } else { Err(CoreError::WrongPassphrase) }
     }
 
     /// Best effort, because the caller is already returning a failure and mustn't mask it.
@@ -645,23 +489,6 @@ impl WalletEngine {
     async fn wallet_record(&self, row: WalletRow) -> Result<WalletRecord, CoreError> {
         let settings = self.inner.store.get_wallet_settings(row.id).await?;
         let states = self.inner.store.list_chain_states(row.id).await?;
-        let addresses = self.inner.store.list_addresses(row.id, None).await?;
-        let mut standalone_keys: BTreeSet<String> = addresses
-            .into_iter()
-            .filter_map(|address| match address.source {
-                KeySource::Imported { vault_entry } => Some(vault_entry),
-                KeySource::Derived { .. } | KeySource::Subaddress { .. } => None,
-            })
-            .collect();
-        if let Some(session) = self.inner.session.current()
-            && session.wallet_id() == row.id
-        {
-            session.vault_read(|vault| {
-                let keys = vault.entries_of_kind(BlobKind::PrivateKey);
-                standalone_keys.extend(keys.map(|(id, _)| id.to_string()));
-                Ok(())
-            })?;
-        }
         Ok(WalletRecord {
             id: row.id,
             name: row.name,
@@ -671,14 +498,12 @@ impl WalletEngine {
             restore_heights: restore_heights(&states),
             poll_secs: poll_overrides(&states),
             enabled_chains: enabled_chains(&states),
-            is_backed_up: row.is_backed_up,
-            standalone_key_count: u32::try_from(standalone_keys.len()).unwrap_or(u32::MAX),
         })
     }
 }
 
-fn require_new_password(password: &SecretText) -> Result<(), CoreError> {
-    if password.with_str(str::is_empty) {
+fn require_new_password(password: &SecretString) -> Result<(), CoreError> {
+    if password.expose_secret().is_empty() {
         return Err(CoreError::invalid_input("Enter a password."));
     }
     Ok(())
@@ -686,11 +511,11 @@ fn require_new_password(password: &SecretText) -> Result<(), CoreError> {
 
 fn wallet_name(name: &str) -> Result<String, CoreError> {
     // Deleting a wallet asks for its name, and a page shows a run of white space as one space.
-    let collapsed = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
         return Err(CoreError::invalid_input("Name the wallet."));
     }
-    Ok(collapsed)
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -712,7 +537,7 @@ mod tests {
     const PASSPHRASE: &str = "eleven marmots";
     const OTHER_PASSPHRASE: &str = "twelve marmots";
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test]
     async fn editing_waits_for_a_lock_transition_and_keeps_the_wallet_locked() {
         let harness = harness().await;
         let engine = &harness.engine;
@@ -782,7 +607,6 @@ mod tests {
                         password(),
                         PhraseLength::Twelve,
                         PassphraseInput::None,
-                        None,
                     )
                     .await
             })
@@ -806,7 +630,6 @@ mod tests {
                 password(),
                 PhraseLength::Twelve,
                 passphrase,
-                None,
             )
             .await
             .unwrap();

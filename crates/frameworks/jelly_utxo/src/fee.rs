@@ -45,24 +45,19 @@ pub(crate) fn rate_that_pays(floor: Amount, weight: Weight) -> Result<FeeRate, U
         .map_err(|_| UtxoError::overflow("a replacement fee rate"))
 }
 
+/// Expects buckets in descending rate order, as Electrum serves them. Each names the lowest rate of
+/// its band, and Fulcrum rounds that down, so the rate that gets ahead of one is a whole satoshi
+/// more.
 pub(crate) fn rate_from_histogram(
     target_blocks: u16,
     buckets: &[HistogramBucket],
 ) -> Option<FeeRate> {
-    rate_ahead_of(u64::from(target_blocks) * BLOCK_VSIZE, buckets)
-}
-
-fn rate_ahead_of(target_vsize: u64, buckets: &[HistogramBucket]) -> Option<FeeRate> {
-    if !buckets.is_sorted_by(|higher, lower| higher.fee_rate >= lower.fee_rate) {
-        return None;
-    }
     let lowest = buckets.last()?.fee_rate;
+    let target = u64::from(target_blocks) * BLOCK_VSIZE;
     let mut cumulative = 0u64;
     for bucket in buckets {
         cumulative = cumulative.saturating_add(bucket.vsize);
-        if cumulative > target_vsize {
-            // A bucket's rate is the lowest in its band. Fulcrum rounds down to whole satoshis,
-            // so the band can reach one more.
+        if cumulative > target {
             let ahead = bucket.fee_rate.sat_per_kwu().saturating_add(ONE_SAT_PER_VB);
             return Some(FeeRate::from_sat_per_kwu(ahead));
         }
@@ -198,35 +193,6 @@ mod tests {
         let [slow, _, fast] = auction(&BITCOIN).target_blocks;
         assert_eq!(rate_from_histogram(slow, &buckets), Some(kwu(250)));
         assert_eq!(rate_from_histogram(fast, &buckets), Some(kwu(21 * 250)));
-    }
-
-    /// The buckets and the rates are from `test_depth_target_to_fee` in Electrum's
-    /// `tests/test_fee_policy.py`.
-    #[test]
-    fn a_histogram_rate_gets_ahead_of_the_band_that_crosses_the_target() {
-        let buckets = [
-            bucket(49, 100_110),
-            bucket(10, 121_301),
-            bucket(6, 153_731),
-            bucket(5, 125_872),
-            bucket(1, 36_488_810),
-        ];
-        for (target_vsize, sat_per_vb) in
-            [(1_000_000, 2), (500_000, 6), (250_000, 7), (200_000, 11), (100_000, 50)]
-        {
-            assert_eq!(
-                rate_ahead_of(target_vsize, &buckets),
-                Some(kwu(sat_per_vb * 250)),
-                "{target_vsize}"
-            );
-        }
-        assert_eq!(rate_from_histogram(1, &buckets), Some(kwu(2 * 250)));
-    }
-
-    #[test]
-    fn a_histogram_out_of_order_has_no_rate_to_offer() {
-        let ascending = [bucket(1, 36_488_810), bucket(5, 125_872), bucket(49, 100_110)];
-        assert_eq!(normal_rate(&BITCOIN, &ascending), None);
     }
 
     #[test]

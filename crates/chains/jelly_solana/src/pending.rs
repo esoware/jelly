@@ -1,29 +1,20 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use jelly_core::{
-    Amount, AssetId, EndpointLabel, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder,
-    TxSource,
-};
+use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
 use serde::{Deserialize, Serialize};
 
-use crate::client::{StatusReading, Tip};
+use crate::client::Tip;
 use crate::config::{NATIVE, SolanaConfig};
 use crate::rpc::{ListedSend, SignatureStatus};
 use crate::sign;
 
-/// Agave's `MAX_PROCESSING_AGE`.
-pub(crate) const BLOCKHASH_BLOCKS: u64 = 150;
+const BLOCKHASH_BLOCKS: u64 = 150;
 
 /// Far past what mainnet needs, since it skips about one slot in twenty.
 const MAX_SLOTS_PER_BLOCK: u64 = 2;
 
-/// For a stretch that skipped more.
+/// About ten minutes, for a stretch that skipped more.
 const SKIPPED_SLOTS: u64 = 1_500;
-
-/// Far longer than mainnet takes for the blocks of a window, about a minute.
-const WINDOW_SECS: i64 = 300;
-
-const LONG_CLOSED_SECS: i64 = 3_600;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,39 +26,16 @@ pub(crate) struct Tracked {
     pub(crate) amount: u64,
     pub(crate) recipient: String,
     pub(crate) expiry_height: u64,
-    /// The Unix time by which its window is closed, whatever an endpoint says. Set by the first pass
-    /// that follows it, and missing in a send 0.5.0 stored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) closes_secs: Option<i64>,
     /// The fee and any rent deposit. Zero in a send an older build stored.
     #[serde(default)]
     pub(crate) charge_lamports: u64,
     /// Base64. A signed transaction is public, so storing it is safe.
     pub(crate) raw: String,
-    /// Endpoints that took it. A node retries what it took by itself and ignores a resend.
-    #[serde(skip)]
-    pub(crate) had_by: Vec<EndpointLabel>,
 }
 
 impl Tracked {
     pub(crate) fn raw_bytes(&self) -> Option<Vec<u8>> {
         BASE64.decode(&self.raw).ok()
-    }
-
-    pub(crate) fn date(&mut self, block_height: u64, now_secs: i64) {
-        let latest = now_secs.saturating_add(WINDOW_SECS);
-        self.closes_secs = Some(match self.closes_secs {
-            // Later only if the local clock was set back since.
-            Some(closes_secs) => closes_secs.min(latest),
-            None if block_height > self.expiry_height => now_secs,
-            None => latest,
-        });
-    }
-
-    /// For an hour by the local clock.
-    pub(crate) fn is_long_closed(&self, now_secs: i64) -> bool {
-        self.closes_secs
-            .is_some_and(|closes_secs| now_secs.saturating_sub(closes_secs) >= LONG_CLOSED_SECS)
     }
 
     fn amount(&self) -> Amount {
@@ -92,9 +60,7 @@ impl Tracked {
 
     /// For one whose submission never got to record it.
     pub(crate) fn sent_record(&self) -> TxRecord {
-        self.record(self.asset, self.direction(), self.amount(), TxOutcome::Unknown)
-            .source(TxSource::Broadcast)
-            .build()
+        self.record(self.asset, self.direction(), self.amount(), TxOutcome::Unknown).build()
     }
 
     /// Carries no fee, so the store keeps its figure until the signature walk writes the
@@ -165,21 +131,19 @@ pub(crate) enum Verdict {
     Expired,
 }
 
-pub(crate) fn landed(status: &SignatureStatus) -> Verdict {
-    Verdict::Landed {
-        slot: status.slot,
-        is_failed: status.err.is_some(),
-        is_settled: status.is_settled(),
-    }
-}
-
-pub(crate) fn verdict(reading: &StatusReading, tip: Tip, expiry_height: u64) -> Verdict {
-    match reading.status {
-        Some(ref status) => landed(status),
-        None if tip.slot_past(expiry_height).is_some_and(|past| past <= reading.slot) => {
-            Verdict::Expired
-        }
-        None => Verdict::InFlight,
+pub(crate) fn verdict(
+    status: Option<&SignatureStatus>,
+    block_height: u64,
+    expiry_height: u64,
+) -> Verdict {
+    match status {
+        Some(status) => Verdict::Landed {
+            slot: status.slot,
+            is_failed: status.err.is_some(),
+            is_settled: status.is_settled(),
+        },
+        None if block_height <= expiry_height => Verdict::InFlight,
+        None => Verdict::Expired,
     }
 }
 
@@ -213,7 +177,7 @@ impl Listing {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{TokenId, TxDetection, test_util::endpoint};
+    use jelly_core::{TokenId, TxDetection};
 
     use super::*;
     use crate::fixtures;
@@ -223,50 +187,38 @@ mod tests {
         fixtures::tracked("sig", 7)
     }
 
-    const TIP: Tip = Tip { slot: 1_000, block_height: 331 };
-
-    fn landed(slot: u64, is_failed: bool, level: Commitment) -> StatusReading {
-        let status = SignatureStatus {
+    fn status(slot: u64, is_failed: bool, level: Option<Commitment>) -> SignatureStatus {
+        SignatureStatus {
             slot,
             err: is_failed.then(|| TransactionFailure::new("InstructionError")),
-            confirmation_status: Some(level),
-        };
-        StatusReading { status: Some(status), slot: 100, endpoint: endpoint() }
+            confirmation_status: level,
+        }
     }
 
     #[test]
     fn a_status_means_it_landed_and_settles_only_on_a_vote() {
-        let seen = landed(100, false, Commitment::Processed);
+        let seen = status(100, false, Some(Commitment::Processed));
         assert_eq!(
-            verdict(&seen, TIP, 330),
+            verdict(Some(&seen), 1, 330),
             Verdict::Landed { slot: 100, is_failed: false, is_settled: false }
         );
-        let voted = landed(100, false, Commitment::Confirmed);
+        let voted = status(100, false, Some(Commitment::Confirmed));
         assert_eq!(
-            verdict(&voted, TIP, 330),
+            verdict(Some(&voted), 1, 330),
             Verdict::Landed { slot: 100, is_failed: false, is_settled: true }
         );
-        let reverted = landed(100, true, Commitment::Finalized);
+        let reverted = status(100, true, Some(Commitment::Finalized));
         assert_eq!(
-            verdict(&reverted, TIP, 330),
+            verdict(Some(&reverted), 1, 330),
             Verdict::Landed { slot: 100, is_failed: true, is_settled: true }
         );
     }
 
     #[test]
-    fn no_status_is_in_flight_until_the_answers_own_slot_is_past_the_window() {
-        let silent_at = |slot| StatusReading { status: None, slot, endpoint: endpoint() };
-        for (block_height, slot, expected) in [
-            (1, 1_000, Verdict::InFlight),
-            (330, 1_000, Verdict::InFlight),
-            (331, 999, Verdict::InFlight),
-            (331, 1_000, Verdict::Expired),
-            (340, 990, Verdict::InFlight),
-            (340, 991, Verdict::Expired),
-        ] {
-            let tip = Tip { block_height, ..TIP };
-            assert_eq!(verdict(&silent_at(slot), tip, 330), expected, "{block_height} at {slot}");
-        }
+    fn no_status_is_in_flight_until_the_block_height_passes_the_window() {
+        assert_eq!(verdict(None, 1, 330), Verdict::InFlight);
+        assert_eq!(verdict(None, 330, 330), Verdict::InFlight, "the last valid height still is");
+        assert_eq!(verdict(None, 331, 330), Verdict::Expired);
     }
 
     #[test]
@@ -320,7 +272,7 @@ mod tests {
         assert_eq!(landed.direction, TxDirection::Outgoing);
         assert_eq!(landed.detection, TxDetection::Full);
         assert_eq!(landed.amount, Amount::from_base_units(1_000));
-        assert_eq!(landed.height.value(), Some(100));
+        assert_eq!(landed.height, Some(100));
         assert_eq!(landed.confirmations, 6);
         assert_eq!(landed.fee, None, "a fee that was charged is not overwritten with an estimate");
         assert_eq!(landed.rent, None, "nor a rent the review estimated");
@@ -333,7 +285,7 @@ mod tests {
         assert_eq!(dead.outcome, TxOutcome::Failed);
         assert_eq!(dead.fee, Some(Amount::ZERO), "nothing was charged");
         assert_eq!(dead.rent, Some(Amount::ZERO), "and no account was opened");
-        assert_eq!(dead.height.value(), None);
+        assert_eq!(dead.height, None);
         assert_eq!(dead.timestamp, Some(1_700_000_000));
     }
 

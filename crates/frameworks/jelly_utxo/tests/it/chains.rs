@@ -89,10 +89,10 @@ fn each_table_carries_its_reference_wallets_fee_policy() {
 #[test]
 fn each_table_signals_and_offers_replacement_as_its_nodes_honor_it() {
     for (params, should_signal, bump_method) in [
-        (BITCOIN, true, Some(BumpMethod::Replace { level_step: kwu(250) })),
+        (BITCOIN, true, Some(BumpMethod::Replace)),
         (LITECOIN, true, Some(BumpMethod::ChildPaysForParent)),
         (BITCOIN_CASH, false, None),
-        (DOGECOIN, true, Some(BumpMethod::Replace { level_step: kwu(25_000) })),
+        (DOGECOIN, true, Some(BumpMethod::Replace)),
     ] {
         assert_eq!(params.should_signal_replacement, should_signal, "{}", params.chain);
         assert_eq!(params.bump_method, bump_method, "{}", params.chain);

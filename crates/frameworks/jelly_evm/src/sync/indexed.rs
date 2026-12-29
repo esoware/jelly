@@ -2,24 +2,26 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{AssetId, Backoff, Clock, Deadline, TxRecord, WalletEvent, confirmations};
+use jelly_core::{AssetId, Backoff, Clock, Deadline, TokenNews, TxRecord, WalletEvent};
+use jelly_net::NetError;
 
 use super::balances::{Explained, Sheet, Sheets};
-use super::news::News;
 use super::reorg::{drop_reorganized, positions_of};
-use super::{PassInputs, READ_BATCH, TARGET};
+use super::{PassInputs, TARGET};
 use crate::cursor::{Frontier, Newest, ScanCursor, Window};
-use crate::error::{EvmError, HistoryFailure};
+use crate::error::EvmError;
+use crate::etherscan::HistoryRefusal;
 use crate::history::{HistoryApi, HistoryPage, HistoryRow, InternalRow, NativeRow, TokenRow};
-use crate::record::{self, NodeFacts};
+use crate::record;
 use crate::watched::Watched;
+
+/// Every pass reads the service for this long after a change, however many rows come back. A row
+/// listed late belongs to an earlier change and says nothing about this one.
+const NEWS_WINDOW: Duration = Duration::from_secs(120);
 
 /// The wait doubles from here up to the sweep, so a transfer listed after the news window shows up
 /// about as late as the service listed it.
 const FIRST_REREAD: Duration = Duration::from_secs(60);
-
-/// A read is three requests, keyless Routescan allows 10,000 a day, and two networks use it.
-const SWEEP_PER_ADDRESS: Duration = Duration::from_secs(60);
 
 /// A coin change no row explains by then becomes a balance delta. Sooner, a transfer listed late
 /// would be recorded twice.
@@ -27,7 +29,9 @@ const DELTA_DELAY: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Default)]
 pub(super) struct Indexing {
-    news: News,
+    sheet: Sheet,
+    news_until: Option<Deadline>,
+    token_news: TokenNews,
     delta_at: Option<Deadline>,
     reread: Backoff,
     has_read_all: bool,
@@ -39,36 +43,11 @@ pub(super) struct Indexing {
     /// records must be emitted again.
     emitted: HashSet<TxRecord>,
     emitted_to: Option<u64>,
-    /// Nothing about a mined transaction changes, so each is read once.
-    facts: NodeFacts,
-    /// What the service lists at the nonce of a send still followed, once it is deep.
-    mined_at_nonce: HashMap<u64, B256>,
+    /// A mined transaction's receipt never changes, so each is read once.
+    receipt_fee_wei: HashMap<B256, u128>,
 }
 
 impl Indexing {
-    pub(super) fn mined_at(&self, nonce: u64) -> Option<B256> {
-        self.mined_at_nonce.get(&nonce).copied()
-    }
-
-    fn note_nonces(
-        &mut self,
-        inputs: &PassInputs<'_>,
-        owner: Address,
-        rows: &[NativeRow],
-        tip: u64,
-    ) {
-        let target = inputs.params.confirmations_target;
-        let ledger = inputs.ledger.lock();
-        for row in rows.iter().filter(|row| row.from == owner) {
-            if let Some(nonce) = row.nonce
-                && confirmations(Some(row.block_number), tip) >= target
-                && ledger.outbound(owner, None).any(|(sent, _)| sent.nonce() == nonce)
-            {
-                self.mined_at_nonce.insert(nonce, row.hash);
-            }
-        }
-    }
-
     pub(super) const fn has_read_all(&self) -> bool {
         self.has_read_all
     }
@@ -77,8 +56,24 @@ impl Indexing {
         self.reread.hurry();
     }
 
+    fn has_news(&self, clock: &dyn Clock) -> bool {
+        self.news_until.is_some_and(|until| !until.is_expired(clock))
+    }
+
+    fn has_token_news(&mut self, sheet: &Sheet, inputs: &PassInputs<'_>) -> bool {
+        let mut has_news = false;
+        let changes = self.sheet.tokens.iter().zip(&sheet.tokens);
+        for (token, (before, now)) in inputs.tokens.all().iter().zip(changes) {
+            let wait = inputs.config.history_sweep;
+            if before != now && self.token_news.admit(token.asset(), wait, inputs.clock) {
+                has_news = true;
+            }
+        }
+        has_news
+    }
+
     fn is_due(&self, clock: &dyn Clock) -> bool {
-        self.news.is_fresh(clock) || self.reread.is_due(clock)
+        self.has_news(clock) || self.reread.is_due(clock)
     }
 
     fn is_deferring(&self, clock: &dyn Clock) -> bool {
@@ -90,8 +85,7 @@ impl Indexing {
 pub(super) struct Indexed {
     pub(super) explanations: BTreeMap<i64, Explained>,
     pub(super) new_txids: BTreeMap<i64, BTreeSet<B256>>,
-    /// How long the service won't serve this network.
-    pub(super) outage: Option<Duration>,
+    pub(super) is_unserved: bool,
 }
 
 /// An address with a recent change or a truncated or skipped read is deferred, because the service
@@ -111,8 +105,6 @@ pub(super) async fn indexed_history(
     // One node can answer with another chain's height, so no read counts past the lower of two.
     let indexed = tip.min(sheets.height).saturating_sub(inputs.params.indexer_lag_blocks());
     let overlap = inputs.params.rescan_overlap_blocks();
-    let addresses = u32::try_from(watched.len()).unwrap_or(u32::MAX);
-    let sweep = inputs.config.history_sweep.max(SWEEP_PER_ADDRESS.saturating_mul(addresses));
     indexing_by_address.retain(|id, _| watched.iter().any(|entry| entry.address_id == *id));
     let mut entries: Vec<(&Watched, &Sheet)> = watched.iter().zip(&sheets.rows).collect();
     entries.sort_by_key(|(entry, _)| {
@@ -123,15 +115,22 @@ pub(super) async fn indexed_history(
     for (entry, sheet) in entries {
         let address_id = entry.address_id;
         let mut cursor = cursors.get(&address_id).cloned().unwrap_or_default();
-        // Across a restart only the judged native balance is remembered.
-        let has_changed_since = cursor
-            .native_balance
-            .zip(sheet.native)
-            .is_some_and(|(judged, balance)| balance != judged);
+        let has_coin_news = match indexing_by_address.get(&address_id) {
+            Some(last) => (last.sheet.native, last.sheet.nonce) != (sheet.native, sheet.nonce),
+            // Across a restart only the judged native balance is remembered.
+            None => cursor
+                .native_balance
+                .zip(sheet.native)
+                .is_some_and(|(judged, balance)| balance != judged),
+        };
         let state = indexing_by_address.entry(address_id).or_default();
-        let has_coin_news = state.news.note(inputs, sheet, has_changed_since, sweep);
-        if state.emitted_to != cursor.frontiers.forward_to {
+        let has_token_news = state.has_token_news(sheet, inputs);
+        state.sheet = sheet.clone();
+        if state.emitted_to != cursor.forward_to {
             state.emitted.clear();
+        }
+        if has_coin_news || has_token_news {
+            state.news_until = Some(inputs.clock.deadline_in(NEWS_WINDOW));
         }
         if has_coin_news {
             state.delta_at = Some(inputs.clock.deadline_in(DELTA_DELAY));
@@ -167,7 +166,7 @@ pub(super) async fn indexed_history(
                 native.rows(),
                 internal.rows(),
                 tokens.rows(),
-                &mut state.facts,
+                &mut state.receipt_fee_wei,
                 tip,
             )
             .await?;
@@ -175,17 +174,24 @@ pub(super) async fn indexed_history(
         };
         let (native, internal, tokens, Priced { records, unpriced_from }) = match read.await {
             Ok(pages) => pages,
+            // A bot filter answers a proxy or Tor address with HTTP 403.
+            Err(
+                error @ (EvmError::HistoryRefused(
+                    HistoryRefusal::ChainNotCovered
+                    | HistoryRefusal::InvalidKey
+                    | HistoryRefusal::Unclassified,
+                )
+                | EvmError::Net(NetError::Status { status: ..500, .. })),
+            ) => {
+                tracing::info!(
+                    target: TARGET,
+                    %error,
+                    "the history service doesn't serve this network, so history comes from logs and balances"
+                );
+                outcome.is_unserved = true;
+                return outcome;
+            }
             Err(error) => {
-                let failure = error.history_failure();
-                if let HistoryFailure::Outage(outage) = failure {
-                    outcome.outage = Some(outage);
-                    tracing::info!(
-                        target: TARGET,
-                        %error,
-                        "the history service doesn't serve this network, so history comes from logs and balances"
-                    );
-                    return outcome;
-                }
                 tracing::warn!(
                     target: TARGET,
                     address_id,
@@ -195,8 +201,9 @@ pub(super) async fn indexed_history(
                 state.failed_millis = Some(inputs.clock.elapsed_millis());
                 // The reread stays due after a transient failure, so it defers every pass's
                 // judgment until a read succeeds.
-                has_stopped = failure == HistoryFailure::Passing;
+                has_stopped = error.is_transient();
                 if !has_stopped {
+                    let sweep = inputs.config.history_sweep;
                     state.reread.back_off(FIRST_REREAD, sweep, inputs.clock);
                 }
                 if has_stopped || state.is_deferring(inputs.clock) {
@@ -206,7 +213,6 @@ pub(super) async fn indexed_history(
             }
         };
         state.failed_millis = None;
-        state.note_nonces(inputs, entry.owner, native.rows(), tip);
 
         let is_truncated = native.is_truncated()
             || internal.is_truncated()
@@ -228,7 +234,7 @@ pub(super) async fn indexed_history(
             let mut remembered = record.clone();
             remembered.confirmations = 0;
             if !state.emitted.contains(&remembered) {
-                state.news.explain(record.asset);
+                state.token_news.explain(record.asset);
                 cursor.claim(entry.owner, &mut record);
                 inputs.events.emit(WalletEvent::TxDetected(record)).await;
             }
@@ -240,29 +246,26 @@ pub(super) async fn indexed_history(
             .min(covered_to(&tokens, start, indexed))
             .min(unpriced_from.map_or(u64::MAX, |block| block.saturating_sub(1).max(start)));
         let covered = indexed_to.map_or(covered, |to| covered.max(to));
-        let stored_to = cursor.frontiers.forward_to;
-        cursor.frontiers.apply(Window { from: start, to: covered, frontier: Frontier::Forward });
+        let stored_to = cursor.forward_to;
+        cursor.apply(Window { from: start, to: covered, frontier: Frontier::Forward });
         cursor.is_indexed = true;
         let next_start = cursor.history_from(overlap);
         // Finding this `forward_to` stored later proves this pass's write only if this read
         // moved it there and the read remembered before left a different one.
-        if cursor.frontiers.forward_to != stored_to
-            && cursor.frontiers.forward_to != state.emitted_to
-        {
-            read_records
-                .retain(|record| record.height.value().is_none_or(|height| height >= next_start));
+        if cursor.forward_to != stored_to && cursor.forward_to != state.emitted_to {
+            read_records.retain(|record| record.height.is_none_or(|height| height >= next_start));
             state.emitted = read_records;
-            state.emitted_to = cursor.frontiers.forward_to;
+            state.emitted_to = cursor.forward_to;
         }
 
         state.has_read_all = !is_truncated;
         if is_truncated {
             state.reread.hurry();
         } else {
-            if state.news.is_fresh(inputs.clock) {
+            if state.has_news(inputs.clock) {
                 state.reread.restart();
             }
-            state.reread.back_off(FIRST_REREAD, sweep, inputs.clock);
+            state.reread.back_off(FIRST_REREAD, inputs.config.history_sweep, inputs.clock);
         }
         let has_coin_change = cursor.native_balance.is_some()
             && sheet.native.is_some()
@@ -286,6 +289,9 @@ pub(super) async fn indexed_history(
     outcome
 }
 
+/// Public nodes refuse a long history's receipts in one batch.
+pub(super) const RECEIPT_BATCH: usize = 20;
+
 #[derive(Debug)]
 struct Priced {
     records: Vec<TxRecord>,
@@ -300,63 +306,56 @@ async fn records_of(
     native: &[NativeRow],
     internal: &[InternalRow],
     tokens: &[TokenRow],
-    facts: &mut NodeFacts,
+    receipt_fee_wei: &mut HashMap<B256, u128>,
     tip: u64,
 ) -> Result<Priced, EvmError> {
+    let mut native = native.to_vec();
     let mut unpriced_from = None;
     if inputs.params.has_l1_data_fee {
+        // Only a bridge deposit runs at a gas price of zero. One to oneself names its own sender on
+        // both layers, and the coin comes from the bridge.
+        for row in native.iter_mut().filter(|row| row.gas_price == Some(0)) {
+            if row.to == Some(row.from) {
+                row.from = Address::ZERO;
+            }
+        }
         let sent: BTreeMap<B256, u64> = native
             .iter()
             .filter(|row| row.from == entry.owner)
             .map(|row| (row.hash, row.block_number))
             .collect();
-        facts.fee_wei.retain(|txid, _| sent.contains_key(txid));
-        facts.mint_wei.retain(|txid, _| sent.contains_key(txid));
-        let free: HashSet<B256> =
-            native.iter().filter(|row| row.gas_price == Some(0)).map(|row| row.hash).collect();
+        receipt_fee_wei.retain(|txid, _| sent.contains_key(txid));
         let mut unpriced: Vec<(u64, B256)> = sent
             .into_iter()
-            .filter(|(txid, _)| !facts.fee_wei.contains_key(txid))
+            .filter(|(txid, _)| !receipt_fee_wei.contains_key(txid))
             .map(|(txid, block)| (block, txid))
             .collect();
         unpriced.sort_unstable();
-        for batch in unpriced.chunks(READ_BATCH) {
+        for batch in unpriced.chunks(RECEIPT_BATCH) {
             let txids: Vec<B256> = batch.iter().map(|(_, txid)| *txid).collect();
-            let newest = batch.last().map_or(0, |(block, _)| *block);
-            // Only a deposit runs at a gas price of zero.
-            let deposits: Vec<B256> =
-                txids.iter().filter(|txid| free.contains(*txid)).copied().collect();
-            let read = async {
-                let mints = if deposits.is_empty() {
-                    Vec::new()
-                } else {
-                    inputs.client.mints_wei(&deposits).await?
-                };
-                Ok::<_, EvmError>((inputs.client.receipts(&txids, newest).await?, mints))
-            };
-            let Some(read) = inputs.in_time(read).await else {
+            let Some(receipts) = inputs.in_time(inputs.client.receipts(&txids)).await else {
                 unpriced_from = batch.first().map(|(block, _)| *block);
                 break;
             };
-            let (receipts, mints) = read?;
-            for (txid, mint) in deposits.iter().zip(mints) {
-                facts.mint_wei.extend(mint.map(|wei| (*txid, wei)));
-            }
-            for (txid, receipt) in txids.iter().zip(receipts) {
-                let is_unknown_deposit = free.contains(txid) && !facts.mint_wei.contains_key(txid);
-                if let Some(fee) = receipt.and_then(|receipt| receipt.fee_wei())
-                    && !is_unknown_deposit
-                {
-                    facts.fee_wei.insert(*txid, fee);
+            for (txid, receipt) in txids.iter().zip(receipts?) {
+                if let Some(fee) = receipt.and_then(|receipt| receipt.fee_wei()) {
+                    receipt_fee_wei.insert(*txid, fee);
                 }
             }
         }
     }
     let coin = inputs.params.native();
-    let mut records = record::of_native(coin, entry, native, internal, facts, tip);
-    let mut transfers = record::weth9_rows(inputs.tokens, entry, native, internal);
+    let mut records = record::of_native(coin, entry, &native, internal, receipt_fee_wei, tip);
+    let mut transfers = record::weth9_rows(inputs.tokens, entry, &native, internal);
     transfers.extend_from_slice(tokens);
-    records.extend(record::of_tokens(inputs.tokens, entry, &transfers, native, facts, tip));
+    records.extend(record::of_tokens(
+        inputs.tokens,
+        entry,
+        &transfers,
+        &native,
+        receipt_fee_wei,
+        tip,
+    ));
     Ok(Priced { records, unpriced_from })
 }
 
@@ -393,7 +392,6 @@ mod tests {
             gas_used: Some(0),
             gas_price: Some(0),
             is_failed: false,
-            nonce: None,
             call: None,
         };
         let reaching = HistoryPage::complete(vec![row.clone()]);

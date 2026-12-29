@@ -70,7 +70,7 @@ mod tests {
 
     use super::*;
     use crate::credentials::Credentials;
-    use crate::proxy::Route;
+    use crate::proxy::HttpRoute;
 
     #[test]
     fn a_link_names_a_public_web_server_over_tls() {
@@ -108,9 +108,9 @@ mod tests {
         // A system proxy that covers no host or skips this one leaves the connection direct.
         let skipping = Matcher::builder().all("http://proxy.example").no("localhost").build();
         for route in [
-            Route::Direct,
-            Route::System(Arc::new(Matcher::builder().build())),
-            Route::System(Arc::new(skipping)),
+            HttpRoute::Direct,
+            HttpRoute::System(Arc::new(Matcher::builder().build())),
+            HttpRoute::System(Arc::new(skipping)),
         ] {
             let client = HttpClient::routed(route).unwrap();
             tokio::select! {
@@ -128,7 +128,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let matcher =
             Matcher::builder().all(format!("http://us%40er:100%25%3Aoff@{address}")).build();
-        let client = HttpClient::routed(Route::System(Arc::new(matcher))).unwrap();
+        let client = HttpClient::routed(HttpRoute::System(Arc::new(matcher))).unwrap();
         let link = PublicLink::parse("https://issuer.example/a.json").unwrap();
         let asked = async {
             let (stream, _) = listener.accept().await.unwrap();

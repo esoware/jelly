@@ -3,14 +3,11 @@ use std::time::Duration;
 
 use jelly_core::{Amount, AssetId, Backoff, Clock, Deadline, TokenNews, TxDirection, TxRecord};
 
-use crate::client::Parent;
 use crate::config::TRX;
 use crate::cursor::{Stream, StreamCursor};
-use crate::rpc::TransactionInfo;
 
 /// The indexer usually lists a transfer within a few blocks of the balance showing it. A move
-/// unexplained for longer may never be a transfer, such as a voting reward, so the rereads take
-/// over.
+/// unexplained for longer may never be a transfer, such as a reward, so the rereads take over.
 const NEWS_WINDOW: Duration = Duration::from_secs(60);
 
 /// The wait doubles from here up to the sweep.
@@ -37,22 +34,6 @@ pub(crate) struct Gate {
     token_news: TokenNews,
     rereads: HashMap<Stream, Reread>,
     pub(crate) reported: HashMap<Stream, Reported>,
-    pub(crate) lookups: HashMap<Stream, Lookups>,
-}
-
-/// Kept across passes, so a block whose lookups outlast one pass is finished by the next ones.
-#[derive(Debug, Default)]
-pub(crate) struct Lookups {
-    /// Only of settled transactions.
-    pub(crate) receipts: HashMap<String, TransactionInfo>,
-    pub(crate) parents: HashMap<String, Parent>,
-}
-
-impl Lookups {
-    pub(crate) fn forget(&mut self, txid: &str) {
-        self.receipts.remove(txid);
-        self.parents.remove(txid);
-    }
 }
 
 /// Rows a stream reported placed, which a walk skips when it reads them again.
@@ -138,10 +119,6 @@ impl Gate {
             || self.rereads.get(&stream).is_none_or(|reread| reread.backoff.is_due(clock))
     }
 
-    pub(crate) fn hurry(&mut self) {
-        self.rereads.values_mut().for_each(|reread| reread.backoff.hurry());
-    }
-
     /// Call after every read, clean or not, so a transaction no endpoint can place isn't
     /// asked about every pass.
     pub(crate) fn schedule_reread(&mut self, stream: Stream, is_read: bool, clock: &dyn Clock) {
@@ -173,7 +150,6 @@ impl Gate {
     }
 }
 
-/// Not by an old row, which a first sync can read long after its balance was seen.
 #[derive(Debug, Default)]
 pub(crate) struct Explained {
     moved: BTreeMap<AssetId, i128>,

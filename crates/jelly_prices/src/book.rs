@@ -100,31 +100,31 @@ impl PriceBook {
         has_changed
     }
 
-    pub(crate) fn apply_pass(&mut self, quotes: &Quotes, now_unix_secs: i64) -> bool {
-        let mut has_changed = false;
+    pub(crate) fn apply_pass(&mut self, quotes: &Quotes, now_unix_secs: i64) -> Published {
+        let mut published = Published::default();
         for quote in &quotes.accepted {
             let usd = Dated { value: quote.usd, as_of_unix_secs: now_unix_secs };
             for asset in quote.ticker.assets() {
-                has_changed |= apply(&mut self.usd_prices, asset, usd);
+                published.tally(apply(&mut self.usd_prices, asset, usd));
             }
         }
         for rate in &quotes.rates {
             let per_dollar = Dated { value: rate.per_dollar, as_of_unix_secs: now_unix_secs };
-            has_changed |= apply(&mut self.rates, rate.currency, per_dollar);
+            published.tally(apply(&mut self.rates, rate.currency, per_dollar));
         }
-        has_changed
+        published
     }
 
-    pub(crate) fn apply_tokens(&mut self, quotes: &[TokenQuote], now_unix_secs: i64) -> bool {
-        let mut has_changed = false;
+    pub(crate) fn apply_tokens(&mut self, quotes: &[TokenQuote], now_unix_secs: i64) -> Published {
+        let mut published = Published::default();
         for &TokenQuote { token, price, as_of_unix_secs } in quotes {
             if as_of_unix_secs < cutoff_unix_secs(now_unix_secs) {
                 continue;
             }
             let usd = Dated { value: price, as_of_unix_secs: as_of_unix_secs.min(now_unix_secs) };
-            has_changed |= apply(&mut self.usd_prices, AssetId::Token(token.into()), usd);
+            published.tally(apply(&mut self.usd_prices, AssetId::Token(token.into()), usd));
         }
-        has_changed
+        published
     }
 
     pub(crate) fn keep_tokens(&mut self, tokens: &BTreeSet<CustomToken>) -> bool {
@@ -176,10 +176,41 @@ impl PriceSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Published {
+    pub(crate) moved: usize,
+    pub(crate) refreshed: usize,
+}
+
+impl Published {
+    const fn tally(&mut self, applied: Applied) {
+        match applied {
+            Applied::Moved => self.moved += 1,
+            Applied::Refreshed => self.refreshed += 1,
+            Applied::Ignored => {}
+        }
+    }
+
+    pub(crate) const fn has_changes(self) -> bool {
+        self.moved > 0 || self.refreshed > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Applied {
+    Ignored,
+    Refreshed,
+    Moved,
+}
+
 /// The last fetched quote wins regardless of timestamp, since ordering by the wall clock
 /// would freeze every record after the clock stepped back.
-fn apply<K: Ord>(entries: &mut BTreeMap<K, Dated>, key: K, dated: Dated) -> bool {
-    entries.insert(key, dated) != Some(dated)
+fn apply<K: Ord>(entries: &mut BTreeMap<K, Dated>, key: K, dated: Dated) -> Applied {
+    match entries.insert(key, dated) {
+        Some(previous) if previous == dated => Applied::Ignored,
+        Some(previous) if previous.value == dated.value => Applied::Refreshed,
+        Some(_) | None => Applied::Moved,
+    }
 }
 
 fn cutoff_unix_secs(now_unix_secs: i64) -> i64 {

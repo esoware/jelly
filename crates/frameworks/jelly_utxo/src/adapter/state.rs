@@ -1,14 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 use bitcoin::Txid;
-use jelly_core::{Clock, Deadline, confirmations};
+use jelly_core::confirmations;
 use jelly_electrum::HistoryEntry;
 
 use crate::adapter::watched::Watched;
 use crate::claim::OutpointClaims;
 use crate::cursor::{CursorPending, SyncCursor};
-use crate::pass::Decoded;
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
 
@@ -26,14 +24,11 @@ pub(super) struct ChainState {
     tip: Option<u32>,
     addresses: BTreeMap<i64, AddressState>,
     unsettled: Unsettled,
-    decoded: BTreeMap<Txid, Arc<Decoded>>,
-    /// When each payment that no server lists counts as unseen.
-    unseen_at: BTreeMap<Txid, Deadline>,
 }
 
 impl ChainState {
-    pub(super) fn at_tip(tip_height: u32, decoded: BTreeMap<Txid, Arc<Decoded>>) -> Self {
-        Self { tip: Some(tip_height), decoded, ..Self::default() }
+    pub(super) fn at_tip(tip_height: u32) -> Self {
+        Self { tip: Some(tip_height), ..Self::default() }
     }
 
     pub(super) fn record(
@@ -54,24 +49,8 @@ impl ChainState {
         self.remember(cursor.pending());
     }
 
-    pub(super) fn has_listed_coins(&self, address_id: i64) -> bool {
-        self.addresses.get(&address_id).is_some_and(|state| state.has_listed_coins)
-    }
-
     pub(super) fn remember<'a>(&mut self, txs: impl IntoIterator<Item = &'a CursorPending>) {
         self.unsettled.extend(txs);
-    }
-
-    /// Call once `self` has all that a pass read, before it takes the place of `last`.
-    pub(super) fn go_on_from(&mut self, last: &Self, unseen_at: Deadline) {
-        let unlisted = self.unsettled.iter().filter(|tx| tx.unlisted.is_some());
-        self.unseen_at = unlisted
-            .map(|tx| (tx.txid, last.unseen_at.get(&tx.txid).copied().unwrap_or(unseen_at)))
-            .collect();
-    }
-
-    pub(super) fn is_unseen(&self, txid: &Txid, clock: &dyn Clock) -> bool {
-        self.unseen_at.get(txid).is_some_and(|at| at.is_expired(clock))
     }
 
     pub(super) const fn unsettled(&self) -> &Unsettled {
@@ -82,14 +61,13 @@ impl ChainState {
         self.tip
     }
 
-    /// Pending transactions a pass of this session read.
-    pub(super) const fn decoded(&self) -> &BTreeMap<Txid, Arc<Decoded>> {
-        &self.decoded
-    }
-
     pub(super) fn spendable(&self, address_id: i64, claims: &OutpointClaims) -> Vec<Utxo> {
         let state = self.addresses.get(&address_id);
         state.map_or_default(|state| claims.spendable(&state.coins))
+    }
+
+    pub(super) fn has_listed_coins(&self, address_id: i64) -> bool {
+        self.addresses.get(&address_id).is_some_and(|state| state.has_listed_coins)
     }
 
     pub(super) fn is_listed(&self, txid: &Txid) -> bool {
@@ -123,7 +101,7 @@ mod tests {
     #[test]
     fn a_confirmed_sighting_is_not_hidden_by_an_earlier_unconfirmed_address() {
         let txid = fixture_txid(1);
-        let mut state = ChainState::at_tip(102, BTreeMap::new());
+        let mut state = ChainState::at_tip(102);
         state.record(1, Vec::new(), &[HistoryEntry { txid, height: None }], true);
         state.record(2, Vec::new(), &[HistoryEntry { txid, height: Some(100) }], true);
 

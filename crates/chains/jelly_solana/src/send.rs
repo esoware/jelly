@@ -3,21 +3,21 @@ use jelly_core::{
     UnsignedTx,
 };
 use solana_hash::Hash;
-use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 
-use crate::address::Payment;
-use crate::client::{Balances, Simulated, SolanaClient};
+use crate::client::{Balances, SolanaClient};
 use crate::config::{NATIVE, SolanaConfig};
 use crate::error::SolanaError;
-use crate::fee::{self, Budget, ComputeUnits, Pricing};
+use crate::fee::{self, ComputeUnits, Pricing};
 use crate::payload::SolanaPayload;
-use crate::rent::{RentCache, RentQuote};
+use crate::preview::sol_text;
+use crate::rent::RentQuote;
 use crate::route::{Leg, Route};
+use crate::rpc::Simulation;
 use crate::state::States;
 use crate::token::TokenTable;
 use crate::watched::Watched;
-use crate::{preview, sign};
+use crate::{address, preview, sign};
 
 const TARGET: &str = "jelly::solana::send";
 
@@ -53,29 +53,20 @@ pub(crate) struct Inputs<'a> {
     pub(crate) states: &'a States,
     pub(crate) watched: &'a [Watched],
     pub(crate) tokens: &'a TokenTable,
-    pub(crate) rent: &'a RentCache,
 }
 
 pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<Plan, SolanaError> {
     let token = inputs.tokens.of_asset(inputs.client, request.asset).await?;
     let chosen_fee = chosen_priority_fee(&request.fee)?;
-    let address_id =
-        request.sole_source().ok_or(SolanaError::Invalid("Choose one address to send from."))?;
+    let address_id = request.sole_source().ok_or(SolanaError::NotOneSource)?;
     let payer = sender(inputs, address_id)?;
-    let Payment { recipient, memo: requested_memo, .. } = Payment::parse(&request.to)
-        .map_err(|reason| SolanaError::InvalidAddress { field: "recipient", reason })?;
-    let comment = request.comment.clone().filter(|comment| !comment.is_empty());
-    if requested_memo.is_some() && comment.is_some() {
-        return Err(SolanaError::Invalid(
-            "The payment request already includes a comment. Clear this field to use it.",
-        ));
-    }
+    let recipient = address::parse("recipient", &request.to)?;
 
     let mut route = match token {
         None => Route::native(payer, recipient),
         Some(token) => Route::token(payer, recipient, token),
     };
-    route.memo = requested_memo.or(comment);
+    route.memo = request.comment.clone().filter(|comment| !comment.is_empty());
     let sampled_accounts = route.writable_accounts();
     // Before the balance, so one that a pass settles in between isn't missed.
     let sends = inputs.states.in_flight(address_id);
@@ -100,23 +91,13 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         inputs.client.optional_reads(&route).await
     };
 
-    let rent = inputs.rent.newest(optional.rent_lamports);
-    let account_rent = rent.minimum(0);
+    let account_rent = RentQuote::new(0, optional.account_rent_lamports);
     let token_account_rent = token
         .filter(|_| route.is_account_creation())
-        .map(|token| rent.minimum(token.account_bytes()));
+        .map(|token| RentQuote::new(token.account_bytes(), optional.token_account_rent_lamports));
 
     let probe = probe_amount(request, route.leg, reads.lamports, reads.available.spendable);
-    // The simulation replaces the blockhash, so the probe carries none.
-    let probe = route.compile(probe, Budget::PROBE, Hash::default());
-    sign::check_size(sign::signed_size(probe.serialize().len()))?;
-    let compiled = ComputeUnits::compiled(route.shape(), route.memo.as_deref());
-    let measured = measure(inputs.client, &probe, compiled).await;
-    let units = measured.units;
-    // The node that simulated may not have seen what the recipient's account holds by now.
-    let loaded_data_limit = measured
-        .loaded_data_bytes
-        .map(|seen| fee::loaded_data_limit(seen.max(reads.recipient_data_bytes)));
+    let (units, has_failed_simulation) = compute_units(inputs.client, &route, probe).await?;
     let market = FeeLevel::ALL.map(|level| {
         Pricing::sampled(
             &optional.fee_samples,
@@ -131,8 +112,9 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
     };
     let amount = match request.amount {
         SendAmount::Max => send_max_amount(route.leg, &reads.available, pricing, units)?,
-        SendAmount::Exact { value } => u64::try_from(value.base_units())
-            .map_err(|_| SolanaError::Invalid("The amount exceeds Solana's limit."))?,
+        SendAmount::Exact { value } => {
+            u64::try_from(value.base_units()).map_err(|_| SolanaError::AmountTooLarge)?
+        }
     };
 
     Ok(Plan {
@@ -140,8 +122,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         amount,
         should_send_max: request.amount == SendAmount::Max,
         units,
-        loaded_data_limit,
-        has_failed_simulation: measured.has_failed,
+        has_failed_simulation,
         pricing,
         market,
         blockhash: reads.blockhash.blockhash,
@@ -151,7 +132,6 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         account_rent,
         token_account_rent,
         recipient_program: reads.recipient_program,
-        has_permanent_delegate: reads.has_permanent_delegate,
     })
 }
 
@@ -175,47 +155,47 @@ fn send_max_amount(
 }
 
 fn sender(inputs: &Inputs<'_>, address_id: i64) -> Result<Pubkey, SolanaError> {
-    inputs.states.sends.ensure_readable()?;
+    inputs.states.sends.ensure_readable().map_err(SolanaError::Cursor)?;
     inputs
         .watched
         .iter()
         .find(|entry| entry.address_id == address_id)
         .map(|entry| entry.owner)
-        .ok_or(SolanaError::Invalid("This address is no longer available in this wallet."))
+        .ok_or(SolanaError::NotWatched { address_id })
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Measured {
-    units: ComputeUnits,
-    loaded_data_bytes: Option<u32>,
-    has_failed: bool,
-}
-
-/// A failure is told and not acted on, since the node may not have seen money that just arrived.
-async fn measure(
+/// With whether the test run failed. The review only warns of it, since the node may not have seen
+/// money that just arrived.
+async fn compute_units(
     client: &SolanaClient,
-    probe: &VersionedMessage,
-    compiled: ComputeUnits,
-) -> Measured {
-    let (units, loaded_data_bytes, has_failed) = match client.simulate(probe).await {
-        Ok(Simulated::Ran { units, loaded_data_bytes }) => (units, loaded_data_bytes, false),
-        Ok(Simulated::Failed) => (None, None, true),
+    route: &Route,
+    probe: u64,
+) -> Result<(ComputeUnits, bool), SolanaError> {
+    // The simulation replaces the blockhash, so the probe carries none.
+    let message = route.compile(probe, ComputeUnits::MAX, 0, Hash::default());
+    let (consumed, has_failed) = match client.simulate(&message).await {
+        // Only for a fee payer the system program doesn't own, which no signature can change.
+        Ok(Simulation { err: Some(failure), .. }) if failure.name() == "InvalidAccountForFee" => {
+            return Err(SolanaError::PayerNotAWallet);
+        }
+        Ok(simulation) if simulation.err.is_some() => (None, true),
+        Ok(simulation) => (simulation.units_consumed, false),
         Err(error) => {
             tracing::warn!(
                 target: TARGET,
                 %error,
-                "no endpoint simulated a transfer; the compiled limit is used and the preview \
-                 says so"
+                "a compute unit measurement failed; the compiled limit is used and the \
+                 preview says so"
             );
-            (None, None, false)
+            (None, false)
         }
     };
-    let units = units.and_then(|units| ComputeUnits::measured(units).ok()).unwrap_or(compiled);
-    Measured { units, loaded_data_bytes, has_failed }
+    let measured = consumed.filter(|units| *units > 0).map(ComputeUnits::measured);
+    let compiled = || ComputeUnits::compiled(route.shape(), route.memo.as_deref());
+    Ok((measured.and_then(Result::ok).unwrap_or_else(compiled), has_failed))
 }
 
-/// The amount of the payment, so that a failure is about the payment. One that overdraws an account
-/// or leaves one below the rent minimum fails too, and the build says so by itself.
+/// The amount of the payment, so that a failure is about the payment.
 ///
 /// Pending sends haven't landed in it, so a native send-max is simulated at the whole balance.
 fn probe_amount(request: &TxRequest, leg: Leg, lamports: u64, spendable: u64) -> u64 {
@@ -235,7 +215,6 @@ pub(crate) struct Plan {
     pub(crate) amount: u64,
     pub(crate) should_send_max: bool,
     pub(crate) units: ComputeUnits,
-    pub(crate) loaded_data_limit: Option<u32>,
     pub(crate) has_failed_simulation: bool,
     pub(crate) pricing: Pricing,
     /// In [`FeeLevel::ALL`] order.
@@ -247,7 +226,6 @@ pub(crate) struct Plan {
     pub(crate) account_rent: RentQuote,
     pub(crate) token_account_rent: Option<RentQuote>,
     pub(crate) recipient_program: Option<Pubkey>,
-    pub(crate) has_permanent_delegate: bool,
 }
 
 impl Plan {
@@ -288,15 +266,11 @@ impl Plan {
         self.token_account_rent.map_or(0, RentQuote::lamports)
     }
 
-    /// What the payment costs besides its amount.
-    fn charge(&self) -> Result<u64, SolanaError> {
-        self.fee()?
-            .checked_add(self.deposit())
-            .ok_or(SolanaError::Overflow { what: "the total cost" })
-    }
-
     pub(crate) fn lamports_out(&self) -> Result<u64, SolanaError> {
-        let mut total = self.charge()?;
+        let mut total = self
+            .fee()?
+            .checked_add(self.deposit())
+            .ok_or(SolanaError::Overflow { what: "the total cost" })?;
         if matches!(self.route.leg, Leg::Native) {
             total = total
                 .checked_add(self.amount)
@@ -306,16 +280,26 @@ impl Plan {
     }
 
     /// Why the network would refuse what the transfer leaves in either account.
-    pub(crate) fn rent_shortfall(&self, remainder: u64) -> Option<SolanaError> {
+    pub(crate) fn rent_shortfall(&self, remainder: u64) -> Option<String> {
         let minimum = self.account_rent.lamports();
-        // One that is below it already may go on to spend.
-        if remainder > 0 && remainder < minimum && self.lamports >= minimum {
-            return Some(SolanaError::LeftoverBelowRent { lamports: remainder, minimum });
-        }
         let is_new_account =
             matches!(self.route.leg, Leg::Native) && !self.route.has_destination_account;
-        (is_new_account && self.amount < minimum)
-            .then_some(SolanaError::NewAccountBelowRent { lamports: self.amount, minimum })
+        // An account that is below it already may go on to spend.
+        if remainder > 0 && remainder < minimum && self.lamports >= minimum {
+            Some(format!(
+                "This leaves {}, below the {} rent minimum. The network will reject this transfer.",
+                sol_text(remainder),
+                sol_text(minimum)
+            ))
+        } else if is_new_account && self.amount < minimum {
+            Some(format!(
+                "The recipient needs a new account. The network will reject {} because it is below the {} rent minimum.",
+                sol_text(self.amount),
+                sol_text(minimum)
+            ))
+        } else {
+            None
+        }
     }
 
     /// The same payment at the same fee, in other bytes.
@@ -326,28 +310,28 @@ impl Plan {
         Ok(())
     }
 
-    fn payload(&self) -> Result<SolanaPayload, SolanaError> {
-        let budget = Budget {
-            units: self.units,
-            micro_lamports_per_unit: self.pricing.micro_lamports_per_unit,
-            loaded_data_bytes: self.loaded_data_limit,
-        };
-        let message = self.route.compile(self.amount, budget, self.blockhash);
-        Ok(SolanaPayload::new(
-            message,
-            self.route.payer,
-            self.expiry_height,
-            self.route.leg.asset(),
+    fn payload(&self) -> SolanaPayload {
+        let message = self.route.compile(
             self.amount,
-            self.charge()?,
-            self.route.recipient.to_string(),
-        ))
+            self.units,
+            self.pricing.micro_lamports_per_unit,
+            self.blockhash,
+        );
+        SolanaPayload {
+            message_bytes: message.serialize(),
+            message,
+            payer: self.route.payer,
+            expiry_height: self.expiry_height,
+            asset: self.route.leg.asset(),
+            amount: self.amount,
+            recipient: self.route.recipient.to_string(),
+        }
     }
 }
 
 fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
     if plan.amount == 0 {
-        return Err(SolanaError::Invalid("Enter an amount above zero."));
+        return Err(SolanaError::AmountZero);
     }
     if let Leg::Token { token, .. } = plan.route.leg {
         let held = plan.available.spendable;
@@ -368,18 +352,21 @@ fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
         }
     })?;
     match plan.rent_shortfall(remainder) {
-        Some(refusal) if !plan.account_rent.is_ceiling() => Err(refusal),
+        Some(refusal) if !plan.account_rent.is_ceiling() => {
+            Err(SolanaError::Invalid(refusal.into()))
+        }
         _ => Ok(remainder),
     }
 }
 
 pub(crate) fn build(mut plan: Plan, states: &States) -> Result<UnsignedTx, SolanaError> {
     let remainder = check_affordable(&plan)?;
-    let mut payload = plan.payload()?;
-    while !states.claim_message(payload.message_bytes(), plan.expiry_height) {
+    let mut payload = plan.payload();
+    while !states.claim_message(&payload.message_bytes, plan.expiry_height) {
         plan.vary()?;
-        payload = plan.payload()?;
+        payload = plan.payload();
     }
+    sign::check_size(sign::signed_size(payload.message_bytes.len()))?;
     let preview = preview::of(&plan, &payload, remainder)?;
     Ok(UnsignedTx { preview, payload: TxPayload::new(payload), replaces: None })
 }

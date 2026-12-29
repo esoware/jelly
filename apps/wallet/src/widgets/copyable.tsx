@@ -8,7 +8,6 @@ import { Icon } from "@/ui/icon.tsx"
 import type { IconName } from "@/ui/icon.tsx"
 import { Mono } from "@/ui/mono.tsx"
 import { Row } from "@/ui/row.tsx"
-import { notify } from "@/ui/toast.tsx"
 
 const RESULT_TIMEOUT_MS = 1400
 
@@ -32,15 +31,9 @@ interface CopyButtonProps {
     value: string
     size?: "icon-sm" | "icon-xs" | undefined
     isSensitive?: boolean | undefined
-    onCopied?: (() => void) | undefined
 }
 
-export function CopyButton({
-    value,
-    size = "icon-xs",
-    isSensitive = false,
-    onCopied,
-}: CopyButtonProps) {
+export function CopyButton({ value, size = "icon-xs", isSensitive = false }: CopyButtonProps) {
     const [feedback, setFeedback] = useState<{ result: CopyResult } | null>(null)
     const state: CopyState = feedback?.result ?? "idle"
 
@@ -59,9 +52,6 @@ export function CopyButton({
     async function copy(): Promise<void> {
         const isCopied = await copyToClipboard(value, isSensitive)
         setFeedback({ result: isCopied ? "copied" : "failed" })
-        if (isCopied) {
-            onCopied?.()
-        }
     }
 
     return (
@@ -75,36 +65,6 @@ export function CopyButton({
             }}
         >
             <Icon name={GLYPHS[state]} />
-        </Button>
-    )
-}
-
-interface ClearClipboardButtonProps {
-    size?: "md" | "sm" | undefined
-    className?: string | undefined
-    onCleared: () => void
-}
-
-export function ClearClipboardButton({ size, className, onCleared }: ClearClipboardButtonProps) {
-    async function clear(): Promise<void> {
-        if (await copyToClipboard("")) {
-            notify.success("Clipboard cleared")
-            onCleared()
-        } else {
-            notify.warning("Could not clear the clipboard")
-        }
-    }
-
-    return (
-        <Button
-            variant="ghost"
-            size={size}
-            className={className}
-            onClick={() => {
-                void clear()
-            }}
-        >
-            Clear clipboard
         </Button>
     )
 }

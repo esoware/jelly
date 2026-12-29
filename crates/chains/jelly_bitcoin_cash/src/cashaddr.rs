@@ -54,9 +54,8 @@ impl CashAddr {
         text
     }
 
-    /// The spec refuses a mix of cases across the separator too. A prefix typed or linked as a URI
-    /// scheme has no case, though, and a browser writes it in lower case before an upper case
-    /// payload.
+    /// The spec refuses a mix of cases across the separator too, but a browser writes a URI scheme in
+    /// lower case, whatever the payload.
     pub(crate) fn decode(text: &str, default_prefix: &str) -> Result<Self, Error> {
         let (prefix, payload) = match text.split_once(SEPARATOR) {
             Some((prefix, payload)) => (prefix.to_ascii_lowercase(), payload),

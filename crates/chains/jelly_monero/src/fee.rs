@@ -4,8 +4,6 @@ use monero_interface::FeeRate;
 use crate::config::MoneroConfig;
 use crate::error::MoneroError;
 use crate::params::RING_LEN;
-use crate::select::{Coin, input_count, select};
-use crate::subaddress::Subaddress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoneroPriority {
@@ -17,8 +15,7 @@ pub(crate) enum MoneroPriority {
 /// For a rate the user enters.
 pub(crate) const MAX_PICONERO_PER_WEIGHT: u64 = 100_000_000;
 
-/// Per unit of weight, as wallet2 bounds the first three tiers. Its `MAX_2021_FEES_PER_BYTE` is the
-/// most each can cost under the fee rules of 2021.
+/// wallet2's `MAX_2021_FEES_PER_BYTE`, the most each tier can cost under the fee rules of 2021.
 pub(crate) const TIER_CEILINGS_PICONERO: [u64; 3] = [1_200_000, 4_700_000, 19_000_000];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,28 +199,51 @@ pub(crate) fn is_worth_spending(amount_piconero: u64, rate: FeeRate) -> bool {
     u128::from(amount_piconero) > u128::from(rate.per_weight()) * u128::from(input_weight)
 }
 
-/// Each level chooses coins again, since a dearer rate can need one more.
+/// Expects the amounts of a sweep largest first. The build starts from this count too, so a quote
+/// and its build agree on inputs.
+pub(crate) fn inputs_for(
+    amounts_piconero: impl IntoIterator<Item = u64>,
+    target_piconero: Option<u64>,
+    rate: FeeRate,
+) -> usize {
+    let Some(target_piconero) = target_piconero else {
+        return amounts_piconero
+            .into_iter()
+            .take_while(|&amount| is_worth_spending(amount, rate))
+            .count()
+            .max(1);
+    };
+    let mut held_piconero: u128 = 0;
+    let mut count = 0;
+    for amount in amounts_piconero {
+        count += 1;
+        held_piconero += u128::from(amount);
+        let projected = estimate_fee(rate, count);
+        if held_piconero >= u128::from(target_piconero) + projected.base_units() {
+            break;
+        }
+    }
+    count.max(1)
+}
+
+/// Each level recounts inputs, since a dearer rate can need one more.
 pub(crate) fn quote(
     config: &MoneroConfig,
     ladder: &FeeLadder,
     rate: FeeRate,
-    coins: &[Coin],
-    from: Subaddress,
+    amounts_piconero: &[u64],
     target_piconero: Option<u64>,
 ) -> FeeQuote {
-    let fee_at = |rate: FeeRate| {
-        let inputs = input_count(coins, from, target_piconero, rate, config.max_inputs);
-        estimate_fee(rate, inputs)
+    let input_count = |rate: FeeRate| {
+        inputs_for(amounts_piconero.iter().copied(), target_piconero, rate)
+            .clamp(1, config.max_inputs)
     };
+    let fee_at = |rate: FeeRate| estimate_fee(rate, input_count(rate));
     let fee = fee_at(rate);
     let max_amount = if target_piconero.is_none() {
-        let swept = select(coins, from, None, rate, config.max_inputs).ok();
-        let held: u128 = swept
-            .into_iter()
-            .flat_map(|swept| swept.coins)
-            .map(|at| u128::from(coins[at].amount_piconero))
-            .sum();
-        Amount::from_base_units(held).checked_sub(fee)
+        let held_piconero =
+            amounts_piconero.iter().take(input_count(rate)).map(|&amount| u128::from(amount)).sum();
+        Amount::from_base_units(held_piconero).checked_sub(fee)
     } else {
         None
     };
@@ -313,13 +333,7 @@ mod tests {
         let ladder = FeeLadder::new([20_000, 80_000, 320_000], 10_000).expect("a usable ladder");
         let config = MoneroConfig::default();
         let fast = ladder.rate(MoneroPriority::Elevated);
-        let coin = Coin {
-            amount_piconero: 10_000_000_000,
-            height: 1,
-            txid: [1; 32],
-            subaddress: Subaddress::PRIMARY,
-        };
-        let quote = quote(&config, &ladder, fast, &[coin], Subaddress::PRIMARY, Some(1_000));
+        let quote = quote(&config, &ladder, fast, &[10_000_000_000], Some(1_000));
         assert_eq!(quote.custom, Some(FeeSelection::Rate { rate: String::from("320000") }));
         let levels: Vec<FeeLevel> = quote.levels.iter().map(|row| row.level).collect();
         assert_eq!(levels, FeeLevel::ALL);
@@ -350,6 +364,31 @@ mod tests {
             "a short answer cannot be judged"
         );
         assert_eq!(automatic_priority(0, &quiet, 0), MoneroPriority::Normal);
+    }
+
+    #[test]
+    fn the_input_count_stops_at_the_first_coin_that_covers_the_payment_and_its_fee() {
+        let rate = FeeRate::new(1, 1).expect("a usable rate");
+        let one_input = estimate_weight(1);
+        let coins = [one_input + 500, 10_000, 10_000];
+
+        assert_eq!(
+            inputs_for(coins, Some(400), rate),
+            1,
+            "the first coin covers the payment and the fee"
+        );
+        assert_eq!(inputs_for(coins, Some(600), rate), 2, "and one piconero more does not");
+        assert_eq!(inputs_for(coins, None, rate), 3, "a sweep spends every coin it was given");
+        assert_eq!(
+            inputs_for([], Some(1), rate),
+            1,
+            "never zero: an empty set is still one transaction's worth of estimate"
+        );
+        assert_eq!(
+            inputs_for(coins, Some(u64::MAX), rate),
+            3,
+            "a payment nothing covers takes everything there is"
+        );
     }
 
     #[test]

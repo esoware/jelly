@@ -1,7 +1,5 @@
-use std::num::NonZeroU64;
-
-use jelly_core::{ChainId, SpkiPin, Transport};
-use serde::{Deserialize, Deserializer, de::Error as _};
+use jelly_core::{ChainId, Transport};
+use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 pub struct DefaultEndpoint {
@@ -9,17 +7,7 @@ pub struct DefaultEndpoint {
     pub transport: Transport,
     pub note: Option<String>,
     /// For a host that takes requests from a caller without a key only this far apart.
-    pub min_interval_millis: Option<NonZeroU64>,
-    /// As `openssl x509 -pubkey | openssl pkey -pubin -outform der | sha256sum` prints it.
-    #[serde(default, deserialize_with = "spki_pin")]
-    pub spki_sha256: Option<SpkiPin>,
-}
-
-fn spki_pin<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SpkiPin>, D::Error> {
-    let text = String::deserialize(deserializer)?;
-    SpkiPin::parse(&text)
-        .map(Some)
-        .ok_or_else(|| D::Error::custom("the key hash is not 32 bytes of hex"))
+    pub min_interval_millis: Option<u64>,
 }
 
 /// A chain's `endpoints.json`.

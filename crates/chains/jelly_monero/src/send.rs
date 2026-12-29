@@ -12,13 +12,12 @@ use crate::balance::MoneroBalance;
 use crate::config::MoneroConfig;
 use crate::decoys::{Candidate, RingMaker};
 use crate::error::MoneroError;
-use crate::fee::{Chosen, MoneroPriority};
+use crate::fee::{self, Chosen, MoneroPriority};
 use crate::params::ASSET;
 use crate::payload::UnsignedPayload;
 use crate::preview;
-use crate::select::LeftOut;
+use crate::state::OwnedOutput;
 use crate::subaddress::Subaddress;
-use crate::tx_key::TxKey;
 use crate::watched::Watched;
 
 /// A quote and a build share this parse, so a bad request fails at the quote.
@@ -49,6 +48,38 @@ impl Request {
         };
         Ok(Self { recipient, subaddress, fee, target_piconero })
     }
+
+    /// The coins to spend, in turn, from `spendable`, which comes largest first. A sweep empties the
+    /// chosen address, and a payment takes that address's coins first.
+    pub(crate) fn coins<'a>(
+        &self,
+        mut spendable: Vec<&'a OwnedOutput>,
+        rate: FeeRate,
+        max_inputs: usize,
+    ) -> Vec<&'a OwnedOutput> {
+        let is_own = |coin: &&OwnedOutput| coin.subaddress() == self.subaddress;
+        spendable.retain(|coin| fee::is_worth_spending(coin.amount(), rate));
+        let Some(target_piconero) = self.target_piconero else {
+            spendable.retain(is_own);
+            return spendable;
+        };
+        let (mut own, mut others): (Vec<_>, Vec<_>) = spendable.iter().copied().partition(is_own);
+        let mut chosen: Vec<&OwnedOutput> = Vec::new();
+        while chosen.len() < spendable.len().min(max_inputs) {
+            let left = if own.is_empty() { &mut others } else { &mut own };
+            // Rings around two outputs of one time are the plainest sign of a real spend.
+            let next = left.iter().position(|coin| {
+                chosen.iter().all(|known| known.height().abs_diff(coin.height()) >= 10)
+            });
+            chosen.push(left.remove(next.unwrap_or(0)));
+        }
+        let amounts = || chosen.iter().map(|coin| coin.amount());
+        let count = fee::inputs_for(amounts(), self.target_piconero, rate);
+        let held: u128 = amounts().take(count).map(u128::from).sum();
+        let needed = u128::from(target_piconero) + fee::estimate_fee(rate, count).base_units();
+        // With too many small ones first, only the largest can fit into one transaction.
+        if held < needed { spendable } else { chosen }
+    }
 }
 
 /// No `Debug`, because the candidates carry their key offsets.
@@ -61,11 +92,10 @@ pub(crate) struct Plan {
     /// `None` for a custom rate.
     pub priority: Option<MoneroPriority>,
     pub rate: FeeRate,
-    /// In the order they're spent.
+    /// In the order to spend them.
     pub candidates: Vec<Candidate>,
-    /// How many of them the estimated fee calls for.
-    pub input_count: usize,
-    pub left_out: LeftOut,
+    /// What the coins past the most inputs hold.
+    pub left_out: Amount,
     pub balance: MoneroBalance,
     pub scan_gap: u64,
 }
@@ -73,7 +103,6 @@ pub(crate) struct Plan {
 /// No `Debug`, because the signable transaction carries the outgoing view key.
 pub(crate) struct Built {
     pub signable: SignableTransaction,
-    pub tx_key: TxKey,
     pub input_count: usize,
     pub input_sum_piconero: u64,
     pub sent_piconero: u64,
@@ -87,12 +116,31 @@ pub(crate) async fn build(
     account: &MoneroAccount,
     plan: &Plan,
 ) -> Result<UnsignedTx, MoneroError> {
-    let built = assemble(rings, config, account, plan).await?;
+    let wanted = fee::inputs_for(
+        plan.candidates.iter().map(|candidate| candidate.output.commitment().amount),
+        plan.target_piconero,
+        plan.rate,
+    );
+    // Refused here, before a node hears of a ring.
+    let held = total_of(&plan.candidates, wanted);
+    let target = u128::from(plan.target_piconero.unwrap_or_default());
+    let with_fee = target + fee::estimate_fee(plan.rate, wanted).base_units();
+    if held < with_fee {
+        if held + plan.left_out.base_units() >= with_fee {
+            return Err(MoneroError::TooManyInputs { maximum: config.max_inputs });
+        }
+        return Err(MoneroError::InsufficientFunds {
+            asset: ASSET,
+            needed: Amount::from_base_units(if held < target { target } else { with_fee }),
+            available: Amount::from_base_units(held),
+        });
+    }
+
+    let built = assemble(rings, config, account, plan, wanted).await?;
     let distribution = rings.distribution;
     let preview = preview::of(plan, &built, distribution.height());
     let payload = TxPayload::new(UnsignedPayload {
         signable: built.signable,
-        tx_key: built.tx_key,
         public_spend: account.public_spend(),
         build_height: distribution.height(),
         subaddress: plan.subaddress,
@@ -106,6 +154,7 @@ async fn assemble(
     config: &MoneroConfig,
     account: &MoneroAccount,
     plan: &Plan,
+    mut wanted: usize,
 ) -> Result<Built, MoneroError> {
     let change =
         Change::new(account.view_pair().clone(), plan.subaddress.account_primary().index());
@@ -115,7 +164,6 @@ async fn assemble(
     let outgoing_view_key =
         random_bytes::<32>().map_err(|source| MoneroError::Entropy { source })?;
     let max_inputs = plan.candidates.len();
-    let mut wanted = plan.input_count;
     let mut inputs: Vec<OutputWithDecoys> = Vec::with_capacity(wanted);
 
     loop {
@@ -130,7 +178,6 @@ async fn assemble(
                 let sent = plan.target_piconero.unwrap_or(input_sum - fee);
                 return Ok(Built {
                     signable,
-                    tx_key: TxKey::derive(&outgoing_view_key, &inputs[..wanted]),
                     input_count: wanted,
                     input_sum_piconero: input_sum,
                     sent_piconero: sent,
@@ -142,8 +189,7 @@ async fn assemble(
                 wanted += 1;
             }
             Err(SendError::NotEnoughFunds { inputs, necessary_fee, .. }) => {
-                // The estimate counted on one input fewer.
-                if plan.target_piconero.is_some() && max_inputs == config.max_inputs {
+                if !plan.left_out.is_zero() {
                     return Err(MoneroError::TooManyInputs { maximum: config.max_inputs });
                 }
                 return Err(MoneroError::InsufficientFunds {

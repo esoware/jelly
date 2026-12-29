@@ -5,7 +5,7 @@ use jelly_core::{
     test_util::{MARKER_PHRASE, assert_redacted},
 };
 use jelly_keypair::{
-    Ed25519Key, Seed, generate_key, parse_path,
+    Seed, generate_key, parse_path,
     test_util::{BIP84_WIF, TEST_PHRASE},
 };
 use jelly_ton::{ENTRY, SPEC};
@@ -48,55 +48,6 @@ fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() 
             assert_eq!(ENTRY.export_key(&material).unwrap().as_str(), row.secret, "{}", row.path);
             assert_eq!(SPEC.default_path.replace("{index}", "0"), row.path);
         }
-    }
-}
-
-#[test]
-fn both_searches_look_for_v5r1_and_v4r2_first_and_then_for_every_other_version() {
-    let searched: Vec<ScriptKind> =
-        SPEC.search_paths.iter().map(|path| path.script.unwrap()).collect();
-    assert_eq!(searched, SPEC.script_kinds);
-    assert_eq!(searched[..2], [ScriptKind::TonV5r1, ScriptKind::TonV4r2]);
-    assert!(SPEC.search_paths.iter().all(|path| path.template == SPEC.default_path));
-}
-
-/// `MyTonWallet`'s first vector in `tests/fixtures/tonMnemonic.ts`.
-#[test]
-fn a_ton_phrase_gives_the_key_address_and_signature_another_wallet_publishes() {
-    let phrase = "this solve pencil path magnet sea extra input kangaroo economy home define \
-        spoil anger arctic document van display devote monitor wedding exile jewel cause";
-    let imported = ENTRY.import_key(phrase, None).unwrap().material;
-    assert_eq!(
-        ENTRY.export_key(&imported).unwrap().as_str(),
-        "e99b542a1216dc62d840855cdc0dd69b5bf86be836fe9426d7fae11f25bf0cf3"
-    );
-    let address = ENTRY.address(&imported, Some(ScriptKind::TonV4r2)).unwrap();
-    let raw = "0:494135bb376f4e436bf295644e9a62fbd7fe3ec86c2f3d835c92af2c07790d0a";
-    assert_eq!(ENTRY.token_contract(&address), ENTRY.token_contract(raw), "the same account");
-    let key = Ed25519Key::try_from(&imported).unwrap();
-    assert_eq!(
-        hex::encode(key.public_bytes()),
-        "b6b02c67c0b8daeec37a26fa6e6d653e35aef662545524f8dfacd2989ffb3d7a"
-    );
-    assert_eq!(
-        hex::encode(key.sign(b"TON mnemonic migration test")),
-        "f64dc150f6a8ae4c89159ebe25a18335574eeea76ce398bbb03e7cd8ee4791965c6cb6a1917dfdb01f20488ed3\
-         b31743267e45636050accc9468289dee2b470c"
-    );
-}
-
-/// tonlib-core's `test_ton_wallet_create`, whose V3R1 address `@ton/ton` gives as well.
-#[test]
-fn a_ton_phrase_gives_the_v3_wallets_another_library_publishes() {
-    let phrase = "fancy carpet hello mandate penalty trial consider property top vicious exit \
-        rebuild tragic profit urban major total month holiday sudden rib gather media vicious";
-    let imported = ENTRY.import_key(phrase, None).unwrap().material;
-    for (script, published) in [
-        (ScriptKind::TonV3r1, "EQBiMfDMivebQb052Z6yR3jHrmwNhw1kQ5bcAUOBYsK_VPuK"),
-        (ScriptKind::TonV3r2, "EQA-RswW9QONn88ziVm4UKnwXDEot5km7GEEXsfie_0TFOCO"),
-    ] {
-        let address = ENTRY.address(&imported, Some(script)).unwrap();
-        assert_eq!(ENTRY.token_contract(&address).unwrap(), published, "the bounceable form");
     }
 }
 
@@ -162,19 +113,16 @@ fn text_in_no_accepted_encoding_is_an_unknown_format_and_is_not_claimed() {
     }
 }
 
-/// `MyTonWallet` copies a key this way, and this is its first vector.
+/// `MyTonWallet` copies a key this way, and this is the first in its `tonMnemonic.ts`.
 #[test]
 fn bug_a_key_with_its_public_half_imports_when_the_two_match() {
     const SEED: &str = "e99b542a1216dc62d840855cdc0dd69b5bf86be836fe9426d7fae11f25bf0cf3";
     const PUBLIC: &str = "b6b02c67c0b8daeec37a26fa6e6d653e35aef662545524f8dfacd2989ffb3d7a";
-    for input in [format!("{SEED}{PUBLIC}"), format!(" 0x{SEED}{PUBLIC} ").to_uppercase()] {
-        assert_eq!(ENTRY.recognize_key(&input), Some("TON keypair"));
-        let imported = ENTRY.import_key(&input, None).unwrap();
-        assert_eq!(ENTRY.export_key(&imported.material).unwrap().as_str(), SEED);
-    }
-
-    let mismatched = format!("{SEED}{SEED}");
-    let refused = ENTRY.import_key(&mismatched, None);
+    let keypair = format!("{SEED}{PUBLIC}");
+    assert_eq!(ENTRY.recognize_key(&keypair), Some("TON keypair"));
+    let imported = ENTRY.import_key(&keypair, None).unwrap();
+    assert_eq!(ENTRY.export_key(&imported.material).unwrap().as_str(), SEED);
+    let refused = ENTRY.import_key(&format!("{SEED}{SEED}"), None);
     assert!(matches!(refused, Err(KeyError::InvalidSecretKey)), "a mistyped or foreign half");
 }
 

@@ -8,7 +8,7 @@ You need [rustup](https://rustup.rs), which installs the Rust version `rust-tool
 
 Run `just ready` before you open a pull request. It formats the code and runs every lint, test, and check CI runs, and CI fails if it leaves a file changed, so commit what it formats.
 
-`just` lists every recipe. `just dev` runs the app, and `just test` runs the tests and takes nextest's arguments, as in `just test -E 'package(jelly_core)'`.
+`just` lists every recipe. `just dev` runs the app, and `just test` runs the tests and takes nextest's arguments, as in `just test -p jelly_core`.
 
 ## Pull requests
 

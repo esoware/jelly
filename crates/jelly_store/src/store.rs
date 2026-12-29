@@ -3,9 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock, CursorBytes, CursorScope,
-    CustomToken, EndpointHealthRecord, EndpointOverride, HeldReservation, PassphrasePolicy,
-    ReservationSlot, ScanAdvance, ScanStream, Token, TxId, WalletColor,
+    AssetId, BalanceUpdate, ChainId, Clock, CursorBytes, CursorScope, CustomToken,
+    EndpointHealthRecord, EndpointOverride, HeldReservation, ReservationSlot, ScanAdvance,
+    ScanStream, Token, WalletColor,
 };
 use rusqlite::Connection;
 use tokio::sync::Mutex;
@@ -17,11 +17,10 @@ use crate::batch::{SyncBatch, SyncWrites};
 use crate::contact::{ContactEdit, ContactRow, NewContact};
 use crate::db::{self, ReadPool, Recovered};
 use crate::error::StoreError;
-use crate::history::{SeenParty, TxFilter, TxGroup, TxGroupFilter, TxGroupPage, TxPage};
+use crate::history::{TxFilter, TxGroupFilter, TxGroupPage, TxPage};
 use crate::pin::PinRow;
 use crate::token::{TokenLabel, TokenRow};
-use crate::tx::TxNoteRow;
-use crate::wallet::{ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};
+use crate::wallet::{ChainStatePatch, ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};
 
 #[derive(Debug)]
 pub struct Store {
@@ -77,23 +76,14 @@ forward! { read =>
     fn hidden_tokens(wallet_id: i64) -> BTreeSet<Token> =
         |reader| reader.hidden_tokens(wallet_id);
 
-    fn list_balances(wallet_id: i64) -> Vec<BalanceUpdate> = |reader| reader.list_balances(wallet_id);
-    fn balance_totals(wallet_id: i64, without_address_ids: Vec<i64>) -> BTreeMap<AssetId, AssetBalance> =
-        |reader| reader.balance_totals(wallet_id, &without_address_ids);
+    fn list_balances(wallet_id: i64) -> Vec<BalanceUpdate> =
+        |reader| reader.list_balances(wallet_id);
+    fn balance_totals(wallet_id: i64) -> BTreeMap<AssetId, AssetBalance> =
+        |reader| reader.balance_totals(wallet_id);
 
-    fn list_tx_notes(wallet_id: i64) -> Vec<TxNoteRow> = |reader| reader.list_tx_notes(wallet_id);
     fn list_txs(filter: TxFilter) -> TxPage = |reader| reader.list_txs(filter);
     fn list_tx_groups(filter: TxGroupFilter) -> TxGroupPage =
         |reader| reader.list_tx_groups(filter);
-    fn list_mined_groups(wallet_id: i64) -> Vec<TxGroup> =
-        |reader| reader.list_mined_groups(wallet_id);
-
-    fn has_pending_send(wallet_id: i64, asset: AssetId, recipient: String, amount: Amount, reference: String) -> bool =
-        |reader| reader.has_pending_send(wallet_id, asset, &recipient, amount, &reference);
-    fn has_pending_send_from(address_id: i64) -> bool =
-        |reader| reader.has_pending_send_from(address_id);
-    fn seen_parties(wallet_id: i64, address: String) -> Vec<SeenParty> =
-        |reader| reader.seen_parties(wallet_id, &address);
 
     fn load_scans(scopes: Vec<CursorScope>, streams: Vec<ScanStream>) -> Vec<ScanAdvance> =
         |reader| reader.load_scans(&scopes, &streams);
@@ -105,27 +95,18 @@ forward! { read =>
 }
 
 forward! { transact =>
-    fn insert_wallet(new: NewWallet) -> WalletRow = |writer| writer.insert_wallet(&new);
-    fn set_passphrase_policy(wallet_id: i64, policy: PassphrasePolicy) -> () =
-        |writer| writer.set_passphrase_policy(wallet_id, policy);
+    fn insert_wallet(new: NewWallet) -> WalletRow = |writer| writer.insert_wallet(None, &new);
+    fn insert_wallet_at(wallet_id: i64, new: NewWallet) -> WalletRow =
+        |writer| writer.insert_wallet(Some(wallet_id), &new);
     fn update_wallet(wallet_id: i64, name: String, color: WalletColor) -> WalletRow =
         |writer| writer.update_wallet(wallet_id, &name, &color);
-    fn set_wallet_backed_up(wallet_id: i64) -> () = |writer| writer.set_wallet_backed_up(wallet_id);
     fn delete_wallet(wallet_id: i64) -> () = |writer| writer.delete_wallet(wallet_id);
-    fn set_chain_enabled(wallet_id: i64, chain: ChainId, is_enabled: bool) -> () =
-        |writer| writer.set_chain_enabled(wallet_id, chain, is_enabled);
-    fn set_poll_secs(wallet_id: i64, chain: ChainId, poll_secs: Option<u32>) -> () =
-        |writer| writer.set_poll_secs(wallet_id, chain, poll_secs);
-    fn set_restore_height(wallet_id: i64, chain: ChainId, height: Option<u64>) -> () =
-        |writer| writer.set_restore_height(wallet_id, chain, height);
-    fn set_chain_progress(wallet_id: i64, progress: ChainSyncProgress) -> () =
-        |writer| writer.set_chain_progress(wallet_id, progress);
+    fn set_chain_state(wallet_id: i64, chain: ChainId, patch: ChainStatePatch) -> () =
+        |writer| writer.set_chain_state(wallet_id, chain, patch);
 
     fn insert_address(new: NewAddress) -> AddressRow = |writer| writer.insert_address(&new);
     fn set_address_label(address_id: i64, label: Option<String>) -> AddressRow =
         |writer| writer.set_address_label(address_id, label.as_deref());
-    fn set_unchecked_scripts(address_id: i64, has_unchecked_scripts: bool) -> () =
-        |writer| writer.set_unchecked_scripts(address_id, has_unchecked_scripts);
     fn delete_address(address_id: i64) -> () = |writer| writer.delete_address(address_id);
 
     fn insert_contact(new: NewContact) -> ContactRow = |writer| writer.insert_contact(&new);
@@ -133,9 +114,6 @@ forward! { transact =>
         |writer| writer.update_contact(wallet_id, contact_id, &edit);
     fn delete_contact(wallet_id: i64, contact_id: i64) -> () =
         |writer| writer.delete_contact(wallet_id, contact_id);
-
-    fn set_tx_note(wallet_id: i64, txid: TxId, note: Option<String>) -> () =
-        |writer| writer.set_tx_note(wallet_id, &txid, note.as_deref());
 
     fn insert_token(wallet_id: i64, row: TokenRow) -> () =
         |writer| writer.insert_token(wallet_id, &row);
@@ -165,8 +143,6 @@ forward! { transact =>
         |writer| writer.delete_endpoint_health(chain, &url);
 
     fn put_pin(row: PinRow) -> () = |writer| writer.put_pin(&row);
-    fn delete_pin(chain: ChainId, host: String, port: u16) -> () =
-        |writer| writer.delete_pin(chain, &host, port);
 
     fn apply_sync_batch(batch: SyncBatch) -> SyncWrites =
         |writer| writer.apply_sync_batch(&batch);
@@ -208,32 +184,6 @@ impl Store {
         .await
     }
 
-    /// Takes back a wallet whose vault file outlived its row, under the id the file is named after.
-    pub async fn adopt_wallet(
-        &self,
-        wallet_id: i64,
-        name: String,
-        passphrase_policy: PassphrasePolicy,
-    ) -> Result<(), StoreError> {
-        self.transact(move |writer| {
-            let wallet = WalletRow {
-                id: wallet_id,
-                name,
-                color: WalletColor::default(),
-                created_at_unix_secs: writer.now_unix_secs,
-                is_backed_up: false,
-            };
-            writer.adopt_wallet(&wallet, passphrase_policy)
-        })
-        .await
-    }
-
-    /// Deletes the copies that an update left, which hold every wallet of that time.
-    pub async fn delete_copies(&self) -> Result<(), StoreError> {
-        let readers = Arc::clone(&self.readers);
-        blocking(move || db::remove_backups(readers.directory())).await
-    }
-
     /// One transaction for the whole set, because this runs on exit and `synchronous = FULL`
     /// costs an fsync per transaction.
     pub async fn put_endpoint_health(
@@ -244,19 +194,6 @@ impl Store {
             return Ok(());
         }
         self.transact(move |writer| writer.put_endpoint_health(&records)).await
-    }
-
-    /// `SQLite` answers as it does on a full disk once the file would grow.
-    #[cfg(any(test, feature = "test-util"))]
-    pub async fn set_disk_full(&self, is_full: bool) {
-        // It rounds the limit up to the pages the file has.
-        let limit = if is_full { 1 } else { 4_294_967_294_i64 };
-        self.transact(move |writer| {
-            let sql = format!("PRAGMA max_page_count = {limit}");
-            Ok(writer.connection.query_row(&sql, [], |row| row.get::<_, i64>(0)).map(drop)?)
-        })
-        .await
-        .expect("the limit is set");
     }
 
     /// Waits for the writer, so a replacement adapter sees reservations whose callers were
@@ -294,18 +231,15 @@ mod tests {
     use std::time::Duration;
 
     use jelly_core::{
-        Amount, AssetId, BalanceUpdate, ChainId, Clock as _, CursorBytes, CursorScope,
-        DerivationPath, KeySource, PassphrasePolicy, ReservationSlot, ScanAdvance, ScanStream,
-        TxDirection, TxId, TxRecord, WalletColor, test_util::FakeClock,
+        ChainId, Clock as _, DerivationPath, KeySource, PassphrasePolicy, WalletColor,
+        test_util::FakeClock,
     };
     use tempfile::TempDir;
 
     use super::Store;
     use crate::address::NewAddress;
-    use crate::batch::SyncBatch;
     use crate::error::StoreError;
-    use crate::history::TxFilter;
-    use crate::wallet::NewWallet;
+    use crate::wallet::{ChainStatePatch, NewWallet};
 
     const fn assert_send_sync<T: Send + Sync>() {}
 
@@ -322,19 +256,6 @@ mod tests {
             name: name.to_owned(),
             color: WalletColor::default(),
             passphrase_policy: PassphrasePolicy::None,
-            is_backed_up: false,
-        }
-    }
-
-    fn new_address(wallet_id: i64, address: &str) -> NewAddress {
-        NewAddress {
-            wallet_id,
-            chain: ChainId::Bitcoin,
-            address: address.to_owned(),
-            source: KeySource::Derived { path: DerivationPath::new("m/84'/0'/0'/0/0") },
-            script_kind: None,
-            derivation_index: Some(0),
-            label: None,
         }
     }
 
@@ -347,9 +268,17 @@ mod tests {
         let ticking = Arc::clone(&clock);
         let (wallet, address) = store
             .transact(move |writer| {
-                let wallet = writer.insert_wallet(&new_wallet("first run"))?;
+                let wallet = writer.insert_wallet(None, &new_wallet("first run"))?;
                 ticking.advance(Duration::from_secs(60));
-                let address = writer.insert_address(&new_address(wallet.id, "bc1qunit"))?;
+                let address = writer.insert_address(&NewAddress {
+                    wallet_id: wallet.id,
+                    chain: ChainId::Bitcoin,
+                    address: String::from("bc1qunit"),
+                    source: KeySource::Derived { path: DerivationPath::new("m/84'/0'/0'/0/0") },
+                    script_kind: None,
+                    derivation_index: Some(0),
+                    label: None,
+                })?;
                 Ok((wallet, address))
             })
             .await
@@ -372,51 +301,14 @@ mod tests {
 
         let outcome: Result<(), StoreError> = store
             .transact(|writer| {
-                let wallet = writer.insert_wallet(&new_wallet("half")).unwrap();
-                writer.set_chain_enabled(wallet.id, ChainId::Bsc, false).unwrap();
+                let wallet = writer.insert_wallet(None, &new_wallet("half")).unwrap();
+                writer
+                    .set_chain_state(wallet.id, ChainId::Bsc, ChainStatePatch::default())
+                    .unwrap();
                 Err(StoreError::Internal { context: "the transaction failed" })
             })
             .await;
         assert!(matches!(outcome, Err(StoreError::Internal { .. })), "{outcome:?}");
         assert!(store.list_wallets().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_full_disk_refuses_a_batch_whole_and_a_reservation_until_there_is_room() {
-        let clock = Arc::new(FakeClock::default());
-        let (_scratch, store) = opened(&clock).await;
-        let wallet = store.insert_wallet(new_wallet("full")).await.unwrap();
-        let address = store.insert_address(new_address(wallet.id, "bc1qfull")).await.unwrap();
-        let scope = CursorScope::Address(address.id);
-        let native = AssetId::Native(ChainId::Bitcoin);
-        let received = |n: usize| {
-            let txid = TxId::new(ChainId::Bitcoin, format!("{n:064}"));
-            let amount = Amount::from_base_units(1);
-            TxRecord::builder(native, address.id, txid, TxDirection::Incoming, amount).build()
-        };
-        let batch = SyncBatch {
-            txs: (0..500).map(received).collect(),
-            balances: vec![BalanceUpdate::new(address.id, native, Amount::from_base_units(500))],
-            scans: vec![ScanAdvance {
-                scope,
-                stream: ScanStream::BitcoinElectrumStatus,
-                cursor: CursorBytes::copied(b"past them"),
-            }],
-        };
-        let signed = || CursorBytes::new(vec![7; 1 << 16]);
-
-        store.set_disk_full(true).await;
-        let refused = store.apply_sync_batch(batch.clone()).await;
-        assert!(matches!(refused, Err(StoreError::DiskFull)), "{refused:?}");
-        let refused = store.reserve(scope, ReservationSlot::EvmNonces, signed()).await;
-        assert!(matches!(refused, Err(StoreError::DiskFull)), "{refused:?}");
-        assert!(store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.is_empty());
-        assert!(store.list_balances(wallet.id).await.unwrap().is_empty());
-        let streams = vec![ScanStream::BitcoinElectrumStatus];
-        assert!(store.load_scans(vec![scope], streams).await.unwrap().is_empty());
-
-        store.set_disk_full(false).await;
-        assert_eq!(store.apply_sync_batch(batch).await.unwrap().txs.len(), 500);
-        store.reserve(scope, ReservationSlot::EvmNonces, signed()).await.unwrap();
     }
 }

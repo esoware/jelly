@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react"
-import type { ReactNode } from "react"
 
-import { attemptAndWait, ipc } from "@/ipc/client.ts"
+import { attempt, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MS_PER_SECOND, phraseWords } from "@/lib/format.ts"
 import { Button } from "@/ui/button.tsx"
@@ -23,27 +22,17 @@ import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
-import { ClearClipboardButton, CopyButton } from "@/widgets/copyable.tsx"
+import { CopyButton } from "@/widgets/copyable.tsx"
 
-export function setSecretScreen(isProtected: boolean): Promise<void> {
-    return attemptAndWait("Secret screen protection", () => ipc.setSecretScreen(isProtected))
-}
-
-let shownSecretCount = 0
-
-function releaseSecretScreen(): void {
-    if (shownSecretCount === 0) {
-        void setSecretScreen(false)
-    }
+function setSecretScreen(isProtected: boolean): void {
+    attempt("Secret screen protection", () => ipc.setSecretScreen(isProtected))
 }
 
 export function useSecretScreen(): void {
     useEffect(() => {
-        shownSecretCount += 1
-        void setSecretScreen(true)
+        setSecretScreen(true)
         return () => {
-            shownSecretCount -= 1
-            queueMicrotask(releaseSecretScreen)
+            setSecretScreen(false)
         }
     }, [])
 }
@@ -79,11 +68,9 @@ const TICK_MS = 250
 
 interface SecretRevealDialogProps extends DialogStateProps {
     title: string
-    description?: string | undefined
     warning: string
-    warningHeading?: string | undefined
     isWordGrid?: boolean | undefined
-    details?: ReactNode | undefined
+    note?: string | undefined
     fetchSecret: (password: string) => Promise<string>
 }
 
@@ -92,17 +79,14 @@ export function SecretRevealDialog({
     onOpenChange,
     onOpenChangeComplete,
     title,
-    description = "Keep this private. Never share it with support staff or enter it on a website.",
     warning,
-    warningHeading = "Protect your funds",
     isWordGrid,
-    details,
+    note,
     fetchSecret,
 }: SecretRevealDialogProps) {
     const [password, setPassword] = useState("")
     const [secret, setSecret] = useState<string | null>(null)
     const [isVisible, setIsVisible] = useState(false)
-    const [isOnClipboard, setIsOnClipboard] = useState(false)
     const [isBusy, setIsBusy] = useState(false)
     const [errorMessage, setErrorMessage] = useState<string | null>(null)
     const [remainingSeconds, setRemainingSeconds] = useState(AUTO_CLEAR_SECONDS)
@@ -142,14 +126,6 @@ export function SecretRevealDialog({
     }
 
     const words = secret === null || isWordGrid !== true ? [] : phraseWords(secret)
-    const clearClipboard = isOnClipboard ? (
-        <ClearClipboardButton
-            className="mr-auto"
-            onCleared={() => {
-                setIsOnClipboard(false)
-            }}
-        />
-    ) : null
 
     return (
         <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={onOpenChangeComplete}>
@@ -157,7 +133,8 @@ export function SecretRevealDialog({
                 <DialogHeader>
                     <DialogTitle>{title}</DialogTitle>
                     <DialogDescription>
-                        {`${description} Close any screen sharing first.`}
+                        Keep this private. Never share it with support staff or enter it on a
+                        website. Close any screen sharing first.
                     </DialogDescription>
                 </DialogHeader>
 
@@ -171,7 +148,7 @@ export function SecretRevealDialog({
                             }}
                         >
                             <DialogBody>
-                                <Callout tone="danger" heading={warningHeading}>
+                                <Callout tone="danger" heading="Protect your funds">
                                     {warning}
                                 </Callout>
                                 <Field
@@ -195,7 +172,6 @@ export function SecretRevealDialog({
                                 )}
                             </DialogBody>
                             <DialogFooter>
-                                {clearClipboard}
                                 <DialogClose render={<Button variant="secondary" />}>
                                     Cancel
                                 </DialogClose>
@@ -223,8 +199,9 @@ export function SecretRevealDialog({
                                         </p>
                                     )}
                                 </Card>
-
-                                {details}
+                                {note === undefined ? null : (
+                                    <p className="text-caption text-fg-muted">{note}</p>
+                                )}
 
                                 <div className="flex items-center justify-between text-caption text-fg-faint">
                                     <span className="tabular-nums">
@@ -241,20 +218,12 @@ export function SecretRevealDialog({
                                             <Icon name={isVisible ? "hide" : "reveal"} />
                                             {isVisible ? "Hide" : "Show"}
                                         </Button>
-                                        <CopyButton
-                                            value={secret}
-                                            size="icon-sm"
-                                            isSensitive
-                                            onCopied={() => {
-                                                setIsOnClipboard(true)
-                                            }}
-                                        />
+                                        <CopyButton value={secret} size="icon-sm" isSensitive />
                                     </div>
                                 </div>
                             </DialogBody>
 
                             <DialogFooter>
-                                {clearClipboard}
                                 <DialogClose render={<Button variant="secondary" />}>
                                     Close
                                 </DialogClose>

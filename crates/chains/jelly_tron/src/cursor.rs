@@ -1,9 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::route::{MAX_PAGE_ROWS, Route};
+use crate::route::Route;
 
-/// `TronGrid` can list a row this long after its block, behind rows it listed sooner, and the
-/// sender's history can list an internal transfer's transaction as late.
+/// `TronGrid` can list a row this long after its block, behind rows it listed sooner.
 pub(crate) const INDEXER_LAG_MILLIS: i64 = 3_600_000;
 
 /// Walks match on this instead of [`Route`] so each match stays exhaustive.
@@ -23,14 +22,6 @@ impl Stream {
             Self::Native => Route::NativeHistory,
             Self::Token => Route::TokenHistory,
             Self::Internal => Route::InternalHistory,
-        }
-    }
-
-    /// A native row holds its whole transaction, and the others a transfer each.
-    pub(crate) const fn page_rows(self) -> u32 {
-        match self {
-            Self::Native => 50,
-            Self::Token | Self::Internal => MAX_PAGE_ROWS,
         }
     }
 }
@@ -63,9 +54,9 @@ impl StreamCursor {
     ///
     /// Stops one lag below the tip, so every walk reads that span again and finds a row listed late
     /// below a newer one, and one that had no block yet.
-    pub(crate) fn advance(&mut self, millis: i64, tip_millis: i64) {
-        let millis = millis.min(tip_millis.saturating_sub(INDEXER_LAG_MILLIS));
-        self.from_millis = self.from_millis.max(Some(millis));
+    pub(crate) fn advance(&mut self, millis: Option<i64>, tip_millis: i64) {
+        let millis = millis.map(|millis| millis.min(tip_millis - INDEXER_LAG_MILLIS));
+        self.from_millis = self.from_millis.max(millis);
     }
 
     pub(crate) fn note_unsettled(&mut self, inclusion: Inclusion) {
@@ -90,17 +81,17 @@ mod tests {
             (TIP_MILLIS, floor_millis),
             (1_000, floor_millis),
         ] {
-            cursor.advance(millis, TIP_MILLIS);
+            cursor.advance(Some(millis), TIP_MILLIS);
             assert_eq!(cursor.from_millis, Some(from_millis), "{millis}");
         }
-        cursor.advance(TIP_MILLIS, TIP_MILLIS - 1);
+        cursor.advance(Some(TIP_MILLIS), TIP_MILLIS - 1);
         assert_eq!(cursor.from_millis, Some(floor_millis), "a head that is behind");
     }
 
     #[test]
     fn a_cursor_round_trips_through_its_stored_form() {
         let mut cursor = StreamCursor::default();
-        cursor.advance(7, TIP_MILLIS);
+        cursor.advance(Some(7), TIP_MILLIS);
         cursor.is_complete = true;
         cursor.note_unsettled(Inclusion {
             txid: String::from("bb"),

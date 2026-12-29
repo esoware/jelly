@@ -1,6 +1,6 @@
 use bitcoin::hashes::{Hash as _, hash160};
 use bs58::Alphabet;
-use jelly_core::{Address, AddressError, Amount, PaymentRequest, PaymentUri, payment_uri};
+use jelly_core::{Address, AddressError, PaymentRequest, PaymentUri};
 
 use crate::config::CHAIN;
 
@@ -15,6 +15,14 @@ pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
     Ok(Address::assume_canonical(CHAIN, canonical))
 }
 
+pub(crate) fn request(value: &str) -> Result<PaymentRequest, AddressError> {
+    let XrpDestination { account, tag } = XrpDestination::parse(value)?;
+    let query = value.split_once('?').map_or("", |(_, query)| query);
+    let amount = PaymentUri { target: "", query }.coins("amount", CHAIN)?;
+    let request = PaymentRequest::to(classic_address(&account)).of_coin(amount);
+    Ok(PaymentRequest { destination_tag: tag, ..request })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct XrpDestination {
     pub(crate) account: [u8; 20],
@@ -23,43 +31,26 @@ pub(crate) struct XrpDestination {
 
 impl XrpDestination {
     pub(crate) fn parse(value: &str) -> Result<Self, AddressError> {
-        read(value).map(|(destination, _)| destination)
-    }
-}
-
-pub(crate) fn request(value: &str) -> Result<PaymentRequest, AddressError> {
-    let (XrpDestination { account, tag }, amount) = read(value)?;
-    let request = PaymentRequest::to(classic_address(&account)).of_coin(amount);
-    Ok(PaymentRequest { destination_tag: tag, ..request })
-}
-
-/// Also `r...?dt=123` and `r...:123`, which some exchanges print.
-fn read(value: &str) -> Result<(XrpDestination, Option<Amount>), AddressError> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(AddressError::Empty { chain: CHAIN });
-    }
-    let (target, uri_tag, amount) = match value.split_once(':') {
-        Some((scheme, _)) if is_scheme(scheme) => {
-            let uri = payment_uri(scheme, value).expect("it has that scheme");
-            requested(uri)?
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(AddressError::Empty { chain: CHAIN });
         }
-        Some((address, tag)) if decode_address(address).is_ok() => {
-            (address, Some(tag_of(tag)?), None)
+        // Some exchanges print `r...:123`, and others `r...?dt=123`.
+        let tagged = value
+            .split_once(':')
+            .filter(|(address, _)| decode_address(address).is_ok())
+            .map(|(address, tag)| format!("{address}?dt={tag}"));
+        let value = tagged.as_deref().unwrap_or(value);
+        let (scheme, rest) = value.split_once(':').unwrap_or(("xrpl", value));
+        let (target, uri_tag) = payment_request(scheme, rest)?;
+        let Self { account, tag: embedded_tag } = decode_address(target)?;
+        if let (Some(embedded), Some(explicit)) = (embedded_tag, uri_tag)
+            && embedded != explicit
+        {
+            return Err(INVALID);
         }
-        Some(_) => return Err(AddressError::WrongNetwork { chain: CHAIN }),
-        None => {
-            let (target, query) = value.split_once('?').unwrap_or((value, ""));
-            requested(PaymentUri { target, query })?
-        }
-    };
-    let XrpDestination { account, tag: embedded_tag } = decode_address(target)?;
-    if let (Some(embedded), Some(explicit)) = (embedded_tag, uri_tag)
-        && embedded != explicit
-    {
-        return Err(INVALID);
+        Ok(Self { account, tag: embedded_tag.or(uri_tag) })
     }
-    Ok((XrpDestination { account, tag: embedded_tag.or(uri_tag) }, amount))
 }
 
 pub(crate) fn classic_address(account: &[u8; 20]) -> String {
@@ -73,7 +64,7 @@ pub(crate) fn classic_account(text: &str) -> Option<[u8; 20]> {
     (classic_address(&account) == text).then_some(account)
 }
 
-pub(crate) fn x_address(account: &[u8; 20], tag: u32) -> String {
+fn x_address(account: &[u8; 20], tag: u32) -> String {
     let mut bytes = Vec::with_capacity(31);
     bytes.extend_from_slice(&[0x05, 0x44]);
     bytes.extend_from_slice(account);
@@ -87,32 +78,30 @@ pub(crate) fn pubkey_address(pubkey: &[u8; 33]) -> String {
     classic_address(&hash160::Hash::hash(pubkey).to_byte_array())
 }
 
-pub(crate) fn is_scheme(scheme: &str) -> bool {
-    // Wallets wrote `ripple:` before `xrpl:`.
-    ["xrpl", "ripple"].iter().any(|own| scheme.eq_ignore_ascii_case(own))
-}
-
-fn tag_of(text: &str) -> Result<u32, AddressError> {
-    let is_digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    is_digits.then(|| text.parse().ok()).flatten().ok_or(INVALID)
-}
-
-fn requested(uri: PaymentUri<'_>) -> Result<(&str, Option<u32>, Option<Amount>), AddressError> {
-    let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
-    uri.check(CHAIN)?;
-    let is_known = |name: &str| {
-        ["dt", "destination_tag", "amount", "label", "message"]
-            .iter()
-            .any(|known| name.eq_ignore_ascii_case(known))
-    };
-    if uri.params().any(|(name, _)| !is_known(&name)) {
-        return Err(unsupported);
+fn payment_request<'a>(
+    scheme: &str,
+    rest: &'a str,
+) -> Result<(&'a str, Option<u32>), AddressError> {
+    if !scheme.eq_ignore_ascii_case("xrpl") && !scheme.eq_ignore_ascii_case("ripple") {
+        return Err(AddressError::WrongNetwork { chain: CHAIN });
     }
-    let tag = match (uri.param("dt"), uri.param("destination_tag")) {
-        (Some(_), Some(_)) => return Err(unsupported),
-        (tag, None) | (None, tag) => tag.map(tag_of).transpose()?,
-    };
-    Ok((uri.target, tag, uri.coins("amount", CHAIN)?))
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let (target, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let mut tag = None;
+    for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
+        let (name, text) = parameter.split_once('=').ok_or(INVALID)?;
+        match name {
+            "dt" | "destination_tag" => {
+                if tag.is_some() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(INVALID);
+                }
+                tag = Some(text.parse::<u32>().map_err(|_| INVALID)?);
+            }
+            "amount" | "label" | "message" => {}
+            _ => return Err(AddressError::UnsupportedRequest { chain: CHAIN }),
+        }
+    }
+    Ok((target, tag))
 }
 
 fn decode_address(target: &str) -> Result<XrpDestination, AddressError> {
@@ -145,6 +134,8 @@ fn decode_address(target: &str) -> Result<XrpDestination, AddressError> {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::Amount;
+
     use super::*;
 
     const CLASSIC: &str = "rPEPPER7kfTD9w2To4CQk6UCfuHM9c6GDY";
@@ -184,9 +175,9 @@ mod tests {
             ("dt=4294967296", invalid),
             ("dt=", invalid),
             ("dt=+1", invalid),
-            ("dt=1&dt=2", unsupported),
+            ("dt=1&dt=2", invalid),
             ("memo=deposit", unsupported),
-            ("dt=1&destination_tag=2", unsupported),
+            ("dt=1&destination_tag=2", invalid),
         ] {
             assert_eq!(
                 XrpDestination::parse(&format!("xrpl:{CLASSIC}?{query}")),
@@ -197,36 +188,20 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_is_read_from_every_form_that_carries_one() {
-        let drops = |drops| Some(Amount::from_base_units(drops));
-        let tagged =
-            |tag| PaymentRequest { destination_tag: Some(tag), ..PaymentRequest::to(CLASSIC) };
-        let embedded = validate(&format!("{CLASSIC}:7")).unwrap().into_value();
-        for (value, wanted) in [
-            (CLASSIC.to_owned(), PaymentRequest::to(CLASSIC)),
-            (format!("{CLASSIC}?dt=123"), tagged(123)),
-            (format!("{CLASSIC}:123"), tagged(123)),
-            (embedded.clone(), tagged(7)),
-            (format!("{embedded}?dt=7"), tagged(7)),
-            (format!("ripple:{CLASSIC}?amount=1.5&DT=0"), tagged(0).of_coin(drops(1_500_000))),
-        ] {
-            assert_eq!(request(&value), Ok(wanted), "{value}");
+    fn a_tag_and_an_amount_are_read_from_every_form_that_carries_them() {
+        let tagged = PaymentRequest { destination_tag: Some(7), ..PaymentRequest::to(CLASSIC) };
+        let embedded = validate(&format!("{CLASSIC}?dt=7")).unwrap().into_value();
+        for value in [&format!("{CLASSIC}:7"), &format!("{CLASSIC}?dt=7"), &embedded] {
+            assert_eq!(request(value).as_ref(), Ok(&tagged), "{value}");
         }
-        let account = classic_account(CLASSIC).unwrap();
-        assert_eq!(x_address(&account, 7), embedded);
-        for value in [
-            format!("{CLASSIC}:"),
-            format!("{CLASSIC}:abc"),
-            format!("{CLASSIC}:4294967296"),
-            format!("{embedded}?dt=8"),
-            format!("{embedded}:8"),
-        ] {
-            assert_eq!(request(&value), Err(AddressError::Invalid { chain: CHAIN }), "{value}");
-        }
+        let amount = Some(Amount::from_base_units(1_500_000));
         assert_eq!(
-            request(&format!("{CLASSIC}?amount=0")),
-            Err(AddressError::RequestedAmount { chain: CHAIN })
+            request(&format!("ripple:{CLASSIC}?amount=1.5&dt=7")),
+            Ok(tagged.of_coin(amount))
         );
+        for value in [format!("{CLASSIC}:abc"), format!("{embedded}:8")] {
+            assert_eq!(request(&value), Err(INVALID), "{value}");
+        }
     }
 
     #[test]

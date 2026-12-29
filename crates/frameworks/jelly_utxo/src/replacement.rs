@@ -1,5 +1,3 @@
-use std::iter::once;
-
 use bitcoin::{TxOut, Weight};
 use jelly_core::{Amount, FeeRate};
 
@@ -18,22 +16,14 @@ pub(crate) struct ReplacementRequest<'a> {
     pub(crate) fee_rate: FeeRate,
     pub(crate) sources: Vec<Source<'a>>,
     pub(crate) to: &'a str,
-    /// The caller supplies it, so the planner never guesses which output was the payment.
-    /// The change has to pay `sources[0]`, whose script the planner writes there.
-    pub(crate) layout: Layout,
+    /// Which output of the original was the payment. `None` cancels it, and everything goes back to
+    /// `sources[0]`, as change does.
+    pub(crate) recipient: Option<usize>,
     /// BIP-125 rule 2 forbids adding an unconfirmed input, so the planner drops those.
     pub(crate) extras: &'a [Utxo],
     pub(crate) tip_height: u32,
     pub(crate) descendant_fee: Amount,
     pub(crate) incremental_relay_fee: FeeRate,
-    /// What the transactions it waits for lack to reach the rate.
-    pub(crate) lift: Amount,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Layout {
-    pub(crate) recipient: usize,
-    pub(crate) change: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,61 +44,41 @@ struct Priced {
     reduced_payment: Option<PaymentReduction>,
 }
 
-/// What a node asks of any transaction that takes the place of `original`, beside the fee.
-pub(crate) fn check_raises(
-    params: &UtxoParams,
-    original: &Original,
-    rate: FeeRate,
-) -> Result<(), UtxoError> {
-    let txid = original.txid();
-    if !original.is_replaceable() {
-        return Err(UtxoError::NotReplaceable { txid });
-    }
-    if rate <= original.rate() {
-        let unit = params.fee_rate_unit;
-        return Err(UtxoError::RateNotIncreased { txid, old: original.rate(), unit });
-    }
-    Ok(())
-}
-
-/// The confirmed coins a replacement can add, in the order to add them.
-pub(crate) fn extras_beside(
-    params: &UtxoParams,
-    original: &Original,
-    coins: &[Utxo],
-    rate: FeeRate,
-    tip_height: u32,
-) -> Vec<Utxo> {
-    let already = original.spends();
-    ordered_candidates(coins, rate, Eligible::Confirmed)
-        .into_iter()
-        .filter(|coin| {
-            !already.contains(&coin.outpoint()) && coin.is_selectable(params, tip_height)
-        })
-        .collect()
-}
-
 fn plan_replacement(
     params: &UtxoParams,
     original: &Original,
     request: &ReplacementRequest<'_>,
 ) -> Result<PlannedReplacement, UtxoError> {
-    check_raises(params, original, request.fee_rate)?;
+    if !original.is_replaceable() {
+        return Err(UtxoError::NotReplaceable { txid: original.txid() });
+    }
+    if request.fee_rate <= original.rate() {
+        return Err(UtxoError::RateNotIncreased {
+            txid: original.txid(),
+            old: original.rate(),
+            unit: params.fee_rate_unit,
+        });
+    }
+
     let own = request.sources[0].script;
-    let layout = request.layout;
-    let payment = &original.tx().output[layout.recipient];
-    let extras =
-        extras_beside(params, original, request.extras, request.fee_rate, request.tip_height);
+    let already = original.spends();
+    let extras: Vec<Utxo> =
+        ordered_candidates(request.extras, request.fee_rate, Eligible::Confirmed)
+            .into_iter()
+            .filter(|coin| {
+                !already.contains(&coin.outpoint())
+                    && coin.is_selectable(params, request.tip_height)
+            })
+            .collect();
 
     let planner = Planner {
         request,
         original,
         evicted_fee: original.evicted_fee(request.descendant_fee),
-        payment,
+        payment: request.recipient.map(|recipient| &original.tx().output[recipient]),
         own,
-        layout,
+        params,
         change_floor: fee::change_floor(params, params.long_term_fee_rate, own),
-        recipient_dust: params.dust_threshold(payment.script_pubkey.as_script()),
     };
 
     planner.fund(extras)
@@ -133,7 +103,7 @@ pub(crate) fn build_replacement(
             replaces: Some(Replaced {
                 txid: original.txid(),
                 reduced_payment: priced.reduced_payment,
-                is_canceled: false,
+                is_canceled: request.recipient.is_none(),
             }),
             pays_for: None,
         },
@@ -141,16 +111,20 @@ pub(crate) fn build_replacement(
     Ok(BuiltTx { payload, left_out: LeftOut::default() })
 }
 
-/// Uses [`fee::rate_that_pays`] because a rounded-down division wouldn't pay the floor back.
+/// Assumes the replacement weighs the same as the original. A cancel weighs less, and the planner
+/// makes up for that. Uses [`fee::rate_that_pays`] because a rounded-down division wouldn't pay the
+/// floor back.
 pub(crate) fn min_replacement_rate(
     incremental_relay_fee: FeeRate,
     original: &Original,
-    replacement_weight: Weight,
     descendant_fee: Amount,
 ) -> Result<FeeRate, UtxoError> {
-    let evicted_fee = original.evicted_fee(descendant_fee);
-    let floor = fee::replacement_floor(incremental_relay_fee, evicted_fee, replacement_weight);
-    let by_floor = fee::rate_that_pays(floor, replacement_weight)?;
+    let floor = fee::replacement_floor(
+        incremental_relay_fee,
+        original.evicted_fee(descendant_fee),
+        original.weight(),
+    );
+    let by_floor = fee::rate_that_pays(floor, original.weight())?;
     let above_old = FeeRate::from_sat_per_kwu(original.rate().sat_per_kwu().saturating_add(1));
     Ok(by_floor.max(above_old))
 }
@@ -159,16 +133,16 @@ struct Planner<'a> {
     request: &'a ReplacementRequest<'a>,
     original: &'a Original,
     evicted_fee: Amount,
-    payment: &'a TxOut,
+    /// `None` for a cancel.
+    payment: Option<&'a TxOut>,
     own: &'a SpendableScript,
-    layout: Layout,
+    params: &'a UtxoParams,
     change_floor: Amount,
-    recipient_dust: Amount,
 }
 
 impl Planner<'_> {
     fn fund(&self, extras: Vec<Utxo>) -> Result<PlannedReplacement, UtxoError> {
-        let payment_value = value_of(self.payment);
+        let payment_value = self.payment.map_or(Amount::ZERO, value_of);
         let mut inputs = self.original.inputs().to_vec();
         let mut extras = extras.into_iter();
         loop {
@@ -191,7 +165,9 @@ impl Planner<'_> {
                 }
 
                 let (weight, required) = self.requirement(&inputs, false);
-                if let Some(donated) = spendable.checked_sub(required) {
+                if let Some(donated) = spendable.checked_sub(required)
+                    && self.payment.is_some()
+                {
                     return self.finish(
                         inputs,
                         Priced {
@@ -220,11 +196,14 @@ impl Planner<'_> {
 
     /// The only way to unstick a send-max, which has no change and no coins left over.
     fn reduce(&self, inputs: Vec<Utxo>) -> Result<PlannedReplacement, UtxoError> {
-        let payment_value = value_of(self.payment);
+        let payment_value = self.payment.map_or(self.change_floor, value_of);
         let available = Utxo::total(&inputs);
-        let (weight, required) = self.requirement(&inputs, false);
+        let (weight, required) = self.requirement(&inputs, self.payment.is_none());
         let reduced = available.saturating_sub(required);
-        if reduced >= self.recipient_dust {
+        if self
+            .payment
+            .is_some_and(|payment| reduced >= self.params.dust_threshold(&payment.script_pubkey))
+        {
             return self.finish(
                 inputs,
                 Priced {
@@ -241,31 +220,23 @@ impl Planner<'_> {
     }
 
     fn requirement(&self, inputs: &[Utxo], has_change: bool) -> (Weight, Amount) {
-        let scripts = once(self.payment.script_pubkey.as_script())
-            .chain(has_change.then(|| self.own.script_pubkey()));
+        let payment = self.payment.map(|payment| payment.script_pubkey.as_script());
+        let scripts = payment.into_iter().chain(has_change.then(|| self.own.script_pubkey()));
         let weight = weight::predict_weight(inputs.iter().map(Utxo::kind), scripts);
-        let by_rate = sum([fee::fee_for(self.request.fee_rate, weight), self.request.lift]);
+        let by_rate = fee::fee_for(self.request.fee_rate, weight);
         let by_rule_four =
             fee::replacement_floor(self.request.incremental_relay_fee, self.evicted_fee, weight);
         (weight, by_rate.max(by_rule_four))
     }
 
     fn finish(&self, inputs: Vec<Utxo>, priced: Priced) -> Result<PlannedReplacement, UtxoError> {
-        let mut outputs = self.original.tx().output.clone();
-        outputs[self.layout.recipient] =
-            tx_out(priced.payment, self.payment.script_pubkey.clone())?;
-        let change = priced
-            .change
-            .map(|value| tx_out(value, self.own.script_pubkey().to_owned()))
-            .transpose()?;
-        match (self.layout.change, change) {
-            (Some(index), Some(txout)) => outputs[index] = txout,
-            (Some(index), None) => {
-                outputs.remove(index);
-            }
-            (None, Some(txout)) => outputs.push(txout),
-            (None, None) => {}
-        }
+        let payment = self.payment.map(|payment| (priced.payment, payment.script_pubkey.clone()));
+        let change = priced.change.map(|value| (value, self.own.script_pubkey().to_owned()));
+        let outputs = payment
+            .into_iter()
+            .chain(change)
+            .map(|(value, script_pubkey)| tx_out(value, script_pubkey))
+            .collect::<Result<_, _>>()?;
         Ok(PlannedReplacement { inputs, outputs, priced })
     }
 }
@@ -306,15 +277,11 @@ mod tests {
                 fee_rate: rate,
                 sources: self.scene.own_source().to_vec(),
                 to: self.scene.theirs.address(),
-                layout: Layout {
-                    recipient: 0,
-                    change: (self.original.tx().output.len() > 1).then_some(1),
-                },
+                recipient: Some(0),
                 extras,
                 tip_height: TIP,
                 descendant_fee: Amount::ZERO,
                 incremental_relay_fee: self.scene.params.incremental_relay_fee,
-                lift: Amount::ZERO,
             }
         }
 
@@ -479,9 +446,7 @@ mod tests {
     fn the_lowest_rate_the_network_will_take_clears_rule_four() {
         let story = story(Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
         let compiled = story.scene.params.incremental_relay_fee;
-        let minimum =
-            min_replacement_rate(compiled, &story.original, story.original.weight(), Amount::ZERO)
-                .unwrap();
+        let minimum = min_replacement_rate(compiled, &story.original, Amount::ZERO).unwrap();
         assert!(
             minimum > story.original.rate(),
             "{minimum:?} must beat {:?}",
@@ -492,13 +457,7 @@ mod tests {
         assert!(fee_for(minimum, story.original.weight()) >= floor);
         assert!(story.plan(minimum).is_ok(), "the minimum has to be plannable");
 
-        let raised = min_replacement_rate(
-            kwu(2_500),
-            &story.original,
-            story.original.weight(),
-            Amount::ZERO,
-        )
-        .unwrap();
+        let raised = min_replacement_rate(kwu(2_500), &story.original, Amount::ZERO).unwrap();
         assert!(raised > minimum, "{raised:?} must exceed {minimum:?}");
     }
 
@@ -513,16 +472,8 @@ mod tests {
         let floor = replacement_floor(compiled, evicted, plan.priced.weight);
         assert!(plan.priced.fee >= floor, "{} must reach {floor}", plan.priced.fee);
 
-        let alone =
-            min_replacement_rate(compiled, &story.original, story.original.weight(), Amount::ZERO)
-                .unwrap();
-        let evicting = min_replacement_rate(
-            compiled,
-            &story.original,
-            story.original.weight(),
-            descendant_fee,
-        )
-        .unwrap();
+        let alone = min_replacement_rate(compiled, &story.original, Amount::ZERO).unwrap();
+        let evicting = min_replacement_rate(compiled, &story.original, descendant_fee).unwrap();
         assert!(evicting > alone, "{evicting:?} must exceed {alone:?}");
     }
 

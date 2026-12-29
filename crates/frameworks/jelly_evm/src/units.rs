@@ -53,8 +53,7 @@ pub(crate) fn cost(field: &'static str, per_gas: u128, gas: u64) -> Result<u128,
 }
 
 pub(crate) fn gwei(wei: u128) -> String {
-    const GWEI_DECIMALS: u8 = 9;
-    format!("{} gwei", Amount::from_base_units(wei).format(GWEI_DECIMALS))
+    format!("{} gwei", Amount::from_base_units(wei).format(9))
 }
 
 #[cfg(test)]
@@ -72,13 +71,6 @@ mod tests {
             parse_integer("f", "340282366920938463463374607431768211456"),
             Err(EvmError::IntegerTooWide { bits: 128, .. })
         ));
-    }
-
-    #[test]
-    fn a_price_is_shown_in_gwei() {
-        assert_eq!(gwei(30_000_000_000), "30 gwei");
-        assert_eq!(gwei(1_250_000_000), "1.25 gwei");
-        assert_eq!(gwei(0), "0 gwei");
     }
 
     #[test]

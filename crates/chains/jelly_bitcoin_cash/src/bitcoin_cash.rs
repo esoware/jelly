@@ -2,12 +2,10 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, SearchPath, Transport,
+    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
-use jelly_utxo::{
-    AddressNote, BlockProof, DustRule, FeeMarket, KnownBlock, UtxoEntry, UtxoParams, WifFormat,
-};
+use jelly_utxo::{AddressNote, DustRule, FeeMarket, KnownBlock, UtxoEntry, UtxoParams, WifFormat};
 
 use crate::address::CashAddrCodec;
 
@@ -18,13 +16,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 145,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/145'/0'/0/{index}",
-    search_paths: &[
-        SearchPath::new("m/44'/145'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
-        // Coins from before the split from Bitcoin.
-        SearchPath::new("m/44'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
-        // Where wallets for Simple Ledger Protocol tokens keep their coins.
-        SearchPath::new("m/44'/245'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
-    ],
     script_kinds: &[ScriptKind::P2pkh],
     default_script: Some(ScriptKind::P2pkh),
     settled_confirmations: 6,
@@ -39,14 +30,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_carry_data: false,
     // Also the `CashAddr` prefix, which the address checksum covers.
     uri_scheme: "bitcoincash",
-    address_family: ChainId::BitcoinCash,
-    address_prefixes: &["bitcoincash:q", "bitcoincash:p"],
     explorer_tx_url: Some("https://bchblockexplorer.com/tx/{txid}"),
     explorer_address_url: Some("https://bchblockexplorer.com/address/{address}"),
     transports: &[Transport::ElectrumSsl],
     can_bump_fee: false,
     can_cancel: false,
-    can_sign_messages: true,
     can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
@@ -82,27 +70,11 @@ pub const PARAMS: UtxoParams = UtxoParams {
         ],
     }),
     is_merge_mined: false,
-    // Electron Cash's `VERIFICATION_BLOCK_MERKLE_ROOT`. 15 public servers gave the same one on
-    // 2026-12-28.
-    block_proof: Some(BlockProof {
-        height: 950_019,
-        root: [
-            0x08, 0xfb, 0xd9, 0x62, 0x47, 0xc2, 0x5c, 0x64, 0xcb, 0xc2, 0x77, 0x50, 0x66, 0x5d,
-            0x2c, 0x16, 0x0b, 0xd2, 0x40, 0x51, 0x25, 0x93, 0x9b, 0x5b, 0xed, 0x96, 0xbc, 0xb9,
-            0xe2, 0x73, 0xcd, 0xaf,
-        ],
-        // 1,024 times as easy as the next block. The proposal for the upgrade of 15 May 2027 spreads
-        // the same work over ten times as many blocks.
-        max_target: 0x1905_c908,
-        // Its nodes ask for at least 65 bytes since May 2023, and asked for 100 before that.
-        has_short_txs: false,
-    }),
     scan_stream: ScanStream::BitcoinCashElectrumStatus,
     dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(750)),
     min_relay_fee: FeeRate::from_sat_per_kwu(250),
     // Bitcoin Cash has no replacement, so only mempool limiting uses this.
     incremental_relay_fee: FeeRate::from_sat_per_kwu(250),
-    max_stated_floor: FeeRate::from_sat_per_kwu(12_500),
     max_money: Amount::from_base_units(21_000_000 * 100_000_000),
     min_tx_fee: FeeRate::from_sat_per_kwu(250),
     // Blocks hold 32 MB or more, and every wallet pays the 1 sat/B floor.
@@ -117,7 +89,6 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // A plain spend leaves SLP coins alone, as Electron Cash does, so a wallet on the same
     // keys keeps its tokens.
     has_slp_tokens: true,
-    message_magic: "Bitcoin Signed Message:\n",
     // The proposal for the upgrade of 15 May 2027. It is ten minutes until then.
     block_interval_seconds: 60,
     coinbase_maturity: 100,

@@ -5,25 +5,21 @@
         {
             "url": "ssl://doge.electrum1.cipig.net:20060",
             "transport": "electrum_ssl",
-            "spki_sha256": "510660e6fbe4f4f8333eca2fad6f3b8d66f3f21dac11738d49937e8a801d0d1e",
             "note": "ElectrumX 2.0, CA-valid certificate, Komodo infrastructure"
         },
         {
             "url": "ssl://doge.electrum2.cipig.net:20060",
             "transport": "electrum_ssl",
-            "spki_sha256": "510660e6fbe4f4f8333eca2fad6f3b8d66f3f21dac11738d49937e8a801d0d1e",
             "note": "ElectrumX 2.0, CA-valid certificate, Komodo infrastructure"
         },
         {
             "url": "ssl://dogecoin.stackwallet.com:50022",
             "transport": "electrum_ssl",
-            "spki_sha256": "9894422461a583cb48d77abaa241256b511a98f5495eea108e530aa2262dba77",
             "note": "ElectrumX 1.16, CA-valid certificate, Stack Wallet infrastructure"
         },
         {
             "url": "ssl://doge.aftrek.org:50002",
             "transport": "electrum_ssl",
-            "spki_sha256": "2833868b4174c4500a331c14a6c121c20e5152e0805bac247cc89d0fdbb2cd3f",
             "note": "ElectrumX 1.16, self-signed certificate"
         }
     ]

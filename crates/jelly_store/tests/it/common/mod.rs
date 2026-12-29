@@ -64,18 +64,11 @@ pub(crate) fn db_path(directory: &Path) -> PathBuf {
     directory.join(DB_FILE)
 }
 
-pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
 pub(crate) fn new_wallet(name: &str) -> NewWallet {
     NewWallet {
         name: name.to_owned(),
         color: WalletColor::default(),
         passphrase_policy: PassphrasePolicy::None,
-        is_backed_up: false,
     }
 }
 

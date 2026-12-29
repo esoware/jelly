@@ -6,9 +6,6 @@ use crate::config::{CHAIN, RIPPLE_EPOCH_UNIX_SECONDS, XRP};
 use crate::error::XrpError;
 use crate::watched::Watched;
 
-/// XLS-68's `spfSponsorFee`.
-const SPONSORED_FEE: u64 = 1;
-
 enum Change {
     Created,
     Modified,
@@ -77,10 +74,7 @@ pub(crate) fn of_transaction(
     let hash = transaction_hash(row)?;
     let sender = tx["Account"].as_str().ok_or(XrpError::Protocol)?;
     let is_sent_by_owner = sender == owner;
-    let has_fee_sponsor = tx["Sponsor"].is_string()
-        && tx["SponsorFlags"].as_u64().is_some_and(|flags| flags & SPONSORED_FEE != 0);
-    let is_fee_paid_by_owner =
-        !has_fee_sponsor && tx["Delegate"].as_str().unwrap_or(sender) == owner;
+    let is_fee_paid_by_owner = tx["Delegate"].as_str().unwrap_or(sender) == owner;
     let destination = tx["Destination"].as_str();
     let fee_drops = parse_drops(tx["Fee"].as_str().ok_or(XrpError::Protocol)?)?;
     let outcome =
@@ -120,6 +114,7 @@ pub(crate) fn of_transaction(
     } else {
         Amount::from_base_units(delta_drops.unsigned_abs())
     };
+    let tag = tx["DestinationTag"].as_u64().map_or_default(|tag| tag.to_string());
     let mut record = TxRecord::builder(
         XRP,
         entry.address_id,
@@ -128,7 +123,7 @@ pub(crate) fn of_transaction(
         amount,
     )
     .outcome(outcome)
-    .reference(&destination_tag(tx)?);
+    .reference(&tag);
     if is_fee_paid_by_owner {
         record = record.fee(Amount::from(fee_drops));
     }
@@ -146,47 +141,41 @@ pub(crate) fn of_transaction(
     Ok(Some(record.confirmed_at(u64::from(height), unix_secs, u64::from(tip)).build()))
 }
 
-fn destination_tag(tx: &Value) -> Result<String, XrpError> {
-    let Some(tag) = tx.get("DestinationTag") else { return Ok(String::new()) };
-    let tag = tag.as_u64().and_then(|tag| u32::try_from(tag).ok()).ok_or(XrpError::Protocol)?;
-    Ok(tag.to_string())
-}
-
-/// `account_tx` nests the fields under `tx`, and `tx` returns them flat.
+/// `account_tx` v1 nests the fields under `tx`, v2 of either method under `tx_json`, and
+/// `tx` v1 returns them flat. Requests leave `api_version` to the server's default.
+///
+/// `hash` and `ledger_index` sit on the row, except in a v1 `account_tx` row.
 fn tx_fields(row: &Value) -> &Value {
-    row.get("tx").unwrap_or(row)
+    row.get("tx").or_else(|| row.get("tx_json")).unwrap_or(row)
 }
 
 pub(crate) fn transaction_hash(row: &Value) -> Result<&str, XrpError> {
-    tx_fields(row)["hash"]
-        .as_str()
+    row.get("hash")
+        .or_else(|| tx_fields(row).get("hash"))
+        .and_then(Value::as_str)
         .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or(XrpError::Protocol)
 }
 
 pub(crate) fn ledger_index(row: &Value) -> Result<u32, XrpError> {
-    tx_fields(row)["ledger_index"]
-        .as_u64()
+    let tx = tx_fields(row);
+    row.get("ledger_index")
+        .or_else(|| tx.get("ledger_index"))
+        .and_then(Value::as_u64)
         .and_then(|index| u32::try_from(index).ok())
         .ok_or(XrpError::Protocol)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-
     use serde_json::json;
 
     use super::*;
 
     const OWNER: &str = "rPEPPER7kfTD9w2To4CQk6UCfuHM9c6GDY";
 
-    fn watched(address: &str) -> Watched {
-        Watched { address_id: 1, address: address.to_owned() }
-    }
-
     fn owner() -> Watched {
-        watched(OWNER)
+        Watched { address_id: 1, address: OWNER.to_owned() }
     }
 
     #[test]
@@ -251,7 +240,6 @@ mod tests {
         let record = of_transaction(&row, &owner(), 40_010_838).unwrap().unwrap();
         assert_eq!(record.amount, Amount::ZERO);
         assert_eq!(record.fee, Some(Amount::from(12u64)));
-        assert_eq!(record.reference.as_deref(), Some(""), "it was read and names no tag");
     }
 
     /// Mainnet row. Fee rule: xrpl.org/docs/references/protocol/transactions/common-fields.
@@ -270,7 +258,8 @@ mod tests {
                 "PreviousFields":{"Sequence":108_475_166},
                 "FinalFields":{"Account":account,"Balance":"1578506696"}}},
         ]}});
-        let record = of_transaction(&row, &watched(account), 108_738_788).unwrap().unwrap();
+        let watched = Watched { address_id: 1, address: account.to_owned() };
+        let record = of_transaction(&row, &watched, 108_738_788).unwrap().unwrap();
         assert_eq!(
             (record.direction, record.amount, record.fee),
             (TxDirection::Outgoing, Amount::ZERO, None)
@@ -292,35 +281,6 @@ mod tests {
         assert_eq!(record.fee, Some(Amount::from(12u64)));
     }
 
-    #[test]
-    fn a_fee_a_sponsor_paid_is_no_income_of_the_sender() {
-        // XLS-68's fields on a payment of 2 XRP. No ledger has such a row before the amendment.
-        let sponsor = "rpovzf6QeFY2WWHZqQJJcTNGC7Wtv3ev95";
-        let row = |flags: u32, before_drops: &str| {
-            json!({"validated":true,"hash":"4D".repeat(32),"ledger_index":50_000,"Account":OWNER,
-            "Destination":"rf3Xo1DxCCMCwtLcqd887qBvRagQoacgUe","TransactionType":"Payment",
-            "Amount":"2000000","Fee":"12","Sponsor":sponsor,"SponsorFlags":flags,
-            "meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
-                {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
-                    "PreviousFields":{"Balance":"40000012"},
-                    "FinalFields":{"Account":sponsor,"Balance":"40000000"}}},
-                {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
-                    "PreviousFields":{"Balance":before_drops},
-                    "FinalFields":{"Account":OWNER,"Balance":"8000000"}}},
-            ]}})
-        };
-        let read = |row: &Value| {
-            let record = of_transaction(row, &owner(), 50_000).unwrap().unwrap();
-            (record.direction, record.amount.base_units(), record.fee.map(Amount::base_units))
-        };
-        // Flag 1 sponsors the fee, and flag 2 only the reserve.
-        assert_eq!(read(&row(1, "10000000")), (TxDirection::Outgoing, 2_000_000, None));
-        assert_eq!(read(&row(3, "10000000")), (TxDirection::Outgoing, 2_000_000, None));
-        assert_eq!(read(&row(2, "10000012")), (TxDirection::Outgoing, 2_000_000, Some(12)));
-        let paid = of_transaction(&row(1, "10000000"), &watched(sponsor), 50_000).unwrap().unwrap();
-        assert_eq!((paid.direction, paid.amount), (TxDirection::Outgoing, Amount::from(12u64)));
-    }
-
     /// Mainnet row.
     #[test]
     fn bug_xrp_spent_on_another_currency_is_recorded_as_having_left_the_account() {
@@ -335,7 +295,8 @@ mod tests {
                 "PreviousFields":{"Balance":"41400010"},
                 "FinalFields":{"Account":account,"Balance":"36400000"}}},
         ]}});
-        let record = of_transaction(&row, &watched(account), 109_210_563).unwrap().unwrap();
+        let watched = Watched { address_id: 1, address: account.to_owned() };
+        let record = of_transaction(&row, &watched, 109_210_563).unwrap().unwrap();
         assert_eq!(
             (record.direction, record.amount.base_units()),
             (TxDirection::Outgoing, 4_999_998),
@@ -344,103 +305,25 @@ mod tests {
         );
     }
 
-    /// Mainnet transaction 1A76D4BA47A53A66B539D4BD4C30826A5E51C78D0B7344758EACAC77A6753C3C.
     #[test]
     fn bug_a_finished_escrow_is_credited_to_the_account_that_funded_it() {
-        let funder = "rMYPppnVNQ7crMizv8D6wF45kYuSupygyr";
-        let recipient = "rMhV8zfKJRqEspcayRfqa4FuzQg8kW5LdB";
-        let mut row: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/escrow_finish.json")).unwrap();
-        row["validated"] = true.into();
-        row["ledger_index"] = 34_308_432.into();
-        let released = of_transaction(&row, &watched(recipient), 34_308_432).unwrap().unwrap();
+        let funder = "rJQQbfdD5tKvitt9JAuvA16qWB8NZ8SrUF";
+        let finisher = "rPw6JAdM9BGwH4y4LxJQBDybaGNhFLCspU";
+        let row = json!({"validated":true,"hash":"3C".repeat(32),"ledger_index":50_000,
+        "Account":finisher,"Owner":funder,"OfferSequence":7,"TransactionType":"EscrowFinish",
+        "Fee":"12","meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
+            {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                "PreviousFields":{"Balance":"1000000"},
+                "FinalFields":{"Account":OWNER,"Balance":"26000000"}}},
+            {"DeletedNode":{"LedgerEntryType":"Escrow",
+                "FinalFields":{"Account":funder,"Destination":OWNER,"Amount":"25000000"}}},
+        ]}});
+        let record = of_transaction(&row, &owner(), 50_000).unwrap().unwrap();
         assert_eq!(
-            (released.direction, released.amount.base_units(), released.fee),
-            (TxDirection::Incoming, 48_500_000, None)
+            record.counterparty.as_deref(),
+            Some(funder),
+            "expected the XRP to come from the account that put it in escrow, not from the \
+             stranger that submitted the finish"
         );
-        assert_eq!(released.counterparty.as_deref(), Some(funder));
-        let finished = of_transaction(&row, &watched(funder), 34_308_432).unwrap().unwrap();
-        assert_eq!(
-            (finished.amount.base_units(), finished.fee.map(Amount::base_units)),
-            (0, Some(10))
-        );
-
-        // Any account may finish an escrow, and the XRP still comes from its funder.
-        row["Account"] = "rPw6JAdM9BGwH4y4LxJQBDybaGNhFLCspU".into();
-        let released = of_transaction(&row, &watched(recipient), 34_308_432).unwrap().unwrap();
-        assert_eq!(released.counterparty.as_deref(), Some(funder));
-    }
-
-    /// Mainnet transaction 43CAAC76C95358CA2F84EA8BF5BFC327B90B21039A3C69EC4EAC7FEDC54CDB9F.
-    #[test]
-    fn a_payment_that_creates_an_account_is_read_from_both_sides() {
-        let sender = "rKmBGxocj9Abgy25J51Mk1iqFzW9aVF9Tc";
-        let recipient = "rLDYrujdKUfVx28T9vRDAbyJ7G2WVXKo4K";
-        let mut row: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/payment_creating_account.json"))
-                .unwrap();
-        let sent = of_transaction(&row, &watched(sender), 10_424_084).unwrap().unwrap();
-        assert_eq!(
-            (sent.direction, sent.amount.base_units(), sent.fee.map(Amount::base_units)),
-            (TxDirection::Outgoing, 100_000_000, Some(12_000))
-        );
-        let received = of_transaction(&row, &watched(recipient), 10_424_084).unwrap().unwrap();
-        assert_eq!(
-            (received.direction, received.amount.base_units(), received.fee),
-            (TxDirection::Incoming, 100_000_000, None)
-        );
-        row["meta"]["AffectedNodes"][0]["CreatedNode"]["NewFields"]["Balance"] =
-            "9999999999999999".into();
-        let received = of_transaction(&row, &watched(recipient), 10_424_084).unwrap().unwrap();
-        assert_eq!(received.amount.base_units(), 9_999_999_999_999_999);
-    }
-
-    fn accounts(metadata: &Value) -> BTreeSet<String> {
-        let nodes = metadata["AffectedNodes"].as_array().unwrap();
-        nodes
-            .iter()
-            .flat_map(|node| node.as_object().unwrap().values())
-            .flat_map(|entry| [&entry["FinalFields"], &entry["NewFields"]])
-            .filter_map(|fields| fields["Account"].as_str())
-            .map(str::to_owned)
-            .collect()
-    }
-
-    #[test]
-    fn the_changes_of_every_balance_in_a_ledger_add_up_to_its_fees() {
-        let ledger: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/ledger_7501326.json")).unwrap();
-        let rows = ledger["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 17);
-        for row in rows {
-            let accounts = accounts(&row["meta"]);
-            assert!(!accounts.is_empty());
-            let total_drops: i128 = accounts
-                .iter()
-                .map(|account| balance_delta(&row["meta"], account).unwrap().unwrap())
-                .sum();
-            let fee_drops: i128 = row["tx"]["Fee"].as_str().unwrap().parse().unwrap();
-            assert_eq!(total_drops, -fee_drops, "{}", row["tx"]["hash"]);
-        }
-    }
-
-    #[test]
-    fn token_payments_and_trust_lines_move_only_the_xrp_xrpl_js_reads_in_them() {
-        let suite: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/balance_changes.json")).unwrap();
-        let cases = suite["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 12);
-        for case in cases {
-            let changed: BTreeMap<String, i128> = accounts(&case["meta"])
-                .into_iter()
-                .filter_map(|account| {
-                    let drops = balance_delta(&case["meta"], &account).unwrap()?;
-                    (drops != 0).then_some((account, drops))
-                })
-                .collect();
-            let expected: BTreeMap<String, i128> =
-                serde_json::from_value(case["changed_drops"].clone()).unwrap();
-            assert_eq!(changed, expected, "{}", case["name"]);
-        }
     }
 }

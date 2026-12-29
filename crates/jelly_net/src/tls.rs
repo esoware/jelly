@@ -1,10 +1,11 @@
 use std::error::Error as StdError;
+use std::io;
 use std::sync::{Arc, OnceLock};
 
 use jelly_core::{ChainId, EndpointLabel, FailureKind, PinStore, SpkiPin};
 use parking_lot::Mutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{Resumption, VerifierBuilderError, WebPkiServerVerifier};
+use rustls::client::{VerifierBuilderError, WebPkiServerVerifier};
 use rustls::crypto::{CryptoProvider, aws_lc_rs, verify_tls13_signature_with_raw_key};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::{
@@ -15,10 +16,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use crate::endpoint::Endpoint;
-use crate::error::{NetError, cause_of};
+use crate::error::NetError;
 use crate::spki::{public_key_parts, spki_sha256, subject_public_key_info};
 
+/// Key hashes are safe to log, and a report needs both.
 #[derive(Debug, thiserror::Error)]
 #[error("the tls key changed: pinned {pinned}, presented {presented}")]
 struct KeyChanged {
@@ -26,9 +27,25 @@ struct KeyChanged {
     presented: SpkiPin,
 }
 
+/// The rustls error sits inside `io::Error` wrappers whose `source` skips it, so each is opened with
+/// `get_ref`.
+fn rustls_error<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a rustls::Error> {
+    let mut cause = Some(error);
+    while let Some(current) = cause {
+        if let Some(found) = current.downcast_ref() {
+            return Some(found);
+        }
+        cause = match current.downcast_ref::<io::Error>().and_then(io::Error::get_ref) {
+            Some(wrapped) => Some(wrapped),
+            None => current.source(),
+        };
+    }
+    None
+}
+
 /// The key a self-signed server presented in place of the pinned one, if that is what failed.
 pub(crate) fn changed_key(error: &(dyn StdError + 'static)) -> Option<SpkiPin> {
-    let rustls::Error::Other(OtherError(cause)) = cause_of(error)? else { return None };
+    let rustls::Error::Other(OtherError(cause)) = rustls_error(error)? else { return None };
     cause.downcast_ref().map(|KeyChanged { presented, .. }| *presented)
 }
 
@@ -38,7 +55,7 @@ pub(crate) fn failure_kind(error: &(dyn StdError + 'static)) -> Option<FailureKi
         return Some(FailureKind::KeyChanged);
     }
     let is_out_of_date = matches!(
-        cause_of(error)?,
+        rustls_error(error)?,
         rustls::Error::InvalidCertificate(
             CertificateError::Expired
                 | CertificateError::ExpiredContext { .. }
@@ -87,12 +104,10 @@ fn ca_verifier() -> Result<Arc<WebPkiServerVerifier>, NetError> {
 pub(crate) fn ca_validated_client_config() -> Result<Arc<ClientConfig>, NetError> {
     static CELL: OnceLock<Result<Arc<ClientConfig>, rustls::Error>> = OnceLock::new();
     CELL.get_or_init(|| {
-        let mut config = ClientConfig::builder_with_provider(Arc::clone(crypto_provider()))
+        let config = ClientConfig::builder_with_provider(Arc::clone(crypto_provider()))
             .with_safe_default_protocol_versions()?
             .with_root_certificates(Arc::clone(roots()))
             .with_no_client_auth();
-        // A session ticket would tell a server that a client behind Tor is one it met before.
-        config.resumption = Resumption::disabled();
         Ok(Arc::new(config))
     })
     .clone()
@@ -121,18 +136,17 @@ impl PinnedTls {
     /// Records a key only after the handshake, whose signature proves that the server holds it.
     pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        endpoint: &Endpoint,
+        label: &EndpointLabel,
+        host: &str,
+        port: u16,
         stream: S,
     ) -> Result<TlsStream<S>, NetError> {
-        let label = endpoint.label();
-        let (host, port) = endpoint.host_port();
         let verifier = Arc::new(TofuVerifier {
             ca: Arc::clone(&self.ca),
             provider: Arc::clone(crypto_provider()),
             pins: Arc::clone(&self.pins),
             chain: self.chain,
             port,
-            shipped: endpoint.shipped_pin(),
             presented: Mutex::new(None),
         });
         let config = self
@@ -194,15 +208,13 @@ struct TofuVerifier {
     pins: Arc<dyn PinStore>,
     chain: ChainId,
     port: u16,
-    /// Stands in for a pin until the store has one, so first contact is checked too.
-    shipped: Option<SpkiPin>,
     presented: Mutex<Option<Presented>>,
 }
 
 impl TofuVerifier {
     fn is_new(&self, presented: &Presented) -> Result<bool, rustls::Error> {
         let Presented { host, sha256, is_ca_valid } = presented;
-        let recorded = self.pins.get(self.chain, host, self.port).or(self.shipped);
+        let recorded = self.pins.get(self.chain, host, self.port);
         match verdict(recorded.as_ref(), sha256, *is_ca_valid) {
             Verdict::Known => Ok(false),
             Verdict::Record => Ok(true),
@@ -308,11 +320,6 @@ impl ServerCertVerifier for TofuVerifier {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::time::Duration;
-
-    use jelly_core::test_util::MemoryPinStore;
-
     use super::*;
 
     const FIRST: [u8; 32] = [7u8; 32];
@@ -340,78 +347,16 @@ mod tests {
         assert_eq!(verdict(Some(&recorded), &SECOND, false), Verdict::Refused(&recorded));
     }
 
-    const ROOT: &[u8] = include_bytes!("../tests/fixtures/test_root.der");
-
-    /// Signed by `ROOT` for `node.example`, and valid from 28 December 2026 to 23 December 2046.
-    const LEAF: &[u8] = include_bytes!("../tests/fixtures/test_leaf.der");
-
-    fn judged_by(
-        roots: RootCertStore,
-        host: &str,
-        at_unix_secs: u64,
-    ) -> Result<bool, rustls::Error> {
-        let provider = Arc::clone(crypto_provider());
-        let ca = WebPkiServerVerifier::builder_with_provider(roots.into(), Arc::clone(&provider));
-        let pins = Arc::new(MemoryPinStore::new());
-        pins.put(ChainId::Bitcoin, host, 50002, pinned(FIRST));
-        let verifier = TofuVerifier {
-            ca: ca.build().expect("a verifier"),
-            provider,
-            pins: Arc::<MemoryPinStore>::clone(&pins),
-            chain: ChainId::Bitcoin,
-            port: 50002,
-            shipped: None,
-            presented: Mutex::new(None),
-        };
-        let name = ServerName::try_from(host).expect("a host name");
-        let now = UnixTime::since_unix_epoch(Duration::from_secs(at_unix_secs));
-        verifier.verify_server_cert(&CertificateDer::from(LEAF), &[], &name, &[], now)?;
-        verifier.record()?;
-        Ok(pins.get(ChainId::Bitcoin, host, 50002) != Some(pinned(FIRST)))
-    }
-
-    #[test]
-    fn only_a_certificate_that_passes_the_ca_checks_replaces_a_pin() {
-        let trusting = || {
-            let mut roots = RootCertStore::empty();
-            roots.add(CertificateDer::from(ROOT)).expect("a root");
-            roots
-        };
-        let valid = 1_800_000_000;
-        assert_eq!(judged_by(trusting(), "node.example", valid), Ok(true));
-        for (roots, host, at_unix_secs) in [
-            (trusting(), "node.example", 2_500_000_000),
-            (trusting(), "node.example", 1_700_000_000),
-            (trusting(), "other.example", valid),
-            (RootCertStore::clone(roots()), "node.example", valid),
-        ] {
-            let refused = judged_by(roots, host, at_unix_secs).expect_err("the pin holds");
-            assert_eq!(failure_kind(&refused), Some(FailureKind::KeyChanged), "{refused}");
-        }
-    }
-
     #[test]
     fn bug_a_certificate_outside_its_dates_is_told_apart_from_any_other() {
-        let mut roots = RootCertStore::empty();
-        roots.add(CertificateDer::from(ROOT)).expect("a root");
-        let ca = WebPkiServerVerifier::builder_with_provider(
-            roots.into(),
-            Arc::clone(crypto_provider()),
-        );
-        let ca = ca.build().expect("a verifier");
-        for (host, at_unix_secs, kind) in [
-            ("node.example", 2_500_000_000, FailureKind::CertificateDates),
-            ("node.example", 1_700_000_000, FailureKind::CertificateDates),
-            ("other.example", 1_800_000_000, FailureKind::Tls),
+        for (refusal, kind) in [
+            (CertificateError::Expired, FailureKind::CertificateDates),
+            (CertificateError::NotValidYet, FailureKind::CertificateDates),
+            (CertificateError::UnknownIssuer, FailureKind::Tls),
         ] {
-            let name = ServerName::try_from(host).expect("a host name");
-            let now = UnixTime::since_unix_epoch(Duration::from_secs(at_unix_secs));
-            let refused = ca
-                .verify_server_cert(&CertificateDer::from(LEAF), &[], &name, &[], now)
-                .expect_err("not valid");
             // As tokio-rustls and reqwest hand it on.
-            let wrapped = io::Error::other(io::Error::other(refused));
-            assert_eq!(failure_kind(&wrapped), Some(kind), "{host} at {at_unix_secs}");
+            let wrapped = io::Error::other(io::Error::other(rustls::Error::from(refusal)));
+            assert_eq!(failure_kind(&wrapped), Some(kind));
         }
         assert_eq!(failure_kind(&io::Error::other("refused")), None);
     }

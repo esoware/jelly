@@ -1,23 +1,19 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
-    ChainId, EndpointLabel, FailureKind, PinStore, ProxySetting, Transport,
-    test_util::{FakeClock, MemoryPinStore},
+    ChainId, FailureKind, PinStore, ProxySetting, Transport, test_util::MemoryPinStore,
 };
-use jelly_net::{
-    Dialer, Endpoint, HttpClient, HttpRequest, NetError, Network, test_util::read_head,
-};
+use jelly_net::{Dialer, Endpoint, HttpClient, HttpRequest, NetError, test_util::read_head};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
-use crate::common::{endpoint, loopback_server};
+use crate::common::endpoint;
 
 const TARGET_HOST: &str = "node.example";
 const TARGET_PORT: u16 = 50002;
@@ -328,145 +324,23 @@ async fn bug_a_target_the_socks_proxy_cannot_reach_is_a_connect_failure() {
 #[tokio::test]
 async fn bug_an_endpoint_on_this_machine_is_never_asked_through_the_proxy() {
     let (address, listening) = listener().await.expect("a loopback port");
-    let has_been_asked = Arc::new(AtomicBool::new(false));
-    let proxy_task = tokio::spawn({
-        let has_been_asked = Arc::clone(&has_been_asked);
-        async move {
-            while listening.accept().await.is_ok() {
-                has_been_asked.store(true, Ordering::SeqCst);
-            }
-        }
-    });
     let proxy = ProxySetting::Socks5h { url: format!("socks5h://{address}") };
     let dialer = dialer(proxy.clone());
     let http = HttpClient::new(Some(&proxy)).expect("the client builds");
     let budget = Duration::from_millis(300);
 
-    for (host, is_through_the_proxy) in [
-        ("127.0.0.1", false),
-        ("127.5.6.7", false),
-        ("[::1]", false),
-        ("localhost", false),
-        ("localhost.", false),
-        ("8.8.8.8", true),
-        ("example.com", true),
-    ] {
-        // Nothing listens on port 9 here, and only the proxy is asked for the other hosts.
+    // Nothing listens on port 9 here, and only the proxy is asked for the other host.
+    for (host, is_proxied) in
+        [("127.0.0.1", false), ("[::1]", false), ("localhost", false), ("8.8.8.8", true)]
+    {
         let socket =
             Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, &format!("ssl://{host}:9"))
                 .expect(host);
         let _ = timeout(budget, dialer.connect(&socket)).await;
-        assert_eq!(has_been_asked.swap(false, Ordering::SeqCst), is_through_the_proxy, "{host}");
+        assert_eq!(timeout(budget, listening.accept()).await.is_ok(), is_proxied, "{host}");
 
         let web = endpoint(&format!("https://{host}:9")).expect(host);
-        let _ = timeout(budget, http.send(&web, "", HttpRequest::get().with_timeout(budget))).await;
-        assert_eq!(has_been_asked.swap(false, Ordering::SeqCst), is_through_the_proxy, "{host}");
+        let _ = timeout(budget, http.send(&web, "", HttpRequest::get())).await;
+        assert_eq!(timeout(budget, listening.accept()).await.is_ok(), is_proxied, "{host}");
     }
-    proxy_task.abort();
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SocksStream {
-    username: String,
-    password: String,
-    target: String,
-    /// Read only for a plaintext request.
-    head: String,
-}
-
-async fn password_socks(
-    mut stream: TcpStream,
-    streams: Arc<Mutex<Vec<SocksStream>>>,
-) -> io::Result<()> {
-    async fn text(stream: &mut TcpStream) -> io::Result<String> {
-        let length = stream.read_u8().await?;
-        let mut bytes = vec![0u8; usize::from(length)];
-        stream.read_exact(&mut bytes).await?;
-        Ok(String::from_utf8(bytes).expect("a name in ascii"))
-    }
-    let mut greeting = [0u8; 3];
-    stream.read_exact(&mut greeting).await?;
-    assert_eq!(greeting, [0x05, 0x01, 0x02], "a password greeting");
-    stream.write_all(&[0x05, 0x02]).await?;
-    stream.read_u8().await?;
-    let (username, password) = (text(&mut stream).await?, text(&mut stream).await?);
-    stream.write_all(&[0x01, 0x00]).await?;
-    stream.read_exact(&mut [0u8; 4]).await?;
-    let target = text(&mut stream).await?;
-    let port = stream.read_u16().await?;
-    stream.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-    let head = if port == 80 { read_head(&mut stream).await? } else { String::new() };
-    streams.lock().push(SocksStream { username, password, target, head });
-    Ok(())
-}
-
-#[tokio::test]
-async fn behind_tor_every_purpose_has_credentials_of_its_own_and_no_client_name() {
-    let streams = Arc::new(Mutex::new(Vec::new()));
-    let (address, server) = loopback_server({
-        let streams = Arc::clone(&streams);
-        move |stream| password_socks(stream, Arc::clone(&streams))
-    })
-    .await
-    .expect("a loopback proxy");
-    let network = Network::start(
-        Arc::new(FakeClock::default()),
-        Arc::new(MemoryPinStore::new()),
-        Some(ProxySetting::Tor { url: address.to_string() }),
-        &[],
-    )
-    .expect("a network behind tor");
-
-    let label = EndpointLabel::new("http", "plain.example", None);
-    let ask = async |http: HttpClient| {
-        let budget = HttpRequest::get().with_timeout(Duration::from_secs(5));
-        let _ = http.send_to(&label, "http://plain.example/", budget).await;
-    };
-    for chain in [ChainId::Bitcoin, ChainId::Litecoin] {
-        let network = network.for_chain(chain).expect("a circuit of its own");
-        let electrum = network.electrum_dialer(chain).expect("a dialer");
-        let _ = electrum.connect(&target()).await;
-        let socket =
-            Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, "wss://ws.example").unwrap();
-        let _ = network.ws_dialer().expect("a dialer").connect(&socket).await;
-        ask(network.http()).await;
-    }
-    ask(network.prices_http()).await;
-    ask(network.token_search_http()).await;
-    server.abort();
-
-    let streams = streams.lock().clone();
-    let usernames: Vec<&str> = streams.iter().map(|stream| stream.username.as_str()).collect();
-    let expected = [&["bitcoin"; 3][..], &["litecoin"; 3], &["prices", "token_search"]].concat();
-    assert_eq!(usernames, expected);
-    assert_eq!(streams[0].password.len(), 32);
-    assert!(streams.iter().all(|stream| stream.password == streams[0].password));
-    assert_eq!(streams[0].target, TARGET_HOST, "tor resolves the name");
-    for SocksStream { username, head, .. } in &streams {
-        let names_a_client = head.to_ascii_lowercase().contains("user-agent:");
-        assert_eq!(names_a_client, username == "token_search", "{username}: {head}");
-    }
-}
-
-#[tokio::test]
-async fn an_onion_host_is_never_looked_up_without_a_proxy() {
-    let onion = Endpoint::parse(
-        ChainId::Bitcoin,
-        Transport::ElectrumSsl,
-        "ssl://jellyjellyjellyjelly.onion:50002",
-    )
-    .expect("an electrum endpoint");
-    let pins: Arc<dyn PinStore> = Arc::new(MemoryPinStore::new());
-    let direct = Dialer::pinned(pins, ChainId::Bitcoin, None, Duration::from_secs(5)).unwrap();
-    let refused = direct.connect(&onion).await.expect_err("no route");
-    assert_eq!(refused.kind(), FailureKind::Connect);
-    assert!(format!("{refused:?}").contains("only through a proxy"), "{refused:?}");
-
-    let web = endpoint("https://jellyjellyjellyjelly.onion").expect("an endpoint");
-    let http = HttpClient::new(None).expect("the client builds");
-    let refused =
-        http.send(&web, "", HttpRequest::get().with_timeout(Duration::from_secs(5))).await;
-    let refused = refused.expect_err("no route");
-    assert_eq!(refused.kind(), FailureKind::Connect);
-    assert!(format!("{refused:?}").contains("only through a proxy"), "{refused:?}");
 }

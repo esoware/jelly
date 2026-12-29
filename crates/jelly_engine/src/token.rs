@@ -75,10 +75,6 @@ pub struct TokenInspection {
     pub symbol: Option<String>,
     /// The coin Jelly ships that this contract is named like, though it is not one of that coin's.
     pub resembles: Option<Coin>,
-    /// The issuer can move or burn the token in any account.
-    pub has_permanent_delegate: bool,
-    /// Its holders claim some of it from an airdrop, and Jelly reads and claims nothing there.
-    pub is_mintless: bool,
 }
 
 impl WalletEngine {
@@ -119,8 +115,7 @@ impl WalletEngine {
         } else {
             [&symbol, &name].into_iter().flatten().find_map(|label| twin(label))
         };
-        let TokenFacts { has_permanent_delegate, is_mintless, .. } = facts;
-        Ok(TokenInspection { token, name, symbol, resembles, has_permanent_delegate, is_mintless })
+        Ok(TokenInspection { token, name, symbol, resembles })
     }
 
     /// Asks the chain again, so the scale every amount is read at never comes from the caller.
@@ -237,8 +232,7 @@ fn twin(label: &str) -> Option<Coin> {
 /// Two labels a reader could take for each other come out the same, but for a `$`.
 ///
 /// Unicode's table draws some letters like a Latin one in only one of their cases, so the label is
-/// read twice, the second time in lowercase. Decomposing in between unwraps circled letters. Doing
-/// it first would turn a lunate sigma, drawn like a `c`, into a plain one.
+/// read again in lowercase, after circled and other wrapped letters are taken apart.
 fn skeleton(label: &str) -> String {
     let drawn = |label: &str| -> String {
         confusable_detection::skeleton(label).flat_map(char::to_lowercase).collect()
@@ -285,33 +279,11 @@ mod tests {
             ("L1NK", Some(Coin::Link)),
             ("L|NK", Some(Coin::Link)),
             ("\u{ff2c}\u{ff11}\u{ff2e}\u{ff2b}", Some(Coin::Link)),
-            // Mathematical bold, circled, and accented letters.
+            // Bold, circled, and Armenian letters, and a small Cyrillic one.
             ("\u{1d414}\u{1d412}\u{1d403}\u{1d413}", Some(Coin::Usdt)),
             ("\u{24ca}\u{24c8}\u{24b9}\u{24c9}", Some(Coin::Usdt)),
-            ("USD\u{1e6c}", Some(Coin::Usdt)),
-            // Armenian, Lisu, Cherokee, small capitals, and Canadian syllabics.
             ("\u{54d}\u{54f}DT", Some(Coin::Usdt)),
-            ("\u{a4f4}\u{a4e2}\u{a4d3}\u{a4d4}", Some(Coin::Usdt)),
-            ("USD\u{13df}", Some(Coin::Usdc)),
-            ("\u{1d1c}s\u{1d05}\u{1d1b}", Some(Coin::Usdt)),
-            ("\u{144c}SDT", Some(Coin::Usdt)),
-            ("\u{a4f3}\u{a4e0}\u{a4d3}\u{a4f3}", Some(Coin::Ondo)),
-            // A small letter that Unicode draws like another small capital or like none.
             ("usd\u{442}", Some(Coin::Usdt)),
-            ("usd\u{3c4}", Some(Coin::Usdt)),
-            ("lin\u{43a}", Some(Coin::Link)),
-            ("lin\u{3ba}", Some(Coin::Link)),
-            ("\u{3c7}rp", Some(Coin::Xrp)),
-            // The lunate sigma, drawn like a C though it is a sigma.
-            ("USD\u{3f9}", Some(Coin::Usdc)),
-            ("usd\u{3f2}", Some(Coin::Usdc)),
-            // Unicode draws a small m, but not a capital one, like rn.
-            ("xmr", Some(Coin::Xmr)),
-            ("Xmr", Some(Coin::Xmr)),
-            ("pump", Some(Coin::Pump)),
-            ("ETHEREUM", Some(Coin::Eth)),
-            ("monero", Some(Coin::Xmr)),
-            ("\u{6cf0}\u{8fbe}\u{5e01}", None),
             // Cyrillic De looks like no Latin letter.
             ("US\u{414}T", None),
             ("APE", None),

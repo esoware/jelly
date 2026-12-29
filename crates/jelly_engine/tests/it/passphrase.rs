@@ -103,7 +103,6 @@ async fn a_passphrase_changes_the_addresses_a_seed_produces() {
             secret(PASSWORD),
             SecretText::new(phrase),
             prompt(PASSPHRASE),
-            None,
         )
         .await
         .unwrap();

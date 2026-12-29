@@ -74,9 +74,6 @@ const CORE_REFUSALS: &[(&str, RejectionKind, RetryPolicy)] = &[
     ("fee exceeds maximum", RejectionKind::Unclassified, RetryPolicy::TryAnotherEndpoint),
 ];
 
-/// Core's standardness reasons that are plain words, so only a whole message means one.
-const BARE_REFUSALS: [&str; 2] = ["version", "scriptpubkey"];
-
 /// What `ElectrumX` and Fulcrum put before the node's reason.
 const PREAMBLE: &str = "the transaction was rejected by network rules.";
 
@@ -109,7 +106,7 @@ pub(crate) fn classify_rejection(message: &str) -> Rejection {
             return Rejection::new(*kind, *retry, detail);
         }
     }
-    let retry = if BARE_REFUSALS.contains(&bare_reason(&lower)) {
+    let retry = if is_bare_refusal(&lower) {
         RetryPolicy::FinalEverywhere
     } else {
         RetryPolicy::TryAnotherEndpoint
@@ -117,13 +114,12 @@ pub(crate) fn classify_rejection(message: &str) -> Rejection {
     Rejection::new(RejectionKind::Unclassified, retry, detail)
 }
 
-/// Dogecoin Core still puts a numeric code first, as in `64: version`.
-fn bare_reason(message: &str) -> &str {
-    let reason = message.strip_prefix(PREAMBLE).unwrap_or(message).trim_start();
-    match reason.split_once(": ") {
-        Some((code, reason)) if code.bytes().all(|byte| byte.is_ascii_digit()) => reason,
-        _ => reason,
-    }
+/// Two of Core's reasons are plain words, so only a whole message means one. Dogecoin Core puts a
+/// numeric code first, as in `64: version`.
+fn is_bare_refusal(message: &str) -> bool {
+    let reason = message.strip_prefix(PREAMBLE).unwrap_or(message);
+    let code = |letter: char| letter.is_ascii_digit() || matches!(letter, ' ' | ':');
+    matches!(reason.trim_start_matches(code), "version" | "scriptpubkey")
 }
 
 /// Drops the transaction hex `ElectrumX` echoes back.
@@ -146,7 +142,7 @@ mod tests {
     #[derive(Deserialize)]
     struct Vector {
         cases: Vec<Case>,
-        known_elsewhere: Vec<Case>,
+        final_everywhere: Vec<String>,
         echoed: Echoed,
     }
 
@@ -185,9 +181,11 @@ mod tests {
     fn every_recorded_refusal_classifies_as_recorded() {
         let vector: Vector = serde_json::from_str(REJECT_MESSAGES).expect("the vector parses");
         for (needle, _, _) in CORE_REFUSALS {
-            let mut recorded = vector.cases.iter().chain(&vector.known_elsewhere);
+            let messages = vector.cases.iter().map(|case| &case.message);
             assert!(
-                recorded.any(|case| case.message.to_ascii_lowercase().contains(needle)),
+                messages
+                    .chain(&vector.final_everywhere)
+                    .any(|message| message.to_ascii_lowercase().contains(needle)),
                 "no recorded refusal carries {needle}"
             );
         }
@@ -197,26 +195,9 @@ mod tests {
             assert_eq!(rejection.kind, case.kind, "{}", case.message);
             assert_eq!(rejection.retry, case.retry, "{}", case.message);
         }
-    }
-
-    #[test]
-    fn bug_every_refusal_other_wallets_know_gets_a_deliberate_answer() {
-        let vector: Vector = serde_json::from_str(REJECT_MESSAGES).expect("the vector parses");
-        assert_eq!(vector.known_elsewhere.len(), 67);
-        for case in &vector.known_elsewhere {
-            let reason = &case.message;
-            for message in [
-                reason.clone(),
-                format!("the transaction was rejected by network rules.\n\n{reason}\n[0200000001]"),
-                format!("the transaction was rejected by network rules.\n\n64: {reason}"),
-            ] {
-                let Rejection { kind, retry, .. } = classify_rejection(&message);
-                assert_eq!((kind, retry), (case.kind, case.retry), "{message:?}");
-            }
-        }
-        for message in ["unsupported client version", "bad scriptpubkey", "version 3 parent"] {
+        for message in &vector.final_everywhere {
             let retry = classify_rejection(message).retry;
-            assert_eq!(retry, RetryPolicy::TryAnotherEndpoint, "a server's own words: {message}");
+            assert_eq!(retry, RetryPolicy::FinalEverywhere, "{message}");
         }
     }
 

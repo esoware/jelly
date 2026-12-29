@@ -43,11 +43,7 @@ async fn every_spendable_kind_signs_into_the_witness_or_script_the_network_expec
                     assert!(!input.script_sig.is_empty());
                     assert_ne!(raw[4..6], [0x00, 0x01], "no segwit marker");
                 }
-                other @ (ScriptKind::TonV5r1
-                | ScriptKind::TonV4r2
-                | ScriptKind::TonTelegram
-                | ScriptKind::TonV3r2
-                | ScriptKind::TonV3r1) => {
+                other @ (ScriptKind::TonV5r1 | ScriptKind::TonV4r2 | ScriptKind::TonV3r2) => {
                     panic!("{other} is no output script of {}", params.chain)
                 }
             }

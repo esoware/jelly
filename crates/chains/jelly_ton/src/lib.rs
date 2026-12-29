@@ -23,7 +23,6 @@ mod preview;
 mod seed;
 mod send;
 mod sign;
-mod spacing;
 mod state;
 mod sync;
 mod tx;

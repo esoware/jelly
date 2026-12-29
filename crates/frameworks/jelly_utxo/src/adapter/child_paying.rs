@@ -2,7 +2,7 @@ use bitcoin::OutPoint;
 use jelly_core::FeeRate;
 
 use crate::adapter::market::FeeContext;
-use crate::adapter::watched::{Watched, first_unwatched, sources_led_by, sources_of, spenders};
+use crate::adapter::watched::{Watched, sources_led_by, sources_of, spenders};
 use crate::build::BuiltTx;
 use crate::cpfp::{ChildRequest, Package, Unconfirmed, build_child};
 use crate::error::UtxoError;
@@ -29,7 +29,7 @@ impl ChildPaying {
             watched.iter().find(|entry| entry.script.script_pubkey() == script)
         };
         let outputs = &original.tx().output;
-        let payment = first_unwatched(watched, original);
+        let payment = outputs.iter().position(|txout| owner_of(&txout.script_pubkey).is_none());
         let (index, owner) = outputs
             .iter()
             .enumerate()

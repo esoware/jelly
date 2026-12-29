@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, SearchPath, Transport,
+    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
@@ -16,10 +16,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 3,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/3'/0'/0/{index}",
-    search_paths: &[SearchPath::new(
-        "m/44'/3'/{account}'/{change}/{index}",
-        Some(ScriptKind::P2pkh),
-    )],
     script_kinds: &[ScriptKind::P2pkh],
     default_script: Some(ScriptKind::P2pkh),
     settled_confirmations: 6,
@@ -33,14 +29,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "dogecoin",
-    address_family: ChainId::Dogecoin,
-    address_prefixes: &["D", "9", "A"],
     explorer_tx_url: Some("https://dogechain.com/tx/{txid}"),
     explorer_address_url: Some("https://dogechain.com/address/{address}"),
     transports: &[Transport::ElectrumSsl],
     can_bump_fee: true,
     can_cancel: true,
-    can_sign_messages: true,
     can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
@@ -74,14 +67,12 @@ pub const PARAMS: UtxoParams = UtxoParams {
     ],
     checkpoint: None,
     is_merge_mined: true,
-    block_proof: None,
     scan_stream: ScanStream::DogecoinElectrumStatus,
     // Dogecoin Core's 0.01 DOGE soft dust limit. An output below it costs that much
     // again in fee, so the reference wallet never writes one.
     dust: DustRule::Fixed(Amount::from_base_units(1_000_000)),
     min_relay_fee: FeeRate::from_sat_per_kwu(25_000),
     incremental_relay_fee: FeeRate::from_sat_per_kwu(2_500),
-    max_stated_floor: FeeRate::from_sat_per_kwu(1_250_000),
     // `MAX_MONEY` bounds one transaction's outputs. Dogecoin has no supply cap.
     max_money: Amount::from_base_units(10_000_000_000 * 100_000_000),
     min_tx_fee: FeeRate::from_sat_per_kwu(250_000),
@@ -90,13 +81,11 @@ pub const PARAMS: UtxoParams = UtxoParams {
     fee_market: FeeMarket::Flat,
     // Dogecoin Core 1.14 relays BIP-125 replacements by default.
     should_signal_replacement: true,
-    // Dogecoin Core's `WALLET_INCREMENTAL_RELAY_FEE`, ten times what its node asks for.
-    bump_method: Some(BumpMethod::Replace { level_step: FeeRate::from_sat_per_kwu(25_000) }),
+    bump_method: Some(BumpMethod::Replace),
     has_height_locktime: true,
     has_fork_id: false,
     has_cash_tokens: false,
     has_slp_tokens: false,
-    message_magic: "Dogecoin Signed Message:\n",
     block_interval_seconds: 60,
     // `COINBASE_MATURITY` has been 240 since block 145000.
     coinbase_maturity: 240,

@@ -89,12 +89,6 @@ export function downloadUrl(build: Build, version: string | null): string {
         : `${RELEASES_URL}/download/v${version}/${build.fileName(version)}`
 }
 
-export function checksumsUrl(version: string | null): string {
-    return version === null
-        ? `${RELEASES_URL}/latest/download/SHA256SUMS`
-        : `${RELEASES_URL}/download/v${version}/SHA256SUMS`
-}
-
 async function fetchLatestVersion(): Promise<string | null> {
     const response = await fetch(LATEST_RELEASE_URL)
     const release: unknown = await response.json()

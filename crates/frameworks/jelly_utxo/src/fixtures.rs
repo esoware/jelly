@@ -6,14 +6,12 @@ use jelly_core::{Address, AddressError, Amount, FeeRate, ScriptKind, SendAmount}
 
 use crate::address::AddressCodec;
 use crate::build::{BuildRequest, BuiltTx, Source, build_tx};
-use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::{
     AddressNote, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
 use crate::preview::PreviewQuote;
-use crate::prevout::PrevoutMap;
 use crate::select::{HeldCoins, LeftOut, Selection, SelectionRequest, select_coins};
 use crate::sign::sign_tx;
 use crate::test_util::{TIP, TestKey, fixture_txid, test_key, tx_paying, tx_spending, units};
@@ -38,7 +36,7 @@ pub(crate) const FLOOR_QUOTE: PreviewQuote = PreviewQuote {
     slow_market: ONE_PER_VB,
     is_market_read: true,
     evicted: 0,
-    waiting: Waiting::Nothing,
+    waits_for_slower: false,
     left_out: LeftOut {
         held: HeldCoins {
             unconfirmed: Amount::ZERO,
@@ -84,7 +82,6 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         dust,
         min_relay_fee,
         incremental_relay_fee,
-        max_stated_floor,
         max_money,
         min_tx_fee,
         fee_market,
@@ -94,15 +91,12 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         has_fork_id,
         has_cash_tokens,
         has_slp_tokens,
-        message_magic,
         block_interval_seconds,
         coinbase_maturity,
         pegout_maturity,
         address_notes,
         fee_ceiling,
         long_term_fee_rate,
-        // The fakes serve blocks nobody mined.
-        ..
     } = *params;
     UtxoParams {
         chain,
@@ -113,7 +107,6 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         checkpoint: checkpoint
             .map(|jelly_utxo::KnownBlock { height, hash }| KnownBlock { height, hash }),
         is_merge_mined,
-        block_proof: None,
         scan_stream,
         dust: match dust {
             jelly_utxo::DustRule::RelayFee(rate) => DustRule::RelayFee(rate),
@@ -121,7 +114,6 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         },
         min_relay_fee,
         incremental_relay_fee,
-        max_stated_floor,
         max_money,
         min_tx_fee,
         fee_market: match fee_market {
@@ -134,14 +126,13 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         },
         should_signal_replacement,
         bump_method: bump_method.map(|method| match method {
-            jelly_utxo::BumpMethod::Replace { level_step } => BumpMethod::Replace { level_step },
+            jelly_utxo::BumpMethod::Replace => BumpMethod::Replace,
             jelly_utxo::BumpMethod::ChildPaysForParent => BumpMethod::ChildPaysForParent,
         }),
         has_height_locktime,
         has_fork_id,
         has_cash_tokens,
         has_slp_tokens,
-        message_magic,
         block_interval_seconds,
         coinbase_maturity,
         pegout_maturity,
@@ -287,6 +278,7 @@ impl Scene {
             fee_rate: rate,
             long_term_fee_rate: ONE_PER_VB,
             recipient_script_pubkey: self.theirs.script().script_pubkey(),
+            change_script: self.ours.script(),
             tip_height: TIP,
         }
     }
@@ -349,6 +341,5 @@ pub(crate) fn sent_original_from(
     for (vout, txin) in (0..).zip(&mut tx.input) {
         txin.previous_output = OutPoint { txid: funding[0].compute_txid(), vout };
     }
-    Original::new(tx, PrevoutMap::index(&funding))
-        .expect("the original resolves against its funding")
+    Original::new(tx, &funding).expect("the original resolves against its funding")
 }

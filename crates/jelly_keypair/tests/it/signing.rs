@@ -1,5 +1,4 @@
-use jelly_keypair::{Secp256k1Key, keccak256, verification_context};
-use secp256k1::{Message, XOnlyPublicKey, ecdsa, schnorr};
+use jelly_keypair::{Secp256k1Key, keccak256};
 
 /// The RLP signing data of EIP-155's worked example. Hashing it here, not pinning the
 /// digest, also tests [`keccak256`].
@@ -52,51 +51,6 @@ fn every_signature_is_low_s() {
             );
         }
     }
-}
-
-#[test]
-fn a_low_r_signature_is_at_most_70_bytes_and_stays_the_same() {
-    let key = secp256k1_key(SECRET);
-    let public = secp256k1::PublicKey::from_slice(&key.public_compressed()).expect("a public key");
-    let mut ground = 0;
-    for message in 0u8..64 {
-        let digest = keccak256(&[message]);
-        let signature = key.sign_prehash_low_r_der(&digest);
-        assert!(signature.len() <= 70, "{message}: {}", signature.len());
-        assert_eq!(signature, key.sign_prehash_low_r_der(&digest), "{message}");
-        let once = key.sign_prehash_der(&digest);
-        if once.len() <= 70 {
-            assert_eq!(signature, once, "{message}: nothing to grind");
-        } else {
-            ground += 1;
-        }
-        let signature = ecdsa::Signature::from_der(&signature).expect("a signature");
-        verification_context()
-            .verify_ecdsa(&Message::from_digest(digest), &signature, &public)
-            .expect("the key signed it");
-    }
-    assert!(ground > 16, "about half of all signatures have a high r: {ground}");
-}
-
-/// The first key path spend of BIP-341's wallet test vectors. The output it spends has no script
-/// tree.
-#[test]
-fn a_taproot_signature_spends_the_output_of_an_internal_key() {
-    let key = secp256k1_key("6b973d88838f27366ed61c9ad6367663045cb456e28335c109e30717ae0c6baa");
-    let output_key: XOnlyPublicKey =
-        "53a1f6e454df1aa2776a2814a721372d6258050de330b3c6d10ee8f4e0dda343"
-            .parse()
-            .expect("a public key");
-    let digest = keccak256(b"any digest");
-    let mut signatures = [[0; 64]; 2];
-    for signature in &mut signatures {
-        *signature = key.sign_taproot_key_spend(&digest).expect("random bytes");
-        let signature = schnorr::Signature::from_slice(signature).expect("a signature");
-        verification_context()
-            .verify_schnorr(&signature, &Message::from_digest(digest), &output_key)
-            .expect("the tweaked key signed it");
-    }
-    assert_ne!(signatures[0], signatures[1], "the nonce is not the digest's alone");
 }
 
 #[test]

@@ -69,9 +69,6 @@ pub(crate) const L1_FEE_WEI: u128 = 973_558_459;
 pub(crate) const GWEI: u128 = 1_000_000_000;
 pub(crate) const ETH: u128 = 1_000_000_000_000_000_000;
 
-/// Multicall3's `getCurrentBlockTimestamp`.
-pub(crate) const BLOCK_TIME: &str = "0x0f28c97d";
-
 /// Past the confirmation target of every fixture receipt.
 pub(crate) const TIP: u64 = 18_000_100;
 pub(crate) const TIP_HEX: &str = "\"0x112a8e4\"";
@@ -156,8 +153,7 @@ pub(crate) fn word(value: u128) -> String {
     format!("\"0x{}\"", hex::encode(U256::from(value).to_be_bytes::<32>()))
 }
 
-/// The coin, and each token listed on Ethereum.
-pub(crate) const SHEET_ENTRIES: usize = 19;
+pub(crate) const SHEET_ENTRIES: usize = ETHEREUM.tokens.len() + 1;
 
 pub(crate) const fn sheet(native: u128) -> [Option<u128>; SHEET_ENTRIES] {
     let mut balances = [Some(0); SHEET_ENTRIES];
@@ -166,13 +162,13 @@ pub(crate) const fn sheet(native: u128) -> [Option<u128>; SHEET_ENTRIES] {
 }
 
 pub(crate) fn sheets_on(network: &EvmParams, addresses: usize, native: u128) -> Vec<Option<u128>> {
-    let mut one = vec![Some(0); TokenId::on(network.chain).count()];
+    let mut one = vec![Some(0); network.tokens.len()];
     one.insert(0, Some(native));
     one.repeat(addresses)
 }
 
 pub(crate) fn sheet_index(network: &EvmParams, token: TokenId) -> usize {
-    TokenId::on(network.chain).position(|carried| carried == token).expect("a carried token") + 1
+    network.tokens.iter().position(|carried| *carried == token).expect("a carried token") + 1
 }
 
 pub(crate) fn receipt_for(txid: &str, block: u64) -> String {
@@ -199,10 +195,11 @@ pub(crate) fn aggregate_rows(rows: &[(bool, Vec<u8>)]) -> String {
     format!("\"0x{}\"", hex::encode(encode_call3_results(rows)))
 }
 
-/// How the contract of a token the user added answers a send.
-pub(crate) fn added_token(balance: u128, decimals: u8) -> Answer {
-    let word = |value: U256| (true, pad(value));
-    Answer::ok(&aggregate_rows(&[word(U256::from(balance)), word(U256::from(decimals))]))
+/// How the contract of a token the user added answers before each send of it.
+pub(crate) fn token_facts(decimals: u8) -> Answer {
+    let word = |value: u8| (true, pad(U256::from(value)));
+    let mute = (false, Vec::new());
+    Answer::ok(&aggregate_rows(&[word(decimals), word(0), mute.clone(), mute]))
 }
 
 /// Encoded by hand because the crate's decoder is under test.
@@ -242,8 +239,8 @@ pub(crate) enum Answer {
         message: String,
     },
     Unreachable,
-    /// The bytes left, and no answer came back.
-    Lost,
+    /// No endpoint was offered the call.
+    Unsent,
 }
 
 impl Answer {
@@ -262,7 +259,6 @@ pub(crate) struct Call {
     pub(crate) params: String,
 }
 
-/// Its block is never old, and it leaves the question out of its calls.
 #[derive(Debug, Default)]
 pub(crate) struct FakeNode {
     queued: Mutex<HashMap<Method, VecDeque<Answer>>>,
@@ -276,10 +272,8 @@ impl FakeNode {
     pub(crate) fn new() -> Arc<Self> {
         let node = Arc::new(Self::default());
         node.always(Method::GetTransactionCount, Answer::ok(&quantity(0)));
-        node.always(Method::GetCode, Answer::ok("\"0x\""));
         node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
         node.always(Method::GetBlockByNumber, Answer::ok("null"));
-        node.always(Method::GetTransactionByHash, Answer::ok("null"));
         node
     }
 
@@ -336,9 +330,6 @@ impl FakeNode {
     }
 
     fn answer(&self, call: &RpcCall) -> Result<Box<RawValue>, EvmError> {
-        if call.params().get().contains(BLOCK_TIME) {
-            return Ok(raw(&word(u128::from(u32::MAX))));
-        }
         self.calls
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
@@ -355,11 +346,16 @@ impl FakeNode {
             )),
             Answer::Unreachable => Err(EvmError::from_net(
                 call.method(),
-                NetError::NoEndpoints { chain: ChainId::Ethereum },
+                NetError::AllFailed {
+                    chain: ChainId::Ethereum,
+                    operation: "a scripted call",
+                    attempts: Vec::new(),
+                    has_sent: true,
+                },
             )),
-            Answer::Lost => Err(EvmError::from_net(
+            Answer::Unsent => Err(EvmError::from_net(
                 call.method(),
-                NetError::Timeout { endpoint: endpoint(), elapsed_millis: 15_000 },
+                NetError::NoEndpoints { chain: ChainId::Ethereum },
             )),
         }
     }
@@ -517,9 +513,8 @@ impl Harness {
 
     /// The adapter the engine builds after the user changes their tokens, over the same cursors.
     pub(crate) fn carrying(self, tokens: &[CustomToken]) -> Self {
-        let params = NETWORKS.into_iter().find(|params| params.chain == self.chain);
         let mut builder = EvmAdapter::builder(
-            params.expect("a served network"),
+            ETHEREUM,
             Arc::<FakeNode>::clone(&self.node),
             Arc::<MemoryCursorStore>::clone(&self.cursors),
             Arc::<FakeClock>::clone(&self.clock),

@@ -1,24 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{
-    ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, SecretText, wire_enum,
-};
+use jelly_core::{ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, wire_enum};
 use jelly_keypair::Seed;
 use jelly_vault::{UnlockedVault, VaultError, VaultPassword};
 use parking_lot::RwLock;
+use secrecy::SecretString;
 use serde::Serialize;
 use tokio::sync::{Mutex, watch};
 use tokio::time::sleep;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::WalletEngine;
-use crate::derive::Claim;
 use crate::error::{blocking, derivation_slot, task_error};
-use crate::search::Searches;
 use crate::seed::SeedKeys;
 
 const TARGET: &str = "jelly::engine::session";
@@ -32,8 +29,6 @@ wire_enum! {
         /// Nothing is open, or the user locked it.
         Requested => "requested",
         Idle => "idle",
-        /// Jelly can't store what it syncs until it restarts, so no wallet opens before.
-        Failed => "failed",
     }
 }
 
@@ -86,17 +81,14 @@ impl Moment {
 pub(crate) struct Session {
     wallet_id: i64,
     table: &'static ChainTable,
-    /// A reauthentication holds it shared for the whole Argon2 run, hundreds of milliseconds, so
-    /// no write changes the password under the check. Reads go on meanwhile, until a write queues.
-    /// From then on they block their runtime worker until the write is done.
+    /// An `RwLock` lets reads proceed during a reauthentication, which needs only shared
+    /// access but can take hundreds of milliseconds. A write holds it exclusively and
+    /// blocks inline reads on their runtime worker.
     vault: Arc<RwLock<UnlockedVault>>,
     keys: SeedKeys,
-    /// These never change within a session, so neither does what they prove.
-    proven: RwLock<HashSet<Claim>>,
     last_activity: RwLock<Moment>,
     pub(crate) tasks: TaskTracker,
     pub(crate) cancel: CancellationToken,
-    pub(crate) searches: Searches,
 }
 
 impl fmt::Debug for Session {
@@ -118,11 +110,9 @@ impl Session {
             table,
             vault: Arc::new(RwLock::new(vault)),
             keys,
-            proven: RwLock::default(),
             last_activity: RwLock::new(Moment::now(clock)),
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
-            searches: Searches::default(),
         }
     }
 
@@ -165,20 +155,8 @@ impl Session {
             .ok_or(CoreError::Unsupported("this chain has no account key"))
     }
 
-    pub(crate) fn has_proven(&self, claim: &Claim) -> bool {
-        self.proven.read().contains(claim)
-    }
-
-    pub(crate) fn note_proven(&self, claim: Claim) {
-        self.proven.write().insert(claim);
-    }
-
     pub(crate) fn account_keys(&self) -> BTreeMap<ChainId, Arc<KeyMaterial>> {
         self.keys.account_keys.clone()
-    }
-
-    pub(crate) const fn imported_accounts(&self) -> &BTreeSet<ChainId> {
-        &self.keys.imported_accounts
     }
 
     /// Runs `work` on the blocking pool, because key derivation takes too long for a runtime
@@ -240,7 +218,7 @@ impl Session {
         .await
     }
 
-    pub(crate) async fn verify_password(&self, password: SecretText) -> Result<(), CoreError> {
+    pub(crate) async fn verify_password(&self, password: SecretString) -> Result<(), CoreError> {
         let password = VaultPassword::new(password);
         self.vault_reauth(move |vault| vault.verify_password(&password)).await
     }
@@ -280,14 +258,6 @@ impl SessionSlot {
             Ok(work())
         } else {
             Err(CoreError::Locked)
-        }
-    }
-
-    /// Holds the slot's read guard while `work` runs, so a lock clears whatever it changes.
-    pub(crate) fn while_open(&self, work: impl FnOnce()) {
-        let current = self.current.read();
-        if current.is_some() {
-            work();
         }
     }
 
@@ -340,13 +310,6 @@ impl WalletEngine {
     pub async fn lock_wallet(&self) {
         let _transition = self.inner.session.transition.lock().await;
         self.lock_inner(LockReason::Requested).await;
-    }
-
-    /// Every chain would sync on with nothing stored.
-    pub(crate) async fn lock_for_good(&self) {
-        let _transition = self.inner.session.transition.lock().await;
-        self.lock_inner(LockReason::Failed).await;
-        self.inner.session.publish(LockState::Locked { reason: LockReason::Failed });
     }
 
     /// The idle watcher and every session-scoped operation go through this, so an expired

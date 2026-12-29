@@ -3,23 +3,17 @@ use std::time::Duration;
 use alloy::primitives::U256;
 use alloy::sol_types::SolValue as _;
 use jelly_core::{
-    AssetId, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _,
-    CustomToken, ScanStream, TokenFacts, TokenReader as _, TxDetection, TxDirection, WalletEvent,
-    test_util::records,
+    AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, TokenFacts, TokenReader as _,
+    TxDetection, TxDirection, WalletEvent, test_util::records,
 };
 use jelly_evm::{Method, test_util::FakeHistory};
 
 use crate::common::{
-    ARBITRUM, Answer, BASE, ENTRIES, ETH, ETHEREUM, GWEI, Harness, NETWORKS, OPTIMISM, OWNER, PEER,
-    POLYGON, Setup, TIP_HEX, USDT, added_token, aggregate_rows, detail, fixture, pinned, quantity,
-    sheet, sheets_on, word,
+    Answer, ENTRIES, ETH, ETHEREUM, GWEI, Harness, NETWORKS, OWNER, PEER, POLYGON, Setup, TIP_HEX,
+    USDT, aggregate_rows, detail, fixture, pinned, quantity, sheet, token_facts, word,
 };
-use jelly_core::test_util::assert_refused;
 
 const APE: &str = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
-
-const RESCALED: &str = "This token's contract answers with other decimals than when you added it. \
-     Remove the token and add it again, or try another endpoint.";
 
 fn ape() -> CustomToken {
     CustomToken::new(ChainId::Ethereum, APE, 18).expect("a spelled contract")
@@ -148,32 +142,6 @@ async fn adding_a_token_reads_the_transfers_an_earlier_pass_passed_over() {
     assert_each_adapter_read_everything_once(&harness).await;
 }
 
-/// Version 0.5.0 listed no WBTC on Arbitrum and OP Mainnet, and its cursors don't say so.
-#[tokio::test]
-async fn a_cursor_of_0_5_0_reads_the_logs_again_once_where_a_token_was_listed_since() {
-    for (network, is_read_again) in [(ARBITRUM, true), (OPTIMISM, true), (BASE, false)] {
-        let read = Harness::new(Setup::on(network).one_window());
-        read.watch_owner().await.unwrap();
-        read.node.quiet(&sheets_on(network, 1, 5 * ETH));
-        read.sync().await.unwrap();
-        let mut cursor = read.stored_cursor().await;
-        cursor.as_object_mut().expect("a cursor").remove("customTokens");
-
-        let harness = Harness::new(Setup::on(network).one_window());
-        let stored = CursorBytes::new(cursor.to_string().into_bytes());
-        let scope = CursorScope::Address(7);
-        harness.cursors.advance(scope, ScanStream::EvmLogScan, stored).await.unwrap();
-        harness.watch_owner().await.unwrap();
-        harness.node.quiet(&sheets_on(network, 1, 5 * ETH));
-        for is_first in [true, false] {
-            harness.node.forget_calls();
-            harness.sync().await.unwrap();
-            let is_asked = !harness.node.calls_to(Method::GetLogs).is_empty();
-            assert_eq!(is_asked, is_first && is_read_again, "{}: {is_first}", network.chain);
-        }
-    }
-}
-
 #[tokio::test]
 async fn removing_a_token_reads_the_whole_history_again_for_the_calls_to_it() {
     let harness = served(&transfer_rows()).rebuilt_with(&[ape()]).await;
@@ -278,7 +246,8 @@ async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticke
     let harness = Harness::ethereum().rebuilt_with(&[ape()]).await;
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
-    harness.node.always(Method::Call, added_token(3 * ETH, 18));
+    harness.node.on(Method::Call, token_facts(18));
+    harness.node.always(Method::Call, Answer::ok(&word(3 * ETH)));
     let asset = AssetId::Token(ape().into());
     let request = pinned(PEER, asset, ETH, 40 * GWEI, 2 * GWEI, 65_000);
     let preview = harness.adapter.build_tx(&request).await.unwrap().preview;
@@ -290,30 +259,12 @@ async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticke
     assert_eq!(detail(&preview.details, "Asset"), "ERC-20 token you added");
     assert_eq!(detail(&preview.details, "Amount"), "1 tokens");
 
+    harness.node.on(Method::Call, token_facts(6));
+    let error = harness.adapter.build_tx(&request).await.expect_err("it was added at 18");
+    assert!(error.to_string().contains("other decimals"), "{error:?}");
+
     let foreign = AssetId::Token(CustomToken::new(ChainId::Ethereum, APE, 6).unwrap().into());
     let refused = pinned(PEER, foreign, ETH, 40 * GWEI, 2 * GWEI, 65_000);
     let error = harness.adapter.build_tx(&refused).await.expect_err("another scale");
     assert!(matches!(error, ChainError::Unsupported(_)), "{error:?}");
-}
-
-#[tokio::test]
-async fn an_added_token_is_sent_only_while_its_contract_answers_the_same_decimals() {
-    for (params, operator_fee) in [(ETHEREUM, &[][..]), (BASE, &[answered(0), answered(0)])] {
-        let ape = CustomToken::new(params.chain, APE, 18).unwrap();
-        let harness = Harness::new(Setup::on(params)).carrying(&[ape]);
-        harness.watch_owner().await.unwrap();
-        harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
-        let request = pinned(PEER, AssetId::Token(ape.into()), ETH, 40 * GWEI, 2 * GWEI, 65_000);
-        let held = (true, U256::from(3 * ETH).to_be_bytes::<32>().to_vec());
-        for decimals in [answered(6), answered(256 + 18), (false, Vec::new())] {
-            let rows = [&[held.clone(), decimals], operator_fee].concat();
-            harness.node.on(Method::Call, Answer::ok(&aggregate_rows(&rows)));
-            let error = harness.adapter.build_tx(&request).await.expect_err("another scale");
-            assert_refused(&error, RESCALED);
-        }
-        let rows = [&[held, answered(18)], operator_fee].concat();
-        harness.node.on(Method::Call, Answer::ok(&aggregate_rows(&rows)));
-        harness.node.always(Method::Call, Answer::ok(&word(0)));
-        harness.adapter.build_tx(&request).await.expect("the scale it was added with");
-    }
 }

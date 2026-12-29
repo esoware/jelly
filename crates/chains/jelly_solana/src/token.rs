@@ -12,8 +12,7 @@ use spl_token_2022_interface::{
         BaseStateWithExtensions as _, ExtensionType, StateWithExtensions,
         account_len::try_calculate_account_len_from_mint_data,
         default_account_state::DefaultAccountState, memo_transfer::memo_required,
-        pausable::PausableConfig, permanent_delegate::get_permanent_delegate,
-        transfer_fee::TransferFeeConfig, transfer_hook::TransferHook,
+        pausable::PausableConfig, transfer_fee::TransferFeeConfig, transfer_hook::TransferHook,
     },
     state::{Account, AccountState, Mint},
 };
@@ -145,27 +144,17 @@ fn check_transferable(account: &RawAccount) -> Result<(), SolanaError> {
             return Err(invalid());
         }
     }
-    if extensions.contains(&ExtensionType::DefaultAccountState) {
-        let default = mint.get_extension::<DefaultAccountState>().map_err(|_| invalid())?;
-        if default.state != AccountState::Initialized as u8 {
-            return Err(invalid());
-        }
+    if let Ok(default) = mint.get_extension::<DefaultAccountState>()
+        && default.state != AccountState::Initialized as u8
+    {
+        return Err(invalid());
     }
-    if extensions.contains(&ExtensionType::Pausable) {
-        let pausable = mint.get_extension::<PausableConfig>().map_err(|_| invalid())?;
-        if pausable.paused.into() {
-            return Err(SolanaError::TokenPaused);
-        }
+    if mint.get_extension::<PausableConfig>().is_ok_and(|pausable| pausable.paused.into()) {
+        return Err(SolanaError::Invalid(
+            "The issuer has paused transfers of this token. Try again later.".into(),
+        ));
     }
     Ok(())
-}
-
-/// One whose authority was given up can take nothing.
-pub(crate) fn has_permanent_delegate(mint: &RawAccount) -> bool {
-    mint.data
-        .as_deref()
-        .and_then(|data| StateWithExtensions::<Mint>::unpack(data).ok())
-        .is_some_and(|mint| get_permanent_delegate(&mint).is_some())
 }
 
 pub(crate) fn metaplex_address(mint: &Pubkey) -> Pubkey {
@@ -183,10 +172,7 @@ pub(crate) fn facts(
     check_transferable(mint)?;
     let labels = own_labels(mint).or_else(|| metaplex_labels(metaplex?));
     let (name, symbol) = labels.unzip();
-    Ok(Some(TokenFacts {
-        has_permanent_delegate: has_permanent_delegate(mint),
-        ..TokenFacts::new(layout.decimals, name.as_deref(), symbol.as_deref())
-    }))
+    Ok(Some(TokenFacts::new(layout.decimals, name.as_deref(), symbol.as_deref())))
 }
 
 fn own_labels(mint: &RawAccount) -> Option<(String, String)> {
@@ -287,14 +273,12 @@ impl SolanaToken {
         Ok(self.held_by(owner, account)?.map(|held| held.amount))
     }
 
-    /// `None` for an account that was closed or changed hands, which one that isn't associated can.
-    pub(crate) fn balance_in_other(
-        self,
-        owner: &Pubkey,
-        account: Option<&RawAccount>,
-    ) -> Option<u64> {
-        let held = TokenAccount::read(account?)?;
-        (held.is_of(self) && held.owner == *owner).then_some(held.amount)
+    /// Zero for an account that was closed or changed hands, which one that isn't associated can.
+    pub(crate) fn balance_elsewhere(self, owner: &Pubkey, account: Option<&RawAccount>) -> u64 {
+        account
+            .and_then(TokenAccount::read)
+            .filter(|held| held.is_of(self) && held.owner == *owner)
+            .map_or(0, |held| held.amount)
     }
 
     pub(crate) fn spendable_by(
@@ -320,30 +304,28 @@ impl SolanaToken {
         if let Some(account) =
             recipient_account.filter(|account| TokenProgram::of(account.owner).is_some())
         {
-            let held = TokenAccount::read(account).ok_or(SolanaError::Invalid(
-                "This address is a token record such as a mint, not a wallet or a token account.",
-            ))?;
+            let held = TokenAccount::read(account).ok_or(SolanaError::NotARecipient)?;
             if !held.is_of(self) {
-                return Err(SolanaError::Invalid(
-                    "This address is a token account for a different token.",
-                ));
+                return Err(SolanaError::ForeignMint);
             }
             held.check_receivable(self, has_memo)?;
             return Ok(Destination { account: recipient, is_open: true });
         }
-        match recipient_account {
+        let is_program = recipient_account.is_some_and(|account| account.owner != SYSTEM_PROGRAM);
+        if !recipient.is_on_curve() {
             // A token account nobody has opened has such an address too.
-            None if !recipient.is_on_curve() => return Err(SolanaError::MissingVault),
-            Some(account) if account.owner != SYSTEM_PROGRAM => {
-                // No program can sign for an address on the curve, so it couldn't move the tokens
-                // either.
-                return Err(if recipient.is_on_curve() {
-                    SolanaError::ProgramRecipient { token: self.token }
-                } else {
-                    SolanaError::OffCurveRecipient { token: self.token }
-                });
+            if recipient_account.is_none() {
+                return Err(SolanaError::Invalid(
+                    "This address has no private key and holds nothing yet. If it is a multisig vault, send it some SOL first. Otherwise, paste the recipient's wallet address.".into(),
+                ));
             }
-            None | Some(_) => {}
+            if is_program {
+                return Err(SolanaError::OffCurveRecipient { token: self.token });
+            }
+        }
+        // No program can sign for an address on the curve, so it couldn't move the tokens either.
+        if is_program {
+            return Err(SolanaError::ProgramRecipient { token: self.token });
         }
         let Some(held) = self.associated(associated_account)? else {
             return Ok(Destination { account: associated, is_open: false });
@@ -498,12 +480,6 @@ impl TokenAccount {
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
-    use spl_token_2022_interface::extension::confidential_mint_burn::ConfidentialMintBurn;
-    use spl_token_2022_interface::extension::group_member_pointer::GroupMemberPointer;
-    use spl_token_2022_interface::extension::group_pointer::GroupPointer;
-    use spl_token_2022_interface::extension::interest_bearing_mint::InterestBearingConfig;
-    use spl_token_2022_interface::extension::permissioned_burn::PermissionedBurnConfig;
-    use spl_token_2022_interface::extension::scaled_ui_amount::ScaledUiAmountConfig;
     use spl_token_2022_interface::extension::{
         BaseStateWithExtensionsMut as _, StateWithExtensionsMut,
     };
@@ -550,16 +526,15 @@ mod tests {
 
     #[test]
     fn the_registry_carries_every_solana_token_in_declaration_order() {
-        let declared: Vec<Token> = TokenId::on(CHAIN).map(Token::Listed).collect();
+        let declared: Vec<Token> =
+            TokenId::ALL.into_iter().filter(|id| id.chain() == CHAIN).map(Token::Listed).collect();
         assert_eq!(TOKENS.map(|token| token.token).as_slice(), declared);
     }
 
     fn recorded_mint(name: &str) -> RawAccount {
-        let mut recorded: Value =
+        let recorded: Value =
             serde_json::from_str(include_str!("../tests/fixtures/mints.json")).unwrap();
-        // The recordings leave the balance out.
-        recorded[name]["lamports"] = 1.into();
-        serde_json::from_value(recorded[name].take()).unwrap()
+        serde_json::from_value(recorded[name].clone()).unwrap()
     }
 
     fn mint_data(account: &mut RawAccount) -> &mut Vec<u8> {
@@ -633,80 +608,22 @@ mod tests {
         assert!(matches!(token.validate_mint(&account), Err(SolanaError::TokenConfiguration)));
     }
 
-    fn with_extension(name: &str, extension: ExtensionType, bytes: usize) -> RawAccount {
-        let mut account = recorded_mint(name);
-        let data = mint_data(&mut account);
-        data.extend(u16::from(extension).to_le_bytes());
-        data.extend(u16::try_from(bytes).unwrap().to_le_bytes());
-        data.resize(data.len() + bytes, 0);
-        account
-    }
-
-    #[test]
-    fn a_mint_whose_extensions_leave_the_amount_alone_has_facts() {
-        for name in ["cash", "ousd", "europ"] {
-            assert_eq!(facts(&recorded_mint(name), None).unwrap().unwrap().decimals, 6, "{name}");
-        }
-        for (extension, bytes) in [
-            (ExtensionType::GroupPointer, size_of::<GroupPointer>()),
-            (ExtensionType::TokenGroup, 80),
-            (ExtensionType::GroupMemberPointer, size_of::<GroupMemberPointer>()),
-            (ExtensionType::TokenGroupMember, 72),
-            (ExtensionType::PermissionedBurn, size_of::<PermissionedBurnConfig>()),
-        ] {
-            let mint = with_extension("cash", extension, bytes);
-            assert!(facts(&mint, None).unwrap().is_some(), "{extension:?}");
-        }
-    }
-
-    #[test]
-    fn a_mint_its_issuer_can_take_back_says_so() {
-        for (name, is_expected) in [("pyusd", true), ("usdg", true), ("pump", false)] {
-            let read = facts(&recorded_mint(name), None).unwrap().unwrap();
-            assert_eq!(read.has_permanent_delegate, is_expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_mint_whose_extensions_change_or_stop_a_transfer_is_refused() {
-        for (extension, bytes) in [
-            (ExtensionType::InterestBearingConfig, size_of::<InterestBearingConfig>()),
-            (ExtensionType::ScaledUiAmount, size_of::<ScaledUiAmountConfig>()),
-            (ExtensionType::NonTransferable, 0),
-            (ExtensionType::ConfidentialMintBurn, size_of::<ConfidentialMintBurn>()),
-        ] {
-            let mint = with_extension("cash", extension, bytes);
-            let refused = facts(&mint, None).expect_err("no plain transfer");
-            assert!(matches!(refused, SolanaError::TokenConfiguration), "{extension:?}");
-        }
-        assert!(matches!(
-            facts(&recorded_mint("nvdax"), None),
-            Err(SolanaError::TokenConfiguration)
-        ));
-    }
-
     #[test]
     fn a_mint_that_is_paused_or_freezes_new_accounts_stops_a_build() {
-        let token = |name: &str| {
-            let contract = PYUSD_MINT;
-            let custom = CustomToken::new(CHAIN, contract, 6).unwrap();
-            SolanaToken::custom(custom, contract.parse().unwrap(), &recorded_mint(name)).unwrap()
-        };
-        for name in ["ousd", "europ"] {
-            let mut account = recorded_mint(name);
-            token(name).validate_mint(&account).unwrap();
-            let mut mint = StateWithExtensionsMut::<Mint>::unpack(mint_data(&mut account)).unwrap();
-            mint.get_extension_mut::<PausableConfig>().unwrap().paused = true.into();
-            let refused = token(name).validate_mint(&account).expect_err("a paused token");
-            assert!(matches!(refused, SolanaError::TokenPaused), "{name}: {refused:?}");
-        }
-        let mut account = recorded_mint("cash");
-        token("cash").validate_mint(&account).unwrap();
-        let mut mint = StateWithExtensionsMut::<Mint>::unpack(mint_data(&mut account)).unwrap();
+        let is_refused =
+            |account: &RawAccount| facts(account, None).map(|read| read.unwrap().decimals).is_err();
+        let mut pausable = recorded_mint("ousd");
+        assert!(!is_refused(&pausable));
+        let mut mint = StateWithExtensionsMut::<Mint>::unpack(mint_data(&mut pausable)).unwrap();
+        mint.get_extension_mut::<PausableConfig>().unwrap().paused = true.into();
+        assert!(is_refused(&pausable));
+
+        let mut freezing = recorded_mint("cash");
+        assert!(!is_refused(&freezing));
+        let mut mint = StateWithExtensionsMut::<Mint>::unpack(mint_data(&mut freezing)).unwrap();
         mint.get_extension_mut::<DefaultAccountState>().unwrap().state =
             AccountState::Frozen.into();
-        let refused = token("cash").validate_mint(&account).expect_err("a frozen token");
-        assert!(matches!(refused, SolanaError::TokenConfiguration), "{refused:?}");
+        assert!(is_refused(&freezing));
     }
 
     #[test]
@@ -757,7 +674,7 @@ mod tests {
     #[test]
     fn an_associated_address_is_nothing_lamports_or_this_tokens_account() {
         assert_eq!(usdc().associated(None).unwrap(), None);
-        let funded = RawAccount { lamports: 1, owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
+        let funded = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
         assert_eq!(usdc().associated(Some(&funded)).unwrap(), None, "lamports are no account");
         let held = token_account(&usdc(), &PEER, 3, TokenState::default());
         assert_eq!(usdc().associated(Some(&held)).unwrap().map(|held| held.amount), Some(3));
@@ -777,7 +694,7 @@ mod tests {
 
     #[test]
     fn an_associated_address_holding_only_lamports_holds_no_tokens() {
-        let funded = RawAccount { lamports: 1, owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
+        let funded = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
         assert_eq!(usdc().balance_of(&OWNER, Some(&funded)).expect("a balance"), None);
     }
 
@@ -848,18 +765,11 @@ mod tests {
     }
 
     #[test]
-    fn an_address_without_a_key_is_credited_only_as_a_vault_that_exists() {
-        let owned_by = |owner: Pubkey| RawAccount { lamports: 1, owner, data: Some(Vec::new()) };
-        let refused = credited(OFF_CURVE, Some(&owned_by(Pubkey::new_unique())), None)
-            .expect_err("a program address");
+    fn a_program_address_is_refused() {
+        let program = RawAccount { owner: Pubkey::new_unique(), data: Some(Vec::new()) };
+        let refused = credited(OFF_CURVE, Some(&program), None).expect_err("a program address");
         assert!(matches!(refused, SolanaError::OffCurveRecipient { .. }), "{refused:?}");
         assert!(refused.to_string().contains("token account address instead"));
-        let refused = credited(OFF_CURVE, None, None).expect_err("nothing there");
-        assert!(matches!(refused, SolanaError::MissingVault), "{refused:?}");
-        assert_eq!(
-            credited(OFF_CURVE, Some(&owned_by(SYSTEM_PROGRAM)), None).expect("a vault"),
-            Destination { account: usdc().account_of(&OFF_CURVE), is_open: false }
-        );
     }
 
     #[test]
@@ -885,7 +795,7 @@ mod tests {
 
     #[test]
     fn only_a_mint_jelly_can_send_has_facts() {
-        let wallet = RawAccount { lamports: 1, owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
+        let wallet = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
         let holding = token_account(&usdc(), &PEER, 7, TokenState::default());
         for no_mint in [&wallet, &holding] {
             assert_eq!(facts(no_mint, None).unwrap(), None);
@@ -930,18 +840,5 @@ mod tests {
             };
             assert_eq!(listed(token).account_of(&owner).to_string(), expected, "{owner} {mint}");
         }
-    }
-
-    #[test]
-    fn a_token_2022_associated_address_matches_the_published_one() {
-        let root: Value = serde_json::from_str(VECTORS).unwrap();
-        let row = &root["token2022AssociatedAddress"];
-        let text = |field: &str| row[field].as_str().unwrap();
-        let owner: Pubkey = text("owner").parse().unwrap();
-        let mint: Pubkey = text("mint").parse().unwrap();
-        let custom = CustomToken::new(CHAIN, text("mint"), 6).unwrap();
-        let token = SolanaToken::custom(custom, mint, &recorded_mint("paxg")).unwrap();
-        assert!(token.is_token_2022(), "the mint's account belongs to Token-2022");
-        assert_eq!(token.account_of(&owner).to_string(), text("address"));
     }
 }

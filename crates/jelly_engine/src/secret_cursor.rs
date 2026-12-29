@@ -106,27 +106,9 @@ pub(crate) async fn write_secret(
         .await
 }
 
-/// Keeps the reservations, which protect payments still in flight.
-pub(crate) async fn forget_scans(session: &Session) -> Result<(), CoreError> {
-    let scans = session.vault_read(|vault| {
-        let is_scan = |blob: &SecretBlob| {
-            blob.with_bytes(|bytes| {
-                decode(bytes).is_some_and(|frame| ScanStream::parse(frame.label).is_some())
-            })
-        };
-        let frames = vault.entries_of_kind(BlobKind::MoneroScanState);
-        Ok(frames.filter(|(_, blob)| is_scan(blob)).map(|(id, _)| id).collect::<Vec<EntryId>>())
-    })?;
-    for id in scans {
-        session.vault_write(move |vault| vault.remove(id)).await?;
-    }
-    Ok(())
-}
-
 /// Every frame must decode and route to its own `(scope, label)` before any secret state
 /// is read or replaced.
 fn check_frames(vault: &UnlockedVault) -> Result<(), VaultError> {
-    vault.check_state()?;
     let mut routes = BTreeSet::new();
     for (_, blob) in vault.entries_of_kind(BlobKind::MoneroScanState) {
         let route = blob.with_bytes(|bytes| {

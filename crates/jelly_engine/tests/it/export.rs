@@ -1,4 +1,4 @@
-use jelly_core::{ChainId, CoreError, ScriptKind, TxId};
+use jelly_core::{ChainId, CoreError, ScriptKind};
 use jelly_engine::PassphraseInput;
 
 use crate::common::{OTHER_PASSWORD, PASSWORD, harness, prompt, secret, stored};
@@ -17,9 +17,6 @@ async fn every_secret_export_re_authenticates() {
     let refused = harness.engine.export_seed_entropy_hex(secret(OTHER_PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
     let refused = harness.engine.export_account_seed(ChainId::Monero, secret(OTHER_PASSWORD)).await;
-    assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
-    let refused =
-        harness.engine.export_account_view_key(ChainId::Monero, secret(OTHER_PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
     let refused = harness.engine.export_private_key(id, secret(OTHER_PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
@@ -109,61 +106,14 @@ async fn an_imported_key_exports_in_the_chain_encoding() {
 }
 
 #[tokio::test]
-async fn bug_a_monero_address_exports_no_key_because_none_opens_it_elsewhere() {
+async fn bug_a_monero_subaddress_exports_no_key_that_opens_an_empty_wallet() {
     let harness = harness().await;
     harness.seed_wallet("monero").await;
-    for name in ["the primary address", "a subaddress"] {
-        let added = harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
-        let exported = harness.engine.export_private_key(added.id, secret(PASSWORD)).await;
-        assert!(
-            matches!(exported, Err(CoreError::Unsupported(_))),
-            "expected no key for {name}, since only the account's 25 words restore it"
-        );
-    }
-    let words =
-        harness.engine.export_account_seed(ChainId::Monero, secret(PASSWORD)).await.unwrap();
-    assert_eq!(words.split(' ').count(), 25);
-}
-
-#[tokio::test]
-async fn only_monero_has_a_view_key_to_export() {
-    let harness = harness().await;
-    harness.seed_wallet("monero").await;
-    let engine = &harness.engine;
-    let key = engine.export_account_view_key(ChainId::Monero, secret(PASSWORD)).await.unwrap();
-    assert!(key.len() == 64 && is_hex(&key), "32 bytes in hex");
-    let refused = engine.export_account_view_key(ChainId::Bitcoin, secret(PASSWORD)).await;
+    let primary = harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
+    let refused = harness.engine.export_private_key(primary.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::Unsupported(_))), "{refused:?}");
 }
 
 fn is_hex(value: &str) -> bool {
     value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_key_of_a_payment_is_exported_only_with_the_password() {
-    const KEY: &str = "5e5e5e";
-    let harness = harness().await;
-    harness.builder.install(&[ChainId::Monero]);
-    harness.seed_wallet("payments").await;
-    let sent = TxId::new(ChainId::Monero, "ab".repeat(32));
-    *harness.builder.state(ChainId::Monero).tx_key.lock() = Some((sent.clone(), KEY));
-
-    let refused = harness.engine.export_tx_key(&sent, secret(OTHER_PASSWORD)).await;
-    assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
-    let key = harness.engine.export_tx_key(&sent, secret(PASSWORD)).await.unwrap();
-    assert_eq!(key.as_str(), KEY);
-
-    let other = TxId::new(ChainId::Monero, "cd".repeat(32));
-    let refused = harness.engine.export_tx_key(&other, secret(PASSWORD)).await;
-    assert!(
-        matches!(&refused, Err(CoreError::InvalidInput { detail })
-            if detail == "Jelly has no key for this payment. Another wallet sent it, or a version \
-                          of Jelly that did not keep keys."),
-        "{refused:?}"
-    );
-
-    harness.engine.lock_wallet().await;
-    let refused = harness.engine.export_tx_key(&sent, secret(PASSWORD)).await;
-    assert!(matches!(refused, Err(CoreError::Locked)), "{refused:?}");
 }

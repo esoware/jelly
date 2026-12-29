@@ -9,12 +9,10 @@ use crate::error::MoneroError;
 use crate::params::{CHAIN, check_chain};
 use crate::payload::UnsignedPayload;
 use crate::subaddress::Subaddress;
-use crate::tx_key::TxKey;
 
 pub(crate) struct Signed {
     pub tx: SignedTx,
     pub txid: [u8; 32],
-    pub tx_key: TxKey,
     pub endpoint: String,
     pub key_images: Vec<[u8; 32]>,
     pub build_height: u64,
@@ -37,14 +35,8 @@ pub(crate) fn sign(
         return Err(MoneroError::WrongKeyKind { got: key.kind() });
     }
 
-    let &UnsignedPayload {
-        ref signable,
-        ref tx_key,
-        public_spend,
-        build_height,
-        subaddress,
-        ref endpoint,
-    } = UnsignedPayload::of(tx)?;
+    let &UnsignedPayload { ref signable, public_spend, build_height, subaddress, ref endpoint } =
+        UnsignedPayload::of(tx)?;
     if public_spend != account.public_spend() {
         return Err(MoneroError::PayloadForeignAccount);
     }
@@ -82,7 +74,6 @@ pub(crate) fn sign(
             txid: TxId::new(CHAIN, hex::encode(txid)),
         },
         txid,
-        tx_key: tx_key.clone(),
         endpoint: endpoint.clone(),
         key_images: key_images_of(&signed),
         build_height,

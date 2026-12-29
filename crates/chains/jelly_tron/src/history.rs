@@ -4,13 +4,10 @@
 //! A full node keeps internal transfers in a receipt only when configured to, so they come from
 //! the indexer.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 
-use jelly_core::{
-    Amount, AssetId, Token, TxDirection, TxHeight, TxId, TxOutcome, TxRecord, TxRecordBuilder,
-    TxSource,
-};
+use jelly_core::{Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -20,14 +17,13 @@ use crate::address;
 use crate::config::{CHAIN, TRX};
 use crate::pending::millis_to_secs;
 use crate::raw::Contract;
-use crate::rpc::{ReportedResult, storable};
+use crate::rpc::ContractResult;
 use crate::token::TokenTable;
 
 const TARGET: &str = "jelly::tron::history";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Page<T> {
-    /// Not optional, since an answer without the list says nothing about the history.
     #[serde(deserialize_with = "readable_rows", bound(deserialize = "T: DeserializeOwned"))]
     pub(crate) data: Vec<T>,
     #[serde(default)]
@@ -38,18 +34,12 @@ pub(crate) struct Page<T> {
 fn readable_rows<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
-    let rows = Vec::<Value>::deserialize(deserializer)?;
-    let row_count = rows.len();
-    let readable: Vec<T> =
-        rows.into_iter().filter_map(|row| serde_json::from_value(row).ok()).collect();
-    if readable.len() < row_count {
-        tracing::warn!(
-            target: TARGET,
-            passed_over = row_count - readable.len(),
-            "the indexer listed rows that could not be read"
-        );
-    }
-    Ok(readable)
+    let read = |row| {
+        serde_json::from_value(row)
+            .inspect_err(|error| tracing::warn!(target: TARGET, %error, "skipped a history row"))
+            .ok()
+    };
+    Ok(Vec::<Value>::deserialize(deserializer)?.into_iter().filter_map(read).collect())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -76,18 +66,15 @@ pub(crate) trait Recorded: Row {
 
 pub(crate) fn place(
     record: TxRecordBuilder,
-    height: TxHeight,
+    height: Option<u64>,
     timestamp_millis: Option<i64>,
     tip_height: u64,
 ) -> TxRecord {
     let unix_secs = timestamp_millis.map(millis_to_secs);
-    match height {
-        TxHeight::Block(height) => record.confirmed_at(height, unix_secs, tip_height),
-        TxHeight::StandIn(height) => record.confirmed_near(height, unix_secs, tip_height),
-        TxHeight::Unknown => match unix_secs {
-            Some(seen) => record.seen_at(seen),
-            None => record,
-        },
+    match (height, unix_secs) {
+        (Some(height), _) => record.confirmed_at(height, unix_secs, tip_height),
+        (None, Some(seen)) => record.seen_at(seen),
+        (None, None) => record,
     }
     .build()
 }
@@ -118,38 +105,17 @@ struct NativeRawData {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(try_from = "NativeContractWire")]
 struct NativeContract {
-    contract_type: String,
-    value: NativeValue,
-}
-
-#[derive(Debug, Deserialize)]
-struct NativeContractWire {
     #[serde(rename = "type", default)]
     contract_type: String,
     #[serde(default)]
     parameter: NativeParameter,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct NativeParameter {
     #[serde(default)]
-    value: serde_json::Map<String, Value>,
-}
-
-impl TryFrom<NativeContractWire> for NativeContract {
-    type Error = serde_json::Error;
-
-    fn try_from(wire: NativeContractWire) -> Result<Self, Self::Error> {
-        let NativeContractWire { contract_type, parameter: NativeParameter { mut value } } = wire;
-        if Contract::parse(&contract_type).is_none() {
-            // Another contract type is free to use these names for something else, and a row that
-            // doesn't decode is passed over.
-            value.retain(|name, _| !matches!(name.as_str(), "amount" | "data" | "call_value"));
-        }
-        Ok(Self { contract_type, value: NativeValue::deserialize(value)? })
-    }
+    value: NativeValue,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -167,7 +133,7 @@ struct NativeRet {
     #[serde(default)]
     fee: u64,
     #[serde(rename = "contractRet", default)]
-    contract_ret: Option<ReportedResult>,
+    contract_ret: Option<String>,
 }
 
 impl NativeRow {
@@ -180,17 +146,20 @@ impl NativeRow {
     }
 
     fn outcome(&self) -> TxOutcome {
-        let result = self.ret.first().and_then(|entry| entry.contract_ret.as_ref());
-        result.map_or(TxOutcome::Unknown, |result| result.named().outcome())
+        match self.ret.first().and_then(|entry| entry.contract_ret.as_deref()) {
+            None => TxOutcome::Unknown,
+            Some(text) if ContractResult::classify(text).is_success() => TxOutcome::Success,
+            Some(_) => TxOutcome::Failed,
+        }
     }
 
-    /// For a row read by ID, which has no time and lists no steps.
-    pub(crate) fn with_steps(self, timestamp_millis: i64, steps: Vec<InternalRow>) -> Self {
-        Self { block_timestamp: Some(timestamp_millis), internal_transactions: steps, ..self }
+    /// For a row read by ID, which has no time and lists no internal transfers.
+    pub(crate) fn with_steps(self, block_timestamp: Option<i64>, steps: Vec<InternalRow>) -> Self {
+        Self { block_timestamp, internal_transactions: steps, ..self }
     }
 
     pub(crate) fn sender(&self) -> Option<String> {
-        self.raw_data.contract.first()?.value.owner_address.as_deref().and_then(canonical)
+        self.raw_data.contract.first()?.parameter.value.owner_address.as_deref().and_then(canonical)
     }
 
     fn token_transfer(&self, tokens: &TokenTable) -> Option<(Token, String, u128)> {
@@ -198,7 +167,7 @@ impl NativeRow {
         if Contract::parse(&contract.contract_type)? != Contract::TriggerSmartContract {
             return None;
         }
-        let value = &contract.value;
+        let value = &contract.parameter.value;
         let token =
             value.contract_address.as_deref().and_then(canonical).and_then(|at| tokens.at(&at))?;
         let calldata = hex::decode(value.data.as_deref()?).ok()?;
@@ -225,7 +194,7 @@ impl NativeRow {
         let mut record = moved
             .record(AssetId::Token(token), address_id, &self.txid, watched)?
             .outcome(outcome)
-            .source(TxSource::Call);
+            .read_from_call();
         // Only the sender pays the fee the row reports.
         if is_sender {
             record = record.fee(Amount::from_base_units(self.fee_sun()));
@@ -237,8 +206,8 @@ impl NativeRow {
     ///
     /// The store keeps one row per address, asset, and txid, so every stream reports this
     /// transaction from here and none overwrites another with a partial amount. A token
-    /// transfer's fee goes on its token record instead, and the fee of any other call that moves no
-    /// TRX is all there is to record.
+    /// transfer's fee goes on its token record instead, and any other call that moved nothing is
+    /// here for its fee.
     pub(crate) fn trx_record(
         &self,
         address_id: i64,
@@ -246,7 +215,7 @@ impl NativeRow {
         tokens: &TokenTable,
     ) -> Option<TxRecordBuilder> {
         let contract = self.raw_data.contract.first()?;
-        let value = &contract.value;
+        let value = &contract.parameter.value;
         let sender = self.sender();
         let is_sender = sender.as_deref() == Some(watched);
         let outcome = self.outcome();
@@ -267,30 +236,24 @@ impl NativeRow {
             moved.add(watched, sender, to.and_then(canonical), sun)?;
         }
         if !is_failed {
-            for (from, to, sun) in
-                self.internal_transactions.iter().filter_map(InternalRow::transfer)
-            {
+            let mut steps: Vec<_> =
+                self.internal_transactions.iter().filter_map(InternalRow::transfer).collect();
+            steps.sort_by_key(|(.., sun)| Reverse(*sun));
+            for (from, to, sun) in steps {
                 moved.add(watched, from, to, sun)?;
             }
         }
-        let fee = (is_sender && self.token_transfer(tokens).is_none()).then(|| self.fee_sun());
-        let record = if moved.is_involved {
-            moved.record(TRX, address_id, &self.txid, watched)?
-        } else {
-            fee.filter(|sun| *sun > 0)?;
-            let txid = TxId::new(CHAIN, &self.txid);
-            let record =
-                TxRecord::builder(TRX, address_id, txid, TxDirection::Outgoing, Amount::ZERO);
-            match value.contract_address.as_deref().and_then(canonical) {
-                Some(contract) => record.counterparty(contract),
-                None => record,
-            }
-        };
-        let record = record.outcome(outcome).source(TxSource::Whole);
-        Some(match fee {
-            Some(sun) => record.fee(Amount::from_base_units(sun)),
-            None => record,
-        })
+        let has_own_fee = is_sender && self.token_transfer(tokens).is_none();
+        if has_own_fee && !moved.is_involved && self.fee_sun() > 0 {
+            let called = value.contract_address.as_deref().and_then(canonical);
+            moved.add(watched, Some(watched.to_owned()), called, 0)?;
+        }
+        let mut record =
+            moved.record(TRX, address_id, &self.txid, watched)?.outcome(outcome).whole();
+        if has_own_fee {
+            record = record.fee(Amount::from_base_units(self.fee_sun()));
+        }
+        Some(record)
     }
 }
 
@@ -306,7 +269,7 @@ impl Row for NativeRow {
 
 impl Recorded for NativeRow {
     fn height(&self) -> Option<u64> {
-        self.block_number.and_then(storable)
+        self.block_number
     }
 
     fn records(&self, address_id: i64, watched: &str, tokens: &TokenTable) -> Vec<TxRecordBuilder> {
@@ -322,26 +285,9 @@ struct Moved {
     received: u128,
     sent: u128,
     to_self: u128,
-    sender: Option<Party>,
-    recipient: Option<Party>,
+    sender: Option<String>,
+    recipient: Option<String>,
     is_involved: bool,
-}
-
-#[derive(Debug)]
-struct Party {
-    address: String,
-    amount: u128,
-}
-
-impl Party {
-    /// A token that takes a fee logs it as a smaller transfer, in no set order.
-    fn keep_larger(known: &mut Option<Self>, address: Option<String>, amount: u128) {
-        if known.as_ref().is_none_or(|known| amount > known.amount)
-            && let Some(address) = address
-        {
-            *known = Some(Self { address, amount });
-        }
-    }
 }
 
 impl Moved {
@@ -355,11 +301,15 @@ impl Moved {
         let total = match (from.as_deref() == Some(watched), to.as_deref() == Some(watched)) {
             (true, true) => &mut self.to_self,
             (true, false) => {
-                Party::keep_larger(&mut self.recipient, to, amount);
+                if self.recipient.is_none() {
+                    self.recipient = to;
+                }
                 &mut self.sent
             }
             (false, true) => {
-                Party::keep_larger(&mut self.sender, from, amount);
+                if self.sender.is_none() {
+                    self.sender = from;
+                }
                 &mut self.received
             }
             (false, false) => return Some(()),
@@ -379,19 +329,19 @@ impl Moved {
         if !self.is_involved {
             return None;
         }
-        let sender = self.sender.as_ref().map(|party| party.address.as_str());
-        let recipient = self.recipient.as_ref().map(|party| party.address.as_str());
         let (direction, amount, counterparty) =
-            match (self.received.cmp(&self.sent), sender, recipient) {
+            match (self.received.cmp(&self.sent), self.sender.as_ref(), self.recipient.as_ref()) {
                 (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
-                    (TxDirection::Incoming, self.received - self.sent, sender)
+                    (TxDirection::Incoming, self.received - self.sent, sender.cloned())
                 }
                 (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => {
-                    (TxDirection::Outgoing, self.sent - self.received, recipient)
+                    (TxDirection::Outgoing, self.sent - self.received, recipient.cloned())
                 }
-                (Ordering::Equal, _, _) => {
-                    (TxDirection::SelfTransfer, self.sent.checked_add(self.to_self)?, Some(watched))
-                }
+                (Ordering::Equal, _, _) => (
+                    TxDirection::SelfTransfer,
+                    self.sent.checked_add(self.to_self)?,
+                    Some(watched.to_owned()),
+                ),
             };
         let record = TxRecord::builder(
             asset,
@@ -453,10 +403,15 @@ impl InternalRow {
     }
 }
 
-/// Other notes name staking and voting steps a contract took for itself. The indexer writes a note
-/// as text, and a receipt in hex.
+/// Other notes name staking and voting steps a contract took for itself.
+///
+/// java-tron writes the note hex encoded, though the indexer documents plain text.
 fn is_payment(note: Option<&str>) -> bool {
-    note.is_none_or(|note| matches!(note, "call" | "create" | "suicide"))
+    let Some(note) = note else {
+        return true;
+    };
+    let decoded = hex::decode(note).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+    matches!(decoded.as_deref().unwrap_or(note), "call" | "create" | "suicide")
 }
 
 impl Row for InternalRow {
@@ -545,7 +500,6 @@ struct TokenTransfer {
 pub(crate) struct TokenTx {
     txid: String,
     timestamp_millis: Option<i64>,
-    height: Option<u64>,
     rows: Vec<TokenRow>,
 }
 
@@ -559,7 +513,6 @@ impl TokenTx {
                 txs.push(Self {
                     txid: row.transaction_id.clone(),
                     timestamp_millis: row.block_timestamp,
-                    height: None,
                     rows: vec![row.clone()],
                 });
             }
@@ -580,11 +533,14 @@ impl Row for TokenTx {
 
 impl Recorded for TokenTx {
     fn height(&self) -> Option<u64> {
-        self.height
+        None
     }
 
     fn records(&self, address_id: i64, watched: &str, tokens: &TokenTable) -> Vec<TxRecordBuilder> {
-        let transfers = self.rows.iter().filter_map(|row| row.transfer(tokens));
+        let mut transfers: Vec<TokenTransfer> =
+            self.rows.iter().filter_map(|row| row.transfer(tokens)).collect();
+        // A token that takes a fee logs it as a smaller transfer, in no set order.
+        transfers.sort_by_key(|transfer| Reverse(transfer.amount));
         let mut transfers_by_token: BTreeMap<Token, Vec<TokenTransfer>> = BTreeMap::new();
         for transfer in transfers {
             transfers_by_token.entry(transfer.token).or_default().push(transfer);
@@ -632,8 +588,7 @@ mod tests {
         tip_height: u64,
     ) -> Option<TxRecord> {
         let record = row.records(address_id, watched, &TokenTable::new(&[])).into_iter().next()?;
-        let height = row.height().map_or(TxHeight::Unknown, TxHeight::Block);
-        Some(place(record, height, row.timestamp_millis(), tip_height))
+        Some(place(record, row.height(), row.timestamp_millis(), tip_height))
     }
 
     fn token_call(selector: &str, trailing: &str, contract_ret: &str) -> NativeRow {
@@ -672,13 +627,6 @@ mod tests {
     }
 
     #[test]
-    fn a_row_at_a_height_no_chain_reaches_has_none() {
-        let row = |height: u64| native(&format!(r#"{{"txID":"aa","blockNumber":{height}}}"#));
-        assert_eq!(row(100).height(), Some(100));
-        assert_eq!(row(1 << 63).height(), None, "so its receipt is asked where it was mined");
-    }
-
-    #[test]
     fn a_native_transfer_classifies_direction_amount_and_fee() {
         let row = transfer_row(7, "SUCCESS", 0);
         let sent = placed(&row, 4, TRX_OWNER, 100).expect("a record");
@@ -687,7 +635,7 @@ mod tests {
         assert_eq!(sent.amount, Amount::from_base_units(7));
         assert_eq!(sent.counterparty.as_deref(), Some(TRX_RECIPIENT));
         assert_eq!(sent.fee, Some(Amount::ZERO), "the sender pays, and this one paid nothing");
-        assert_eq!(sent.height.value(), Some(100));
+        assert_eq!(sent.height, Some(100));
         assert_eq!(sent.timestamp, Some(1_786_585_806), "milliseconds become seconds");
         assert_eq!(sent.confirmations, 1);
         assert_eq!(sent.detection, TxDetection::Full);
@@ -744,7 +692,7 @@ mod tests {
         let record = placed(&unmined, 4, TRX_OWNER, 100).expect("a record");
         assert_eq!(record.outcome, TxOutcome::Unknown);
         assert_eq!(record.amount, Amount::from_base_units(9), "unknown is not failed");
-        assert_eq!(record.height.value(), None);
+        assert_eq!(record.height, None);
         assert_eq!(record.confirmations, 0);
         assert_eq!(record.timestamp, Some(1_786_585_806));
     }
@@ -758,8 +706,8 @@ mod tests {
         assert_eq!(sent.amount, Amount::from_base_units(5_000_000));
         assert_eq!(sent.counterparty.as_deref(), Some(TRX_RECIPIENT));
         assert_eq!(sent.fee, Some(Amount::from_base_units(13_026_600)));
-        assert_eq!(sent.height.value(), Some(100));
-        assert!(sent.source == TxSource::Call, "a token with a fee can log another amount");
+        assert_eq!(sent.height, Some(100));
+        assert!(sent.is_from_call, "a token with a fee can log another amount");
 
         let longer =
             placed(&token_call("a9059cbb", "ff", "SUCCESS"), 4, TRX_OWNER, 100).expect("a record");
@@ -829,74 +777,31 @@ mod tests {
         assert!(call.records(4, TRX_RECIPIENT, &TokenTable::new(&[])).is_empty());
         let burned = placed(&call, 4, TRX_OWNER, 100).expect("a record");
         assert_eq!((burned.asset, burned.amount), (TRX, Amount::ZERO));
+        assert_eq!(burned.direction, TxDirection::Outgoing);
         assert_eq!(burned.counterparty.as_deref(), Some(USDT), "not the address it names");
         assert_eq!(burned.fee, Some(Amount::from_base_units(13_026_600)));
     }
 
-    /// Mainnet transactions, but for the ordinary call.
     #[test]
-    fn bug_a_call_that_moves_nothing_for_its_sender_still_shows_the_trx_it_burned() {
-        let caller = canonical("411b056dbe2aac5060aa09e5b46e6c4d2c92812fe7").unwrap();
-        let row = |contract_type: &str, ret: &str, value: &str| {
-            native(&format!(
-                r#"{{"txID":"4e","blockNumber":100,"block_timestamp":1767895125000,"ret":[{ret}],
-                    "raw_data":{{"contract":[{{"type":"{contract_type}",
-                      "parameter":{{"value":{value}}}}}]}}}}"#
-            ))
-        };
-        let call = |data: &str| {
+    fn the_counterparty_of_several_payments_is_the_one_that_moved_the_most() {
+        let paid = |from: &str, sun: u64| {
             format!(
-                r#"{{"owner_address":"411b056dbe2aac5060aa09e5b46e6c4d2c92812fe7",
-                    "contract_address":"41a614f803b6fd780986a42c78ec9c7f77e6ded13c",
-                    "data":"{data}"}}"#
+                r#"{{"from_address":"{from}","to_address":"{TRX_OWNER_HEX}",
+                    "data":{{"note":"call","rejected":false,"call_value":{{"_":{sun}}}}}}}"#
             )
         };
-        let transfer_from = call(
-            "23b872dd\
-             0000000000000000000000000b6d87c6686a38583731de249e18c01f98efc64e\
-             000000000000000000000000657c889b4b421552084bf877efaf24f665576c33\
-             0000000000000000000000000000000000000000000000000000000001e283d1",
-        );
-        let ordinary =
-            call("70a08231000000000000000000000000f9c059e0e88dd08915f5543587a987fe96992f9e");
-        for (value, ret, fee, outcome) in [
-            (
-                &transfer_from,
-                r#"{"contractRet":"SUCCESS","fee":13028500}"#,
-                13_028_500,
-                TxOutcome::Success,
-            ),
-            (&ordinary, r#"{"fee":10000}"#, 10_000, TxOutcome::Unknown),
-            (&ordinary, r#"{"contractRet":"REVERT","fee":10000}"#, 10_000, TxOutcome::Failed),
-        ] {
-            let burned = row("TriggerSmartContract", ret, value);
-            let record = placed(&burned, 4, &caller, 100).expect("a record");
-            assert_eq!((record.asset, record.direction), (TRX, TxDirection::Outgoing));
-            assert_eq!((record.amount, record.outcome), (Amount::ZERO, outcome));
-            assert_eq!(record.fee, Some(Amount::from_base_units(fee)));
-            assert_eq!(record.counterparty.as_deref(), Some(USDT));
-            assert!(placed(&burned, 4, TRX_OWNER, 100).is_none(), "someone else's call");
+        let small = paid("416804040d601e099c588b5e7392e92c56a54609c9", 1);
+        let large = paid(TRX_RECIPIENT_HEX, 1_000);
+        for steps in [[&small, &large], [&large, &small]] {
+            let row = native(&format!(
+                r#"{{"txID":"oo","raw_data":{{"contract":[{{"type":"TriggerSmartContract"}}]}},
+                    "internal_transactions":[{},{}]}}"#,
+                steps[0], steps[1]
+            ));
+            let record = placed(&row, 4, TRX_OWNER, 1).expect("a record");
+            assert_eq!(record.amount.base_units(), 1_001);
+            assert_eq!(record.counterparty.as_deref(), Some(TRX_RECIPIENT));
         }
-
-        let free = row("TriggerSmartContract", r#"{"contractRet":"SUCCESS","fee":0}"#, &ordinary);
-        assert!(placed(&free, 4, &caller, 100).is_none(), "nothing moved and nothing burned");
-
-        let permissions = row(
-            "AccountPermissionUpdateContract",
-            r#"{"contractRet":"SUCCESS","fee":100000000}"#,
-            r#"{"owner_address":"411b056dbe2aac5060aa09e5b46e6c4d2c92812fe7"}"#,
-        );
-        let record = placed(&permissions, 4, &caller, 100).expect("a record");
-        assert_eq!((record.direction, record.counterparty), (TxDirection::Outgoing, None));
-        assert_eq!(record.fee, Some(Amount::from_base_units(100_000_000)));
-
-        let trc10 = row(
-            "TransferAssetContract",
-            r#"{"fee":0}"#,
-            r#"{"asset_name":"1005121","owner_address":"41592edc11a346e4ba2986532235338c62870b08e5",
-                "to_address":"411b056dbe2aac5060aa09e5b46e6c4d2c92812fe7","amount":1000}"#,
-        );
-        assert!(placed(&trc10, 4, &caller, 100).is_none(), "a token no wallet asked for");
     }
 
     #[test]
@@ -938,73 +843,15 @@ mod tests {
     }
 
     #[test]
-    fn bug_the_counterparty_of_several_payments_is_the_one_that_moved_the_most() {
-        let paid = |from: &str, sun: u64| {
-            format!(
-                r#"{{"from_address":"{from}","to_address":"{TRX_OWNER_HEX}",
-                    "data":{{"note":"call","rejected":false,"call_value":{{"_":{sun}}}}}}}"#
-            )
-        };
-        let small = paid("416804040d601e099c588b5e7392e92c56a54609c9", 1_000_000);
-        let large = paid("4125883a7c842f157d3a4cbea1976c92591d674d16", 1_000_000_000);
-        for steps in [[&small, &large], [&large, &small]] {
-            let row = native(&format!(
-                r#"{{"txID":"oo","ret":[{{"contractRet":"SUCCESS"}}],
-                    "raw_data":{{"contract":[{{"type":"TriggerSmartContract","parameter":{{
-                      "value":{{"owner_address":"{TRX_RECIPIENT_HEX}"}}}}}}]}},
-                    "internal_transactions":[{},{}]}}"#,
-                steps[0], steps[1]
-            ));
-            let record = placed(&row, 4, TRX_OWNER, 1).expect("a record");
-            assert_eq!(record.direction, TxDirection::Incoming);
-            assert_eq!(record.amount.base_units(), 1_001_000_000);
-            assert_eq!(
-                record.counterparty,
-                canonical("4125883a7c842f157d3a4cbea1976c92591d674d16")
-            );
-        }
-    }
-
-    #[test]
-    fn a_transfer_listed_between_two_approvals_is_the_only_payment() {
-        let transfer = usdt_row("cc", TRX_OWNER, TRX_RECIPIENT, "97435484671");
-        let approval = |value: &str| {
-            usdt_row("cc", TRX_OWNER, TRX_RECIPIENT, value).replace("Transfer", "Approval")
-        };
-        let tx = token_tx(&[&approval("0"), &transfer, &approval("97435484671")]);
-        let record = placed(&tx, 4, TRX_OWNER, 1).expect("a record");
-        assert_eq!(record.direction, TxDirection::Outgoing);
-        assert_eq!(record.amount.base_units(), 97_435_484_671);
-    }
-
-    #[test]
-    fn a_contract_of_another_type_is_free_to_use_a_transfers_field_names() {
-        let row = |contract_type: &str| {
-            let body = format!(
-                r#"{{"txID":"aa","ret":[{{"contractRet":"SUCCESS","fee":1}}],
-                    "raw_data":{{"contract":[{{"parameter":{{"value":{{
-                      "amount":{{"trx":"7"}},"data":["ff"],"call_value":-1,
-                      "owner_address":"{TRX_OWNER_HEX}"}}}},"type":"{contract_type}"}}]}}}}"#
-            );
-            serde_json::from_str::<NativeRow>(&body)
-        };
-        let other = row("ContractOfTheFuture").expect("a page with one is still read");
-        let burned = placed(&other, 4, TRX_OWNER, 1).expect("a record");
-        assert_eq!(burned.fee, Some(Amount::from_base_units(1)));
-        for transfer in ["TransferContract", "TriggerSmartContract"] {
-            row(transfer).expect_err("a payment that can't be read is never passed over");
-        }
-    }
-
-    #[test]
-    fn an_empty_page_still_carries_its_fingerprint_and_an_answer_without_rows_is_no_page() {
+    fn an_empty_page_still_carries_its_fingerprint_and_an_odd_row_hides_no_other() {
         let page: Page<TokenRow> =
             serde_json::from_str(r#"{"data":[],"meta":{"fingerprint":"Fp1"}}"#).expect("a page");
         assert_eq!(page.fingerprint(), Some("Fp1"));
         assert!(page.data.is_empty());
 
-        let last: Page<TokenRow> = serde_json::from_str(r#"{"data":[]}"#).expect("a page");
-        assert_eq!(last.fingerprint(), None);
+        let odd: Page<TokenRow> =
+            serde_json::from_str(r#"{"data":[7,{"transaction_id":"aa"}]}"#).expect("a page");
+        assert_eq!((odd.fingerprint(), odd.data.len()), (None, 1));
         serde_json::from_str::<Page<TokenRow>>("{}").expect_err("an answer without rows");
     }
 
@@ -1025,18 +872,10 @@ mod tests {
             "the paying side counts too"
         );
         assert!(!step("call", false, r#"{"_":5}"#).pays(USDT), "a transfer between others");
+        assert!(step("63616c6c", false, r#"{"_":5}"#).pays(TRX_OWNER), "a hex encoded note");
         assert!(step("suicide", false, r#"{"_":5}"#).pays(TRX_OWNER));
         assert!(!step("call", true, r#"{"_":5}"#).pays(TRX_OWNER), "a rejected step moved nothing");
         assert!(!step("call", false, r#"{"_":0}"#).pays(TRX_OWNER));
-        for rejected in [false, true] {
-            let row: InternalRow = serde_json::from_str(&format!(
-                r#"{{"tx_id":"ll","from_address":"{TRX_RECIPIENT_HEX}",
-                    "to_address":"{TRX_OWNER_HEX}",
-                    "data":{{"note":"suicide","rejected":{rejected}}}}}"#
-            ))
-            .expect("TronGrid leaves out the value of a step that moved nothing");
-            assert!(!row.pays(TRX_OWNER), "rejected: {rejected}");
-        }
         assert!(!step("call", false, r#"{"1002000":5}"#).pays(TRX_OWNER), "a TRC-10 token");
         assert!(
             !step("delegateResourceOfEnergy", false, r#"{"_":5}"#).pays(TRX_OWNER),

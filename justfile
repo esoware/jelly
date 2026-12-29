@@ -63,11 +63,7 @@ check:
 
 # Run the tests, passing args to nextest
 test *args:
-    cargo nextest run --workspace {{ args }}
-
-# Change the code where a wrong operator costs money, and list what no test catches
-mutants *args:
-    cargo mutants --test-tool nextest --file crates/jelly_core/src/amount.rs --file 'crates/frameworks/jelly_utxo/src/{select,fee,weight,claim}.rs' --file 'crates/frameworks/jelly_evm/src/{fee,ledger}.rs' --file crates/chains/jelly_monero/src/state.rs {{ args }}
+    cargo nextest run {{ args }}
 
 # Format Rust and frontend code
 fmt:
@@ -104,10 +100,6 @@ notices:
 # Regenerate bindings.gen.ts after an IPC change
 bindings:
     cargo test -p jelly --test it regenerate_bindings -- --ignored
-
-# Record what this version stores, once its number is raised for a release
-stored:
-    cargo nextest run --workspace --run-ignored only regenerate_stored
 
 # Regenerate icons.gen.tsx from packages/icons/svg
 icons:

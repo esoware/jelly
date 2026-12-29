@@ -60,9 +60,8 @@ pub(super) fn level_fees(
             Some(LevelFee { level, fee, target_blocks: fee_context.target_blocks(level) })
         })
         .collect();
-    if let [slowest, .., fastest] = *levels.as_slice()
-        && slowest.fee == fastest.fee
-    {
+    // Levels that cost the same don't confirm any sooner.
+    if levels.first().map(|slowest| slowest.fee) == levels.last().map(|fastest| fastest.fee) {
         for row in &mut levels {
             row.target_blocks = None;
         }

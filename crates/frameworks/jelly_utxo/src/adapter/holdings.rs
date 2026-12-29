@@ -1,5 +1,11 @@
+use std::collections::HashSet;
+
+use bitcoin::OutPoint;
+
 use crate::adapter::UtxoAdapter;
+use crate::adapter::state::ChainState;
 use crate::adapter::watched::Watched;
+use crate::cursor::CursorPending;
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
 
@@ -14,12 +20,24 @@ pub(super) struct Holdings {
 }
 
 impl UtxoAdapter {
+    /// What passes have seen and what the wallet sent since.
+    fn with_sent(&self, state: &ChainState) -> Unsettled {
+        let sent: Vec<CursorPending> = self.sent().map(|sent| sent.pending()).collect();
+        let mut unsettled = state.unsettled().clone();
+        unsettled.extend(&sent);
+        unsettled
+    }
+
+    pub(super) fn unsettled(&self) -> Unsettled {
+        self.with_sent(&self.state.read())
+    }
+
     /// Reads coins, claims, and tip under one lock, so a build never mixes those of two passes.
     ///
     /// Leaves out what an unconfirmed transaction pays while a conflicting one could still confirm.
     pub(super) fn holdings(&self, sources: &[Watched]) -> Holdings {
         let state = self.state.read();
-        let unsettled = self.with_sent(state.unsettled());
+        let unsettled = self.with_sent(&state);
         let tip = state.tip();
         let mut coins: Vec<Utxo> = sources
             .iter()
@@ -31,13 +49,10 @@ impl UtxoAdapter {
 
         let doomed = unsettled.with_descendants(doomed);
         coins.retain(|coin| coin.is_confirmed() || !doomed.contains(&coin.outpoint().txid));
-        let revocable = unsettled.with_descendants(unsettled.strangers());
-        let coins = coins.into_iter().map(|coin| {
-            let can_vanish = !coin.is_confirmed() && revocable.contains(&coin.outpoint().txid);
-            if can_vanish { coin.distrusted() } else { coin }
-        });
-        let held = unsettled.held();
-        let (contested, free) = coins.partition(|coin| held.contains(&coin.outpoint()));
+        let spent: HashSet<OutPoint> =
+            unsettled.iter().flat_map(|tx| &tx.spends).copied().collect();
+        let (contested, free) =
+            coins.into_iter().partition(|coin| spent.contains(&coin.outpoint()));
         Holdings { free, contested, unsettled, tip }
     }
 }

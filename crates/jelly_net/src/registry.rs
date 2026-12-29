@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 use jelly_core::{ChainEntry, ChainId, ChainSpec, EndpointOverride, Transport};
 use parking_lot::RwLock;
@@ -129,11 +128,7 @@ impl EndpointRegistry {
             let origin = if is_pinned { EndpointOrigin::Pinned } else { EndpointOrigin::Default };
             let endpoint = Endpoint::parse(chain, entry.transport, &entry.url)?
                 .with_origin(origin)
-                .with_note(entry.note.clone())
-                .with_shipped_pin(entry.spki_sha256)
-                .with_min_interval(
-                    entry.min_interval_millis.map(|millis| Duration::from_millis(millis.get())),
-                );
+                .with_note(entry.note.clone());
             ordered.push((
                 origin,
                 rows.len() + index,

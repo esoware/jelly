@@ -50,35 +50,13 @@ impl From<ErrorCode> for IpcErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcErrorDetail {
-    InsufficientFunds {
-        asset: AssetId,
-        needed: Amount,
-        available: Amount,
-    },
-    NoAdapter {
-        chain: ChainId,
-        reason: Option<SkipReason>,
-    },
-    EndpointsDown {
-        chain: ChainId,
-        attempts: Vec<EndpointAttempt>,
-    },
-    /// This attempt sent nothing. An earlier one can still go through.
-    Rejected {
-        rejection: RejectionKind,
-    },
-    /// The payment can have gone out.
-    Unresolved {
-        txid: TxId,
-    },
-    ProtocolTooNew {
-        chain: ChainId,
-        version: String,
-    },
-    SchemaTooNew {
-        found: u32,
-        supported: u32,
-    },
+    InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
+    NoAdapter { chain: ChainId, reason: Option<SkipReason> },
+    EndpointsDown { chain: ChainId, attempts: Vec<EndpointAttempt> },
+    Rejected { rejection: RejectionKind },
+    Unresolved { txid: TxId },
+    ProtocolTooNew { chain: ChainId, version: String },
+    SchemaTooNew { found: u32, supported: u32 },
 }
 
 /// The frontend branches on `code` and `detail`, never on the wording.
@@ -148,11 +126,11 @@ impl From<CoreError> for IpcError {
             CoreError::Chain(
                 ChainError::Unresolved(_)
                 | ChainError::Expired
+                | ChainError::Storage { .. }
                 | ChainError::Rpc(_)
                 | ChainError::InvalidAddress(_)
                 | ChainError::Signing(_)
                 | ChainError::Unsupported(_)
-                | ChainError::Storage { .. }
                 | ChainError::Internal { .. },
             )
             | CoreError::ConfirmationRequired { .. }

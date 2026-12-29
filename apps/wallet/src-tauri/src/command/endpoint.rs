@@ -1,5 +1,5 @@
 use jelly_core::{ChainId, Transport};
-use jelly_net::{EndpointOrigin, EndpointStatus, ProbeReport};
+use jelly_net::{EndpointOrigin, EndpointStatus, PlaintextPolicy, ProbeReport};
 use serde::Serialize;
 use specta::Type;
 use tauri::State;
@@ -46,7 +46,7 @@ pub(crate) async fn list_endpoints(
 
 /// Re-enables a listed URL instead of adding it twice, and leaves its pin alone.
 ///
-/// Plaintext outside loopback needs `should_allow_insecure`, except to an onion host behind Tor.
+/// Plaintext outside loopback needs `should_allow_insecure`.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn add_endpoint(
@@ -55,10 +55,13 @@ pub(crate) async fn add_endpoint(
     url: String,
     should_allow_insecure: bool,
 ) -> Result<(), IpcError> {
-    with_services(&state, async move |services| {
-        services.add_endpoint(chain, &url, should_allow_insecure).await
-    })
-    .await
+    let plaintext = if should_allow_insecure {
+        PlaintextPolicy::Allowed
+    } else {
+        PlaintextPolicy::LoopbackOnly
+    };
+    with_services(&state, async move |services| services.add_endpoint(chain, &url, plaintext).await)
+        .await
 }
 
 /// Removes a custom endpoint, or restores a shipped one's defaults.

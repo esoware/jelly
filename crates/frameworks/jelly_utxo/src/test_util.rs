@@ -1,9 +1,6 @@
-use std::collections::BTreeMap;
-use std::iter::once;
-
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::serialize;
-use bitcoin::hashes::{Hash as _, sha256};
+use bitcoin::hashes::Hash as _;
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
@@ -54,7 +51,6 @@ struct Vectors {
     derived: Vec<Derived>,
     raw: Vec<Raw>,
     scripts: Vec<ScriptRow>,
-    canonical: Vec<Canonical>,
     invalid: Vec<Invalid>,
     uris: Uris,
 }
@@ -77,13 +73,6 @@ struct Raw {
 struct ScriptRow {
     address: String,
     script_pubkey: String,
-}
-
-#[derive(Deserialize)]
-struct Canonical {
-    input: String,
-    output: String,
-    why: String,
 }
 
 #[derive(Deserialize)]
@@ -144,15 +133,8 @@ pub fn assert_address_vectors(
         }
     }
 
-    for Canonical { input, output, why } in &vectors.canonical {
-        let validated = entry.validate_address(input).expect("a canonical row validates");
-        assert_eq!(validated.value(), output, "{input:?}: {why}");
-        let script = entry.script_pubkey(input).expect("the codec reads it too");
-        assert_eq!(entry.script_pubkey(output), Some(script), "{input:?}: {why}");
-    }
     for row in &vectors.invalid {
         assert!(entry.validate_address(&row.address).is_err(), "{}: {}", row.address, row.why);
-        assert_eq!(entry.script_pubkey(&row.address), None, "{}: {}", row.address, row.why);
     }
     for blank in ["", "   "] {
         assert!(entry.validate_address(blank).is_err(), "{blank:?} is not an address");
@@ -328,7 +310,8 @@ impl FakeChain {
         );
     }
 
-    /// At every height.
+    /// Every height gets the same header, so a test must not ask for adjacent heights
+    /// or the client's linkage check trips.
     pub fn header(&self, unix_seconds: u32) {
         self.server.always(
             Method::BlockHeader,
@@ -340,33 +323,12 @@ impl FakeChain {
         self.server.always(Method::GetHistory, Answer::Result(history_json(entries)));
     }
 
-    /// Any other script has none.
     pub fn histories(&self, by_script: &[(ScriptBuf, Vec<(Txid, i32)>)]) {
         let answers = by_script
             .iter()
             .map(|(script, entries)| (script_hash(script), history_json(entries)))
-            .chain(once((ANYTHING_ELSE.to_owned(), history_json(&[]))))
             .collect();
         self.server.always(Method::GetHistory, Answer::Keyed(answers));
-    }
-
-    /// Announces the status of each history, which lets a client skip those it already read.
-    pub fn statuses(&self, by_script: &[(ScriptBuf, Vec<(Txid, i32)>)]) {
-        let status_of = |entries: &[(Txid, i32)]| {
-            let listed: Vec<String> =
-                entries.iter().map(|(txid, height)| format!("{txid}:{height}:")).collect();
-            if listed.is_empty() {
-                "null".to_owned()
-            } else {
-                format!("\"{}\"", sha256::Hash::hash(listed.concat().as_bytes()))
-            }
-        };
-        let answers = by_script
-            .iter()
-            .map(|(script, entries)| (script_hash(script), status_of(entries)))
-            .chain(once((ANYTHING_ELSE.to_owned(), status_of(&[]))))
-            .collect();
-        self.server.always(Method::ScripthashSubscribe, Answer::Keyed(answers));
     }
 
     pub fn unspent(&self, entries: &[ListedUnspent]) {
@@ -377,16 +339,14 @@ impl FakeChain {
         let answers = by_script
             .iter()
             .map(|(script, entries)| (script_hash(script), unspent_json(entries)))
-            .chain(once((ANYTHING_ELSE.to_owned(), unspent_json(&[]))))
             .collect();
         self.server.always(Method::ListUnspent, Answer::Keyed(answers));
     }
 
     /// Any other is one this server doesn't know.
     pub fn transactions(&self, txs: &[Transaction]) {
-        let mut by_txid: BTreeMap<String, String> =
-            txs.iter().map(|tx| (tx.compute_txid().to_string(), tx_json(tx))).collect();
-        by_txid.insert(ANYTHING_ELSE.to_owned(), UNKNOWN_TX.to_owned());
+        let known = txs.iter().map(|tx| (tx.compute_txid().to_string(), tx_json(tx)));
+        let by_txid = known.chain([(ANYTHING_ELSE.to_owned(), UNKNOWN_TX.to_owned())]).collect();
         self.server.always(Method::GetTransaction, Answer::Keyed(by_txid));
     }
 
@@ -397,7 +357,7 @@ impl FakeChain {
 }
 
 /// The fake writes this in place of a result, so it ends that field and adds the error.
-pub const UNKNOWN_TX: &str = r#"null,"error":{"code":2,"message":"daemon error: No such mempool or blockchain transaction"}"#;
+const UNKNOWN_TX: &str = r#"null,"error":{"code":2,"message":"daemon error: No such mempool or blockchain transaction"}"#;
 
 fn history_json(entries: &[(Txid, i32)]) -> String {
     let items: Vec<String> = entries

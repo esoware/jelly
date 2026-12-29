@@ -1,17 +1,17 @@
 use jelly_core::{
     AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey, KeyError,
-    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SearchPath, SecretText, Transport,
-    check_requestable, payment_uri,
+    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport, check_requestable,
+    payment_uri,
 };
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, is_secret_hex, wif_decode, wif_encode,
     wif_version,
 };
+use zcash_protocol::value::MAX_MONEY;
 use zeroize::Zeroizing;
 
 use crate::address::{self, pubkey_address};
 use crate::config::{CHAIN, DUST_ZAT};
-use zcash_protocol::value::MAX_MONEY;
 
 /// zcashd kept Bitcoin's WIF version byte.
 const WIF_VERSION: u8 = 0x80;
@@ -23,10 +23,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 133,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/133'/0'/0/{index}",
-    search_paths: &[SearchPath::new(
-        "m/44'/133'/{account}'/{scope}/{index}",
-        Some(ScriptKind::P2pkh),
-    )],
     script_kinds: &[ScriptKind::P2pkh],
     default_script: Some(ScriptKind::P2pkh),
     // ZIP 315 waits ten blocks before trusting funds someone else sent.
@@ -41,14 +37,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "zcash",
-    address_family: CHAIN,
-    address_prefixes: &["t1", "t3"],
     explorer_tx_url: Some("https://blockbook.zec.zelcore.io/tx/{txid}"),
     explorer_address_url: Some("https://blockbook.zec.zelcore.io/address/{address}"),
     transports: &[Transport::Blockbook],
     can_bump_fee: false,
     can_cancel: false,
-    can_sign_messages: false,
     can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
@@ -74,14 +67,14 @@ impl ChainEntry for ZcashEntry {
     }
 
     /// ZIP 321 lets a URI name its payee in an `address` parameter instead of the path, and numbers
-    /// the parameters of any payment after the first. Only a shielded payee can receive a memo.
+    /// the parameters of any payment after the first.
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-            return Ok(PaymentRequest::to(address::validate(value.trim())?.into_value()));
+            return Ok(PaymentRequest::to(address::validate(value)?.into_value()));
         };
         let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
         uri.check(CHAIN)?;
-        if uri.params().any(|(name, _)| name.contains('.')) || uri.param("memo").is_some() {
+        if uri.param("memo").is_some() || uri.params().any(|(name, _)| name.contains('.')) {
             return Err(unsupported);
         }
         let target = match (uri.target, uri.param("address")) {
@@ -92,12 +85,8 @@ impl ChainEntry for ZcashEntry {
         if target.is_empty() {
             return Err(unsupported);
         }
-        let address = address::validate(target)?.into_value();
         let amount = uri.coins("amount", CHAIN)?;
-        if amount.is_some_and(|amount| amount > Amount::from(MAX_MONEY)) {
-            return Err(AddressError::RequestedAmount { chain: CHAIN });
-        }
-        Ok(PaymentRequest::to(address).of_coin(amount))
+        Ok(PaymentRequest::to(address::validate(target)?.into_value()).of_coin(amount))
     }
 
     fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
@@ -124,9 +113,7 @@ impl ChainEntry for ZcashEntry {
                 | ScriptKind::P2shP2wpkh
                 | ScriptKind::TonV5r1
                 | ScriptKind::TonV4r2
-                | ScriptKind::TonTelegram
-                | ScriptKind::TonV3r2
-                | ScriptKind::TonV3r1),
+                | ScriptKind::TonV3r2),
             ) => Err(KeyError::ScriptUnsupported { chain: CHAIN, script }),
             None => Err(KeyError::internal("script kind unresolved")),
         }

@@ -18,7 +18,6 @@ import { addressKeys } from "@/query/address.ts"
 import { moneyKeys, moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys, txQueries } from "@/query/tx.ts"
-import { walletKeys } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import {
@@ -34,7 +33,6 @@ import {
 } from "@/ui/dialog.tsx"
 import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
-import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
 import { Mono } from "@/ui/mono.tsx"
@@ -46,34 +44,7 @@ import type { DetailRow } from "@/widgets/copyable.tsx"
 import { TypedConfirmDialog } from "@/widgets/dialogs.tsx"
 import { useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
-export const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root, walletKeys.root]
-
-const ADD_FAILURE_TITLE = "Could not add the address"
-
-interface CreateAddressButtonProps {
-    chain: ChainId
-}
-
-export function CreateAddressButton({ chain }: CreateAddressButtonProps) {
-    const add = useIpcMutation<number>({
-        mutationFn: () => ipc.addAddress(chain, null, null),
-        errorTitle: ADD_FAILURE_TITLE,
-        invalidates: ADDRESS_CHANGE_KEYS,
-    })
-    return (
-        <Button
-            size="sm"
-            variant="secondary"
-            isLoading={add.isPending || add.isSuccess}
-            onClick={() => {
-                add.mutate()
-            }}
-        >
-            <Icon name="add" />
-            {chainMeta(chain).hasSubaddresses ? "Create subaddress" : "Create address"}
-        </Button>
-    )
-}
+const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
 
 type ScriptChoice = ScriptKind | "default"
 
@@ -99,12 +70,7 @@ interface ScriptKindSelectProps {
     onValueChange: (value: ScriptKind | null) => void
 }
 
-export function ScriptKindSelect({
-    chain,
-    typeSource,
-    value,
-    onValueChange,
-}: ScriptKindSelectProps) {
+function ScriptKindSelect({ chain, typeSource, value, onValueChange }: ScriptKindSelectProps) {
     if (!hasScriptChoice(chain)) {
         return null
     }
@@ -188,11 +154,7 @@ export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
             }
             submitLabel="Add"
             isBusy={add.isPending}
-            failure={
-                add.error === null
-                    ? null
-                    : { title: ADD_FAILURE_TITLE, message: describeFailure(add.error) }
-            }
+            error={add.error === null ? null : describeFailure(add.error)}
             onSubmit={() => {
                 add.mutate()
             }}
@@ -235,7 +197,7 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
             submitLabel="Add"
             isSubmitDisabled={trimmedPath === ""}
             isBusy={add.isPending}
-            failure={message === null || isRejected ? null : { title: ADD_FAILURE_TITLE, message }}
+            error={isRejected ? null : message}
             onSubmit={() => {
                 add.mutate()
             }}
@@ -297,14 +259,7 @@ export function GenerateKeyDialog({ chain, ...dialog }: GenerateKeyDialogProps) 
             description={GENERATE_KEY_DESCRIPTION}
             submitLabel="Generate"
             isBusy={generate.isPending}
-            failure={
-                generate.error === null
-                    ? null
-                    : {
-                          title: "Could not generate the key",
-                          message: describeFailure(generate.error),
-                      }
-            }
+            error={generate.error === null ? null : describeFailure(generate.error)}
             onSubmit={() => {
                 generate.mutate()
             }}
@@ -321,12 +276,9 @@ const IMPORT_KEY_DESCRIPTION =
 const TON_DESCRIPTION =
     "Import a 32-byte Ed25519 seed or a native 24-word TON phrase as a V5R1 wallet. For a BIP-39 seed phrase, restore a wallet instead."
 
-const XRP_DESCRIPTION =
-    "Import a family seed that starts with s, eight secret numbers, or a 32-byte hex key. Check the address after the import. Some apps make another account from the same secret, and Jelly then opens an empty one."
-
 const IMPORT_DESCRIPTIONS: Partial<Record<ChainId, string>> = {
     ton: TON_DESCRIPTION,
-    xrp: XRP_DESCRIPTION,
+    xrp: "Import a family seed that starts with s or a 32-byte hex key. Check the address after the import, since some apps make another account from the same seed.",
 }
 
 const KEY_ROWS = 4
@@ -370,18 +322,11 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
             {...dialog}
             title="Import a private key"
             description={IMPORT_DESCRIPTIONS[chain] ?? IMPORT_KEY_DESCRIPTION}
+            disablePointerDismissal
             submitLabel="Import"
-            canCloseOnOutsideClick={false}
             isSubmitDisabled={trimmedMaterial === ""}
             isBusy={importKey.isPending}
-            failure={
-                importKey.error === null
-                    ? null
-                    : {
-                          title: "Could not import the key",
-                          message: describeFailure(importKey.error),
-                      }
-            }
+            error={importKey.error === null ? null : describeFailure(importKey.error)}
             onSubmit={() => {
                 importKey.mutate()
             }}
@@ -439,7 +384,7 @@ const STANDALONE_NOTE =
     "Its balance and history leave this wallet, but the standalone key stays with its other addresses."
 
 const SUBADDRESS_NOTE =
-    "Its balance and history leave the list, but your Monero account still holds the key. New subaddress hands out the lowest unused index first, so it brings this one back."
+    "Its balance and history leave this wallet, but your seed phrase still holds the key. New subaddress hands out the lowest unused index first, so it brings this one back."
 
 interface Removal {
     location: DetailRow
@@ -508,7 +453,7 @@ export function RemoveAddressDialog({ row, ...dialog }: RemoveAddressDialogProps
                         </Callout>
                     ) : null}
                     {hasPendingSend ? (
-                        <Callout tone="warn" heading="A payment from this address is still pending">
+                        <Callout tone="warn" heading="A payment from this address is pending">
                             It can still go through, but Jelly stops following it.
                         </Callout>
                     ) : null}
@@ -535,14 +480,7 @@ export function RemoveAddressDialog({ row, ...dialog }: RemoveAddressDialogProps
     )
 }
 
-export const DELETE_PHRASE = "DELETE"
-
-const PENDING_KEY_DELETION = (
-    <Callout tone="danger" heading="A payment from this key is still pending">
-        If it fails, the funds return to an address that only this key can spend from. Deleting the
-        key cannot be undone.
-    </Callout>
-)
+const DELETE_PHRASE = "DELETE"
 
 interface DeleteKey {
     addressId: number
@@ -585,6 +523,9 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
                     Delete the private key for <Mono value={row?.address ?? ""} />. The seed phrase
                     cannot restore it, so export it first unless you no longer need it.
                     {hasFunds ? " Funds are still held under this key." : null}
+                    {hasPendingSend
+                        ? " A payment from it is still pending, and returns here if it fails."
+                        : null}
                     {others.length > 0 ? (
                         <>
                             {" Its other addresses go with it."}
@@ -601,13 +542,11 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
                     ) : null}
                 </>
             }
-            consequence={hasPendingSend ? PENDING_KEY_DELETION : undefined}
             confirmationText={DELETE_PHRASE}
             confirmLabel="Delete key"
             isPasswordRequired
             isBusy={deleteKey.isPending}
-            errorTitle="Could not delete the key"
-            errorMessage={deleteKey.error === null ? null : describeFailure(deleteKey.error)}
+            error={deleteKey.error}
             onConfirm={(confirmation, password) => {
                 deleteKey.mutate({ addressId, password, confirmation })
             }}

@@ -29,8 +29,5 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git      = "deny"
-# monero-oxide publishes monero-seed and polyseed from git only, and Cuprate cuprate-cryptonight.
-allow-git        = [
-  "https://github.com/monero-oxide/monero-wallet-util",
-  "https://github.com/Cuprate/cuprate",
-]
+# monero-oxide publishes monero-seed from git only.
+allow-git        = ["https://github.com/monero-oxide/monero-wallet-util"]

@@ -17,20 +17,20 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// A dump of an open wallet would write its keys to the disk.
-///
-/// The Linux kernel ignores a limit of 0 for a dump that goes to a program such as Apport, and
-/// drops it at exactly 1. A file that small is never written either.
+/// A dump of an open wallet would write its keys to the disk. The Linux kernel ignores a limit of 0
+/// for a dump that goes to a program such as Apport, and drops it at exactly 1.
 #[cfg(unix)]
 fn disable_core_dumps() {
     use rustix::process::{Resource, Rlimit, setrlimit};
 
-    let limit = Rlimit { current: Some(1), maximum: Some(1) };
-    // Refused only where a lower limit is already set, and the wallet has to open there too.
-    let _ = setrlimit(Resource::Core, limit);
+    // Refused only where a lower limit is already set.
+    let _ = setrlimit(Resource::Core, Rlimit { current: Some(1), maximum: Some(1) });
 }
 
-/// Removing the variables in this process would take `unsafe`, so a clean copy runs instead.
+/// The Windows webview reads `WEBVIEW2_*` variables at startup, so another program could set
+/// them to open a remote debugging port or load another runtime.
+///
+/// Removing them in this process would take `unsafe`, so a clean copy runs instead.
 #[cfg(windows)]
 fn relaunch_without_webview2_overrides() -> std::io::Result<Option<ExitCode>> {
     use std::env;
@@ -39,7 +39,7 @@ fn relaunch_without_webview2_overrides() -> std::io::Result<Option<ExitCode>> {
 
     let overrides: Vec<OsString> = env::vars_os()
         .map(|(name, _)| name)
-        .filter(|name| jelly_lib::is_webview2_override(name))
+        .filter(|name| name.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_"))
         .collect();
     if overrides.is_empty() {
         return Ok(None);

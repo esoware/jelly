@@ -56,26 +56,18 @@ pub(crate) struct TokenTable {
     chain: ChainId,
     tokens: Vec<TokenMeta>,
     weth9: Option<Address>,
-    first_block: u64,
 }
 
 impl TokenTable {
     pub(crate) fn new(params: &EvmParams, custom: &[CustomToken]) -> Self {
-        let mut tokens: Vec<TokenMeta> = TokenId::on(params.chain).map(TokenMeta::listed).collect();
-        let listed_count = tokens.len();
-        tokens.extend(custom.iter().copied().filter_map(TokenMeta::custom));
+        let listed = params.tokens.iter().copied().map(TokenMeta::listed);
+        let custom = custom.iter().copied().filter_map(TokenMeta::custom);
+        let tokens: Vec<TokenMeta> = listed.chain(custom).collect();
         let weth9 = params
             .weth9
             .map(|contract| contract.parse().expect("a unit test pins every WETH9 address"))
             .filter(|contract| tokens.iter().any(|token| token.address == *contract));
-        let has_custom = tokens.len() > listed_count;
-        let first_block = if has_custom { 0 } else { params.backfill_floor };
-        Self { chain: params.chain, tokens, weth9, first_block }
-    }
-
-    /// Where a log walk stops. Nobody knows when a token the user added was deployed.
-    pub(crate) const fn first_block(&self) -> u64 {
-        self.first_block
+        Self { chain: params.chain, tokens, weth9 }
     }
 
     pub(crate) fn all(&self) -> &[TokenMeta] {
@@ -90,15 +82,19 @@ impl TokenTable {
         self.weth9
     }
 
+    /// Where a log walk stops. Nobody knows when a token the user added was deployed.
+    pub(crate) fn first_block(&self, params: &EvmParams) -> u64 {
+        if self.tokens.iter().any(|token| token.is_custom()) { 0 } else { params.backfill_floor }
+    }
+
     /// Asset keys of the tokens that a cursor of 0.5.0 doesn't cover unless it says so.
     pub(crate) fn later_keys(&self) -> Vec<String> {
-        let is_later = |token| match token {
-            Token::Custom(_) => true,
-            Token::Listed(token) => LISTED_LATER.contains(&token),
-        };
         self.tokens
             .iter()
-            .filter(|known| is_later(known.token))
+            .filter(|known| match known.token {
+                Token::Custom(_) => true,
+                Token::Listed(token) => LISTED_LATER.contains(&token),
+            })
             .map(|known| known.asset().key())
             .collect()
     }
@@ -139,7 +135,7 @@ impl TokenTable {
 mod tests {
     use super::*;
     use crate::abi::MULTICALL3;
-    use crate::fixtures::{ETHEREUM, NETWORKS};
+    use crate::fixtures::{ETHEREUM, NETWORKS, POLYGON};
 
     #[test]
     fn the_table_resolves_every_network_and_answers_by_address_and_by_id() {
@@ -155,7 +151,19 @@ mod tests {
                 assert_eq!(table.at(token.address()), Some(token));
                 assert_eq!(table.of_asset(token.asset()).expect("present"), Some(token));
             }
+            assert_eq!(table.contracts().len(), params.tokens.len());
             assert!(table.at(MULTICALL3).is_none());
+        }
+    }
+
+    #[test]
+    fn each_network_carries_every_token_declared_on_its_chain() {
+        for params in NETWORKS {
+            let mut carried = params.tokens.to_vec();
+            carried.sort_unstable();
+            let declared: Vec<TokenId> =
+                TokenId::ALL.into_iter().filter(|token| token.chain() == params.chain).collect();
+            assert_eq!(carried, declared, "{:?}", params.chain);
         }
     }
 
@@ -185,6 +193,9 @@ mod tests {
         assert_eq!(token.asset(), AssetId::Token(added.into()));
         assert_eq!(table.all().last(), Some(&token), "after every listed token");
         assert_eq!(table.later_keys(), [AssetId::Token(added.into()).key()]);
+        assert_eq!(table.first_block(&ETHEREUM), 0, "it can be older than every listed one");
+        let polygon = TokenTable::new(&POLYGON, &[]).later_keys();
+        assert_eq!(polygon, [AssetId::Token(TokenId::WbtcPolygon.into()).key()], "since 0.5.0");
 
         let rescaled = CustomToken::new(ChainId::Ethereum, contract, 6).unwrap();
         assert!(
@@ -194,24 +205,6 @@ mod tests {
             ),
             "a request at another scale would send a different amount"
         );
-    }
-
-    #[test]
-    fn a_token_listed_since_0_5_0_is_named_in_the_cursors_that_cover_it() {
-        let listed_by_0_5_0 = NETWORKS.map(|params| {
-            let table = TokenTable::new(&params, &[]);
-            (params.chain, table.all().len() - table.later_keys().len())
-        });
-        let expected = [
-            (ChainId::Ethereum, 18),
-            (ChainId::Arbitrum, 10),
-            (ChainId::Base, 5),
-            (ChainId::Optimism, 7),
-            (ChainId::Bsc, 6),
-            (ChainId::Polygon, 6),
-            (ChainId::Avalanche, 6),
-        ];
-        assert_eq!(listed_by_0_5_0, expected);
     }
 
     #[test]

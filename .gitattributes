@@ -7,8 +7,6 @@
 *.icns binary
 *.woff2 binary
 *.vault binary
-*.vault.state binary
-*.bin binary
 *.sqlite binary
 *.gen.ts linguist-generated
 *.gen.tsx linguist-generated

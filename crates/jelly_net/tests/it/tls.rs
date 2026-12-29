@@ -2,9 +2,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{
-    ChainId, EndpointLabel, FailureKind, PinStore, SpkiPin, Transport, test_util::MemoryPinStore,
-};
+use jelly_core::{ChainId, FailureKind, PinStore, SpkiPin, Transport, test_util::MemoryPinStore};
 use jelly_net::{Dialer, Endpoint, NetError, ProbeReport};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -148,69 +146,20 @@ async fn bug_a_key_the_server_never_proved_it_holds_is_not_pinned() {
 
 #[tokio::test]
 async fn bug_a_changed_key_is_reported_with_its_hash_and_trusted_once_the_user_says_so() {
-    let (port, server) =
-        signing_server(V1_KEY, DEFAULT_VERSIONS).await.expect("a loopback tls server");
     let pins = Arc::new(MemoryPinStore::new());
-    pins.put(ChainId::Bitcoin, "127.0.0.1", port, SpkiPin { sha256: [9u8; 32] });
-    let refused = connect_recording(Arc::<MemoryPinStore>::clone(&pins), port).await;
-    server.abort();
-
-    let refused = refused.expect_err("another key is pinned");
-    assert_eq!(refused.kind(), FailureKind::KeyChanged);
-    let label = EndpointLabel::new("ssl", "127.0.0.1", Some(port));
-    let ProbeReport::KeyChanged { spki_sha256 } = ProbeReport::from_failure(&label, &refused)
-    else {
+    let connect = async |pin: SpkiPin| {
+        let (port, server) =
+            signing_server(V1_KEY, DEFAULT_VERSIONS).await.expect("a loopback tls server");
+        pins.put(ChainId::Bitcoin, "127.0.0.1", port, pin);
+        let connected = connect_recording(Arc::<MemoryPinStore>::clone(&pins), port).await;
+        server.abort();
+        connected
+    };
+    let refused = connect(SpkiPin { sha256: [9; 32] }).await.expect_err("another key is pinned");
+    let label = refused.label().expect("the server's name");
+    let ProbeReport::KeyChanged { spki_sha256 } = ProbeReport::from_failure(label, &refused) else {
         panic!("a changed key has a result of its own: {refused}");
     };
     let presented = SpkiPin::parse(&spki_sha256).expect("32 bytes of hex");
-
-    let (port, server) =
-        signing_server(V1_KEY, DEFAULT_VERSIONS).await.expect("a loopback tls server");
-    pins.put(ChainId::Bitcoin, "127.0.0.1", port, presented);
-    let trusted = connect_recording(pins, port).await;
-    server.abort();
-    assert!(trusted.is_ok(), "{trusted:?}");
-}
-
-#[tokio::test]
-async fn a_shipped_key_is_held_to_on_first_contact_and_gives_way_to_a_stored_one() {
-    let (known_port, server) =
-        signing_server(V1_KEY, DEFAULT_VERSIONS).await.expect("a loopback tls server");
-    let pins = Arc::new(MemoryPinStore::new());
-    connect_recording(Arc::<MemoryPinStore>::clone(&pins), known_port).await.expect("first use");
-    server.abort();
-    let real = pins.get(ChainId::Bitcoin, "127.0.0.1", known_port).expect("a pin");
-    let other = SpkiPin { sha256: [9u8; 32] };
-
-    for (shipped, stored, is_accepted) in [
-        (real, None, true),
-        (other, None, false),
-        (other, Some(real), true),
-        (real, Some(other), false),
-    ] {
-        let (port, server) =
-            signing_server(V1_KEY, DEFAULT_VERSIONS).await.expect("a loopback tls server");
-        let pins = Arc::new(MemoryPinStore::new());
-        if let Some(stored) = stored {
-            pins.put(ChainId::Bitcoin, "127.0.0.1", port, stored);
-        }
-        let dialer = Dialer::pinned(
-            Arc::<MemoryPinStore>::clone(&pins),
-            ChainId::Bitcoin,
-            None,
-            Duration::from_secs(5),
-        )
-        .expect("a pinned dialer");
-        let endpoint = Endpoint::parse(
-            ChainId::Bitcoin,
-            Transport::ElectrumSsl,
-            &format!("ssl://127.0.0.1:{port}"),
-        )
-        .expect("a loopback electrum endpoint")
-        .with_shipped_pin(Some(shipped));
-        let connected = dialer.connect(&endpoint).await.map(drop);
-        server.abort();
-        assert_eq!(connected.is_ok(), is_accepted, "{shipped} over {stored:?}: {connected:?}");
-        assert_eq!(pins.get(ChainId::Bitcoin, "127.0.0.1", port), stored);
-    }
+    connect(presented).await.expect("the user trusts it now");
 }

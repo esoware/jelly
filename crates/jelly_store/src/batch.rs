@@ -37,7 +37,7 @@ impl Writer<'_> {
     pub fn apply_sync_batch(&self, batch: &SyncBatch) -> Result<SyncWrites, StoreError> {
         let SyncBatch { txs, balances, scans } = batch;
         let mut owners: HashMap<i64, AddressOwner> = HashMap::new();
-        let mut writes = SyncWrites { txs: Vec::with_capacity(txs.len()), balances: Vec::new() };
+        let mut writes = SyncWrites::default();
         for record in txs {
             let owner = match owners.entry(record.address_id) {
                 Entry::Occupied(known) => *known.get(),

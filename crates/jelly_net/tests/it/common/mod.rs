@@ -160,8 +160,7 @@ pub(crate) fn harness_with(urls: &[&str], pacing: PacerPolicy) -> Harness {
     Harness { runtime, connector, pool }
 }
 
-/// The score of an endpoint nobody has tried, and what these outcomes make of it.
+/// The score of an endpoint nobody has tried, and what one outcome makes of it.
 pub(crate) const UNTRIED: u16 = 750;
 pub(crate) const ONE_ANSWER: u16 = 825;
 pub(crate) const ONE_FAILURE: u16 = 525;
-pub(crate) const TWO_FAILURES: u16 = 368;

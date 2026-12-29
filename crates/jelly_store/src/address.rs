@@ -17,8 +17,7 @@ const SUBADDRESS: &str = "subaddress";
 macro_rules! columns {
     () => {
         "id, wallet_id, chain, address, key_source, derivation_path, vault_entry, \
-         subaddress_major, subaddress_minor, script_kind, derivation_index, label, \
-         has_unchecked_scripts"
+         subaddress_major, subaddress_minor, script_kind, derivation_index, label"
     };
 }
 
@@ -28,8 +27,8 @@ statements! {
             "INSERT INTO addresses \
                (wallet_id, chain, address, key_source, derivation_path, vault_entry, \
                 subaddress_major, subaddress_minor, script_kind, derivation_index, label, \
-                created_at, id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+                created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
              RETURNING ",
             columns!(),
         );
@@ -45,8 +44,6 @@ statements! {
         );
 
     SET_LABEL = concat!("UPDATE addresses SET label = ?2 WHERE id = ?1 RETURNING ", columns!());
-
-    SET_UNCHECKED_SCRIPTS = "UPDATE addresses SET has_unchecked_scripts = ?2 WHERE id = ?1";
 
     DELETE = "DELETE FROM addresses WHERE id = ?1";
 
@@ -69,9 +66,6 @@ pub struct AddressRow {
     pub script_kind: Option<ScriptKind>,
     pub derivation_index: Option<u32>,
     pub label: Option<String>,
-    /// The chain was never fully asked whether another wallet used the key with another script
-    /// flavor.
-    pub has_unchecked_scripts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +94,7 @@ const SUBADDRESS_MAJOR: Column = Column::new(ADDRESS, "subaddress_major");
 const SUBADDRESS_MINOR: Column = Column::new(ADDRESS, "subaddress_minor");
 const DERIVATION_INDEX: Column = Column::new(ADDRESS, "derivation_index");
 
-pub(crate) fn map(row: &Row<'_>) -> Result<AddressRow, StoreError> {
+fn map(row: &Row<'_>) -> Result<AddressRow, StoreError> {
     Ok(AddressRow {
         id: row.get("id")?,
         wallet_id: row.get("wallet_id")?,
@@ -110,7 +104,6 @@ pub(crate) fn map(row: &Row<'_>) -> Result<AddressRow, StoreError> {
         script_kind: codec::optional_wire(row, SCRIPT_KIND, ScriptKind::parse)?,
         derivation_index: codec::optional_int(row, DERIVATION_INDEX)?,
         label: row.get("label")?,
-        has_unchecked_scripts: row.get("has_unchecked_scripts")?,
     })
 }
 
@@ -145,8 +138,8 @@ impl Reader<'_> {
             .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
     }
 
-    /// The first of a chain is the one the wallet offers to receive to, so a standalone key, which
-    /// the seed phrase can't restore, comes after every other.
+    /// The first of a chain is the one the wallet offers, so a standalone key, which the seed
+    /// phrase can't restore, comes last.
     pub(crate) fn list_addresses(
         &self,
         wallet_id: i64,
@@ -154,7 +147,7 @@ impl Reader<'_> {
     ) -> Result<Vec<AddressRow>, StoreError> {
         let mut rows =
             sql::all(self.connection, LIST, params![wallet_id, chain.map(ChainId::as_str)], map)?;
-        rows.sort_unstable_by_key(|row| {
+        rows.sort_by_key(|row| {
             (row.chain, matches!(row.source, KeySource::Imported { .. }), row.id)
         });
         Ok(rows)
@@ -163,15 +156,6 @@ impl Reader<'_> {
 
 impl Writer<'_> {
     pub(crate) fn insert_address(&self, new: &NewAddress) -> Result<AddressRow, StoreError> {
-        self.insert_address_as(None, new)
-    }
-
-    /// `None` takes the next id.
-    pub(crate) fn insert_address_as(
-        &self,
-        id: Option<i64>,
-        new: &NewAddress,
-    ) -> Result<AddressRow, StoreError> {
         let NewAddress { wallet_id, chain, address, source, script_kind, derivation_index, label } =
             new;
         let (discriminant, path, entry, major, minor) = match source {
@@ -199,7 +183,6 @@ impl Writer<'_> {
                 derivation_index.map(i64::from),
                 label,
                 self.now_unix_secs,
-                id,
             ],
             map,
             "an insert returned no address",
@@ -236,18 +219,6 @@ impl Writer<'_> {
     ) -> Result<AddressRow, StoreError> {
         sql::optional(self.connection, SET_LABEL, params![address_id, label], map)?
             .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
-    }
-
-    pub(crate) fn set_unchecked_scripts(
-        &self,
-        address_id: i64,
-        has_unchecked_scripts: bool,
-    ) -> Result<(), StoreError> {
-        let values = params![address_id, has_unchecked_scripts];
-        if sql::run(self.connection, SET_UNCHECKED_SCRIPTS, values)? == 0 {
-            return Err(StoreError::not_found(ADDRESS, address_id));
-        }
-        Ok(())
     }
 
     /// The caller removes an imported address's vault entry.

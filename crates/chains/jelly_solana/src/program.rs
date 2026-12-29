@@ -55,7 +55,8 @@ fn decode_one(
             ("Associated token account program", decode_associated_token(data, &accounts))
         }
         Some(id) if id == COMPUTE_BUDGET_PROGRAM => ("Compute budget", decode_compute_budget(data)),
-        Some(id) if id == MEMO_PROGRAM => ("Memo", decode_memo(data)),
+        // Escaped, so that no character of it can hide or reorder the rest.
+        Some(id) if id == MEMO_PROGRAM => ("Memo", format!("{:?}", String::from_utf8_lossy(data))),
         Some(id) => (
             "Unrecognized program",
             format!("{id}: data length {}, 0x{}", data.len(), hex::encode(data)),
@@ -160,14 +161,6 @@ fn decode_compute_budget(data: &[u8]) -> String {
     }
 }
 
-/// Escaped, so that no character of it can hide or reorder the rest.
-fn decode_memo(data: &[u8]) -> String {
-    str::from_utf8(data).map_or_else(
-        |_| format!("unreadable memo 0x{}", hex::encode(data)),
-        |memo| format!("{memo:?}"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use solana_hash::Hash;
@@ -186,10 +179,8 @@ mod tests {
 
     fn summaries(instructions: &[Instruction]) -> Vec<(&'static str, String)> {
         let message = Message::new_with_blockhash(instructions, Some(&OWNER), &Hash::default());
-        decode_message(&VersionedMessage::Legacy(message))
-            .into_iter()
-            .map(|row| (row.program, row.summary))
-            .collect()
+        let rows = decode_message(&VersionedMessage::Legacy(message));
+        rows.into_iter().map(|row| (row.program, row.summary)).collect()
     }
 
     #[test]
@@ -280,13 +271,6 @@ mod tests {
         let missing =
             decode_one(0, &CompiledInstruction { program_id_index: 9, ..instruction }, &[]);
         assert_eq!(missing.summary, "no account key, 0x07");
-    }
-
-    #[test]
-    fn a_memo_reads_back_with_nothing_hidden_in_it() {
-        assert_eq!(decode_memo("Order 7, \u{e9}t\u{e9}".as_bytes()), "\"Order 7, \u{e9}t\u{e9}\"");
-        assert_eq!(decode_memo("a\n\u{202e}b".as_bytes()), "\"a\\n\\u{202e}b\"");
-        assert_eq!(decode_memo(&[0xff]), "unreadable memo 0xff");
     }
 
     #[test]

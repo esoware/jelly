@@ -1,16 +1,14 @@
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, FeeSelection, TokenId, TxWarningKind,
-    test_util::assert_refused,
 };
 use jelly_tron::{
     Route,
-    test_util::{OWNER, OWNER_KEY, RECIPIENT, USDT, raw_data_hex},
+    test_util::{OWNER, RECIPIENT, USDT},
 };
 
 use crate::common::{
     Answer, FRESH, FakeNode, Harness, TRX, USDT_ASSET, USDT_ORIGIN, account, base, detail, fixture,
-    funded, head_after, key_material, quiet_history, ready, request, send_max, set_clock_after,
-    warned,
+    funded, ready, request, send_max, warned,
 };
 
 #[tokio::test]
@@ -52,71 +50,22 @@ async fn a_token_preview_shows_the_contract_and_the_call_data() {
 }
 
 #[tokio::test]
-async fn a_token_sent_to_an_address_without_an_account_says_that_it_needs_trx() {
-    let fake = funded(100_000_000).on_matching(Route::Account, FRESH, Answer::body("{}"));
-    let harness = ready(&fake).await;
-    let request = request(USDT_ASSET, FRESH, 1_000_000);
-    let quoted = fake.count(Route::Account);
-    harness.adapter.quote_fee(&request).await.unwrap();
-    assert_eq!(fake.count(Route::Account), quoted + 1, "a quote reads only the sender");
-    let warnings = harness.adapter.build_tx(&request).await.unwrap().preview.warnings;
-    let [ref note] = warnings[..] else { panic!("{warnings:?}") };
-    assert_eq!(note.kind, TxWarningKind::Note);
-    assert!(note.message.contains("does not activate"), "{}", note.message);
-}
-
-#[tokio::test]
-async fn bug_a_send_to_a_contract_warns_that_the_funds_can_be_lost() {
-    const TOKEN: &str = "This recipient is a token contract. Funds sent here may be unrecoverable.";
-    const CONTRACT: &str = "This recipient is a smart contract. TRX sent straight to it may be \
-                            unrecoverable.";
-    // java-tron's `AccountType`, which leaves out its default.
-    let account_of = |kind: &str| {
-        Answer::body(&format!(r#"{{"address":"{FRESH}","balance":1,"create_time":1{kind}}}"#))
-    };
-    for (asset, recipient, kind, warning) in [
-        (TRX, USDT, r#","type":"Contract""#, Some(TOKEN)),
-        (USDT_ASSET, USDT, "", Some(TOKEN)),
-        (TRX, FRESH, r#","type":"Contract""#, Some(CONTRACT)),
-        (TRX, FRESH, r#","type":"AssetIssue""#, None),
-        (TRX, FRESH, "", None),
-        (USDT_ASSET, FRESH, "", None),
+async fn a_recipient_that_cannot_use_what_it_gets_is_warned_about() {
+    const CONTRACT: &str = r#"{"address":"41","type":"Contract"}"#;
+    for (asset, recipient, account, warning) in [
+        (TRX, USDT, CONTRACT, "This recipient is a token contract."),
+        (USDT_ASSET, USDT, CONTRACT, "This recipient is a token contract."),
+        (TRX, FRESH, CONTRACT, "This recipient is a smart contract."),
+        (USDT_ASSET, FRESH, "{}", "does not activate"),
     ] {
-        let fake = funded(100_000_000).on_matching(Route::Account, recipient, account_of(kind));
+        let fake =
+            funded(100_000_000).on_matching(Route::Account, recipient, Answer::body(account));
         let harness = ready(&fake).await;
         let unsigned =
             harness.adapter.build_tx(&request(asset, recipient, 1_000_000)).await.unwrap();
-        let warnings = unsigned.preview.warnings;
-        let shown: Vec<&str> = warnings
-            .iter()
-            .map(|warning| warning.message.as_str())
-            .filter(|message| message.contains("unrecoverable"))
-            .collect();
-        assert_eq!(shown, Vec::from_iter(warning), "{asset:?} to {recipient}{kind}");
+        let [shown] = unsigned.preview.warnings.try_into().expect("one warning");
+        assert!(shown.message.contains(warning), "{shown:?}");
     }
-}
-
-#[tokio::test]
-async fn bug_a_send_built_while_an_earlier_one_can_still_land_warns_about_it() {
-    let fake = quiet_history(&funded(100_000_000)).on(Route::BroadcastHex, Answer::Lost);
-    let harness = ready(&fake).await;
-    let everything = send_max(USDT_ASSET, RECIPIENT);
-    let is_warned = async || {
-        let unsigned = harness.adapter.build_tx(&everything).await.unwrap();
-        let warnings = unsigned.preview.warnings;
-        let count = warnings.iter().filter(|warning| warning.message.contains("earlier")).count();
-        count == 1
-    };
-    let first = harness.adapter.build_tx(&everything).await.unwrap();
-    let signed = harness.adapter.sign_tx(&first, &[key_material(OWNER_KEY)]).unwrap();
-    assert!(!is_warned().await, "one that was never sent takes nothing");
-
-    harness.adapter.broadcast(&signed).await.expect_err("nobody knows whether it arrived");
-    assert!(is_warned().await, "the balance reads the same, and the first can still land");
-
-    fake.always(Route::NowBlock, head_after(601));
-    set_clock_after(&harness.clock, 601);
-    assert!(!is_warned().await, "it can no longer land");
 }
 
 #[tokio::test]
@@ -316,36 +265,28 @@ async fn a_trx_transfer_to_the_sending_address_is_refused_before_anything_is_sig
 }
 
 #[tokio::test]
-async fn bug_a_token_transfer_the_contract_reverts_is_refused_with_a_reason_to_act_on() {
-    const NOT_RUN: &str = r#"{"result":{"code":"OTHER_ERROR","message":"6f7574206f662074696d65"}}"#;
-    for (measured, is_the_contracts_answer) in
-        [(fixture!("constant_reverted"), true), (NOT_RUN, false)]
-    {
-        let fake = FakeNode::new();
-        let fake = base(&fake)
-            .on_matching(Route::Account, OWNER, account(OWNER, 100_000_000))
-            .on_matching(Route::Account, RECIPIENT, account(RECIPIENT, 1))
-            .on_matching(
-                Route::ConstantContract,
-                "balanceOf(address)",
-                Answer::body(fixture!("constant_balance_of")),
-            )
-            .on_matching(
-                Route::ConstantContract,
-                "transfer(address,uint256)",
-                Answer::body(measured),
-            );
-        let harness = ready(&fake).await;
-        let payment = request(USDT_ASSET, RECIPIENT, 5_000_000);
-        let error = harness.adapter.build_tx(&payment).await.expect_err("the measurement failed");
-        if is_the_contracts_answer {
-            let text = "The network expects this transfer to fail, so Jelly will not send it. The \
-                        token may be paused or may block one of the addresses.";
-            assert_refused(&error, text);
-        } else {
-            assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
-        }
-    }
+async fn a_contract_call_whose_measurement_reverts_is_refused_with_a_reason_to_act_on() {
+    let fake = FakeNode::new();
+    let fake = base(&fake)
+        .on_matching(Route::Account, OWNER, account(OWNER, 100_000_000))
+        .on_matching(Route::Account, RECIPIENT, account(RECIPIENT, 1))
+        .on_matching(
+            Route::ConstantContract,
+            "balanceOf(address)",
+            Answer::body(fixture!("constant_balance_of")),
+        )
+        .on_matching(
+            Route::ConstantContract,
+            "transfer(address,uint256)",
+            Answer::body(fixture!("constant_reverted")),
+        );
+    let harness = ready(&fake).await;
+    let error = harness
+        .adapter
+        .build_tx(&request(USDT_ASSET, RECIPIENT, 5_000_000))
+        .await
+        .expect_err("the measurement reverted");
+    assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
 }
 
 #[tokio::test]
@@ -366,63 +307,20 @@ async fn bug_a_send_its_key_can_no_longer_authorize_is_refused_before_anything_i
     );
 }
 
-/// The block 19 back is `85304894`, whose low 16 bits are `a63e`.
-fn block_19_back(number: u64) -> Answer {
-    Answer::body(&format!(
-        r#"{{"blockID":"000000000515a63e1122334455667788{}",
-            "block_header":{{"raw_data":{{"number":{number},"timestamp":1786585749000}}}}}}"#,
-        "00".repeat(16)
-    ))
-}
-
 #[tokio::test]
 async fn bug_a_send_names_a_block_that_an_endpoint_a_little_behind_has_too() {
-    for (answer, reference, last_millis) in [
-        (block_19_back(85_304_894), "a63e 1122334455667788", 1_786_585_749_000_i64),
-        (block_19_back(85_304_000), "a651 af7c721ebc0c55d8", 1_786_585_806_000),
-        (Answer::body("{}"), "a651 af7c721ebc0c55d8", 1_786_585_806_000),
-        (Answer::Transport, "a651 af7c721ebc0c55d8", 1_786_585_806_000),
-    ] {
-        let fake = funded(100_000_000).on_matching(Route::NowBlock, "id_or_num", answer);
+    let nineteen_back = Answer::body(&format!(
+        r#"{{"blockID":"000000000515a63e1122334455667788{}",
+            "block_header":{{"raw_data":{{"number":85304894,"timestamp":1786585749000}}}}}}"#,
+        "00".repeat(16)
+    ));
+    for (answer, reference) in
+        [(nineteen_back, "a63e 1122334455667788"), (Answer::body("{}"), "a651 af7c721ebc0c55d8")]
+    {
+        let fake = funded(100_000_000).on_matching(Route::NowBlock, r#""85304894""#, answer);
         let harness = ready(&fake).await;
-        let payment = request(TRX, RECIPIENT, 1_000_000);
-        harness.adapter.quote_fee(&payment).await.unwrap();
-        assert_eq!(fake.count(Route::NowBlock), 1, "a quote is never signed");
-
-        let unsigned = harness.adapter.build_tx(&payment).await.unwrap();
-        let asked = fake.last_body(Route::NowBlock).unwrap();
-        assert!(asked.contains(r#""id_or_num":"85304894""#), "{asked}");
-        let rows = &unsigned.preview.details;
-        assert_eq!(detail(rows, "Reference block"), Some(reference));
-        assert_eq!(detail(rows, "Expires"), Some("10 minutes after building"));
-
-        // The expiration is field 8 of `raw_data` and the timestamp field 14, both varints.
-        let raw_data = hex::decode(raw_data_hex(&unsigned)).unwrap();
-        let varint = |mut value: u64| {
-            let mut bytes = Vec::new();
-            while value >= 0x80 {
-                bytes.push(u8::try_from(value & 0x7f).unwrap() | 0x80);
-                value >>= 7;
-            }
-            bytes.push(u8::try_from(value).unwrap());
-            bytes
-        };
-        let expiration = [vec![0x40], varint(1_786_586_406_000)].concat();
-        assert_eq!(raw_data[14..14 + expiration.len()], expiration, "ten minutes from the head");
-        let timestamp = [vec![0x70], varint(last_millis.unsigned_abs())].concat();
-        assert!(raw_data.ends_with(&timestamp), "dated like the block it names");
-    }
-}
-
-/// java-tron takes an expiration up to a day out, so such a head would keep a send alive as long.
-#[tokio::test]
-async fn bug_a_head_ahead_of_the_clock_is_no_block_to_build_a_send_on() {
-    for (ahead_secs, is_built) in [(299, true), (301, false), (23 * 3_600, false)] {
-        let fake = funded(100_000_000).always(Route::NowBlock, head_after(ahead_secs));
-        let harness = ready(&fake).await;
-        let built = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await;
-        assert_eq!(built.is_ok(), is_built, "{ahead_secs}: {built:?}");
-        assert!(matches!(built, Ok(_) | Err(ChainError::InvalidInput { .. })), "{built:?}");
+        let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+        assert_eq!(detail(&unsigned.preview.details, "Reference block"), Some(reference));
     }
 }
 

@@ -94,8 +94,6 @@ pub struct NativeRow {
     pub gas_price: Option<u128>,
     #[serde(rename = "isError", default, deserialize_with = "text::flag")]
     pub is_failed: bool,
-    #[serde(default, deserialize_with = "text::optional_decimal")]
-    pub nonce: Option<u64>,
     #[serde(rename = "input", default, deserialize_with = "text::permission")]
     pub call: Option<TxCall>,
 }
@@ -189,14 +187,11 @@ mod text {
         Ok(raw.and_then(|raw| raw.trim().parse().ok()))
     }
 
-    /// The start of the call data is enough, and a service can cut the rest.
     pub(super) fn permission<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<TxCall>, D::Error> {
         let raw = Option::<&str>::deserialize(deserializer)?;
-        let digits = raw.and_then(|raw| raw.trim().strip_prefix("0x"));
-        let start = digits.and_then(|digits| digits.get(..2 * abi::PERMISSION_CALL_BYTES));
-        Ok(start.and_then(|start| abi::permission_call(&hex::decode(start).ok()?)))
+        Ok(raw.and_then(|raw| abi::permission_call(&hex::decode(raw.trim()).ok()?)))
     }
 
     pub(super) fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {

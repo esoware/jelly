@@ -1,4 +1,3 @@
-import { Channel } from "@tauri-apps/api/core"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { writeSecret, writeText } from "@tauri-apps/plugin-clipboard-manager"
 
@@ -53,10 +52,6 @@ export function hasCode(error: unknown, code: IpcErrorCode): boolean {
     return error instanceof IpcError && error.code === code
 }
 
-export function hasLostVault(error: unknown): boolean {
-    return hasCode(error, "vault_missing") || hasCode(error, "vault_unreadable")
-}
-
 type IpcResult<T> = { status: "ok"; data: T } | { status: "error"; error: unknown }
 
 const sessionLostListeners = new Set<() => void>()
@@ -89,9 +84,6 @@ export const ipc = {
     listWallets: unwrapped(commands.listWallets),
     createSeedWallet: unwrapped(commands.createSeedWallet),
     importSeedWallet: unwrapped(commands.importSeedWallet),
-    finishBackup: unwrapped(commands.finishBackup),
-    previewAccount: unwrapped(commands.previewAccount),
-    listImportedAccounts: unwrapped(commands.listImportedAccounts),
     unlockWallet: unwrapped(commands.unlockWallet),
     lockWallet: unwrapped(commands.lockWallet),
     changePassword: unwrapped(commands.changePassword),
@@ -101,10 +93,6 @@ export const ipc = {
     getLockState: unwrapped(commands.getLockState),
     touchSession: unwrapped(commands.touchSession),
     listAddresses: unwrapped(commands.listAddresses),
-    listMismatchedAddresses: unwrapped(commands.listMismatchedAddresses),
-    listUnlistedKeys: unwrapped(commands.listUnlistedKeys),
-    adoptKey: unwrapped(commands.adoptKey),
-    deleteUnlistedKey: unwrapped(commands.deleteUnlistedKey),
     openAddressExplorer: unwrapped(commands.openAddressExplorer),
     addAddress: unwrapped(commands.addAddress),
     addAddressAt: unwrapped(commands.addAddressAt),
@@ -116,17 +104,12 @@ export const ipc = {
     deleteKey: unwrapped(commands.deleteKey),
     readPaymentRequest: unwrapped(commands.readPaymentRequest),
     writePaymentLink: unwrapped(commands.writePaymentLink),
-    readQrCode: unwrapped(commands.readQrCode),
     getXpub: unwrapped(commands.getXpub),
     getXpubForAddress: unwrapped(commands.getXpubForAddress),
-    signMessage: unwrapped(commands.signMessage),
-    findUsedAddresses: unwrapped(commands.findUsedAddresses),
-    stopAddressSearch: unwrapped(commands.stopAddressSearch),
     listContacts: unwrapped(commands.listContacts),
     addContact: unwrapped(commands.addContact),
     updateContact: unwrapped(commands.updateContact),
     deleteContact: unwrapped(commands.deleteContact),
-    saveContactsFile: unwrapped(commands.saveContactsFile),
     listTokens: unwrapped(commands.listTokens),
     searchTokens: unwrapped(commands.searchTokens),
     getTokenLogo: unwrapped(commands.getTokenLogo),
@@ -141,9 +124,7 @@ export const ipc = {
     exportSeedPassphrase: unwrapped(commands.exportSeedPassphrase),
     exportSeedEntropyHex: unwrapped(commands.exportSeedEntropyHex),
     exportAccountSeed: unwrapped(commands.exportAccountSeed),
-    exportAccountViewKey: unwrapped(commands.exportAccountViewKey),
     exportPrivateKey: unwrapped(commands.exportPrivateKey),
-    exportTxKey: unwrapped(commands.exportTxKey),
     setSecretScreen: unwrapped(commands.setSecretScreen),
     quoteFees: unwrapped(commands.quoteFees),
     prepareTx: unwrapped(commands.prepareTx),
@@ -153,8 +134,6 @@ export const ipc = {
     deletePendingTx: unwrapped(commands.deletePendingTx),
     listTxs: unwrapped(commands.listTxs),
     resendTx: unwrapped(commands.resendTx),
-    setTxNote: unwrapped(commands.setTxNote),
-    saveHistoryFile: unwrapped(commands.saveHistoryFile),
     openTxExplorer: unwrapped(commands.openTxExplorer),
     listBalances: unwrapped(commands.listBalances),
     listBalanceTotals: unwrapped(commands.listBalanceTotals),
@@ -202,22 +181,17 @@ export const ipc = {
     listAssetMetadata: unwrapped(commands.listAssetMetadata),
 } satisfies Record<keyof typeof commands, unknown>
 
-export async function attemptAndWait(action: string, call: () => Promise<unknown>): Promise<void> {
-    try {
-        await call()
-    } catch (error) {
-        if (import.meta.env.DEV) {
-            reportError(new Error(`${action} was refused`, { cause: error }))
+export function attempt(action: string, call: () => Promise<unknown>): void {
+    async function run(): Promise<void> {
+        try {
+            await call()
+        } catch (error) {
+            if (import.meta.env.DEV) {
+                reportError(new Error(`${action} was refused`, { cause: error }))
+            }
         }
     }
-}
-
-export function attempt(action: string, call: () => Promise<unknown>): void {
-    void attemptAndWait(action, call)
-}
-
-export function progressChannel<T>(listener: (step: T) => void): Channel<T> {
-    return new Channel(listener)
+    void run()
 }
 
 interface EventChannel<T> {
@@ -232,11 +206,9 @@ export function subscribe<T>(channel: EventChannel<T>, listener: (payload: T) =>
     )
 }
 
-const IS_LINUX = navigator.userAgent.includes("Linux")
-
-function writeSensitive(value: string): Promise<void> {
-    return IS_LINUX ? writeSecret(value) : navigator.clipboard.writeText(value)
-}
+const writeSensitive = navigator.userAgent.includes("Linux")
+    ? writeSecret
+    : (value: string) => navigator.clipboard.writeText(value)
 
 export async function copyToClipboard(value: string, isSensitive = false): Promise<boolean> {
     try {

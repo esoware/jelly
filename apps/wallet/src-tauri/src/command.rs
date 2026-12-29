@@ -1,7 +1,7 @@
 //! A startup timeout returns `Starting` without running the command. Work runs in a joined
 //! task, so a panic becomes `Panic` instead of a promise that never settles.
 //!
-//! A handler takes a secret argument as `SecretText`, so nothing has to convert it before use.
+//! Handlers move secret arguments into `secrecy` or `zeroize` types before use.
 
 pub(crate) mod address;
 pub(crate) mod app;
@@ -16,16 +16,12 @@ pub(crate) mod tx;
 pub(crate) mod wallet;
 
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::CoreError;
 use jelly_engine::WalletEngine;
 use serde::{Serialize, Serializer};
 use specta::Type;
-use tauri::{AppHandle, Manager as _};
 use tokio::task::spawn_blocking;
 use zeroize::Zeroizing;
 
@@ -57,12 +53,6 @@ impl From<Zeroizing<String>> for RevealedSecret {
     }
 }
 
-/// Of a file that the page read as a `data:` URL.
-fn file_bytes(data_url: &str) -> Option<Vec<u8>> {
-    let encoded = data_url.rsplit_once(',').map_or(data_url, |(_, encoded)| encoded);
-    BASE64.decode(encoded).ok()
-}
-
 async fn with_engine<T, Fut>(
     state: &AppState,
     work: impl FnOnce(WalletEngine) -> Fut,
@@ -85,32 +75,6 @@ where
 {
     let services = state.services().await?;
     tokio::spawn(work(services)).await?
-}
-
-/// Hands `write` the downloads folder, shows the file it wrote in the file manager, and returns
-/// the file's name.
-async fn save_file<Fut>(
-    app: &AppHandle,
-    state: &AppState,
-    write: impl FnOnce(WalletEngine, PathBuf) -> Fut,
-) -> Result<String, IpcError>
-where
-    Fut: Future<Output = Result<PathBuf, CoreError>> + Send + 'static,
-{
-    // Linux names no downloads folder without an XDG configuration.
-    let directory =
-        app.path().download_dir().or_else(|_| app.path().home_dir()).map_err(|_| {
-            IpcError::internal("Jelly could not find a folder to save the file in.")
-        })?;
-    let path = with_engine(state, |engine| write(engine, directory)).await?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    spawn_blocking(move || {
-        if tauri_plugin_opener::reveal_item_in_dir(&path).is_err() {
-            tracing::warn!(target: TARGET, "the file manager could not show the saved file");
-        }
-    })
-    .await?;
-    Ok(name)
 }
 
 /// Launching the browser can block.

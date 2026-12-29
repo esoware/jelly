@@ -130,30 +130,13 @@ impl ChainError {
 /// What the [`crate::CursorStore`] answered an adapter.
 impl From<CoreError> for ChainError {
     fn from(error: CoreError) -> Self {
-        match error {
-            CoreError::Chain(error) => error,
-            CoreError::Unresolved { source, .. } => Self::Unresolved(source),
-            CoreError::Storage { context, source } => Self::Storage { context, source },
-            CoreError::Internal { context, source } => Self::Internal { context, source },
-            error @ (CoreError::Locked
-            | CoreError::WrongPassword
-            | CoreError::WrongPassphrase
-            | CoreError::PassphraseRequired
-            | CoreError::NotFound { .. }
-            | CoreError::AlreadyExists { .. }
-            | CoreError::InvalidInput { .. }
-            | CoreError::NoAdapter { .. }
-            | CoreError::Unsupported(_)
-            | CoreError::ConfirmationRequired { .. }
-            | CoreError::UnknownPendingTx(_)
-            | CoreError::RebuildRequired
-            | CoreError::AddressMismatch { .. }
-            | CoreError::Keychain { .. }
-            | CoreError::VaultMissing(_)
-            | CoreError::VaultUnreadable(_)
-            | CoreError::VaultTooNew(_)
-            | CoreError::MasterKeyMissing(_)) => Self::internal("an adapter's stored state", error),
+        if let CoreError::Chain(error) = error {
+            return error;
         }
+        if let CoreError::Storage { context, source } = error {
+            return Self::Storage { context, source };
+        }
+        Self::internal("an adapter's stored state", error)
     }
 }
 
@@ -202,6 +185,7 @@ wire_enum! {
 }
 
 wire_enum! {
+    #[cfg_attr(feature = "ipc", derive(specta::Type))]
     pub enum RetryPolicy {
         /// In no mempool. Rebuild and resend.
         DidNotLand => "did_not_land",
@@ -349,14 +333,6 @@ pub enum KeyError {
     InvalidWordCount { got: usize },
     #[error("Enter 24 TON seed words. You entered {got}.")]
     TonSeedWordCount { got: usize },
-    #[error("Enter 25 words, or 16 for a Polyseed. You entered {got}.")]
-    MoneroSeedWordCount { got: usize },
-    #[error("These words fit more than one language. Enter every word in full.")]
-    AmbiguousSeedWords,
-    #[error("This seed is encrypted. Enter its passphrase.")]
-    SeedPassphraseRequired,
-    #[error("This Polyseed uses features that Jelly does not support.")]
-    UnsupportedPolyseed,
     #[error("Word {} is not in the word list.", index + 1)]
     UnknownWord { index: usize },
     #[error("The seed phrase checksum is incorrect. Check the words and their order.")]
@@ -368,11 +344,6 @@ pub enum KeyError {
         chain.display_name()
     )]
     ChainSeedPhrase { chain: ChainId },
-    #[error(
-        "These words restore only a {0} account. Create a wallet and enter them as its {0} seed.",
-        chain.display_name()
-    )]
-    AccountSeedPhrase { chain: ChainId },
     /// One mistyped phrase in 215 matches too.
     #[error(
         "This looks like an Electrum seed, which Jelly cannot restore. Send its coins from \
@@ -414,12 +385,6 @@ pub enum KeyError {
     NoSubaddresses { chain: ChainId },
     #[error("{} has no seed words of its own.", chain.display_name())]
     NoSeedWords { chain: ChainId },
-    #[error("{} has no view key.", chain.display_name())]
-    NoViewKey { chain: ChainId },
-    #[error("Jelly cannot sign messages with {} addresses.", chain.display_name())]
-    NoMessages { chain: ChainId },
-    #[error("Jelly cannot sign messages with taproot addresses. Use an address of another type.")]
-    TaprootMessage,
 
     #[error("Jelly does not recognize this key format.")]
     UnknownFormat,
@@ -489,14 +454,9 @@ impl From<KeyError> for CoreError {
             | KeyError::ChildIndexOutOfRange { .. }
             | KeyError::InvalidWordCount { .. }
             | KeyError::TonSeedWordCount { .. }
-            | KeyError::MoneroSeedWordCount { .. }
-            | KeyError::AmbiguousSeedWords
-            | KeyError::SeedPassphraseRequired
-            | KeyError::UnsupportedPolyseed
             | KeyError::UnknownWord { .. }
             | KeyError::PhraseChecksum
             | KeyError::ChainSeedPhrase { .. }
-            | KeyError::AccountSeedPhrase { .. }
             | KeyError::ElectrumSeed
             | KeyError::InvalidEntropyLength { .. }
             | KeyError::Derivation
@@ -508,9 +468,6 @@ impl From<KeyError> for CoreError {
             | KeyError::ScriptNotApplicable { .. }
             | KeyError::NoSubaddresses { .. }
             | KeyError::NoSeedWords { .. }
-            | KeyError::NoViewKey { .. }
-            | KeyError::NoMessages { .. }
-            | KeyError::TaprootMessage
             | KeyError::UnknownFormat
             | KeyError::LooksLikeAddress
             | KeyError::SeedPhrase

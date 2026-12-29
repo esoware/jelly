@@ -1,6 +1,5 @@
 mod common;
 
-mod accounts;
 mod addresses;
 mod autolock;
 mod chains;
@@ -10,13 +9,8 @@ mod endpoints;
 mod events;
 mod export;
 mod flavors;
-mod history;
 mod imports;
-mod message;
-mod parties;
 mod passphrase;
-mod resend;
-mod search;
 mod shutdown;
 mod sources;
 mod sync;

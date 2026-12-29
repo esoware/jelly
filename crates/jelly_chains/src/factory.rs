@@ -80,7 +80,7 @@ async fn outcome(chain: ChainId, network: &Network, request: &BuildRequest) -> C
     };
     let reason = error.skip_reason();
     match reason {
-        SkipReason::BuildFailed | SkipReason::StateDamaged => tracing::warn!(
+        SkipReason::BuildFailed => tracing::warn!(
             target: TARGET,
             chain = chain.as_str(),
             reason = reason.as_str(),
@@ -103,7 +103,6 @@ async fn build(
     network: &Network,
     request: &BuildRequest,
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
-    let network = &network.for_chain(chain)?;
     match chain {
         ChainId::Bitcoin => jelly_bitcoin::build(network, request).await,
         ChainId::Litecoin => jelly_litecoin::build(network, request).await,

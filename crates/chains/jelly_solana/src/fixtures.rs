@@ -3,7 +3,6 @@ use std::sync::Arc;
 use jelly_core::{AssetId, ChainId, Token, TokenId};
 use solana_pubkey::Pubkey;
 
-use crate::cursor::Marker;
 use crate::pending::Tracked;
 use crate::rpc::RawAccount;
 use crate::test_util::{TokenState, token_account_data};
@@ -27,7 +26,7 @@ pub(crate) fn token_account(
     state: TokenState,
 ) -> RawAccount {
     let data = token_account_data(&token.program(), &token.mint(), owner, amount, state);
-    RawAccount { lamports: 2_039_280, owner: token.program(), data: Some(data) }
+    RawAccount { owner: token.program(), data: Some(data) }
 }
 
 pub(crate) fn usdc() -> SolanaToken {
@@ -44,11 +43,6 @@ pub(crate) fn listed(id: TokenId) -> SolanaToken {
     tokens.iter().copied().find(|token| token.asset() == asset).expect("a carried token")
 }
 
-/// As 0.5.0 stored one.
-pub(crate) fn marker(signature: &str) -> Marker {
-    Marker { signature: signature.to_owned(), slot: None }
-}
-
 pub(crate) fn tracked(signature: &str, address_id: i64) -> Tracked {
     Tracked {
         signature: signature.to_owned(),
@@ -58,9 +52,7 @@ pub(crate) fn tracked(signature: &str, address_id: i64) -> Tracked {
         amount: 1_000,
         recipient: String::from("peer"),
         expiry_height: 330,
-        closes_secs: None,
         charge_lamports: 5_000,
         raw: String::from("AQID"),
-        had_by: Vec::new(),
     }
 }

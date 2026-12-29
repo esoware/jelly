@@ -71,6 +71,7 @@ pub(crate) fn build_tx(
             fee_rate: request.fee_rate,
             long_term_fee_rate: params.long_term_fee_rate,
             recipient_script_pubkey: request.to_script,
+            change_script: request.sources[0].script,
             tip_height: request.tip_height,
         },
         request.coins,

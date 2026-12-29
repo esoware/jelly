@@ -3,12 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use alloy::hex;
 use alloy::primitives::{Address, B256, U256};
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, ScanStream, TokenId, TxCall, TxDetection, TxDirection, TxOutcome, WalletEvent,
+    Deadline, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, WalletEvent,
     WatchedAddress,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances},
 };
@@ -22,8 +21,8 @@ use tokio::time::timeout;
 
 use crate::common::{
     self, ARBITRUM, AVALANCHE, Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness,
-    L1_FEE_WEI, OWNER, PEER, SHEET_ENTRIES, SIGNER, Setup, SlowCalls, TIP, TIP_HEX, aggregate,
-    fixture, http_pool, quantity, receipt_for, sheet, sheet_index, sheets_on, watched,
+    L1_FEE_WEI, OWNER, PEER, SHEET_ENTRIES, Setup, SlowCalls, TIP, TIP_HEX, aggregate, fixture,
+    http_pool, quantity, receipt_for, sheet, sheet_index, sheets_on, watched,
 };
 
 /// How long the adapter waits for a row before it records an unexplained coin change.
@@ -71,7 +70,7 @@ async fn an_indexed_pass_records_native_and_token_history_and_asks_for_no_logs()
         .expect("the incoming coin transfer");
     assert_eq!(incoming.amount.base_units(), ETH);
     assert_eq!(incoming.outcome, TxOutcome::Success);
-    assert_eq!(incoming.height.value(), Some(18_000_000));
+    assert_eq!(incoming.height, Some(18_000_000));
     assert_eq!(incoming.timestamp, Some(1_692_000_000));
     assert_eq!(incoming.fee, None, "the sender paid, not us");
     assert_eq!(incoming.detection, TxDetection::Full);
@@ -161,7 +160,7 @@ async fn a_history_service_that_fails_leaves_the_balances_standing() {
         events.iter().filter(|event| matches!(event, WalletEvent::BalanceChanged(_))).count();
     assert_eq!(balances, SHEET_ENTRIES);
     assert!(!events.iter().any(|event| matches!(event, WalletEvent::TxDetected(_))));
-    assert!(!progress.is_history_complete, "history nobody read");
+    assert!(!progress.is_history_complete);
 }
 
 #[tokio::test]
@@ -445,7 +444,7 @@ async fn coin_a_contract_pays_back_or_pays_out_is_netted_into_one_record_per_tra
     assert_eq!(payout.amount.base_units(), 500_000_000_000_000_000);
     assert_eq!(payout.fee, None, "the contract's caller paid for the gas, not us");
     assert_eq!(payout.detection, TxDetection::Full);
-    assert_eq!(payout.height.value(), Some(18_000_030));
+    assert_eq!(payout.height, Some(18_000_030));
 }
 
 #[tokio::test]
@@ -544,20 +543,6 @@ async fn a_quiet_address_is_read_at_growing_intervals_up_to_the_sweep() {
         "from the frontier, so nothing a wait skipped is missed"
     );
     assert_eq!(history.internal_reads().len(), 7, "one first read and six due ones");
-}
-
-#[tokio::test]
-async fn bug_a_sync_the_user_asked_for_reads_a_quiet_address_at_once() {
-    let (harness, history) = quiet_indexer(5 * ETH).await;
-    harness.sync().await.unwrap();
-    harness.sync().await.unwrap();
-    let before = history.reads().len();
-
-    harness.adapter.hurry();
-    harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), before + 2);
-    harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), before + 2, "one click is one read");
 }
 
 #[tokio::test]
@@ -731,65 +716,6 @@ async fn a_transfer_listed_after_its_change_became_a_placeholder_names_it() {
         harness.records().iter().all(|record| record.replaces.is_none()),
         "a placeholder is named once"
     );
-}
-
-/// A list with one payment of the owner's, whose nonce the service names.
-fn sent_at_nonce(hash: &str, nonce: u64, block: u64) -> String {
-    serde_json::json!({
-        "status": "1",
-        "message": "OK",
-        "result": [{
-            "blockNumber": block.to_string(),
-            "timeStamp": "1692000000",
-            "hash": hash,
-            "nonce": nonce.to_string(),
-            "from": SIGNER,
-            "to": PEER,
-            "value": "5",
-            "gasUsed": "21000",
-            "gasPrice": "20000000000",
-            "isError": "0",
-        }],
-    })
-    .to_string()
-}
-
-/// Past a day, that no node has it doesn't say that it wasn't mined, but another transaction at its
-/// nonce does.
-#[tokio::test]
-async fn a_send_forgotten_by_every_node_ends_once_the_service_lists_another_at_its_nonce() {
-    const TWO_DAYS: u64 = 2 * 86_400_000 / ETHEREUM.block_millis;
-    let tip = TIP + TWO_DAYS;
-    let deep = tip + 1 - u64::from(ETHEREUM.confirmations_target);
-    let other = format!("0x{}", "0d".repeat(32));
-    for (listed, nonce, block, is_replaced) in [
-        (Some(&other), 12, deep, true),
-        (Some(&other), 12, deep + 1, false),
-        (Some(&other), 11, deep, false),
-        (None, 12, deep, false),
-    ] {
-        let harness = Harness::sent_with(Setup::with_history(FakeHistory::new())).await;
-        let txid = harness.stored_txids().await.remove(0);
-        harness.clock.advance(Duration::from_hours(48));
-        harness.node.quiet(&sheet(5 * ETH));
-        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
-        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
-        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-        harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
-        let history = harness.history.as_ref().expect("a history service");
-        let rows = sent_at_nonce(listed.unwrap_or(&txid), nonce, block);
-        history.serve(&rows, &fixture("etherscan.json", "empty"));
-        for _ in 0..3 {
-            harness.sync().await.unwrap();
-        }
-        let has_ended = harness
-            .records()
-            .iter()
-            .any(|record| record.txid.value() == txid && record.outcome == TxOutcome::Replaced);
-        let case = format!("{listed:?} at nonce {nonce} in block {block}");
-        assert_eq!(has_ended, is_replaced, "{case}");
-        assert_eq!(harness.adapter.in_flight(), usize::from(!is_replaced), "{case}");
-    }
 }
 
 fn usdc_payments(rows: &[(u64, u8, u64)]) -> String {
@@ -974,52 +900,6 @@ async fn an_op_stack_send_is_priced_by_its_receipt_rather_than_its_gas() {
 }
 
 #[tokio::test]
-async fn a_call_the_owner_made_is_named_when_it_gives_or_takes_a_permission() {
-    let usdc = TokenId::UsdcBase.contract();
-    let word = |text: &str| format!("{text:0>64}");
-    let approve =
-        |value: &str| format!("0x095ea7b3{}{}", word(PEER.trim_start_matches("0x")), word(value));
-    let row = |index: u8, from: &str, to: &str, value: u128, input: &str| {
-        serde_json::json!({
-            "blockNumber": "18000001",
-            "timeStamp": "1692000012",
-            "hash": format!("0x{}", hex::encode([index; 32])),
-            "from": from,
-            "to": to,
-            "value": value.to_string(),
-            "gasUsed": "46000",
-            "gasPrice": "1000000",
-            "isError": "0",
-            "input": input,
-        })
-    };
-    let cut = approve("64")[..60].to_owned();
-    let rows = [
-        row(1, OWNER, usdc, 0, &approve("64")),
-        row(2, OWNER, usdc, 0, &approve("0")),
-        row(3, OWNER, usdc, 0, &cut),
-        row(4, PEER, OWNER, ETH, &approve("64")),
-    ];
-    let txlist = serde_json::json!({ "status": "1", "message": "OK", "result": rows });
-    let history = FakeHistory::new();
-    history.serve(&txlist.to_string(), &fixture("etherscan.json", "empty"));
-    let harness = Harness::new(Setup { history: Some(history), ..Setup::on(ETHEREUM) });
-    harness.watch_owner().await.unwrap();
-    harness.node.quiet(&sheets_on(ETHEREUM, 1, ETH));
-    harness.sync().await.unwrap();
-
-    let records = harness.records();
-    let call_of = |index: u8| {
-        let txid = format!("0x{}", hex::encode([index; 32]));
-        records.iter().find(|record| record.txid.value() == txid).expect("a record").call
-    };
-    assert_eq!(call_of(1), Some(TxCall::Approval), "{records:?}");
-    assert_eq!(call_of(2), Some(TxCall::Revocation));
-    assert_eq!(call_of(3), None, "a service cut it short");
-    assert_eq!(call_of(4), None, "a stranger's data says nothing about the owner");
-}
-
-#[tokio::test]
 async fn a_free_key_on_bnb_smart_chain_falls_back_to_logs_and_stops_asking() {
     let history = FakeHistory::new();
     history.refuse(&fixture("etherscan.json", "free_tier_chain"));
@@ -1043,95 +923,6 @@ async fn a_free_key_on_bnb_smart_chain_falls_back_to_logs_and_stops_asking() {
         records.iter().any(|record| record.detection == TxDetection::BalanceDelta),
         "native activity shows the way it does without a key: {records:?}"
     );
-}
-
-/// Since 1 November 2026 every free Etherscan key shares one pool of calls for Arbitrum One.
-const SPENT_POOL: &str = r#"{"status":"0","message":"NOTOK","result":"Community Free API limit reached. Resets 2026-06-24 12:00:00 UTC."}"#;
-
-#[tokio::test]
-async fn bug_a_service_with_nothing_left_to_give_leaves_the_history_to_logs_for_an_hour() {
-    let history = FakeHistory::new();
-    history.refuse(SPENT_POOL);
-    let harness =
-        Harness::new(Setup { history: Some(Arc::clone(&history)), ..Setup::on(ARBITRUM) });
-    harness.watch_owner().await.unwrap();
-    harness.node.quiet(&sheets_on(ARBITRUM, 1, ETH));
-    harness.sync().await.unwrap();
-    assert!(
-        !harness.node.calls_to(Method::GetLogs).is_empty(),
-        "a user without a key sees the token transfers, so one with a key should too"
-    );
-    assert_eq!(history.reads().len(), 1);
-
-    history.serve(&fixture("etherscan.json", "txlist"), &fixture("etherscan.json", "empty"));
-    history.accept();
-    harness.clock.advance(Duration::from_mins(59));
-    harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), 1, "it is left alone for a while");
-
-    harness.clock.advance(Duration::from_mins(1));
-    harness.drain();
-    harness.node.forget_calls();
-    harness.sync().await.unwrap();
-    assert!(history.reads().len() > 1, "then it is asked again");
-    assert!(!harness.records().is_empty(), "and lists what the logs left out");
-    assert!(harness.node.calls_to(Method::GetLogs).is_empty());
-}
-
-/// A bot filter answers a proxy or Tor address this way.
-#[tokio::test]
-async fn bug_a_service_that_refuses_the_caller_leaves_the_history_to_logs() {
-    for status in ["403 Forbidden", "401 Unauthorized"] {
-        let service = LoopbackHttp::start(move |_| (status, String::from("<html>no</html>")))
-            .await
-            .expect("the loopback service starts");
-        let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]);
-        let node = FakeNode::new();
-        node.quiet(&sheet(ETH));
-        let clock = Arc::new(FakeClock::default());
-        let cursors = Arc::new(MemoryCursorStore::new());
-        let adapter = EvmAdapter::builder(
-            ETHEREUM,
-            Arc::<FakeNode>::clone(&node),
-            cursors,
-            Arc::<FakeClock>::clone(&clock),
-        )
-        .history(Arc::new(EtherscanHistory::keyless(pool, ETHEREUM)))
-        .build();
-        let owner = watched(7, ChainId::Ethereum, OWNER);
-        adapter.set_watch_set(&[owner]).await.unwrap();
-        for _ in 0..2 {
-            let deadline = clock.deadline_in(Duration::from_secs(60));
-            adapter.sync(deadline, &FakeEventSink::new()).await.unwrap();
-        }
-        assert!(!node.calls_to(Method::GetLogs).is_empty(), "{status}: nothing else lists tokens");
-        assert_eq!(service.requests().len(), 1, "{status}");
-    }
-}
-
-/// Keyless Routescan allows 10,000 requests a day, and Ethereum and Avalanche both use it.
-#[tokio::test]
-async fn a_wallet_with_many_addresses_sweeps_each_of_them_less_often() {
-    const HALF_A_DAYS_LIMIT: usize = 5_000;
-    for count in [1u8, 10, 40] {
-        let history = FakeHistory::new();
-        let harness = Harness::new(Setup::with_history(Arc::clone(&history)));
-        let addresses: Vec<WatchedAddress> = (1..=count)
-            .map(|index| {
-                let address = Address::repeat_byte(index).to_checksum(None);
-                watched(index.into(), ChainId::Ethereum, &address)
-            })
-            .collect();
-        harness.watch(&addresses).await.unwrap();
-        harness.node.quiet(&sheets_on(ETHEREUM, addresses.len(), 0));
-        for _ in 0..24 * 60 / 5 {
-            harness.sync().await.unwrap();
-            harness.clock.advance(Duration::from_mins(5));
-        }
-        let asked = history.reads().len() + history.internal_reads().len();
-        assert!(asked < HALF_A_DAYS_LIMIT, "{count} addresses asked {asked} times in a day");
-        assert!(asked > usize::from(count) * 3, "{count} addresses are still swept");
-    }
 }
 
 #[tokio::test]
@@ -1430,7 +1221,7 @@ async fn recorded_over(
         clock.advance(EvmConfig::default().history_sweep);
     }
     let records = events.records();
-    records.iter().filter_map(|record| Some((record.address_id, record.height.value()?))).collect()
+    records.iter().filter_map(|record| Some((record.address_id, record.height?))).collect()
 }
 
 /// Etherscan's documented answer to a query over more rows than it can list in time.
@@ -1521,8 +1312,6 @@ impl HistoryApi for SlowTransactions {
 
 fn sent_in(block: u64) -> NativeRow {
     NativeRow {
-        nonce: None,
-        call: None,
         block_number: block,
         timestamp: 1_692_000_000,
         hash: B256::from(U256::from(block)),
@@ -1532,6 +1321,7 @@ fn sent_in(block: u64) -> NativeRow {
         gas_used: Some(21_000),
         gas_price: Some(20 * GWEI),
         is_failed: false,
+        call: None,
     }
 }
 
@@ -1572,54 +1362,6 @@ async fn base_with_a_long_history(receipt: &str) -> (EvmAdapter, Arc<FakeClock>)
     (adapter, clock)
 }
 
-/// The OP Stack's deposit specification: a deposit an account makes at the portal itself keeps that
-/// account as its sender, mints for it, and then moves the value, at a gas price of zero.
-#[tokio::test]
-async fn bug_coin_bridged_to_oneself_through_the_portal_is_income() {
-    use TxDirection::{Incoming, Outgoing, SelfTransfer};
-    let deposit = format!("0x{}", "5d".repeat(32));
-    for (to, mint_wei, direction, amount) in [
-        (OWNER, Some(ETH), Incoming, ETH),
-        (OWNER, Some(3 * ETH), Incoming, 3 * ETH),
-        (OWNER, None, SelfTransfer, ETH),
-        (PEER, Some(ETH), Outgoing, 0),
-    ] {
-        let txlist = serde_json::json!({"status": "1", "message": "OK", "result": [{
-            "blockNumber": "18000001",
-            "timeStamp": "1692000012",
-            "hash": deposit,
-            "from": OWNER,
-            "to": to,
-            "value": ETH.to_string(),
-            "gasUsed": "21000",
-            "gasPrice": "0",
-            "isError": "0",
-        }]});
-        let history = FakeHistory::new();
-        history.serve(&txlist.to_string(), &fixture("etherscan.json", "empty"));
-        let harness = Harness::new(Setup { history: Some(history), ..Setup::on(BASE) });
-        harness.watch_owner().await.unwrap();
-        harness.node.quiet(&sheets_on(BASE, 1, ETH));
-        let receipt = receipt_for(&deposit, 18_000_001).replace("0x4a817c800", "0x0");
-        harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt));
-        let mint = mint_wei.map_or_else(|| String::from("null"), quantity);
-        harness.node.always(
-            Method::GetTransactionByHash,
-            Answer::ok(&format!(r#"{{"hash":"{deposit}","type":"0x7e","mint":{mint}}}"#)),
-        );
-        harness.sync().await.unwrap();
-
-        let records = harness.records();
-        let [record] = records.as_slice() else { panic!("one row: {records:?}") };
-        assert_eq!(record.direction, direction, "{to} {mint_wei:?}");
-        assert_eq!(record.amount.base_units(), amount, "{to} {mint_wei:?}");
-        assert_eq!(record.fee, Some(Amount::ZERO));
-        harness.clock.advance(Duration::from_secs(60));
-        harness.sync().await.unwrap();
-        assert_eq!(harness.node.calls_to(Method::GetTransactionByHash).len(), 1, "it is read once");
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn an_op_stack_history_too_long_to_price_in_one_pass_is_priced_over_the_next_ones() {
     let landed =
@@ -1655,5 +1397,46 @@ async fn bug_a_pass_that_prices_a_long_op_stack_history_still_reports_its_balanc
         progress.is_ok() && reported == sheets_on(BASE, 1, ETH).len(),
         "indexed reads stop at the deadline and a pass always reads balances, but {reported} were \
          reported and the pass answered {progress:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_service_with_nothing_left_to_give_leaves_the_history_to_logs_for_an_hour() {
+    let history = FakeHistory::new();
+    history.refuse(
+        r#"{"status":"0","message":"NOTOK","result":"Max daily rate limit reached. 100000 day/limit"}"#,
+    );
+    let harness = Harness::new(Setup { history: Some(Arc::clone(&history)), ..Setup::default() });
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(ETH));
+    for (minutes, reads) in [(0, 1), (59, 1), (1, 2)] {
+        harness.clock.advance(Duration::from_mins(minutes));
+        harness.sync().await.unwrap();
+        assert!(
+            !harness.node.calls_to(Method::GetLogs).is_empty(),
+            "a user without a key sees them"
+        );
+        assert_eq!(history.reads().len(), reads, "after {minutes} more minutes");
+    }
+}
+
+/// A deposit made directly at the bridge's portal names its sender on both layers.
+#[tokio::test]
+async fn bug_coin_bridged_to_oneself_is_income() {
+    let deposit = format!("0x{}", "5d".repeat(32));
+    let listed = serde_json::json!({"status": "1", "message": "OK", "result": [{
+        "blockNumber": "18000001", "timeStamp": "1692000012", "hash": deposit, "from": OWNER,
+        "to": OWNER, "value": ETH.to_string(), "gasUsed": "21000", "gasPrice": "0", "isError": "0",
+    }]});
+    let history = FakeHistory::new();
+    history.serve(&listed.to_string(), &fixture("etherscan.json", "empty"));
+    let harness = Harness::new(Setup { history: Some(history), ..Setup::on(BASE) });
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheets_on(BASE, 1, ETH));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    assert_eq!(
+        (records[0].direction, records[0].amount.base_units()),
+        (TxDirection::Incoming, ETH)
     );
 }

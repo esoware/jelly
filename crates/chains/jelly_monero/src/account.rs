@@ -59,12 +59,6 @@ impl MoneroAccount {
             .to_string()
     }
 
-    pub(crate) fn view_key_hex(&self) -> Zeroizing<String> {
-        let spend = Zeroizing::new(<[u8; 32]>::from(*self.spend));
-        let view = Zeroizing::new(<[u8; 32]>::from(Scalar::hash(*spend)));
-        Zeroizing::new(hex::encode(view.as_slice()))
-    }
-
     pub fn public_spend(&self) -> [u8; 32] {
         self.view_pair.spend().compress().to_bytes()
     }
@@ -136,13 +130,8 @@ mod tests {
     }
 
     #[derive(Deserialize)]
-    struct AddressVectors {
-        accounts: Vec<Published>,
-    }
-
-    #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct Published {
+    struct AddressVectors {
         spend_key: String,
         primary: String,
         rows: Vec<Row>,
@@ -160,13 +149,11 @@ mod tests {
         let vectors: AddressVectors =
             serde_json::from_str(include_str!("../tests/vectors/subaddresses.json"))
                 .expect("the vector file parses");
-        for published in &vectors.accounts {
-            let account = account_of(&published.spend_key);
-            assert_eq!(account.address(0, 0), published.primary);
-            for row in &published.rows {
-                let address = account.address(row.major, row.minor);
-                assert_eq!(address, row.address, "({}, {})", row.major, row.minor);
-            }
+        let account = account_of(&vectors.spend_key);
+        assert_eq!(account.address(0, 0), vectors.primary);
+        for row in &vectors.rows {
+            let address = account.address(row.major, row.minor);
+            assert_eq!(address, row.address, "({}, {})", row.major, row.minor);
         }
     }
 
@@ -199,11 +186,6 @@ mod tests {
             assert_eq!(
                 ENTRY.account_seed_words(&material).expect("seed words").as_str(),
                 published.phrase
-            );
-            assert_eq!(
-                ENTRY.account_view_key(&material).expect("a view key").as_str(),
-                published.view_secret,
-                "account {name}"
             );
             let public_view = account.view_pair().view();
             let view = Scalar::read(&mut key_of(&published.view_secret).as_slice());

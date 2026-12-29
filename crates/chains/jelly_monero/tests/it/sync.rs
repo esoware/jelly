@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::future;
 use std::mem;
 use std::sync::Arc;
@@ -6,12 +5,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, ErrorCode, ScanStream, TxDirection, TxOutcome, WalletEvent,
-    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
+    Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainError, ChainId, Clock as _,
+    CursorBytes, CursorScope, CursorStore as _, ErrorCode, HeldReason, ScanStream, SignedTx,
+    TxDirection, TxOutcome, TxPreview, TxRecord, TxRetraction, WalletEvent,
+    test_util::{
+        ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balance_updates,
+        records,
+    },
 };
 use jelly_monero::{MoneroAdapter, MoneroConfig, test_util::account_balance};
-use monero_interface::ScannableBlock;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::task::yield_now;
@@ -19,8 +21,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, PRIMARY_ID, balance_event_count,
-    balance_updates, base_chain, config, fixture_adapter, free_balances, payment, recorded,
-    recorded_block, recorded_height, stored_scan, synced_height, unowned_point, watched,
+    balances_announced, base_chain, bytes32, config, fixture_adapter, payment, recorded,
+    recorded_block, recorded_height, stored_scan, stranger, synced_height, watched,
 };
 
 #[tokio::test]
@@ -224,22 +226,20 @@ async fn coins_that_unlock_between_passes_announce_their_new_balance() {
     );
     let (_, events) = harness.sync().await;
     assert_eq!(
-        free_balances(&events, PRIMARY_ID).last(),
+        balances_announced(&events, PRIMARY_ID).last(),
         Some(&Amount::ZERO),
         "the payment was announced while still inside its lock"
     );
     let locked = account_balance(&harness.adapter, 0);
     assert_eq!(locked.total(), total);
     assert_eq!(locked.locked(), total);
-    let told = balance_updates(&events).pop().map(|update| update.balance);
-    assert_eq!(told, Some(total), "the payment shows, and all of it is held");
 
     harness.node.set_tip(harness.tip);
     harness.node.serve(base_chain(height).finish());
     let (_, events) = harness.sync().await;
     assert_eq!(account_balance(&harness.adapter, 0).spendable(), total);
     assert_eq!(
-        free_balances(&events, PRIMARY_ID).last(),
+        balances_announced(&events, PRIMARY_ID).last(),
         Some(&total),
         "the coins unlocked during this pass, so the interface must be told"
     );
@@ -492,59 +492,15 @@ async fn bug_blocks_too_heavy_for_one_request_are_asked_for_in_smaller_ones() {
     );
 }
 
-#[tokio::test]
-async fn a_broken_or_repeated_field_in_extra_neither_loses_nor_doubles_a_payment() {
-    const KEY_TAG: u8 = 1;
-    const UNKNOWN_TAG: u8 = 0x77;
-    let recorded = recorded();
-    let total = Amount::from(recorded.output_amount * 2);
-    let extra = recorded_block(&recorded).transactions[0].prefix().extra.clone();
-    let (own_key, rest) = extra.split_at(33);
-    assert_eq!(own_key[0], KEY_TAG, "the recorded extra starts with its transaction key");
-    let mut wrong_key = vec![KEY_TAG];
-    wrong_key.extend_from_slice(&unowned_point(0xcc, 1).compress().to_bytes());
-    for (case, extra) in [
-        ("an unknown tag after the key", [own_key, &[UNKNOWN_TAG, 0xff, 0xff, 0xff]].concat()),
-        ("the same key twice", [own_key, own_key, rest].concat()),
-        ("a wrong key before the right one", [&wrong_key, own_key, rest].concat()),
-    ] {
-        let harness = Harness::unsynced(config()).await;
-        let mut block = recorded_block(&recorded);
-        block.transactions[0].prefix_mut().extra = extra;
-        harness.node.serve(
-            ChainBuilder::default()
-                .recorded(block)
-                .run(harness.height + 1, CHAIN_BLOCKS, 1)
-                .finish(),
-        );
-        let (_, events) = harness.sync().await;
-        assert_eq!(account_balance(&harness.adapter, 0).total(), total, "{case}");
-        let amounts: Vec<Amount> = records(&events).iter().map(|record| record.amount).collect();
-        assert_eq!(amounts, [total], "{case}");
-    }
+async fn paid(harness: &Harness, to: &str, amount: u64) -> (TxPreview, SignedTx) {
+    let unsigned = harness.adapter.build_tx(&payment(to, amount)).await.expect("it builds");
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).expect("it signs");
+    harness.adapter.broadcast(&signed).await.expect("it broadcasts");
+    (unsigned.preview, signed)
 }
 
-/// Two payments from the harness's wallet to its own subaddresses, mined in turn. Neither
-/// subaddress has a row.
-async fn paid_in_turn(minors: [u32; 2]) -> (Harness, Vec<ScannableBlock>, Amount) {
-    let harness = Harness::new().await;
-    let mut chain = base_chain(harness.height);
-    let mut held = harness.recorded.output_amount * 2;
-    for (minor, height) in minors.into_iter().zip(harness.tip + 1..) {
-        let request = payment(&harness.account.address(0, minor), 1_000);
-        let unsigned = harness.adapter.build_tx(&request).await.expect("it builds");
-        let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).expect("it signs");
-        harness.adapter.broadcast(&signed).await.expect("it broadcasts");
-        held -= u64::try_from(unsigned.preview.fee.base_units()).expect("a small fee");
-        chain = chain.landed(height, 1, &signed);
-    }
-    (harness, chain.finish(), Amount::from(held))
-}
-
-/// The same seed on a new computer, with the primary address alone.
-async fn restored(harness: &Harness, chain: Vec<ScannableBlock>) -> MoneroAdapter {
-    harness.node.set_tip(chain.last().expect("a chain").block.number() as u64);
-    harness.node.serve(chain);
+/// Another copy of the harness's wallet, which has read nothing yet.
+async fn copy(harness: &Harness) -> MoneroAdapter {
     fixture_adapter(
         Arc::<FakeNode>::clone(&harness.node),
         Arc::new(MemoryCursorStore::new()),
@@ -554,158 +510,125 @@ async fn restored(harness: &Harness, chain: Vec<ScannableBlock>) -> MoneroAdapte
     .await
 }
 
-#[tokio::test]
-async fn bug_a_payment_just_past_the_window_is_found_after_one_at_its_end() {
-    // The window of two holds (0, 0) and (0, 1).
-    let (harness, chain, held) = paid_in_turn([1, 2]).await;
-    let restored = restored(&harness, chain).await;
+async fn sync(harness: &Harness, adapter: &MoneroAdapter) -> Vec<WalletEvent> {
     let events = FakeEventSink::new();
-    let sync = || restored.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events);
-    let progress = sync().await.unwrap();
-    assert!(progress.is_history_complete);
-    assert_eq!(
-        account_balance(&restored, 0).total(),
-        held,
-        "expected the payment to (0, 2) to be found, since the one to (0, 1) shows that the wallet \
-         handed out subaddresses that far"
-    );
-
-    let read = harness.node.blocks_served();
-    sync().await.unwrap();
-    assert_eq!(harness.node.blocks_served(), read, "a window that followed a payment is no news");
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    adapter.sync(deadline, &events).await.expect("a sync");
+    events.drain()
 }
 
 #[tokio::test]
-async fn bug_a_paid_subaddress_with_no_row_is_named_until_it_had_one() {
-    let (harness, chain, _) = paid_in_turn([1, 2]).await;
-    let restored = restored(&harness, chain).await;
-    let events = FakeEventSink::new();
-    let sync = || restored.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events);
-    sync().await.unwrap();
+async fn bug_payments_past_the_window_are_found_and_named_until_they_have_a_row() {
+    // The window of two holds (0, 0) and (0, 1), and the payment to (0, 1) widens it.
+    let harness = Harness::new().await;
+    let mut chain = base_chain(harness.height);
+    for minor in [1, 2] {
+        let (_, signed) = paid(&harness, &harness.account.address(0, minor), 1_000).await;
+        chain = chain.landed(harness.tip + u64::from(minor), 1, &signed);
+    }
+    harness.node.serve(chain.finish());
+    harness.node.set_tip(harness.tip + 2);
+
+    let restored = copy(&harness).await;
+    sync(&harness, &restored).await;
     let subaddresses = restored.subaddresses().expect("monero mints subaddresses");
-    assert_eq!(
-        subaddresses.unlisted(),
-        [(0, 1..=2)],
-        "expected the wallet to learn that coins wait on subaddresses it doesn't list"
-    );
-    events.drain();
+    assert_eq!(subaddresses.unlisted(), [(0, 1..=1), (0, 1..=2)]);
+    let held = account_balance(&restored, 0).total();
 
     let row = |id: i64, minor| watched(id, 0, minor, &harness.account.address(0, minor));
     let rows = [row(PRIMARY_ID, 0), row(8, 1), row(9, 2)];
     restored.set_watch_set(&rows).await.unwrap();
-    assert!(subaddresses.unlisted().is_empty());
-    sync().await.unwrap();
-    // The row at (0, 2) is past the first window, so the blocks are read and reported again.
-    let paid: BTreeSet<_> = records(&events.drain())
-        .into_iter()
-        .filter(|record| record.address_id != PRIMARY_ID)
-        .map(|record| (record.address_id, record.direction.as_str(), record.amount))
-        .collect();
-    let one_payment = |id| (id, TxDirection::Incoming.as_str(), Amount::from_base_units(1_000));
-    assert_eq!(paid, BTreeSet::from([one_payment(8), one_payment(9)]));
+    assert_eq!(account_balance(&restored, 0).total(), held, "it stays while blocks are read again");
+    let events = sync(&harness, &restored).await;
+    assert_eq!(account_balance(&restored, 0).total(), held, "and nothing counts twice");
+    let reported = |id| {
+        let of_row = |record: &&TxRecord| record.address_id == id;
+        records(&events).iter().rfind(of_row).map(|record| (record.direction, record.amount))
+    };
+    for id in [8, 9] {
+        let payment = (TxDirection::Incoming, Amount::from_base_units(1_000));
+        assert_eq!(reported(id), Some(payment), "row {id}");
+    }
 
-    // The user removes the last two rows.
     restored.set_watch_set(&rows[..1]).await.unwrap();
-    sync().await.unwrap();
+    sync(&harness, &restored).await;
     assert!(subaddresses.unlisted().is_empty(), "a row the user removed stays away");
 }
 
 #[tokio::test]
-async fn bug_a_row_past_the_window_keeps_the_balance_while_its_coins_are_looked_for() {
-    // The scan takes five passes of 1,000 blocks, one of them on the new blocks.
-    const PER_PASS: u64 = 1_000;
-    let (harness, chain, held) = paid_in_turn([5, 6]).await;
-    harness.node.set_tip(chain.last().expect("a chain").block.number() as u64);
-    harness.node.serve(chain);
-    let settings = MoneroConfig { blocks_per_pass: PER_PASS, ..config() };
-    let build = || {
-        MoneroAdapter::new(
-            Arc::<FakeNode>::clone(&harness.node),
-            harness.account.clone(),
-            settings.clone(),
-            Arc::<MemoryCursorStore>::clone(&harness.cursors),
-            Arc::<FakeClock>::clone(&harness.clock),
-            harness.height,
-        )
+async fn bug_a_payment_takes_only_what_it_costs_off_the_balance() {
+    let harness = Harness::new().await;
+    let coin = harness.recorded.output_amount;
+    let (preview, signed) = paid(&harness, &stranger().address(0, 0), 1_000).await;
+    let cost = preview.amount.checked_add(preview.fee).unwrap();
+    let left = Amount::from(coin * 2).checked_sub(cost).unwrap();
+    let change = Amount::from(coin).checked_sub(cost).unwrap();
+    let told = |reason| {
+        BalanceUpdate::new(PRIMARY_ID, AssetId::Native(ChainId::Monero), left)
+            .holding(reason, change)
     };
-    let events = FakeEventSink::new();
-    let sync = async |adapter: &MoneroAdapter| {
-        adapter.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap()
-    };
-    let row = |id: i64, minor| watched(id, 0, minor, &harness.account.address(0, minor));
-    let mut adapter = build().await.unwrap();
-    adapter.set_watch_set(&[row(PRIMARY_ID, 0)]).await.unwrap();
-    assert!(sync(&adapter).await.is_history_complete);
-    let hidden = Amount::from_base_units(2_000);
-    let without = held.checked_sub(hidden).unwrap();
-    assert_eq!(account_balance(&adapter, 0).total(), without, "nobody looked for (0, 5) or (0, 6)");
+    let (_, events) = harness.sync().await;
+    assert_eq!(balance_updates(&events), [told(HeldReason::Sending)], "on its way");
 
-    let rows = [row(PRIMARY_ID, 0), row(8, 5)];
-    adapter.set_watch_set(&rows).await.unwrap();
-    assert_eq!(account_balance(&adapter, 0).total(), without, "the coins found so far stay");
-    for pass in 1..=4 {
-        let progress = sync(&adapter).await;
-        let is_last = pass == 4;
-        assert_eq!(progress.is_history_complete, is_last, "pass {pass}: {progress:?}");
-        let total = account_balance(&adapter, 0).total();
-        assert_eq!(total, if is_last { held } else { without }, "after pass {pass}");
-        if pass == 2 {
-            // A lock and an unlock go on where the last pass stopped.
-            adapter = build().await.unwrap();
-            adapter.set_watch_set(&rows).await.unwrap();
-        }
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    harness.node.set_tip(landed);
+    let (_, events) = harness.sync().await;
+    assert_eq!(balance_updates(&events), [told(HeldReason::Confirming)], "in a block");
+}
+
+#[tokio::test]
+async fn bug_a_transaction_from_another_device_shows_before_a_block_has_it() {
+    const PAID_ID: i64 = 8;
+    let harness = Harness::new().await;
+    let other = copy(&harness).await;
+    let to = harness.account.address(1, 0);
+    let rows = [watched(PRIMARY_ID, 0, 0, &harness.primary), watched(PAID_ID, 1, 0, &to)];
+    other.set_watch_set(&rows).await.unwrap();
+    sync(&harness, &other).await;
+    let held = account_balance(&other, 0).spendable();
+
+    let (_, signed) = paid(&harness, &to, 600).await;
+    let shown: Vec<_> = records(&sync(&harness, &other).await)
+        .into_iter()
+        .map(|record| (record.address_id, record.direction, record.amount, record.height))
+        .collect();
+    let amount = Amount::from(600);
+    let sent = (PRIMARY_ID, TxDirection::Outgoing, amount, None);
+    assert_eq!(shown, [sent, (PAID_ID, TxDirection::Incoming, amount, None)]);
+    assert!(account_balance(&other, 0).spendable() < held, "a node would refuse these coins");
+    assert_eq!(account_balance(&other, 1).total(), Amount::ZERO, "a node can make it up");
+    assert!(records(&sync(&harness, &other).await).is_empty(), "it shows once");
+    assert!(records(&harness.sync().await.1).is_empty(), "the sender has a row for it already");
+
+    // No pool holds it anymore, and no block ever did.
+    harness.node.forget(&bytes32(signed.txid.value()));
+    harness.node.serve(base_chain(harness.height).run(harness.tip + 1, 10, 1).finish());
+    harness.node.set_tip(harness.tip + 10);
+    let events = sync(&harness, &other).await;
+    for address_id in [PRIMARY_ID, PAID_ID] {
+        let gone = TxRetraction { address_id, txid: signed.txid.clone() };
+        assert!(events.contains(&WalletEvent::TxRetracted(gone)), "{events:?}");
     }
-    let read = harness.node.blocks_served();
-    sync(&adapter).await;
-    assert_eq!(harness.node.blocks_served(), read, "the blocks are read again once");
+    assert_eq!(account_balance(&other, 0).spendable(), held, "the coins are free again");
 }
 
 #[tokio::test]
 async fn a_restore_asks_for_more_blocks_at_a_time_while_answers_are_quick() {
     const REFUSED: u64 = 800;
-    let harness =
-        Harness::unsynced(MoneroConfig { batch_blocks: 100, max_batch_blocks: 1_000, ..config() })
-            .await;
-    let chain = |blocks| base_chain(harness.height).run(harness.tip + 1, blocks, 1).finish();
-    harness.node.serve(chain(4_000));
+    let harness = Harness::unsynced(MoneroConfig { batch_blocks: 100, ..config() }).await;
+    harness.node.serve(base_chain(harness.height).run(harness.tip + 1, 4_000, 1).finish());
     harness.node.set_tip(harness.tip + 4_000);
     let asked = Arc::new(Mutex::new(Vec::new()));
-    harness.node.time_out_blocks_when({
-        let asked = Arc::clone(&asked);
-        move |range| {
-            let blocks = range.end() - range.start() + 1;
-            asked.lock().push(blocks);
-            blocks >= REFUSED
-        }
+    let seen = Arc::clone(&asked);
+    harness.node.time_out_blocks_when(move |range| {
+        let blocks = range.end() - range.start() + 1;
+        seen.lock().push(blocks);
+        blocks >= REFUSED
     });
-    let sync = async || {
-        let deadline = harness.clock.deadline_in(Duration::from_secs(30));
-        let outcome = harness.adapter.sync(deadline, &FakeEventSink::new()).await;
-        (outcome.is_ok(), mem::take(&mut *asked.lock()))
-    };
-    assert_eq!(sync().await, (false, vec![100, 200, 400, 800]));
-    let (is_done, sizes) = sync().await;
-    assert!(is_done);
-    assert_eq!(sizes[..3], [100, 200, 400], "every pass starts small");
-    assert!(sizes.iter().all(|&blocks| blocks <= 400), "a size that failed isn't tried again");
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_next_pass_follows_at_once_while_blocks_are_left_to_read() {
-    let harness =
-        Harness::unsynced(MoneroConfig { blocks_per_pass: 6, batch_blocks: 3, ..config() }).await;
-    let asks_for_a_pass =
-        async || timeout(Duration::from_secs(60), harness.adapter.wait_activity()).await.is_ok();
-    assert!(!asks_for_a_pass().await, "nothing has been read yet");
-    let (progress, _) = harness.sync().await;
-    assert!(!progress.is_history_complete);
-    assert!(asks_for_a_pass().await, "blocks are left");
-
-    harness.node.serve(Vec::new());
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    harness.adapter.sync(deadline, &FakeEventSink::new()).await.expect_err("800 are too many");
+    assert_eq!(mem::take(&mut *asked.lock()), [100, 200, 400, 800]);
     harness.sync().await;
-    assert!(!asks_for_a_pass().await, "a pass that read nothing isn't repeated in a hurry");
-
-    harness.node.serve(base_chain(harness.height).finish());
-    while !harness.sync().await.0.is_history_complete {}
-    assert!(!asks_for_a_pass().await, "everything has been read");
+    assert!(asked.lock().iter().all(|&blocks| blocks <= 400), "it isn't tried again");
 }

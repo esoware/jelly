@@ -1,4 +1,6 @@
-use jelly_core::{ChainId, CoreError};
+use std::collections::HashMap;
+
+use jelly_core::{ChainId, CoreError, clean_reference};
 use jelly_store::{ContactEdit, ContactRow, NewContact};
 use serde::Serialize;
 
@@ -18,13 +20,57 @@ pub struct ContactRecord {
     pub note: Option<String>,
 }
 
-const MAX_REFERENCE_BYTES: usize = 1024;
+/// A contact, or an address of the wallet itself.
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownParty {
+    /// Of the contact, or else the label of the wallet's own address.
+    pub name: Option<String>,
+    pub is_own: bool,
+}
+
+/// By address in history's spelling. Many people can share an exchange's, each with their own
+/// reference.
+#[derive(Debug, Default)]
+pub(crate) struct Parties {
+    contacts: HashMap<(ChainId, String, Option<String>), String>,
+    own: HashMap<(ChainId, String), Option<String>>,
+}
+
+impl Parties {
+    pub(crate) fn find(
+        &self,
+        chain: ChainId,
+        address: &str,
+        reference: Option<&str>,
+    ) -> Option<KnownParty> {
+        let contact = |reference| self.contacts.get(&(chain, address.to_owned(), reference));
+        let contact = contact(reference.map(str::to_owned)).or_else(|| contact(None));
+        let own = self.own.get(&(chain, address.to_owned()));
+        let name = contact.cloned().or_else(|| own?.clone());
+        (name.is_some() || own.is_some()).then_some(KnownParty { name, is_own: own.is_some() })
+    }
+}
 
 impl WalletEngine {
     pub async fn list_contacts(&self) -> Result<Vec<ContactRecord>, CoreError> {
         let session = self.require_session().await?;
         let rows = self.inner.store.list_contacts(session.wallet_id()).await?;
         Ok(rows.into_iter().map(|row| self.contact_record(row)).collect())
+    }
+
+    pub(crate) async fn parties(&self, wallet_id: i64) -> Result<Parties, CoreError> {
+        let mut parties = Parties::default();
+        for row in self.inner.store.list_contacts(wallet_id).await? {
+            let ContactRecord { chain, address, reference, name, .. } = self.contact_record(row);
+            let address = self.inner.table.entry(chain).listed_spelling(&address);
+            parties.contacts.insert((chain, address, reference), name);
+        }
+        for row in self.inner.store.list_addresses(wallet_id, None).await? {
+            parties.own.insert((row.chain, row.address), row.label);
+        }
+        Ok(parties)
     }
 
     pub async fn add_contact(
@@ -43,7 +89,7 @@ impl WalletEngine {
             address,
             reference,
             name: contact_name(name)?,
-            note: trimmed_note(note),
+            note: contact_note(note),
         };
         let row = self.inner.store.insert_contact(new).await?;
         Ok(self.contact_record(row))
@@ -62,7 +108,7 @@ impl WalletEngine {
         let current = self.inner.store.get_contact(wallet_id, contact_id).await?;
         let (address, reference) = self.contact_payee(current.chain, address, reference)?;
         let edit =
-            ContactEdit { address, reference, name: contact_name(name)?, note: trimmed_note(note) };
+            ContactEdit { address, reference, name: contact_name(name)?, note: contact_note(note) };
         let row = self.inner.store.update_contact(wallet_id, contact_id, edit).await?;
         Ok(self.contact_record(row))
     }
@@ -72,45 +118,28 @@ impl WalletEngine {
         Ok(self.inner.store.delete_contact(session.wallet_id(), contact_id).await?)
     }
 
-    /// The address and the reference to store. On XRP the two are one X-address.
+    /// The address and the reference to store. An XRP tag is a part of the address, as in 0.5.0.
     fn contact_payee(
         &self,
         chain: ChainId,
         address: &str,
         reference: Option<&str>,
     ) -> Result<(String, String), CoreError> {
-        let table = self.inner.table;
-        let spec = table.spec(chain);
-        let request = table.payment_request(chain, address)?;
-        let typed = reference.map(str::trim).filter(|text| !text.is_empty());
-        if typed.is_some() && !spec.has_destination_tags && !spec.has_comments {
-            return Err(CoreError::invalid_input("This chain has no destination tag or comment."));
-        }
-        let carried = request.destination_tag.map(|tag| tag.to_string()).or(request.comment);
-        if carried.as_deref().zip(typed).is_some_and(|(carried, typed)| carried != typed) {
-            return Err(CoreError::invalid_input(
-                "The address already includes another destination tag or comment. Clear one of them.",
-            ));
-        }
-        let reference = carried.or_else(|| typed.map(str::to_owned)).unwrap_or_default();
-        if reference.len() > MAX_REFERENCE_BYTES {
-            return Err(CoreError::invalid_input("Use a comment of at most 1024 bytes."));
-        }
-        if !spec.has_destination_tags || reference.is_empty() {
+        let request = self.inner.table.payment_request(chain, address)?;
+        let typed = reference.map(clean_reference).filter(|text| !text.is_empty());
+        let linked = request.destination_tag.map(|tag| tag.to_string()).or(request.comment);
+        let reference = typed.or(linked).unwrap_or_default();
+        if reference.is_empty() || !self.inner.table.spec(chain).has_destination_tags {
             return Ok((request.address, reference));
         }
-        let is_digits = reference.bytes().all(|byte| byte.is_ascii_digit());
-        let tag = is_digits.then(|| reference.parse().ok()).flatten().ok_or_else(|| {
-            CoreError::invalid_input(format!("Enter a whole number from 0 to {}.", u32::MAX))
-        })?;
-        let tagged = table.entry(chain).tagged_address(&request.address, tag);
-        let tagged = tagged.ok_or_else(|| {
-            CoreError::internal_without_source("a chain with tags has no address that carries one")
-        })?;
-        Ok((tagged, String::new()))
+        let tag = reference
+            .parse()
+            .map_err(|_| CoreError::invalid_input("Enter the tag as a whole number."))?;
+        let tagged = self.inner.table.entry(chain).tagged_address(&request.address, tag);
+        Ok((tagged.unwrap_or(request.address), String::new()))
     }
 
-    pub(crate) fn contact_record(&self, row: ContactRow) -> ContactRecord {
+    fn contact_record(&self, row: ContactRow) -> ContactRecord {
         let ContactRow { id, chain, address, reference, name, note } = row;
         let request = self.inner.table.payment_request(chain, &address).ok();
         let tagged = request.and_then(|request| Some((request.address, request.destination_tag?)));
@@ -130,6 +159,6 @@ fn contact_name(name: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_owned())
 }
 
-pub(crate) fn trimmed_note(note: Option<&str>) -> Option<String> {
+fn contact_note(note: Option<&str>) -> Option<String> {
     note.map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
 }

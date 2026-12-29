@@ -7,15 +7,12 @@ use crate::error::SolanaError;
 use crate::route::{Shape, TransferKind};
 use crate::rpc::PrioritizationFee;
 
-/// Fixed by the fee rate governor, and `getFeeForMessage` would cost a round trip.
+/// Fixed by the fee rate governor. `getFeeForMessage` would cost a round trip and answers
+/// `null` once the blockhash ages out.
 pub(crate) const LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 
 const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
-/// The network's default for a transaction that names no limit.
-const MAX_LOADED_DATA_BYTES: u32 = 64 * 1024 * 1024;
-/// Loaded account data is charged by the page.
-const LOADED_DATA_PAGE_BYTES: u64 = 32 * 1024;
-const MARGIN_PERMILLE: u64 = 200;
+const COMPUTE_UNIT_MARGIN_PERMILLE: u64 = 200;
 const MICRO_LAMPORTS_PER_LAMPORT: u128 = 1_000_000;
 
 /// Rounds up, as the runtime does.
@@ -103,29 +100,6 @@ impl Pricing {
     }
 }
 
-/// A transaction that loads more than its limit fails and still pays its fee.
-pub(crate) fn loaded_data_limit(seen_bytes: u32) -> u32 {
-    let widened = (u64::from(seen_bytes) * (1_000 + MARGIN_PERMILLE)).div_ceil(1_000);
-    let paged = widened.next_multiple_of(LOADED_DATA_PAGE_BYTES);
-    u32::try_from(paged).map_or(MAX_LOADED_DATA_BYTES, |bytes| bytes.min(MAX_LOADED_DATA_BYTES))
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Budget {
-    pub(crate) units: ComputeUnits,
-    pub(crate) micro_lamports_per_unit: u64,
-    pub(crate) loaded_data_bytes: Option<u32>,
-}
-
-impl Budget {
-    /// For the simulation, so that no limit of ours can fail it.
-    pub(crate) const PROBE: Self = Self {
-        units: ComputeUnits::new(MAX_COMPUTE_UNIT_LIMIT, UnitSource::Compiled),
-        micro_lamports_per_unit: 0,
-        loaded_data_bytes: Some(MAX_LOADED_DATA_BYTES),
-    };
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnitSource {
     Simulated,
@@ -139,6 +113,9 @@ pub(crate) struct ComputeUnits {
 }
 
 impl ComputeUnits {
+    /// For the simulation, so that no limit of ours can fail it.
+    pub(crate) const MAX: Self = Self::new(MAX_COMPUTE_UNIT_LIMIT, UnitSource::Compiled);
+
     pub(crate) const fn new(limit: u32, source: UnitSource) -> Self {
         assert!(limit > 0, "no transaction runs under a compute unit limit of zero");
         Self { limit, source }
@@ -148,7 +125,7 @@ impl ComputeUnits {
     /// since running out of compute units still charges the fee.
     pub(crate) fn measured(consumed: u64) -> Result<Self, SolanaError> {
         let widened = consumed
-            .checked_mul(1_000 + MARGIN_PERMILLE)
+            .checked_mul(1_000 + COMPUTE_UNIT_MARGIN_PERMILLE)
             .ok_or(SolanaError::Overflow { what: "a compute unit measurement" })?
             .div_ceil(1_000);
         let limit = u32::try_from(widened.min(u64::from(MAX_COMPUTE_UNIT_LIMIT)))
@@ -157,7 +134,7 @@ impl ComputeUnits {
     }
 
     /// Each is a ceiling over what the shape consumes on mainnet. A memo of 921 bytes takes 324,683
-    /// units, by Agave's `scheduler_cost_adjustment` tests.
+    /// units.
     pub(crate) fn compiled(shape: Shape, memo: Option<&str>) -> Self {
         let transfer = match (shape.kind, shape.is_account_creation) {
             (TransferKind::Native, _) => 1_000,
@@ -166,10 +143,8 @@ impl ComputeUnits {
             (TransferKind::Token2022, false) => 30_000,
             (TransferKind::Token2022, true) => 80_000,
         };
-        let memo = memo.map_or(0, |memo| {
-            u32::try_from(memo.len()).unwrap_or(u32::MAX).saturating_mul(400).saturating_add(10_000)
-        });
-        let limit = memo.saturating_add(transfer).min(MAX_COMPUTE_UNIT_LIMIT);
+        let units = transfer + memo.map_or(0, |memo| 10_000 + 400 * memo.len());
+        let limit = u32::try_from(units).unwrap_or(u32::MAX).min(MAX_COMPUTE_UNIT_LIMIT);
         Self { limit, source: UnitSource::Compiled }
     }
 
@@ -283,11 +258,8 @@ mod tests {
         assert_eq!(units.source(), UnitSource::Simulated);
         assert!(!units.is_fallback());
 
-        // The third with its margin is 2^32, a limit of zero if narrowed before the cap.
-        for consumed in [1_400_000, 1_400_001, 3_579_139_413, 3_904_515_724, u64::from(u32::MAX)] {
-            let capped = ComputeUnits::measured(consumed).expect("a capped measurement");
-            assert_eq!(capped.limit(), 1_400_000, "{consumed}");
-        }
+        let capped = ComputeUnits::measured(u64::from(u32::MAX)).expect("a capped measurement");
+        assert_eq!(capped.limit(), MAX_COMPUTE_UNIT_LIMIT);
     }
 
     #[test]

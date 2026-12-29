@@ -6,10 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ZcashError;
 use crate::record::Record;
 
-pub(crate) const SCAN_VERSION: u8 = 4;
-
-/// Didn't say which transactions were mining rewards.
-const UNMARKED_REWARD_VERSION: u8 = 3;
+pub(crate) const SCAN_VERSION: u8 = 3;
 
 /// Gave every address in a transaction its whole fee. Only the transaction says which one paid.
 const WHOLE_FEE_VERSION: u8 = 1;
@@ -57,26 +54,11 @@ impl Default for Cursor {
 }
 
 impl Cursor {
-    pub(crate) fn rewards(&self) -> BTreeSet<String> {
-        let records = self.records.iter().chain(&self.unverified);
-        records
-            .filter(|(_, record)| record.is_reward == Some(true))
-            .map(|(txid, _)| txid.clone())
-            .collect()
-    }
-
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, ZcashError> {
         let mut cursor: Self = serde_json::from_slice(bytes)
             .map_err(|_| ZcashError::Internal("stored zcash history is unreadable"))?;
         match cursor.version {
             SCAN_VERSION => return Ok(cursor),
-            UNMARKED_REWARD_VERSION => {
-                for record in cursor.records.values_mut().chain(cursor.unverified.values_mut()) {
-                    record.rule_out_reward();
-                }
-                cursor.version = SCAN_VERSION;
-                return Ok(cursor);
-            }
             WHOLE_FEE_VERSION => {
                 for record in cursor.records.values_mut().chain(cursor.unverified.values_mut()) {
                     record.fee_zat = None;
@@ -115,25 +97,6 @@ mod tests {
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
-    }
-
-    #[test]
-    fn a_third_version_cursor_reads_again_only_what_can_be_a_mining_reward() {
-        let record = |direction: &str, counterparty: Option<&str>| {
-            json!({"txid":"ab","direction":direction,"amount_zat":5,"fee_zat":null,
-                "counterparty":counterparty,"height":1,"timestamp":null,"expiry_height":null})
-        };
-        let stored = json!({"version":3,"tip_height":1,"tip_hash":"ab","is_complete":true,
-            "records":{"reward":record("incoming", None),"payment":record("incoming", Some("t1")),
-                "send":record("outgoing", None)},
-            "own":["t1Wg9uPPAfwhBWeRjtDPa5ZHNzyBx9rJVKY"]});
-        let cursor = Cursor::decode(&serde_json::to_vec(&stored).unwrap()).unwrap();
-        assert_eq!(cursor.records["reward"].is_reward, None);
-        assert_eq!(cursor.records["payment"].is_reward, Some(false));
-        assert_eq!(cursor.records["send"].is_reward, Some(false));
-        assert_eq!(cursor.own.len(), 1, "the rest keeps what was read");
-        assert_eq!(cursor.records["reward"].height, Some(1));
-        assert!(cursor.rewards().is_empty());
     }
 
     #[test]

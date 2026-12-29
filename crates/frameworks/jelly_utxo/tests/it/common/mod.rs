@@ -9,14 +9,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitcoin::absolute::LockTime;
-use bitcoin::consensus::{deserialize, serialize};
+use bitcoin::consensus::deserialize;
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, ChainSpec, ChainSyncProgress, Clock,
-    CursorScope, CursorStore, Deadline, EndpointLabel, FeeQuote, FeeRate, FeeSelection,
-    ReservationSlot, ScriptKind, Transport, TxRecord, TxRequest, UnsignedTx, WalletEvent,
-    WatchedAddress,
+    CursorStore, Deadline, EndpointLabel, FeeQuote, FeeRate, FeeSelection, ScriptKind, Transport,
+    TxRecord, TxRequest, UnsignedTx, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
     },
@@ -25,9 +24,7 @@ use jelly_electrum::{
     ElectrumClient, Method,
     test_util::{Answer, FakeConnector, bitcoin_genesis_header},
 };
-use jelly_net::{
-    Connect, Endpoint, EndpointOrigin, Identity, NetError, NetRuntime, PacerPolicy, Pool,
-};
+use jelly_net::{Connect, Endpoint, Identity, NetError, NetRuntime, PacerPolicy, Pool};
 use jelly_utxo::{
     FeeApi, RecommendedFees, UtxoAdapter, UtxoError, UtxoParams,
     test_util::{
@@ -42,9 +39,6 @@ pub(crate) const CHANGE_VOUT: u32 = 1;
 
 pub(crate) const MINED_LATER: u32 = 799_950;
 
-/// The fake writes this in place of a result, so it ends that field and adds the error.
-pub(crate) const REFUSED_HISTORY: &str = r#"null,"error":{"code":1,"message":"history too large"}"#;
-
 const LITECOIN_BLOCK_ZERO_HEADER: &str = "010000000000000000000000000000000000000000000000000000000000000000000000d9ced4ed1130f7b7faad9be25323ffafa33232a17c3edf6cfd97bee6bafbdd97b9aa8e4ef0ff0f1ecd513f7c";
 
 const HEADERS: &str = include_str!("../../vectors/headers.json");
@@ -55,11 +49,9 @@ const FLOOR: &str =
 /// Five base units per vbyte, above Bitcoin's wallet floor and below Litecoin's.
 const ESTIMATE: &str = "0.00005000";
 
-/// The fakes serve blocks nobody mined. `tests/it/blocks.rs` covers the proofs.
-pub(crate) const BITCOIN: UtxoParams = UtxoParams { block_proof: None, ..jelly_bitcoin::PARAMS };
+pub(crate) const BITCOIN: UtxoParams = jelly_bitcoin::PARAMS;
 pub(crate) const LITECOIN: UtxoParams = jelly_litecoin::PARAMS;
-pub(crate) const BITCOIN_CASH: UtxoParams =
-    UtxoParams { block_proof: None, ..jelly_bitcoin_cash::PARAMS };
+pub(crate) const BITCOIN_CASH: UtxoParams = jelly_bitcoin_cash::PARAMS;
 pub(crate) const DOGECOIN: UtxoParams = jelly_dogecoin::PARAMS;
 
 pub(crate) const TABLES: [UtxoParams; 4] = [BITCOIN, LITECOIN, BITCOIN_CASH, DOGECOIN];
@@ -72,6 +64,19 @@ pub(crate) const AUCTIONED: [UtxoParams; 2] = [BITCOIN, LITECOIN];
 
 pub(crate) fn quoted(text: &str) -> String {
     format!("\"{text}\"")
+}
+
+pub(crate) fn address_vectors(params: &UtxoParams) -> Value {
+    let (_, text) = [
+        (ChainId::Bitcoin, include_str!("../../vectors/bitcoin/addresses.json")),
+        (ChainId::Litecoin, include_str!("../../vectors/litecoin/addresses.json")),
+        (ChainId::BitcoinCash, include_str!("../../vectors/bitcoin_cash/addresses.json")),
+        (ChainId::Dogecoin, include_str!("../../vectors/dogecoin/addresses.json")),
+    ]
+    .into_iter()
+    .find(|&(chain, _)| chain == params.chain)
+    .expect("every table has address vectors");
+    serde_json::from_str(text).expect("the address vectors parse")
 }
 
 pub(crate) fn fee_rate_vectors(params: &UtxoParams) -> Value {
@@ -94,6 +99,10 @@ pub(crate) fn kind_of(params: &UtxoParams) -> ScriptKind {
 pub(crate) fn header_vector(name: &str) -> String {
     let file: Value = serde_json::from_str(HEADERS).expect("the header vectors parse");
     text(&file, name)
+}
+
+pub(crate) fn rows(value: &Value, pointer: &str) -> Vec<Value> {
+    value.pointer(pointer).and_then(Value::as_array).cloned().unwrap_or_else(|| panic!("{pointer}"))
 }
 
 pub(crate) fn text(value: &Value, key: &str) -> String {
@@ -225,8 +234,6 @@ pub(crate) struct Setup {
     pub(crate) connector: Option<Arc<dyn Connect<ElectrumClient>>>,
     /// Besides the first one, in the pool's order.
     pub(crate) other_servers: usize,
-    /// Of every server.
-    pub(crate) origin: EndpointOrigin,
 }
 
 /// Each endpoint's port says which fake serves it.
@@ -269,7 +276,6 @@ impl Setup {
             checkpoint_hex: checkpoint_header(params),
             connector: None,
             other_servers: 0,
-            origin: EndpointOrigin::Default,
         }
     }
 
@@ -334,7 +340,6 @@ impl Harness {
             .map(|(index, _)| {
                 Endpoint::parse(params.chain, Transport::ElectrumSsl, &server_url(index))
                     .expect("the fake endpoint parses")
-                    .with_origin(setup.origin)
             })
             .collect();
         let pool: Arc<Pool<ElectrumClient>> =
@@ -552,12 +557,6 @@ impl ScriptLedger {
         self
     }
 
-    /// Electrum's height 0, as in [`Ledger::mempool`].
-    #[must_use]
-    pub(crate) fn pending(self, tx: &Transaction, keys: &[&TestKey]) -> Self {
-        self.confirmed(tx, 0, keys)
-    }
-
     #[must_use]
     pub(crate) fn unspent(mut self, tx: &Transaction, vout: u32, height: u32) -> Self {
         let txout = &tx.output[vout as usize];
@@ -571,27 +570,16 @@ impl ScriptLedger {
     }
 
     pub(crate) fn serve(&self, harness: &Harness, keys: &[&TestKey]) {
-        self.serve_on(&harness.chain, keys);
-    }
-
-    /// Without it a client has to ask for every history again. Goes with [`Self::serve`].
-    pub(crate) fn announce(&self, harness: &Harness, keys: &[&TestKey]) {
-        harness.chain.statuses(&self.histories_of(keys));
-    }
-
-    fn histories_of(&self, keys: &[&TestKey]) -> Vec<(ScriptBuf, Vec<(Txid, i32)>)> {
-        let scripts = keys.iter().map(|key| key.script_pubkey());
-        scripts
-            .map(|script| {
+        harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
+        harness.chain.header(BLOCK_UNIX_SECONDS);
+        let histories: Vec<(ScriptBuf, Vec<(Txid, i32)>)> = keys
+            .iter()
+            .map(|key| {
+                let script = key.script_pubkey();
                 let entries = self.histories.get(&script).cloned().unwrap_or_default();
                 (script, entries)
             })
-            .collect()
-    }
-
-    pub(crate) fn serve_on(&self, chain: &FakeChain, keys: &[&TestKey]) {
-        chain.tip(TIP, BLOCK_UNIX_SECONDS);
-        chain.header(BLOCK_UNIX_SECONDS);
+            .collect();
         let unspents: Vec<(ScriptBuf, Vec<ListedUnspent>)> = keys
             .iter()
             .map(|key| {
@@ -600,25 +588,10 @@ impl ScriptLedger {
                 (script, entries)
             })
             .collect();
-        chain.histories(&self.histories_of(keys));
-        chain.unspents(&unspents);
-        chain.transactions(&self.known);
+        harness.chain.histories(&histories);
+        harness.chain.unspents(&unspents);
+        harness.chain.transactions(&self.known);
     }
-}
-
-/// Answers `Method::GetTransaction` for `known`, but for the transactions in `instead` as given.
-pub(crate) fn serve_transactions(
-    chain: &FakeChain,
-    known: &[&Transaction],
-    instead: &[(&Transaction, &str)],
-) {
-    let mut answers: BTreeMap<String, String> = known
-        .iter()
-        .map(|tx| (tx.compute_txid().to_string(), quoted(&hex::encode(serialize(*tx)))))
-        .collect();
-    let replaced = instead.iter();
-    answers.extend(replaced.map(|(tx, json)| (tx.compute_txid().to_string(), (*json).to_owned())));
-    chain.server.always(Method::GetTransaction, Answer::Keyed(answers));
 }
 
 pub(crate) async fn synced(setup: Setup, kind: ScriptKind, values: &[u64]) -> (Harness, Wallet) {
@@ -638,12 +611,4 @@ pub(crate) fn decode(raw: &[u8]) -> Transaction {
 
 fn history_height(height: u32) -> i32 {
     i32::try_from(height).expect("a block height fits in an i32")
-}
-
-/// Whether the store holds a payment that was sent from the address.
-pub(crate) async fn is_kept(harness: &Harness, address_id: i64) -> bool {
-    let scope = CursorScope::Address(address_id);
-    let stored = harness.cursors.load_reservation(scope, ReservationSlot::UtxoSends).await;
-    // No payments are still a version and a count.
-    stored.expect("the store reads").is_some_and(|payload| payload.with_bytes(|it| it.len() > 8))
 }

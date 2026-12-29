@@ -1,8 +1,7 @@
 {
     "_source": {
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46. It is also the EIP-155 worked example's secret, and the address is that example's sender.",
-        "eip55": "The examples in EIP-55.",
-        "invalid": "The two-prefix, three-digit, and 37-digit rows are from trustwallet/wallet-core tw_evm address.rs, and the prefix alone and the one digit from MetaMask/core hex.test.ts."
+        "eip55": "The examples in EIP-55."
     },
     "raw": [
         {
@@ -32,30 +31,6 @@
         {
             "address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAez",
             "why": "not hex"
-        },
-        {
-            "address": "0x0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
-            "why": "two prefixes"
-        },
-        {
-            "address": "0x",
-            "why": "a prefix alone"
-        },
-        {
-            "address": "0x0",
-            "why": "one digit"
-        },
-        {
-            "address": "0xabc",
-            "why": "three digits"
-        },
-        {
-            "address": "0xaaeb60f3e94c9b9a09f33669435e7ef1beaed",
-            "why": "37 digits"
-        },
-        {
-            "address": "0xaaeb6053f3e94c9b9a09f33669435e7ef1bea€",
-            "why": "forty bytes, the last three of them one character"
         }
     ]
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,9 +15,9 @@ use crate::entry::{BlobKind, EntryId, SecretBlob};
 use crate::error::VaultError;
 use crate::kdf::{Argon2Params, VaultPassword};
 use crate::keychain::{MasterKey, MasterKeyStore};
-use crate::keys::{KEY_LEN, SessionCipher, SessionKeys, header_mac_key, state_cipher};
+use crate::keys::{KEY_LEN, SessionKeys, header_mac_key};
+use crate::payload;
 use crate::vault_file::VaultFile;
-use crate::{payload, state_file};
 
 const TARGET: &str = "jelly::vault";
 
@@ -70,25 +70,14 @@ impl Vault {
         if self.store.get(&self.wallet_id)?.is_some() {
             return Err(VaultError::KeychainOccupied);
         }
-        // Whatever vault it belonged to is gone.
-        disk::remove_if_present(&self.state_path())?;
 
-        // The file comes first, so a crash before the key is stored leaves one that
-        // `authorize_destruction` allows to be deleted. A key alone could belong to a moved vault.
+        // The file comes first, since one without its key can be deleted, while a key without its
+        // file could belong to a moved vault.
         let master = MasterKey::generate()?;
         let unlocked = self.provision(&master, password, blobs)?;
-        self.store.put(&self.wallet_id, &master).inspect_err(|_| self.abandon_creation())?;
+        self.store.put(&self.wallet_id, &master).inspect_err(|_| drop(self.destroy()))?;
         tracing::info!(target: TARGET, "vault created");
         Ok(unlocked)
-    }
-
-    /// The file goes first, since a store that failed may hold the key all the same.
-    fn abandon_creation(&self) {
-        let removed =
-            disk::remove_if_present(&self.path).and_then(|()| self.store.delete(&self.wallet_id));
-        if let Err(error) = removed {
-            tracing::warn!(target: TARGET, %error, "couldn't remove a vault that wasn't finished");
-        }
     }
 
     /// A header MAC failure means corruption, a commitment mismatch means a wrong password,
@@ -98,25 +87,18 @@ impl Vault {
         let derivation = file.derivation();
         let password_keys =
             derivation.proven_keys(&master, password, &self.wallet_id, &file.commitment)?;
+        drop(master);
 
         let keys = SessionKeys::new(&password_keys, mac_key, derivation);
         let plaintext = file.open(&keys.cipher)?;
-        let mut vault = UnlockedVault::new(self.clone(), keys, payload::decode(&plaintext)?);
+        let entries = payload::decode(&plaintext)?;
         drop(plaintext);
-        // The seed has to stay in reach whatever became of the other file.
-        if let Err(error) = vault.load_state(&master) {
-            tracing::warn!(target: TARGET, %error, "the state beside the vault can't be read");
-            vault.is_state_unreadable = true;
-        }
-        if let Err(error) = vault.remove_covered_leftovers() {
-            tracing::warn!(target: TARGET, %error, "couldn't look through what a crash left behind");
+
+        let mut vault = UnlockedVault { handle: self.clone(), keys, entries };
+        if let Err(error) = vault.load_state() {
+            tracing::warn!(target: TARGET, %error, "the scan state can't be read, so it starts over");
         }
         Ok(vault)
-    }
-
-    /// Whether the file is whole and sealed under this machine's master key. Takes no password.
-    pub fn check(&self) -> Result<(), VaultError> {
-        self.read_authentic().map(drop)
     }
 
     fn read_authentic(
@@ -176,13 +158,15 @@ impl Vault {
         }
         disk::remove_if_present(&self.path)?;
         disk::remove_if_present(&self.state_path())?;
-        for damaged in self.damaged_state_paths().take_while(|path| path.exists()) {
-            disk::remove_if_present(&damaged)?;
-        }
         self.store.delete(&self.wallet_id)?;
         disk::remove_if_present(&staged)?;
         tracing::warn!(target: TARGET, "vault destroyed");
         Ok(())
+    }
+
+    /// The scan would go on past a history that the database lost.
+    pub fn forget_scan(&self) -> Result<(), VaultError> {
+        disk::remove_if_present(&self.state_path())
     }
 
     fn staged_path(&self) -> PathBuf {
@@ -190,12 +174,7 @@ impl Vault {
     }
 
     fn state_path(&self) -> PathBuf {
-        self.path.with_added_extension(disk::STATE_EXTENSION)
-    }
-
-    fn damaged_state_paths(&self) -> impl Iterator<Item = PathBuf> {
-        let state = self.state_path();
-        (1..=u32::MAX).map(move |number| state.with_added_extension(format!("damaged{number}")))
+        self.path.with_added_extension("state")
     }
 
     fn provision(
@@ -209,8 +188,8 @@ impl Vault {
             .into_iter()
             .map(|blob| Ok((EntryId::generate()?, blob)))
             .collect::<Result<_, VaultError>>()?;
-        let session = UnlockedVault::new(self.clone(), keys, entries);
-        disk::create(&self.path, &session.seal()?)?;
+        let session = UnlockedVault { handle: self.clone(), keys, entries };
+        disk::create(&self.path, &session.seal(false)?)?;
         Ok(session)
     }
 
@@ -219,16 +198,12 @@ impl Vault {
     }
 }
 
-/// Every change rewrites a file before it returns and rolls memory back if the write
+/// Every change rewrites the file before it returns and rolls memory back if the write
 /// fails.
 pub struct UnlockedVault {
     handle: Vault,
     keys: SessionKeys,
     entries: BTreeMap<EntryId, SecretBlob>,
-    /// Earlier releases kept the state in the vault. It moves out with the first change.
-    is_state_in_vault: bool,
-    is_state_unreadable: bool,
-    state_cipher: Option<Box<SessionCipher>>,
 }
 
 impl fmt::Debug for UnlockedVault {
@@ -241,12 +216,6 @@ impl fmt::Debug for UnlockedVault {
 }
 
 impl UnlockedVault {
-    fn new(handle: Vault, keys: SessionKeys, entries: BTreeMap<EntryId, SecretBlob>) -> Self {
-        let is_state_in_vault = entries.values().any(|blob| blob.kind().is_state());
-        let (is_state_unreadable, state_cipher) = (false, None);
-        Self { handle, keys, entries, is_state_in_vault, is_state_unreadable, state_cipher }
-    }
-
     #[cfg(feature = "test-util")]
     pub const fn kdf_params(&self) -> Argon2Params {
         self.keys.derivation.kdf_params
@@ -306,34 +275,6 @@ impl UnlockedVault {
         Ok(())
     }
 
-    /// Fails when the state beside the vault didn't open. Its entries are missing then, and none
-    /// can be written.
-    pub const fn check_state(&self) -> Result<(), VaultError> {
-        if self.is_state_unreadable {
-            Err(VaultError::corrupt("the state file doesn't open with this vault"))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Starts over without a state file that doesn't open, and keeps it beside the vault. The sends
-    /// in it are no longer known, so this waits for the user to ask.
-    pub fn set_state_aside(&mut self) -> Result<(), VaultError> {
-        if !self.is_state_unreadable {
-            return Ok(());
-        }
-        // A disk can have failed for a moment.
-        if self.load_state(&self.handle.master()?).is_err() {
-            let aside = self.handle.damaged_state_paths().find(|path| !path.exists());
-            let aside = aside.expect("a directory holds fewer files than there are numbers");
-            fs::rename(self.handle.state_path(), &aside)
-                .map_err(|error| VaultError::io(aside, error))?;
-            tracing::warn!(target: TARGET, "a damaged state was set aside");
-        }
-        self.is_state_unreadable = false;
-        Ok(())
-    }
-
     pub fn insert(&mut self, blob: SecretBlob) -> Result<EntryId, VaultError> {
         let id = EntryId::generate()?;
         let kind = blob.kind();
@@ -350,9 +291,8 @@ impl UnlockedVault {
         if *slot == blob {
             return Ok(());
         }
-        let kind = blob.kind();
         let previous = mem::replace(slot, blob);
-        self.persist(kind).inspect_err(|_| {
+        self.persist(previous.kind()).inspect_err(|_| {
             self.entries.insert(id, previous);
         })
     }
@@ -379,99 +319,46 @@ impl UnlockedVault {
         let keys = SessionKeys::derive(&master, new, &self.handle.wallet_id, kdf_params)?;
         drop(master);
         let previous = mem::replace(&mut self.keys, keys);
-        self.persist_vault().inspect_err(|_| self.keys = previous)?;
+        self.persist(BlobKind::SeedEntropy).inspect_err(|_| self.keys = previous)?;
+        if self.find(BlobKind::MoneroScanState).is_some()
+            && let Err(error) = self.persist(BlobKind::MoneroScanState)
+        {
+            tracing::warn!(target: TARGET, %error, "the next pass has to write the scan state again");
+        }
         tracing::info!(target: TARGET, "vault password changed");
         Ok(())
     }
 
-    /// Every write but a password change keeps the keys, so a leftover from before one or after one
-    /// can't be read here and stays. Its state doesn't count, since it is always older than the
-    /// scan by now.
-    fn remove_covered_leftovers(&self) -> io::Result<()> {
-        let vault = &self.handle.path;
-        for (_, leftover) in disk::leftovers(disk::parent_of(vault))? {
-            let Ok(file) = VaultFile::parse(&fs::read(&leftover)?) else { continue };
-            let is_ours = file.wallet_id == self.handle.wallet_id
-                && file.commitment == self.keys.commitment
-                && disk::is_newer(vault, &leftover);
-            let entries = if is_ours {
-                file.open(&self.keys.cipher).and_then(|plaintext| payload::decode(&plaintext))
-            } else {
-                continue;
-            };
-            let is_covered = entries.is_ok_and(|entries| {
-                entries.iter().all(|(id, blob)| {
-                    blob.kind().is_state() || self.entries.get(id).is_some_and(|held| held == blob)
-                })
-            });
-            if is_covered {
-                fs::remove_file(&leftover)?;
-            }
+    /// Monero's scan changes with every block, so it has a file of its own.
+    fn persist(&self, kind: BlobKind) -> Result<(), VaultError> {
+        let is_state = kind == BlobKind::MoneroScanState;
+        let path = if is_state { self.handle.state_path() } else { self.handle.path.clone() };
+        disk::replace_file(&path, &self.seal(is_state)?)
+            .map_err(|error| VaultError::io(path, error))
+    }
+
+    /// 0.5.0 kept the scan in the vault file, so it moves out before that is written again.
+    fn load_state(&mut self) -> Result<(), VaultError> {
+        let path = self.handle.state_path();
+        if path.exists() {
+            let bytes = fs::read(&path).map_err(|error| VaultError::io(path, error))?;
+            let plaintext = VaultFile::parse(&bytes)?.open(&self.keys.cipher)?;
+            self.entries.extend(payload::decode(&plaintext)?);
+        } else if self.find(BlobKind::MoneroScanState).is_some() {
+            self.persist(BlobKind::MoneroScanState)?;
         }
         Ok(())
     }
 
-    fn persist(&mut self, kind: BlobKind) -> Result<(), VaultError> {
-        if !kind.is_state() {
-            return self.persist_vault();
-        }
-        self.check_state()?;
-        if self.state_cipher.is_none() {
-            self.state_cipher = self.derive_state_cipher(&self.handle.master()?);
-        }
-        let Some(cipher) = &self.state_cipher else {
-            self.is_state_in_vault = true;
-            return self.persist_vault();
-        };
-        let state = self.entries.iter().filter(|(_, blob)| blob.kind().is_state());
-        let sealed = state_file::seal(cipher, &self.handle.wallet_id, payload::encode(state)?)?;
-        let path = self.handle.state_path();
-        disk::replace_file(&path, &sealed).map_err(|error| VaultError::io(path, error))?;
-        if !self.is_state_in_vault {
-            return Ok(());
-        }
-        // Until this is written, the vault's own copy counts.
-        self.is_state_in_vault = false;
-        self.persist_vault().inspect_err(|_| self.is_state_in_vault = true)
-    }
-
-    fn persist_vault(&self) -> Result<(), VaultError> {
-        let path = &self.handle.path;
-        disk::replace_file(path, &self.seal()?).map_err(|error| VaultError::io(path, error))
-    }
-
-    fn seal(&self) -> Result<Vec<u8>, VaultError> {
-        let is_kept =
-            |(_, blob): &(_, &SecretBlob)| self.is_state_in_vault || !blob.kind().is_state();
-        let plaintext = payload::encode(self.entries.iter().filter(is_kept))?;
+    fn seal(&self, is_state: bool) -> Result<Vec<u8>, VaultError> {
+        let entries = self
+            .entries
+            .iter()
+            .filter(|(_, blob)| (blob.kind() == BlobKind::MoneroScanState) == is_state)
+            .map(|(id, blob)| (*id, blob.duplicate()))
+            .collect();
+        let plaintext = payload::encode(&entries)?;
         Ok(VaultFile::seal(&self.handle.wallet_id, &self.keys, plaintext)?.to_bytes())
-    }
-
-    /// `None` without a seed, and then the state stays in the vault.
-    fn derive_state_cipher(&self, master: &MasterKey) -> Option<Box<SessionCipher>> {
-        let (_, entropy) = self.find(BlobKind::SeedEntropy)?;
-        let wallet_id = &self.handle.wallet_id;
-        Some(Box::new(entropy.with_bytes(|bytes| state_cipher(master, bytes, wallet_id))))
-    }
-
-    fn load_state(&mut self, master: &MasterKey) -> Result<(), VaultError> {
-        if self.is_state_in_vault {
-            return Ok(());
-        }
-        let path = self.handle.state_path();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(VaultError::io(path, error)),
-        };
-        self.state_cipher = self.derive_state_cipher(master);
-        let plaintext = self
-            .state_cipher
-            .as_ref()
-            .and_then(|cipher| state_file::open(cipher, &self.handle.wallet_id, &bytes))
-            .ok_or_else(|| VaultError::corrupt("the state file doesn't open with this vault"))?;
-        self.entries.extend(payload::decode(&plaintext)?);
-        Ok(())
     }
 }
 

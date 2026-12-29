@@ -4,7 +4,6 @@ use jelly_core::{AccountKeyFormat, KeyError, KeyKind, KeyMaterial};
 use secrecy::{ExposeSecret as _, SecretBox};
 
 use crate::bip32::Bip32Node;
-use crate::descriptor::with_checksum;
 use crate::ed25519::Ed25519Key;
 use crate::monero_spend::monero_spend_material;
 use crate::path::Bip32Path;
@@ -50,9 +49,9 @@ impl Seed {
             AccountKeyFormat::Xpub { version } => account.to_xpub_string_under(version),
             AccountKeyFormat::TaprootDescriptor => {
                 let master = self.with_bytes(|bytes| Bip32Node::from_seed_bytes(bytes))?;
-                let fingerprint = master.fingerprint();
-                let xpub = account.to_xpub_string();
-                with_checksum(&format!("tr([{fingerprint}/{path}]{xpub}/<0;1>/*)"))
+                let origin = format!("[{}/{path}]", master.fingerprint());
+                let descriptor = format!("tr({origin}{}/<0;1>/*)", account.to_xpub_string());
+                format!("{descriptor}#{}", descriptor_checksum(&descriptor))
             }
         })
     }
@@ -84,4 +83,29 @@ impl fmt::Debug for Seed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Seed(<redacted>)")
     }
+}
+
+/// From BIP-380. Bitcoin Core refuses to import a descriptor without it.
+fn descriptor_checksum(descriptor: &str) -> String {
+    const INPUT: &str = "0123456789()[],'/*abcdefgh@:$%{}IJKLMNOPQRSTUVWXYZ&+-.;<=>?!^_|~ijklmnopqrstuvwxyzABCDEFGH`#\"\\ ";
+    const OUTPUT: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    const GENERATORS: [usize; 5] =
+        [0xf5_dee5_1989, 0xa9_fdca_3312, 0x1b_ab10_e32d, 0x37_06b1_677a, 0x64_4d62_6ffd];
+
+    let positions: Vec<usize> = descriptor
+        .chars()
+        .map(|character| INPUT.find(character).expect("a descriptor holds only these characters"))
+        .collect();
+    let symbols = positions.chunks(3).flat_map(|chunk| {
+        let group = chunk.iter().fold(0, |group, position| group * 3 + position / 32);
+        chunk.iter().map(|position| position % 32).chain([group])
+    });
+    let state = symbols.chain([0; 8]).fold(1, |state, symbol| {
+        GENERATORS
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| (state >> (35 + bit)) & 1 == 1)
+            .fold(((state & 0x7_ffff_ffff) << 5) ^ symbol, |next, (_, generator)| next ^ generator)
+    }) ^ 1;
+    (0..8).rev().map(|index| char::from(OUTPUT[(state >> (5 * index)) & 31])).collect()
 }

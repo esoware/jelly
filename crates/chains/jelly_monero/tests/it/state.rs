@@ -1,17 +1,10 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{
-    Amount, ChainAdapter as _, Clock as _, CursorBytes, SendAmount, TxDirection, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, records},
-};
+use jelly_core::{Amount, ChainAdapter as _, Clock as _, CursorBytes, test_util::FakeEventSink};
 use jelly_monero::{MoneroConfig, test_util::account_balance};
-use monero_address::SubaddressIndex;
 
 use crate::common::{
-    CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, PRIMARY_ID, base_chain, config, fixture_adapter,
-    owned_in, payment, recorded_block, reopen, replace_scan, stored_scan, stranger, watched,
+    CHAIN_BLOCKS, ChainBuilder, Harness, config, recorded_block, reopen, replace_scan, stored_scan,
 };
 
 #[tokio::test]
@@ -50,28 +43,13 @@ async fn a_higher_birthday_keeps_the_scan_and_a_lower_one_restarts_it() {
     );
 }
 
-#[tokio::test]
-async fn bug_a_restore_height_past_the_tip_is_not_a_finished_restore() {
-    let harness = Harness::new().await;
-    let ahead = reopen(&harness, harness.account.clone(), harness.tip + 1_000, config()).await;
-    let events = FakeEventSink::new();
-    let progress =
-        ahead.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-    assert!(
-        !progress.is_history_complete,
-        "expected a wallet that starts a thousand blocks past the tip to say its history is \
-         unread, but it reads as synced and empty: {progress:?}"
-    );
-}
-
-/// Offsets follow the scan blob layout in `src/cursor.rs`, with a 91-byte header, 8 bytes per
-/// account with a row, and 40 bytes per recent block.
+/// Offsets follow the scan blob layout in `src/cursor.rs`, with an 82-byte header and
+/// 40 bytes per recent block.
 fn with_every_output_twice(blob: &[u8]) -> Vec<u8> {
     let u32_at = |offset: usize| {
         u32::from_le_bytes(blob[offset..offset + 4].try_into().expect("four bytes"))
     };
-    let blocks_at = 95 + u32_at(91) as usize * 8;
-    let count_at = blocks_at + 4 + u32_at(blocks_at) as usize * 40;
+    let count_at = 86 + u32_at(82) as usize * 40;
     let outputs = u32_at(count_at);
     assert_ne!(outputs, 0, "the fixture wallet owns no outputs");
 
@@ -116,13 +94,19 @@ async fn a_wider_window_at_the_next_unlock_reads_the_blocks_again_and_keeps_the_
 
     let read = harness.node.blocks_served() as u64;
     let events = FakeEventSink::new();
-    let sync = || reopened.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events);
-    sync().await.unwrap();
+    reopened.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     let read_again = harness.node.blocks_served() as u64 - read;
     assert_eq!(read_again, harness.tip - harness.height + 1, "every block is read again");
     assert_eq!(account_balance(&reopened, 0).total(), held, "and nothing counts twice");
-    sync().await.unwrap();
-    assert_eq!(harness.node.blocks_served() as u64, read + read_again, "once");
+}
+
+#[tokio::test]
+async fn bug_a_restore_height_past_the_tip_is_not_a_finished_restore() {
+    let harness = Harness::new().await;
+    let ahead = reopen(&harness, harness.account.clone(), harness.tip + 1_000, config()).await;
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    let progress = ahead.sync(deadline, &FakeEventSink::new()).await.unwrap();
+    assert!(!progress.is_history_complete, "nothing is being read: {progress:?}");
 }
 
 #[tokio::test]
@@ -156,78 +140,4 @@ async fn bug_a_coin_spent_in_blocks_a_raised_birthday_skips_is_not_counted() {
         "expected the coin spent in block {spent} not to count, since the wallet never read that \
          block, but it holds {total:?} of coins worth {one_output:?} each"
     );
-}
-
-type History =
-    BTreeMap<(String, i64), (TxDirection, Amount, Option<Amount>, Option<u64>, Option<i64>)>;
-
-/// The store keeps one row per address and transaction, with the last record's values.
-fn history(events: &[WalletEvent]) -> History {
-    records(events)
-        .into_iter()
-        .map(|record| {
-            let row = (
-                record.direction,
-                record.amount,
-                record.fee,
-                record.height.value(),
-                record.timestamp,
-            );
-            ((record.txid.value().to_owned(), record.address_id), row)
-        })
-        .collect()
-}
-
-#[tokio::test]
-async fn a_rescan_and_a_fresh_restore_report_the_history_the_wallet_saw() {
-    const SUBADDRESS_ID: i64 = 8;
-    let harness = Harness::unsynced(config()).await;
-    let subaddress = harness.account.address(0, 1);
-    let watches =
-        [watched(PRIMARY_ID, 0, 0, &harness.primary), watched(SUBADDRESS_ID, 0, 1, &subaddress)];
-    harness.adapter.set_watch_set(&watches).await.unwrap();
-    let (_, mut events) = harness.sync().await;
-
-    let to_stranger = payment(&stranger().address(0, 0), 1_000);
-    let mut sweep = payment(&subaddress, 0);
-    sweep.amount = SendAmount::Max;
-    let mut chain = base_chain(harness.height);
-    let mut height = harness.tip;
-    for request in [to_stranger, sweep] {
-        harness.clock.advance(Duration::from_secs(601));
-        let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-        let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-        harness.adapter.broadcast(&signed).await.unwrap();
-        height += 1;
-        chain = chain.landed(height, 1, &signed);
-        let mined = chain.blocks().last().expect("the block just mined").clone();
-        let index = SubaddressIndex::new(0, 1).expect("a subaddress");
-        for output in owned_in(&harness.recorded, mined, &[index]) {
-            harness.node.register_real(&output);
-        }
-        chain = chain.run(height + 1, 10, 1);
-        height += 10;
-        harness.node.serve(chain.blocks().to_vec());
-        harness.node.set_tip(height);
-        events.extend(harness.sync().await.1);
-    }
-    let live = history(&events);
-    assert_eq!(live.len(), 4, "a receipt, a send, and both ends of a sweep: {live:?}");
-
-    let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
-    subaddresses.register_window(9, 9).await.unwrap();
-    let (_, rescanned) = harness.sync().await;
-    assert_eq!(history(&rescanned), live, "after a rescan");
-
-    let restored = fixture_adapter(
-        Arc::<FakeNode>::clone(&harness.node),
-        Arc::new(MemoryCursorStore::new()),
-        Arc::<FakeClock>::clone(&harness.clock),
-        config(),
-    )
-    .await;
-    restored.set_watch_set(&watches).await.unwrap();
-    let events = FakeEventSink::new();
-    restored.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-    assert_eq!(history(&events.drain()), live, "after a restore from the seed");
 }

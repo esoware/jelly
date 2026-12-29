@@ -4,7 +4,6 @@
 //! header mac key = HKDF(salt, ikm = master,                   info = HMAC_INFO || lp(wallet_id))
 //! aead key       = HKDF(salt, ikm = master || argon2_output,  info = AEAD_INFO || lp(wallet_id))
 //! commitment     = HKDF(salt, ikm = master || argon2_output,  info = COMMIT_INFO || lp(wallet_id))
-//! state key      = HKDF(none, ikm = master || seed entropy,   info = STATE_INFO || lp(wallet_id))
 //!
 //! lp(x)          = u64le(len(x)) || x
 //! ```
@@ -43,7 +42,6 @@ pub(crate) const COMMITMENT_LEN: usize = 32;
 const AEAD_INFO: &[u8] = b"jelly-vault/v3/aead";
 const HMAC_INFO: &[u8] = b"jelly-vault/v3/hmac";
 const COMMIT_INFO: &[u8] = b"jelly-vault/v3/commit";
-const STATE_INFO: &[u8] = b"jelly-vault/state/v1/aead";
 
 /// A password change replaces only the salts, and every other write keeps all three.
 #[derive(Debug, Clone, Copy)]
@@ -165,20 +163,6 @@ fn combine_factors(
     }
 }
 
-/// The vault holds the entropy, so the state opens only with the vault, and a password change
-/// leaves it as it is.
-pub(crate) fn state_cipher(
-    master: &MasterKey,
-    seed_entropy: &[u8],
-    wallet_id: &str,
-) -> SessionCipher {
-    let mut extract = HkdfExtract::<Sha256>::new(None);
-    master.with_bytes(|bytes| extract.input_ikm(bytes));
-    extract.input_ikm(seed_entropy);
-    let (_, hkdf) = extract.finalize();
-    SessionCipher::new(&expand(&hkdf, STATE_INFO, wallet_id))
-}
-
 /// Disk format. Every variable-length field in a MAC message, an HKDF `info`, or the AEAD
 /// associated data carries it, so two field sets never serialize alike.
 pub(crate) const fn length_prefix(length: usize) -> [u8; 8] {
@@ -279,14 +263,6 @@ mod tests {
         assert_eq!(*keys.aead_key, expect(&both, AEAD_INFO));
         assert_eq!(keys.commitment, expect(&both, COMMIT_INFO));
         assert_eq!(*mac.expose_secret(), expect(&master_only, HMAC_INFO));
-
-        let entropy = [0x44u8; 16];
-        let unsalted = Hkdf::<Sha256>::new(None, &<[&[u8]]>::concat(&[&master_bytes, &entropy]));
-        let state = state_cipher(&MasterKey::from_bytes(master_bytes), &entropy, WALLET_ID);
-        let nonce = [4u8; NONCE_LEN];
-        let sealed = state.seal(&nonce, b"", buffer(b"payload"));
-        let expected = SessionCipher::new(&expect(&unsalted, STATE_INFO));
-        assert_eq!(expected.open(&nonce, b"", &sealed).unwrap().as_slice(), b"payload");
     }
 
     #[test]
@@ -333,6 +309,5 @@ mod tests {
         assert_eq!(AEAD_INFO, b"jelly-vault/v3/aead");
         assert_eq!(HMAC_INFO, b"jelly-vault/v3/hmac");
         assert_eq!(COMMIT_INFO, b"jelly-vault/v3/commit");
-        assert_eq!(STATE_INFO, b"jelly-vault/state/v1/aead");
     }
 }

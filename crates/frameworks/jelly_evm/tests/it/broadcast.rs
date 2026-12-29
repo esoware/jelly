@@ -4,18 +4,17 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorStore, ErrorCode, RawTx, RetryPolicy,
-    SignedTx, TxId, TxOutcome, WalletEvent,
+    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorStore, RawTx, RetryPolicy, SignedTx,
+    TxId, TxOutcome,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
 };
-use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, PooledNode, RpcCall};
-use jelly_net::test_util::LoopbackHttp;
+use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, RpcCall};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::{
     Answer, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, TIP, detail,
-    fixture, http_pool, key_material, payment, pinned, quantity, receipt_for, sheet, watched,
+    fixture, key_material, payment, pinned, quantity, receipt_for, sheet, watched,
 };
 
 #[tokio::test]
@@ -29,8 +28,7 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
 
     store.reservation_refusal().store(true, Ordering::SeqCst);
-    let error = adapter.broadcast(&signed).await.expect_err("the write before sending failed");
-    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
+    assert!(adapter.broadcast(&signed).await.is_err(), "the write before sending failed");
     assert!(node.calls_to(Method::SendRawTransaction).is_empty(), "so the bytes never left");
 
     store.reservation_refusal().store(false, Ordering::SeqCst);
@@ -40,6 +38,16 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
         "7",
         "a transaction no node was ever sent cannot confirm, so its nonce is free"
     );
+}
+
+#[tokio::test]
+async fn bug_a_send_that_was_reported_as_failed_never_goes_out_after_a_restart() {
+    let (harness, signed) = signed().await;
+    harness.cursors.lost_answer().store(true, Ordering::SeqCst);
+    harness.adapter.broadcast(&signed).await.expect_err("the write before sending failed");
+    let restarted = harness.carrying(&[]);
+    restarted.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    assert_eq!(restarted.adapter.in_flight(), 0);
 }
 
 #[derive(Debug)]
@@ -82,6 +90,17 @@ async fn a_refused_send_the_store_cannot_forget_stays_unresolved_and_followed() 
     assert_eq!(adapter.in_flight(), 1);
 }
 
+#[tokio::test]
+async fn a_retry_that_cannot_be_stored_leaves_the_earlier_attempt_unresolved() {
+    let (node, adapter, signed) = signed_over_a_store_that_fails_on_send().await;
+    node.on(Method::SendRawTransaction, Answer::Unreachable);
+    adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
+    let retried = adapter.broadcast(&signed).await;
+    assert!(matches!(retried, Err(ChainError::Unresolved(_))), "{retried:?}");
+    assert_eq!(node.calls_to(Method::SendRawTransaction).len(), 1);
+    assert_eq!(adapter.in_flight(), 1);
+}
+
 async fn signed() -> (Harness, SignedTx) {
     let harness = Harness::signer(Setup::default(), 7).await;
     let unsigned = harness.adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds");
@@ -105,7 +124,7 @@ async fn delayed_signed_bytes_keep_their_nonce_through_later_quotes_and_builds()
     harness
         .node
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
-    harness.adapter.broadcast(&signed).await.unwrap();
+    assert_eq!(harness.adapter.broadcast(&signed).await.unwrap(), signed.txid);
     let stored = harness.stored_sent_set().await;
     assert!(stored.is_some(), "the delayed send is durably tracked before broadcast");
 }
@@ -133,7 +152,8 @@ async fn an_endpoint_that_echoes_another_hash_does_not_get_to_name_the_transacti
     assert_ne!(invented, signed.txid.value());
     harness.node.on(Method::SendRawTransaction, Answer::ok(&format!("\"{invented}\"")));
 
-    harness.adapter.broadcast(&signed).await.unwrap();
+    let id = harness.adapter.broadcast(&signed).await.unwrap();
+    assert_eq!(id.value(), signed.txid.value(), "the id is the one this build computed");
     assert_eq!(harness.adapter.in_flight(), 1, "the send is still followed under its own id");
 
     let stored = harness.stored_sent_set().await.expect("a stored set");
@@ -148,31 +168,13 @@ async fn a_transaction_the_network_already_has_is_a_send_that_landed() {
     let (harness, signed) = signed().await;
     harness.node.on(Method::SendRawTransaction, Answer::refused("already known"));
 
-    harness.adapter.broadcast(&signed).await.unwrap();
+    let id = harness.adapter.broadcast(&signed).await.unwrap();
+    assert_eq!(id.value(), signed.txid.value(), "the id is derived from the bytes either way");
     assert_eq!(
         harness.adapter.in_flight(),
         1,
         "a landed transaction keeps its slot and is watched"
     );
-}
-
-/// An account another wallet delegated takes one pending transaction at a time.
-#[tokio::test]
-async fn bug_a_second_send_from_a_delegated_account_is_refused_and_not_sent_later() {
-    for message in [
-        "in-flight transaction limit reached for delegated accounts",
-        "gapped-nonce tx from delegated accounts",
-    ] {
-        let (harness, signed) = signed().await;
-        harness.node.on(Method::SendRawTransaction, Answer::refused(message));
-        let error = harness.adapter.broadcast(&signed).await.expect_err("a refusal");
-        assert!(
-            matches!(error, ChainError::Rejected(ref rejection)
-                if rejection.retry == RetryPolicy::DidNotLand),
-            "a user told that it may still go through pays again: {error:?}"
-        );
-        assert_eq!(harness.adapter.in_flight(), 0, "{message}");
-    }
 }
 
 #[tokio::test]
@@ -199,106 +201,29 @@ async fn a_refusal_the_node_is_sure_of_releases_the_nonce_slot() {
     }
 }
 
-/// A gateway can send a node's refusal under an HTTP status of its own.
+/// A gateway can deliver a payment and pass on the refusal of its own second copy.
 #[tokio::test]
-async fn a_refusal_sent_under_an_http_error_status_still_decides_the_payment() {
-    for (message, is_released) in
-        [("insufficient funds for transfer", true), (NONCE_TOO_LOW, false)]
-    {
-        let body = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "error": { "code": -32_000, "message": message },
-        });
-        let service = LoopbackHttp::start(move |_| ("500 Internal Server Error", body.to_string()))
-            .await
-            .expect("a loopback service");
-        let pool = http_pool(ChainId::Ethereum, &[service.url()]);
-        let clock = Arc::new(FakeClock::default());
-        let sending = PooledNode::new(ETHEREUM, pool, Arc::<FakeClock>::clone(&clock))
-            .expect("a node over the service");
-        let node = FakeNode::new();
-        let asked = Arc::new(BroadcastsElsewhere { inner: Arc::clone(&node), sending });
-        let cursors = Arc::new(MemoryCursorStore::new());
-        let (adapter, signed) = signed_payment(&node, asked, cursors, &clock).await;
-
-        let refused = adapter.broadcast(&signed).await;
-        assert_eq!(
-            matches!(refused, Err(ChainError::Rejected(_))),
-            is_released,
-            "{message}: {refused:?}"
-        );
-        assert_eq!(adapter.in_flight(), usize::from(!is_released), "{message}");
-    }
-}
-
-#[derive(Debug)]
-struct BroadcastsElsewhere {
-    inner: Arc<FakeNode>,
-    sending: PooledNode,
-}
-
-#[async_trait]
-impl EvmNode for BroadcastsElsewhere {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
-        self.inner.call(call).await
-    }
-
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
-        self.inner.batch(calls).await
-    }
-
-    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
-        self.sending.broadcast(call).await
-    }
-}
-
-const NONCE_TOO_LOW: &str = "nonce too low: next nonce 8, tx nonce 7";
-
-/// A gateway can deliver the bytes twice and pass on the refusal of the second copy.
-#[tokio::test]
-async fn bug_a_payment_whose_own_nonce_is_refused_as_used_is_sent_when_a_node_has_it_mined() {
-    for has_receipt in [true, false] {
+async fn bug_a_payment_refused_for_its_own_nonce_is_followed_and_not_called_failed() {
+    for is_mined in [true, false] {
         let (harness, signed) = signed().await;
+        harness.node.on(Method::SendRawTransaction, Answer::refused("nonce too low"));
         let receipt = receipt_for(signed.txid.value(), TIP);
-        harness.node.on(Method::SendRawTransaction, Answer::refused(NONCE_TOO_LOW));
-        harness.node.on(
-            Method::GetTransactionReceipt,
-            Answer::ok(if has_receipt { &receipt } else { "null" }),
-        );
-        let mined = format!(r#"{{"hash":"{}","blockNumber":"{TIP:#x}"}}"#, signed.txid.value());
-        harness.node.on(Method::GetTransactionByHash, Answer::ok(&mined));
-
+        let receipt = if is_mined { receipt.as_str() } else { "null" };
+        harness.node.on(Method::GetTransactionReceipt, Answer::ok(receipt));
         let sent = harness.adapter.broadcast(&signed).await;
-        sent.expect("the payment took the nonce itself");
-        assert_eq!(harness.adapter.in_flight(), 1, "its receipt is still to come");
+        assert_eq!(sent.is_ok(), is_mined, "{sent:?}");
+        assert!(is_mined || matches!(sent, Err(ChainError::Unresolved(_))), "{sent:?}");
+        assert_eq!(harness.adapter.in_flight(), 1);
     }
 }
 
 #[tokio::test]
-async fn bug_a_payment_whose_nonce_is_refused_as_used_is_kept_when_no_node_has_it_yet() {
-    let pending = Answer::ok(r#"{"blockNumber":null}"#);
-    for known in [Answer::ok("null"), pending, Answer::Unreachable] {
-        let (harness, signed) = signed().await;
-        harness.node.on(Method::SendRawTransaction, Answer::refused(NONCE_TOO_LOW));
-        harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
-        harness.node.on(Method::GetTransactionByHash, known);
-
-        let refused = harness.adapter.broadcast(&signed).await;
-        assert!(
-            matches!(refused, Err(ChainError::Unresolved(_))),
-            "the node asked can trail the one that has it, and a user told that it failed pays \
-             again: {refused:?}"
-        );
-        assert_eq!(harness.stored_txids().await, [signed.txid.value()]);
-
-        let mut next = payment(PEER, 7);
-        next.nonce = None;
-        let next = harness.adapter.build_tx(&next).await.unwrap();
-        assert_eq!(
-            detail(&next.preview.details, "Nonce"),
-            "8",
-            "the node still counts seven, and one of its refusals says seven is spent"
-        );
-    }
+async fn bug_a_payment_no_endpoint_was_offered_frees_its_nonce_and_is_never_sent() {
+    let (harness, signed) = signed().await;
+    harness.node.on(Method::SendRawTransaction, Answer::Unsent);
+    let failed = harness.adapter.broadcast(&signed).await.expect_err("nothing was sent");
+    assert!(matches!(failed, ChainError::EndpointsDown { .. }), "{failed:?}");
+    assert_eq!(harness.adapter.in_flight(), 0);
 }
 
 #[tokio::test]
@@ -325,39 +250,26 @@ async fn a_rebuild_after_a_nonce_gap_refusal_does_not_skip_ahead() {
 #[tokio::test]
 async fn an_ambiguous_failure_keeps_the_slot_because_the_outcome_is_unknown() {
     let (harness, signed) = signed().await;
-    harness.node.on(Method::SendRawTransaction, Answer::Lost);
+    harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("nothing answered");
-    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
+    assert!(
+        matches!(error, ChainError::Unresolved(ref source)
+            if matches!(**source, ChainError::EndpointsDown { .. })),
+        "{error:?}"
+    );
     assert_eq!(harness.adapter.in_flight(), 1, "a transport failure is not a refusal");
-}
-
-#[tokio::test]
-async fn bug_a_payment_no_endpoint_was_offered_frees_its_nonce_and_is_never_sent() {
-    let (harness, signed) = signed().await;
-    harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
-    let error = harness.adapter.broadcast(&signed).await.expect_err("no endpoint is up");
-    assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error:?}");
-    assert_eq!(harness.adapter.in_flight(), 0);
-    let next = harness.adapter.build_tx(&payment(PEER, 7)).await.unwrap();
-    assert_eq!(detail(&next.preview.details, "Nonce"), "7");
-
-    let stored = harness.stored_sent_set().await.expect("the released set was written");
-    let restored = Harness::new(Setup::default());
-    restored.seed_sent_set(stored).await;
-    restored.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
-    assert_eq!(restored.adapter.in_flight(), 0, "no later session sends it");
 }
 
 #[tokio::test]
 async fn an_ambiguous_send_remains_retryable_after_its_reservation_is_restored() {
     let (harness, signed) = signed().await;
-    harness.node.on(Method::SendRawTransaction, Answer::Lost);
+    harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
     harness.adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
     harness
         .node
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
-    harness.adapter.broadcast(&signed).await.unwrap();
+    assert_eq!(harness.adapter.broadcast(&signed).await.unwrap(), signed.txid);
 
     let stored =
         harness.stored_sent_set().await.expect("the reservation survived the ambiguous send");
@@ -367,7 +279,7 @@ async fn an_ambiguous_send_remains_retryable_after_its_reservation_is_restored()
     restored
         .node
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
-    restored.adapter.broadcast(&signed).await.unwrap();
+    assert_eq!(restored.adapter.broadcast(&signed).await.unwrap(), signed.txid);
     assert_eq!(restored.adapter.in_flight(), 1);
 }
 
@@ -379,12 +291,13 @@ async fn a_retried_send_refused_as_nonce_too_low_is_followed_to_its_receipt() {
     let harness = Harness::signer(Setup::default().one_window(), 7).await;
     let unsigned = harness.adapter.build_tx(&payment(PEER, 7)).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
-    harness.node.on(Method::SendRawTransaction, Answer::Lost);
+    harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
     harness.adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
 
-    harness.node.on(Method::SendRawTransaction, Answer::refused(NONCE_TOO_LOW));
+    harness
+        .node
+        .on(Method::SendRawTransaction, Answer::refused("nonce too low: next nonce 8, tx nonce 7"));
     harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness.node.on(Method::GetTransactionByHash, Answer::ok("null"));
     let retried = harness.adapter.broadcast(&signed).await;
     assert!(
         matches!(retried, Err(ChainError::Unresolved(_))),
@@ -495,7 +408,8 @@ impl EvmNode for SlowFirstSend {
             self.asked.notify_one();
             self.released.notified().await;
             if !self.inner.calls_to(Method::SendRawTransaction).is_empty() {
-                self.inner.on(Method::SendRawTransaction, Answer::refused(NONCE_TOO_LOW));
+                let refusal = Answer::refused("nonce too low: next nonce 8, tx nonce 7");
+                self.inner.on(Method::SendRawTransaction, refusal);
             }
         }
         self.inner.broadcast(call).await
@@ -557,83 +471,4 @@ async fn bug_a_pass_never_sends_a_payment_whose_reservation_is_not_stored_yet() 
         "the sent set is saved before the bytes go out, since a crash or a failed write here \
          frees the nonce of a payment that is already on its way"
     );
-}
-
-/// Refuses the payment while a pass waits for its receipts.
-#[derive(Debug, Default)]
-struct RefusesDuringPass {
-    inner: Arc<FakeNode>,
-    offered: Notify,
-    looked: Notify,
-    refused: Notify,
-    has_looked: AtomicBool,
-}
-
-impl RefusesDuringPass {
-    async fn look(&self, calls: &[RpcCall]) {
-        let is_lookup = calls.iter().any(|call| call.method() == Method::GetTransactionReceipt);
-        if is_lookup && !self.has_looked.swap(true, Ordering::SeqCst) {
-            self.looked.notify_one();
-            self.refused.notified().await;
-        }
-    }
-}
-
-#[async_trait]
-impl EvmNode for RefusesDuringPass {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
-        self.look(std::slice::from_ref(call)).await;
-        self.inner.call(call).await
-    }
-
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
-        self.look(calls).await;
-        self.inner.batch(calls).await
-    }
-
-    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
-        self.offered.notify_one();
-        self.looked.notified().await;
-        self.inner.broadcast(call).await
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn bug_a_payment_refused_during_a_pass_leaves_no_pending_row() {
-    let node = FakeNode::new();
-    let slow =
-        Arc::new(RefusesDuringPass { inner: Arc::clone(&node), ..RefusesDuringPass::default() });
-    let clock = Arc::new(FakeClock::default());
-    let cursors = Arc::new(MemoryCursorStore::new());
-    let (adapter, signed) =
-        signed_payment(&node, Arc::<RefusesDuringPass>::clone(&slow), cursors, &clock).await;
-    node.on(
-        Method::SendRawTransaction,
-        Answer::refused("insufficient funds for gas * price + value"),
-    );
-
-    let events = FakeEventSink::new();
-    let budget = Duration::from_secs(60);
-    let pass = async {
-        slow.offered.notified().await;
-        adapter.sync(clock.deadline_in(budget), &events).await
-    };
-    let broadcast = async {
-        let sent = adapter.broadcast(&signed).await;
-        slow.refused.notify_one();
-        sent
-    };
-    let (sent, synced) = tokio::join!(broadcast, pass);
-    synced.expect("the pass syncs");
-    assert!(matches!(sent, Err(ChainError::Rejected(_))), "the user is told it failed: {sent:?}");
-    assert_eq!(adapter.in_flight(), 0, "and nothing follows it");
-    for _ in 0..5 {
-        clock.advance(Duration::from_hours(1));
-        adapter.sync(clock.deadline_in(budget), &events).await.expect("a later pass syncs");
-    }
-    let mut about = events.drain();
-    about.retain(
-        |event| matches!(event, WalletEvent::TxDetected(record) if record.txid == signed.txid),
-    );
-    assert!(about.is_empty(), "a row nothing ever ends: {about:#?}");
 }

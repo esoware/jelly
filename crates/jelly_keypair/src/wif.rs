@@ -6,9 +6,6 @@ use crate::secp256k1::Secp256k1Key;
 
 const COMPRESSED_SUFFIX: u8 = 0x01;
 
-/// A version, a key, a suffix, and a checksum.
-const MAX_CHARS: usize = 52;
-
 #[derive(Debug)]
 pub struct Wif {
     pub version: u8,
@@ -40,13 +37,10 @@ pub fn wif_decode(input: &str) -> Result<Wif, KeyError> {
     Ok(Wif { version, key: Secp256k1Key::from_secret_bytes(key)?, is_compressed })
 }
 
-/// Base58 decoding is quadratic, and the text can be anything on the clipboard.
+/// Base58 decoding is quadratic, so text longer than any WIF is refused first.
 fn decode_payload(input: &str) -> Option<Zeroizing<Vec<u8>>> {
-    let trimmed = input.trim();
-    if trimmed.len() > MAX_CHARS {
-        return None;
-    }
-    base58::decode_check(trimmed).ok().map(Zeroizing::new)
+    let text = Some(input.trim()).filter(|text| text.len() <= 52)?;
+    base58::decode_check(text).ok().map(Zeroizing::new)
 }
 
 fn split(raw: &[u8]) -> Option<(u8, &[u8; 32], bool)> {

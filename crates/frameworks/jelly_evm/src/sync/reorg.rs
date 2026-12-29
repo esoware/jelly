@@ -6,12 +6,11 @@ use jelly_core::{TxId, TxRecord, WalletEvent};
 
 use super::{PassInputs, TARGET};
 use crate::cursor::{Newest, ScanCursor};
-use crate::rpc::Receipt;
 
 pub(super) fn positions_of<'a>(records: impl Iterator<Item = &'a TxRecord>) -> Vec<Newest> {
     records
         .filter_map(|record| {
-            Some(Newest { height: record.height.value()?, txid: record.txid.value().parse().ok()? })
+            Some(Newest { height: record.height?, txid: record.txid.value().parse().ok()? })
         })
         .collect()
 }
@@ -32,16 +31,9 @@ pub(super) async fn drop_reorganized(
     let mut removed = Vec::new();
     if let Some(highest) = missing.iter().map(|known| known.height).max() {
         let txids: Vec<B256> = missing.iter().map(|known| known.txid).collect();
-        match inputs.in_time(inputs.client.receipts(&txids, highest)).await {
+        match inputs.in_time(inputs.client.unmined(&txids, highest)).await {
             None => {}
-            Some(Ok(receipts)) => {
-                let has_block = |receipt: &Receipt| receipt.landing().is_some();
-                let found = txids.into_iter().zip(receipts);
-                removed = found
-                    .filter(|(_, receipt)| !receipt.as_ref().is_some_and(has_block))
-                    .map(|(txid, _)| txid)
-                    .collect();
-            }
+            Some(Ok(unmined)) => removed = unmined,
             Some(Err(error)) => tracing::warn!(
                 target: TARGET,
                 %error,
@@ -57,10 +49,7 @@ pub(super) async fn drop_reorganized(
     newest.extend(missing.into_iter().filter(|known| !removed.contains(&known.txid)));
     newest.extend(listed);
     let overlap = inputs.params.rescan_overlap_blocks();
-    // The walk reads a gap later, and only then does it find what went missing there.
-    newest.retain(|known| {
-        known.height.saturating_add(overlap) > tip || cursor.frontiers.is_in_gap(known.height)
-    });
+    newest.retain(|known| known.height.saturating_add(overlap) > tip);
     newest.sort_unstable();
     newest.dedup();
     cursor.newest = newest;

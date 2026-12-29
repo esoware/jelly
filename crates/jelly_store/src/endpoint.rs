@@ -14,18 +14,18 @@ const HEALTH: &str = "endpoint health";
 statements! {
     /// Re-adding keeps the pin, because typing an endpoint again shouldn't unpin it.
     ADD =
-        "INSERT INTO endpoint_overrides (chain, url, enabled, pinned) \
-         VALUES (?1, ?2, 1, 0) \
+        "INSERT INTO endpoint_overrides (chain, url, display, enabled, pinned) \
+         VALUES (?1, ?2, ?2, 1, 0) \
          ON CONFLICT (chain, url) DO UPDATE SET enabled = 1";
 
     SET_ENABLED =
-        "INSERT INTO endpoint_overrides (chain, url, enabled, pinned) \
-         VALUES (?1, ?2, ?3, 0) \
+        "INSERT INTO endpoint_overrides (chain, url, display, enabled, pinned) \
+         VALUES (?1, ?2, ?2, ?3, 0) \
          ON CONFLICT (chain, url) DO UPDATE SET enabled = excluded.enabled";
 
     SET_PINNED =
-        "INSERT INTO endpoint_overrides (chain, url, enabled, pinned) \
-         VALUES (?1, ?2, 1, ?3) \
+        "INSERT INTO endpoint_overrides (chain, url, display, enabled, pinned) \
+         VALUES (?1, ?2, ?2, 1, ?3) \
          ON CONFLICT (chain, url) DO UPDATE SET pinned = excluded.pinned";
 
     LIST =
@@ -34,19 +34,25 @@ statements! {
 
     DELETE = "DELETE FROM endpoint_overrides WHERE chain = ?1 AND url = ?2";
 
+    /// `last_error` can hold a node's own text from version 0.4.0 or older, so an update clears it.
     UPSERT_HEALTH =
-        "INSERT INTO endpoint_health (chain, url, score_permille, latency_ms, last_seen) \
-         VALUES (?1, ?2, ?3, ?4, ?5) \
+        "INSERT INTO endpoint_health \
+           (chain, url, score_permille, successes, failures, consecutive_failures, latency_ms, \
+            last_success) \
+         VALUES (?1, ?2, ?3, 0, 0, 0, ?4, ?5) \
          ON CONFLICT (chain, url) DO UPDATE SET \
            score_permille = excluded.score_permille, \
            latency_ms = excluded.latency_ms, \
-           last_seen = excluded.last_seen";
+           last_success = excluded.last_success, \
+           last_failure = NULL, \
+           last_error = NULL";
 
     DELETE_HEALTH = "DELETE FROM endpoint_health WHERE chain = ?1 AND url = ?2";
 
     LIST_HEALTH =
-        "SELECT chain, url, score_permille, latency_ms, last_seen FROM endpoint_health \
-         ORDER BY chain ASC, url ASC";
+        "SELECT chain, url, score_permille, latency_ms, \
+           MAX(COALESCE(last_success, 0), COALESCE(last_failure, 0)) AS last_seen \
+         FROM endpoint_health ORDER BY chain ASC, url ASC";
 }
 
 const CHAIN: Column = Column::new(ENDPOINT, "chain");

@@ -1,6 +1,6 @@
 use jelly_core::{
     AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind, KeyMaterial,
-    PaymentRequest, ScriptKind, SearchPath, SecretText, Transport, check_requestable, phrase_words,
+    PaymentRequest, ScriptKind, SecretText, Transport, check_requestable, phrase_words,
 };
 use jelly_keypair::{
     Ed25519Key, HEX_KEY_FORMAT, decode_keypair_hex, decode_secret_hex, encode_secret_hex,
@@ -8,7 +8,7 @@ use jelly_keypair::{
 };
 use zeroize::Zeroizing;
 
-use crate::address::{TonDestination, master_address, non_bounceable};
+use crate::address::{TonDestination, master_address, non_bounceable, payment_request};
 use crate::config::CHAIN;
 use crate::seed::{decode_ton_seed, is_ton_seed_shape};
 use crate::wallet::{Version, wallet_address};
@@ -20,20 +20,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 607,
     key_kind: KeyKind::Ed25519Seed,
     default_path: "m/44'/607'/{index}'",
-    search_paths: &[
-        SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonV5r1)),
-        SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonV4r2)),
-        SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonTelegram)),
-        SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonV3r2)),
-        SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonV3r1)),
-    ],
-    script_kinds: &[
-        ScriptKind::TonV5r1,
-        ScriptKind::TonV4r2,
-        ScriptKind::TonTelegram,
-        ScriptKind::TonV3r2,
-        ScriptKind::TonV3r1,
-    ],
+    script_kinds: &[ScriptKind::TonV5r1, ScriptKind::TonV4r2, ScriptKind::TonV3r2],
     default_script: Some(ScriptKind::TonV5r1),
     settled_confirmations: 1,
     poll_secs: 4,
@@ -46,14 +33,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "ton",
-    address_family: CHAIN,
-    address_prefixes: &["UQ", "EQ", "Uf", "Ef"],
     explorer_tx_url: Some("https://tonviewer.com/transaction/{txid}"),
     explorer_address_url: Some("https://tonviewer.com/{address}"),
     transports: &[Transport::HttpJsonrpc],
     can_bump_fee: false,
     can_cancel: false,
-    can_sign_messages: false,
     can_reread_history: true,
     can_delete_account: false,
     has_destination_tags: false,
@@ -79,7 +63,7 @@ impl ChainEntry for TonEntry {
     }
 
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
-        TonDestination::parse(value).map(TonDestination::request)
+        payment_request(value)
     }
 
     fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {

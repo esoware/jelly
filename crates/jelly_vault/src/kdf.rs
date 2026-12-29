@@ -1,7 +1,8 @@
 use std::fmt;
 
 use argon2::{Algorithm, Argon2, Version};
-use jelly_core::{SecretText, collect_secret};
+use jelly_core::collect_secret;
+use secrecy::{ExposeSecret as _, SecretString};
 use unicode_normalization::UnicodeNormalization as _;
 use zeroize::Zeroizing;
 
@@ -15,33 +16,29 @@ pub(crate) const KDF_SALT_LEN: usize = 16;
 
 /// Any password is accepted, even an empty one, since the keychain master key is a second
 /// factor.
-pub struct VaultPassword(SecretText);
+pub struct VaultPassword(SecretString);
 
 impl VaultPassword {
-    pub const fn new(value: SecretText) -> Self {
+    pub const fn new(value: SecretString) -> Self {
         Self(value)
     }
 
     /// Vaults are sealed under NFC, since keyboards can type one password as different bytes.
     pub(crate) fn composed(&self) -> Self {
-        Self(self.0.with_str(|typed| copied(&collect_secret(typed.nfc()))))
+        Self(SecretString::from(collect_secret(self.0.expose_secret().nfc()).as_str()))
     }
 
     /// Earlier builds sealed a vault under the bytes as typed, so it opens under those too.
     pub(crate) fn forms(&self) -> Vec<Self> {
-        let decomposed = self.0.with_str(|typed| copied(&collect_secret(typed.nfd())));
+        let typed = self.0.expose_secret();
         let mut forms = vec![self.composed()];
-        for form in [self.0.clone(), decomposed] {
-            if forms.iter().all(|known| known.0 != form) {
+        for form in [typed, collect_secret(typed.nfd()).as_str()].map(SecretString::from) {
+            if forms.iter().all(|known| known.0.expose_secret() != form.expose_secret()) {
                 forms.push(Self(form));
             }
         }
         forms
     }
-}
-
-fn copied(text: &str) -> SecretText {
-    SecretText::new(text.to_owned())
 }
 
 impl fmt::Debug for VaultPassword {
@@ -102,8 +99,11 @@ pub(crate) fn hash_password(
     let argon2_params =
         argon2::Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(KEY_LEN))?;
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    let argon2 = Argon2::new(Algorithm::Argon2id, ARGON2_VERSION, argon2_params);
-    password.0.with_str(|text| argon2.hash_password_into(text.as_bytes(), salt, key.as_mut()))?;
+    Argon2::new(Algorithm::Argon2id, ARGON2_VERSION, argon2_params).hash_password_into(
+        password.0.expose_secret().as_bytes(),
+        salt,
+        key.as_mut(),
+    )?;
     Ok(key)
 }
 
@@ -118,7 +118,7 @@ mod tests {
         "8884716d371c945e36d6b83ce6497917697e41f92ec7595f6e42988661e860b3";
 
     fn password() -> VaultPassword {
-        VaultPassword::new(copied(PASSWORD))
+        VaultPassword::new(SecretString::from(PASSWORD))
     }
 
     #[test]

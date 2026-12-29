@@ -1,7 +1,5 @@
 import type {
-    ChainId,
     EndpointAttempt,
-    ErrorCode,
     FailureKind,
     IpcErrorDetail,
     RejectionKind,
@@ -9,14 +7,12 @@ import type {
     StaleChain,
 } from "@/ipc/bindings.gen.ts"
 import { IpcError } from "@/ipc/client.ts"
-import { chainMeta, chainName, formatAssetAmount } from "@/lib/chain.ts"
+import { chainName, formatAssetAmount } from "@/lib/chain.ts"
 import { formatTimestamp } from "@/lib/format.ts"
 
 const MAX_LISTED_ATTEMPTS = 3
 
 const INTERNAL_FAILURE = "Jelly encountered an internal error."
-
-export const UNRESOLVED_TITLE = "Transaction status unknown"
 
 export const UNRESOLVED_MESSAGE =
     "The transaction may still go through. Check Activity before you send it again."
@@ -46,12 +42,13 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
     address_mismatch: "The key does not match the saved address.",
     storage: "Jelly could not access its files.",
     keychain: "Jelly could not access the system keychain.",
-    vault_missing: "The file with this wallet's keys is missing.",
-    vault_unreadable: "The file with this wallet's keys is damaged.",
-    vault_too_new:
-        "A newer version of Jelly saved this wallet, and this version cannot read it. Its keys are unchanged. Update Jelly to open it.",
+    vault_missing:
+        "The file with this wallet's keys is missing. Put a copy back, or delete this wallet and restore it from its seed phrase.",
+    vault_unreadable:
+        "The file with this wallet's keys is damaged. Put a copy in its place, or delete this wallet and restore it from its seed phrase.",
+    vault_too_new: "A newer version of Jelly saved this wallet. Update Jelly to open it.",
     master_key_missing:
-        "The system keychain has no entry for this wallet, so no password opens it on this computer.",
+        "The system keychain has no entry for this wallet, so no password opens it on this computer. Restore it from its seed phrase.",
     prices_unavailable: "Prices are unavailable right now.",
     token_search_unavailable: "Token search did not answer. Try again, or paste the contract.",
     panic: INTERNAL_FAILURE,
@@ -98,8 +95,6 @@ const SKIP_MESSAGES: Record<SkipReason, (name: string) => string> = {
     no_endpoints: (name) => `No ${name} endpoint is available. Check your endpoint settings.`,
     no_keys: (name) => `This wallet holds no key for ${name}.`,
     build_failed: (name) => `Jelly could not set up ${name}. Check your network settings.`,
-    state_damaged: (name) =>
-        `The ${name} data that Jelly saved for this wallet is damaged. To start over, save a restore height in Settings under Chains. Jelly then no longer follows payments that are on their way.`,
 }
 
 function describeAttempts(attempts: readonly EndpointAttempt[]): string {
@@ -156,35 +151,9 @@ export function describeFailure(error: unknown): string {
     return CODE_MESSAGES[error.code]
 }
 
-const LOW_FEE_REJECTIONS: ReadonlySet<RejectionKind> = new Set<RejectionKind>([
-    "below_relay_fee",
-    "below_incremental_relay_fee",
-    "replacement_underpriced",
-])
-
-export function describeResendFailure(error: IpcError, chain: ChainId): string {
-    if (error.detail?.kind === "rejected") {
-        if (!LOW_FEE_REJECTIONS.has(error.detail.rejection)) {
-            return "The network refused it. It is still pending."
-        }
-        const refusal = "The network refused it because its fee is too low. It is still pending."
-        return chainMeta(chain).canCancel ? `${refusal} Bump its fee instead.` : refusal
-    }
-    return error.code === "endpoints_down"
-        ? "No server answered. Try again."
-        : describeFailure(error)
-}
-
-export function describeStaleChain({ chain, code, lastSyncedUnixSecs }: StaleChain): string {
-    const name = chainName(chain)
-    const reasons: Partial<Record<ErrorCode, string>> = {
-        protocol_too_new: `${name} has moved to a version this Jelly does not know. Update Jelly to keep it in sync.`,
-        no_adapter: SKIP_MESSAGES.state_damaged(name),
-    }
-    const reason = reasons[code] ?? CODE_MESSAGES[code]
-    const lastSync =
-        lastSyncedUnixSecs === null
-            ? "It has not synced since you unlocked the wallet."
-            : `It last synced on ${formatTimestamp(lastSyncedUnixSecs)}.`
-    return `${reason} ${lastSync}`
+export function describeStaleChain({ code, lastSyncedUnixSecs }: StaleChain): string {
+    const reason = CODE_MESSAGES[code]
+    return lastSyncedUnixSecs === null
+        ? reason
+        : `${reason} It last synced on ${formatTimestamp(lastSyncedUnixSecs)}.`
 }

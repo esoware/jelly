@@ -104,18 +104,6 @@ impl TempVault {
         fs::write(&self.path, bytes).expect("the file is written");
     }
 
-    pub(crate) fn state_path(&self) -> PathBuf {
-        self.path.with_file_name("wallet.vault.state")
-    }
-
-    pub(crate) fn install_state(&self, bytes: &[u8]) {
-        fs::write(self.state_path(), bytes).expect("the file is written");
-    }
-
-    pub(crate) fn read_state(&self) -> Vec<u8> {
-        fs::read(self.state_path()).expect("the state file exists")
-    }
-
     pub(crate) fn read_file(&self) -> Vec<u8> {
         fs::read(&self.path).expect("the vault file exists")
     }

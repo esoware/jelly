@@ -7,70 +7,51 @@ use jelly_core::{Clock, Deadline, EndpointLabel};
 use jelly_net::{HttpRequest, NetError, Network, RetryAfter};
 use parking_lot::Mutex;
 
+use crate::candle::CandleRequest;
 use crate::error::PriceError;
-use crate::{kraken, llama};
+use crate::kraken;
+use crate::llama::{self, TokenQuoteRequest};
+use crate::quote::QuoteRequest;
 
 const HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Provider {
-    Kraken,
-    DefiLlama,
-}
-
-impl Provider {
-    const fn host(self) -> &'static str {
-        match self {
-            Self::Kraken => kraken::HOST,
-            Self::DefiLlama => llama::HOST,
-        }
-    }
-
-    fn label(self) -> EndpointLabel {
-        EndpointLabel::new("https", self.host(), None)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PriceRequest {
-    provider: Provider,
-    url: String,
-    max_bytes: usize,
-}
-
-impl PriceRequest {
-    pub(crate) fn new(provider: Provider, path: &str, max_bytes: usize) -> Self {
-        Self { provider, url: format!("https://{}{path}", provider.host()), max_bytes }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn provider(&self) -> Provider {
-        self.provider
-    }
-
-    #[cfg(test)]
-    pub(crate) fn url(&self) -> &str {
-        &self.url
-    }
-}
-
 #[async_trait]
 pub trait Fetch: Send + Sync + fmt::Debug {
-    async fn fetch(&self, request: &PriceRequest) -> Result<String, PriceError>;
+    async fn fetch_quotes(&self, request: &QuoteRequest) -> Result<String, PriceError>;
+
+    async fn fetch_candles(&self, request: &CandleRequest) -> Result<String, PriceError>;
+
+    async fn fetch_tokens(&self, request: &TokenQuoteRequest) -> Result<String, PriceError>;
 }
 
 #[async_trait]
 impl Fetch for Network {
-    async fn fetch(&self, request: &PriceRequest) -> Result<String, PriceError> {
-        let PriceRequest { provider, url, max_bytes } = request;
-        let get = HttpRequest::get()
-            .with_timeout(REQUEST_TIMEOUT)
-            .with_headers(HEADERS)
-            .with_max_bytes(*max_bytes);
-        Ok(self.prices_http().send_to(&provider.label(), url, get).await?.into_body()?)
+    async fn fetch_quotes(&self, request: &QuoteRequest) -> Result<String, PriceError> {
+        get(self, &kraken::label(), &request.url(), QuoteRequest::MAX_BYTES).await
     }
+
+    async fn fetch_candles(&self, request: &CandleRequest) -> Result<String, PriceError> {
+        get(self, &kraken::label(), request.url(), CandleRequest::MAX_BYTES).await
+    }
+
+    async fn fetch_tokens(&self, request: &TokenQuoteRequest) -> Result<String, PriceError> {
+        get(self, &llama::label(), request.url(), TokenQuoteRequest::MAX_BYTES).await
+    }
+}
+
+async fn get(
+    network: &Network,
+    label: &EndpointLabel,
+    url: &str,
+    max_bytes: usize,
+) -> Result<String, PriceError> {
+    let request = HttpRequest::get()
+        .with_timeout(REQUEST_TIMEOUT)
+        .with_headers(HEADERS)
+        .with_max_bytes(max_bytes);
+    Ok(network.http().send_to(label, url, request).await?.into_body()?)
 }
 
 /// A provider's rate limit doesn't know which loop asked.
@@ -91,22 +72,19 @@ impl RestingFetch {
             llama_rest: Mutex::new(Deadline::EXPIRED),
         }
     }
-}
 
-#[async_trait]
-impl Fetch for RestingFetch {
-    async fn fetch(&self, request: &PriceRequest) -> Result<String, PriceError> {
-        let rest = match request.provider {
-            Provider::Kraken => &self.kraken_rest,
-            Provider::DefiLlama => &self.llama_rest,
-        };
+    async fn send(
+        &self,
+        rest: &Mutex<Deadline>,
+        endpoint: EndpointLabel,
+        request: impl Future<Output = Result<String, PriceError>> + Send,
+    ) -> Result<String, PriceError> {
         let remaining = rest.lock().remaining(self.clock.as_ref());
         if !remaining.is_zero() {
             let retry_after = Some(RetryAfter::After(remaining));
-            let endpoint = request.provider.label();
             return Err(NetError::RateLimited { endpoint, retry_after }.into());
         }
-        let answer = self.fetch.fetch(request).await;
+        let answer = request.await;
         if let Err(error) = &answer
             && let Ok(now_unix_secs) = self.clock.now_secs()
             && let Some(wait) = error.retry_after(now_unix_secs)
@@ -119,6 +97,21 @@ impl Fetch for RestingFetch {
     }
 }
 
+#[async_trait]
+impl Fetch for RestingFetch {
+    async fn fetch_quotes(&self, request: &QuoteRequest) -> Result<String, PriceError> {
+        self.send(&self.kraken_rest, kraken::label(), self.fetch.fetch_quotes(request)).await
+    }
+
+    async fn fetch_candles(&self, request: &CandleRequest) -> Result<String, PriceError> {
+        self.send(&self.kraken_rest, kraken::label(), self.fetch.fetch_candles(request)).await
+    }
+
+    async fn fetch_tokens(&self, request: &TokenQuoteRequest) -> Result<String, PriceError> {
+        self.send(&self.llama_rest, llama::label(), self.fetch.fetch_tokens(request)).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -126,9 +119,8 @@ mod tests {
     use jelly_core::{ChainId, Coin, CustomToken, test_util::FakeClock};
 
     use super::*;
-    use crate::candle::{CandleInterval, CandleRequest};
+    use crate::candle::CandleInterval;
     use crate::fixtures::{planned, rate_limited};
-    use crate::llama::TokenQuoteRequest;
     use crate::ticker::Ticker;
 
     #[derive(Debug, Default)]
@@ -141,17 +133,19 @@ mod tests {
 
     #[async_trait]
     impl Fetch for LimitedFetch {
-        async fn fetch(&self, request: &PriceRequest) -> Result<String, PriceError> {
-            let requests = match request.provider {
-                Provider::Kraken => &self.kraken_requests,
-                Provider::DefiLlama => &self.llama_requests,
-            };
-            requests.fetch_add(1, Ordering::SeqCst);
-            if request.url.contains("/Ticker") {
-                Err(rate_limited(WAIT))
-            } else {
-                Ok(String::new())
-            }
+        async fn fetch_quotes(&self, _request: &QuoteRequest) -> Result<String, PriceError> {
+            self.kraken_requests.fetch_add(1, Ordering::SeqCst);
+            Err(rate_limited(WAIT))
+        }
+
+        async fn fetch_candles(&self, _request: &CandleRequest) -> Result<String, PriceError> {
+            self.kraken_requests.fetch_add(1, Ordering::SeqCst);
+            Ok(String::new())
+        }
+
+        async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
+            self.llama_requests.fetch_add(1, Ordering::SeqCst);
+            Ok(String::new())
         }
     }
 
@@ -165,20 +159,20 @@ mod tests {
         );
         let bitcoin = Ticker::of(Coin::Btc);
         let candles = CandleRequest::asset(bitcoin, CandleInterval::Day);
-        fetch.fetch(planned(&[bitcoin]).request()).await.unwrap_err();
+        fetch.fetch_quotes(&planned(&[bitcoin])).await.unwrap_err();
 
         clock.advance(WAIT / 4);
-        let refusal = fetch.fetch(candles.request()).await.unwrap_err();
+        let refusal = fetch.fetch_candles(&candles).await.unwrap_err();
         assert_eq!(refusal.retry_after(0), Some(WAIT * 3 / 4), "what is left of the wait");
         assert_eq!(limited.kraken_requests.load(Ordering::SeqCst), 1);
 
         let token = CustomToken::new(ChainId::Ethereum, &format!("0x{:040x}", 1), 18).unwrap();
         let tokens = TokenQuoteRequest::for_tokens(&[token].into());
-        fetch.fetch(tokens[0].request()).await.expect("another provider set no wait");
+        fetch.fetch_tokens(&tokens[0]).await.expect("another provider set no wait");
         assert_eq!(limited.llama_requests.load(Ordering::SeqCst), 1);
 
         clock.advance(WAIT * 3 / 4);
-        fetch.fetch(candles.request()).await.expect("the wait is over");
+        fetch.fetch_candles(&candles).await.expect("the wait is over");
         assert_eq!(limited.kraken_requests.load(Ordering::SeqCst), 2);
     }
 }

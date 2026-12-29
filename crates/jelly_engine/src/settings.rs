@@ -6,12 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jelly_core::{
-    AssetId, ChainId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token,
+    AssetId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token, TokenId,
     wire_enum,
 };
 use jelly_vault::replace_file;
@@ -134,11 +133,6 @@ impl Default for StoredSettings {
 }
 
 impl StoredSettings {
-    fn adopt_listed(&mut self) {
-        let shown = take(&mut self.shown_tokens);
-        self.shown_tokens = shown.into_iter().map(Token::or_listed).collect();
-    }
-
     fn show_asset(&mut self, asset: AssetId) {
         self.shown_tokens.retain(|token| token.chain() != asset.chain());
         if let AssetId::Token(token) = asset {
@@ -194,7 +188,13 @@ impl Settings {
                 });
             }
         };
-        settings.adopt_listed();
+        // Jelly may list a token by now that the user added.
+        let listed = |token: &Token| TokenId::at(token.chain(), token.contract());
+        settings.shown_tokens = settings
+            .shown_tokens
+            .iter()
+            .map(|token| listed(token).map_or(*token, Token::Listed))
+            .collect();
         Ok(Self { path, current: RwLock::new(settings) })
     }
 
@@ -243,13 +243,13 @@ impl WalletEngine {
 
     pub async fn set_etherscan_api_key(&self, key: Option<SecretText>) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.etherscan_api_key = key).await?;
-        self.endpoints_changed(&ChainId::ALL);
+        self.endpoints_changed();
         Ok(())
     }
 
     pub async fn set_trongrid_api_key(&self, key: Option<SecretText>) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.trongrid_api_key = key).await?;
-        self.endpoints_changed(&ChainId::ALL);
+        self.endpoints_changed();
         Ok(())
     }
 
@@ -267,7 +267,7 @@ impl WalletEngine {
 
     pub async fn set_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.proxy = proxy).await?;
-        self.endpoints_changed(&ChainId::ALL);
+        self.endpoints_changed();
         Ok(())
     }
 
@@ -294,7 +294,7 @@ fn auto_lock_duration(minutes: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{CustomToken, TokenId};
+    use jelly_core::{ChainId, CustomToken};
 
     use super::*;
 
@@ -368,20 +368,6 @@ mod tests {
             read.shown_tokens,
             BTreeSet::from([Token::Listed(TokenId::UsdcSpl), Token::Custom(custom)])
         );
-    }
-
-    #[tokio::test]
-    async fn bug_a_shown_token_the_user_added_stays_shown_once_jelly_lists_it() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut stored = StoredSettings::default();
-        let contract = TokenId::UsdtTrc20.contract();
-        let custom = CustomToken::new(ChainId::Tron, contract, 6).unwrap();
-        stored.show_asset(AssetId::Token(custom.into()));
-        let saved = serde_json::to_vec(&stored).unwrap();
-        fs::write(directory.path().join(SETTINGS_FILE), saved).unwrap();
-        let settings = Settings::load(directory.path()).unwrap();
-        let shown = settings.read(|stored| stored.shown_tokens.clone()).await;
-        assert_eq!(shown, BTreeSet::from([Token::Listed(TokenId::UsdtTrc20)]));
     }
 
     #[test]

@@ -3,7 +3,6 @@
 mod adapter;
 mod address;
 mod client;
-mod coins;
 mod config;
 mod cursor;
 mod entry;
@@ -30,6 +29,5 @@ pub use crate::adapter::ZcashAdapter;
 pub use crate::entry::{ENTRY, SPEC};
 pub use crate::error::ZcashError;
 pub use crate::node::ZcashNode;
-pub use crate::payload::HeldCoins;
 pub use crate::route::Route;
 pub use crate::wiring::{build, probe};

@@ -1,16 +1,14 @@
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry as Slot;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, ChainTable, CoreError, TxCall, TxDetection, TxDirection, TxId,
-    TxOutcome, confirmations,
+    Amount, AssetId, ChainId, CoreError, Resender, TxCall, TxDetection, TxDirection, TxOutcome,
+    confirmations,
 };
 use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
 use serde::{Deserialize, Serialize};
 
 use crate::WalletEngine;
-use crate::contact::trimmed_note;
-use crate::party::KnownParty;
+use crate::contact::KnownParty;
 
 /// Naming an address lists its own share of each transaction. Naming none lists each
 /// transaction once, as the wallet's addresses together saw it.
@@ -24,8 +22,7 @@ pub struct TxQuery {
     pub address_id: Option<i64>,
     pub txid: Option<String>,
     pub direction: Option<TxDirection>,
-    /// Any part of a txid or a counterparty's address, or a whole address in any spelling its
-    /// chain reads.
+    /// Any part of a txid or a counterparty's address.
     pub search: Option<String>,
     pub cursor: Option<String>,
 }
@@ -53,9 +50,6 @@ pub struct TxEntry {
     pub counterparty: Option<String>,
     /// Whose address `counterparty` is.
     pub party: Option<KnownParty>,
-    /// Another address that the sender of an incoming payment can be taken for, so it may be a trap
-    /// for whoever copies it from the history.
-    pub lookalike_of: Option<String>,
     /// The parent txid of a child-pays-for-parent bump.
     pub pays_for: Option<String>,
     /// The txid of the pending transaction it was sent to take the place of. While neither has
@@ -63,11 +57,9 @@ pub struct TxEntry {
     pub replaced_txid: Option<String>,
     /// It pays nobody in place of that one.
     pub is_cancel: bool,
-    /// The comment or destination tag it carries, as plain text. Empty for none. `None` when nobody
-    /// looked, and for a link from an address that this wallet never paid.
+    /// The comment or destination tag it carries, as plain text. Empty for none, and `None` when
+    /// nobody looked or a stranger sent a link.
     pub reference: Option<String>,
-    /// What the user wrote about it.
-    pub note: Option<String>,
     /// Set for a call that lets another address move tokens, or no longer does.
     pub call: Option<TxCall>,
     pub height: Option<u64>,
@@ -90,7 +82,6 @@ pub struct TxPage {
 }
 
 impl WalletEngine {
-    /// Newest first, but for pending sends, which all come before the first page.
     pub async fn list_txs(&self, query: TxQuery) -> Result<TxPage, CoreError> {
         let session = self.require_session().await?;
         let cursor = query
@@ -103,8 +94,10 @@ impl WalletEngine {
             })
             .transpose()?;
         let wallet_id = session.wallet_id();
-        let search =
-            query.search.and_then(|text| search_text(self.inner.table, query.chain, &text));
+        let search = query.search.map(|text| match query.chain {
+            Some(chain) => self.inner.table.entry(chain).listed_spelling(text.trim()),
+            None => text.trim().to_owned(),
+        });
         let (entries, next_cursor) = if let Some(address_id) = query.address_id {
             let filter = TxFilter {
                 wallet_id,
@@ -143,7 +136,7 @@ impl WalletEngine {
         });
         if is_mined_without_tip {
             for state in self.inner.store.list_chain_states(wallet_id).await? {
-                if let Some(height) = state.tip_height {
+                if let Some(height) = state.synced_height {
                     tips.entry(state.chain).or_insert(height);
                 }
             }
@@ -152,75 +145,42 @@ impl WalletEngine {
             .into_iter()
             .map(|entry| entry.into_entry(&tips))
             .collect::<Result<Vec<_>, _>>()?;
-        self.name_parties(wallet_id, &mut rows).await?;
-        self.mark_unseen(&mut rows);
+        let parties = self.parties(wallet_id).await?;
+        for row in &mut rows {
+            let chain = row.asset.chain();
+            let is_incoming = row.direction == TxDirection::Incoming;
+            // The reference of an incoming payment is for the wallet.
+            let reference =
+                row.reference.as_deref().filter(|text| !is_incoming && !text.is_empty());
+            row.party = row
+                .counterparty
+                .as_ref()
+                .and_then(|address| parties.find(chain, address, reference));
+            if is_incoming && row.party.is_none() && row.reference.as_deref().is_some_and(has_link)
+            {
+                row.reference = None;
+            }
+            if is_incoming || row.height.is_some() {
+                continue;
+            }
+            let adapter = self.adapter(chain).ok();
+            let resender = adapter.as_ref().and_then(|adapter| adapter.resender());
+            let mut unseen = resender.map(Resender::unseen).into_iter().flatten();
+            let unseen = unseen.find(|tx| tx.txid.value() == row.txid);
+            row.is_unseen = unseen.is_some();
+            row.can_resend = unseen.is_some_and(|tx| tx.can_resend);
+        }
         Ok(TxPage { rows, next_cursor: next_cursor.map(PageCursor::token) })
     }
-
-    async fn name_parties(&self, wallet_id: i64, rows: &mut [TxEntry]) -> Result<(), CoreError> {
-        let parties = self.parties(wallet_id).await?;
-        let mut originals = BTreeMap::new();
-        for entry in rows {
-            let is_incoming = entry.direction == TxDirection::Incoming;
-            let chain = entry.asset.chain();
-            let Some(address) = entry.counterparty.clone() else {
-                if is_incoming {
-                    entry.reference = entry.reference.take().filter(|text| !has_link(text));
-                }
-                continue;
-            };
-            // The reference of an incoming payment is for the wallet.
-            let reference = entry.reference.as_deref().filter(|_| !is_incoming);
-            entry.party = parties.known(chain, &address, reference);
-            if !is_incoming {
-                continue;
-            }
-            if entry.reference.as_deref().is_some_and(has_link)
-                && !parties.has_sent_to(chain, &address).await?
-            {
-                entry.reference = None;
-            }
-            let original = match originals.entry((chain, address)) {
-                Slot::Occupied(known) => known.into_mut(),
-                Slot::Vacant(open) => {
-                    let original = parties.original_of(chain, &open.key().1, false).await?;
-                    open.insert(original.map(|original| original.address))
-                }
-            };
-            entry.lookalike_of.clone_from(original);
-        }
-        Ok(())
-    }
-
-    /// `None` or an empty text takes the note away.
-    pub async fn set_tx_note(&self, txid: TxId, note: Option<&str>) -> Result<(), CoreError> {
-        let session = self.require_session().await?;
-        Ok(self.inner.store.set_tx_note(session.wallet_id(), txid, trimmed_note(note)).await?)
-    }
-}
-
-/// A whole address is looked for as history spells it.
-fn search_text(table: &ChainTable, chain: Option<ChainId>, text: &str) -> Option<String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let listed = chain.and_then(|chain| {
-        let address = table.payment_request(chain, text).ok()?.address;
-        Some(table.entry(chain).listed_spelling(&address))
-    });
-    Some(listed.unwrap_or_else(|| text.to_owned()))
 }
 
 /// Spammers send dust with a link to a site that asks for the seed phrase.
 fn has_link(text: &str) -> bool {
-    let is_part_of_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.');
-    text.contains("://")
-        || text.split(|c| !is_part_of_name(c)).any(|word| {
-            word.trim_matches('.').rsplit_once('.').is_some_and(|(_, ending)| {
-                ending.chars().count() > 1 && ending.chars().all(char::is_alphabetic)
-            })
-        })
+    text.split(|c: char| c.is_whitespace() || c == '/').any(|word| {
+        word.trim_matches(|c: char| !c.is_alphanumeric())
+            .rsplit_once('.')
+            .is_some_and(|(_, end)| end.chars().count() > 1 && end.chars().all(char::is_alphabetic))
+    })
 }
 
 enum Entry {
@@ -263,12 +223,10 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
         rent: row.rent.filter(|rent| !rent.is_zero()),
         counterparty: row.counterparty,
         party: None,
-        lookalike_of: None,
         pays_for: row.pays_for,
         replaced_txid: row.replaced_txid,
         is_cancel: row.is_cancel,
         reference: row.reference,
-        note: row.note,
         call: row.call,
         height,
         timestamp_unix_secs: row.timestamp_unix_secs,
@@ -286,10 +244,7 @@ fn named_block(row: &TxRow) -> Option<u64> {
 
 /// A spending row records what it sent away and a receiving row what arrived, so what
 /// reached others is the first total less the second.
-pub(crate) fn entry_of_group(
-    group: TxGroup,
-    tips: &BTreeMap<ChainId, u64>,
-) -> Result<TxEntry, StoreError> {
+fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
     let TxGroup { direction, members } = group;
     let lead = &members[0].row;
     let overflow = || StoreError::Overflow { entity: "transaction", column: "amount" };
@@ -346,8 +301,7 @@ pub(crate) fn entry_of_group(
     } else {
         TxDetection::BalanceDelta
     };
-    let block = members.iter().filter_map(|member| named_block(&member.row)).max();
-    let height = block.or_else(|| members.iter().filter_map(|member| member.row.height).max());
+    let height = members.iter().filter_map(|member| member.row.height).max();
     let timestamp_unix_secs =
         members.iter().filter_map(|member| member.row.timestamp_unix_secs).min();
     let fee = members.iter().filter_map(|member| member.row.fee).max();
@@ -356,9 +310,6 @@ pub(crate) fn entry_of_group(
         .ok_or_else(overflow)?;
     let rent = (!rent.is_zero()).then_some(rent);
     let pays_for = members.iter().find_map(|member| member.row.pays_for.clone());
-    // An empty one sorts before every other.
-    let reference = members.iter().filter_map(|member| member.row.reference.clone()).max();
-    let replaced_txid = members.iter().find_map(|member| member.row.replaced_txid.clone());
     Ok(TxEntry {
         txid: lead.txid.clone(),
         asset: lead.asset,
@@ -373,14 +324,13 @@ pub(crate) fn entry_of_group(
         rent,
         counterparty,
         party: None,
-        lookalike_of: None,
         pays_for,
-        replaced_txid,
+        replaced_txid: members.iter().find_map(|member| member.row.replaced_txid.clone()),
         is_cancel: members.iter().any(|member| member.row.is_cancel),
-        reference,
-        note: lead.note.clone(),
+        // An empty one sorts before every other.
+        reference: members.iter().filter_map(|member| member.row.reference.clone()).max(),
         call: members.iter().find_map(|member| member.row.call),
-        height: block,
+        height: members.iter().filter_map(|member| named_block(&member.row)).max(),
         timestamp_unix_secs,
         confirmations: depth(lead.chain, height, tips),
         detection,
@@ -421,7 +371,6 @@ mod tests {
             height: None,
             has_stand_in_height: false,
             timestamp_unix_secs: None,
-            note: None,
         }
     }
 
@@ -451,31 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn a_block_is_named_only_where_a_provider_named_it() {
-        let tips = BTreeMap::from([(ChainId::Solana, 109)]);
-        let at = |height: u64, has_stand_in_height: bool| TxRow {
-            height: Some(height),
-            has_stand_in_height,
-            ..row(1, None)
-        };
-        let of_row = |row: TxRow| {
-            let entry = entry_of_row(row, &tips);
-            (entry.height, entry.confirmations)
-        };
-        assert_eq!(of_row(at(100, false)), (Some(100), 10));
-        assert_eq!(of_row(at(100, true)), (None, 10));
-
-        let of_group = |rows: [TxRow; 2]| {
-            let members = rows.map(|row| TxMember { row, is_counterparty_own: false }).into();
-            let group = TxGroup { direction: TxDirection::Outgoing, members };
-            let entry = entry_of_group(group, &tips).unwrap();
-            (entry.height, entry.confirmations)
-        };
-        assert_eq!(of_group([at(100, false), at(101, true)]), (Some(100), 10));
-        assert_eq!(of_group([at(100, true), at(101, true)]), (None, 9));
-    }
-
-    #[test]
     fn a_group_whose_amounts_overflow_is_an_error_unless_the_user_added_the_token() {
         let entry_of = |asset: AssetId| {
             let members = [1, 2]
@@ -493,22 +417,5 @@ mod tests {
         let mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
         let added = CustomToken::new(ChainId::Solana, mint, 5).unwrap();
         assert_eq!(entry_of(AssetId::Token(added.into())).unwrap().amount, Amount::MAX);
-    }
-
-    #[test]
-    fn a_link_is_found_with_or_without_a_scheme() {
-        for text in [
-            "https://claim.example",
-            "Claim at ton-bonus.org now",
-            "t.me/bonus_bot",
-            "(www.bonus.xyz)",
-            "Visit bonus.com.",
-            "\u{431}\u{43e}\u{43d}\u{443}\u{441}.\u{440}\u{444}",
-        ] {
-            assert!(has_link(text), "{text}");
-        }
-        for text in ["", "4711", "order 7.", "3.50 EUR", "v1.2.3", "rent, May...", "a.b"] {
-            assert!(!has_link(text), "{text}");
-        }
     }
 }

@@ -1,5 +1,4 @@
 import { appendClassName } from "@/lib/class-name.ts"
-import { withoutPrefix } from "@/lib/format.ts"
 import { TooltipText } from "@/ui/tooltip.tsx"
 
 const TAIL_CHARS = 6
@@ -11,7 +10,7 @@ interface MiddleTruncateProps {
 }
 
 export function MiddleTruncate({ value, hasTooltip = true, className }: MiddleTruncateProps) {
-    const shown = withoutPrefix(value)
+    const shown = value.slice(value.indexOf(":") + 1)
     const cut = Math.max(0, shown.length - TAIL_CHARS)
     return (
         <TooltipText

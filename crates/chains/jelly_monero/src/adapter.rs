@@ -3,34 +3,31 @@ use std::fmt;
 use std::future::pending;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink, FeeQuote,
-    KeyMaterial, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
+    FeeQuote, KeyMaterial, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx, WatchedAddress,
+    duration_millis, sole_key,
 };
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
-use zeroize::Zeroizing;
 
 use crate::account::MoneroAccount;
 use crate::broadcast::BroadcastReply;
 use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
-use crate::decoys::{Candidate, Distribution, OutputPlace, RingMaker};
+use crate::decoys::{Candidate, Distribution, RingMaker};
 use crate::error::MoneroError;
 use crate::fee::FeeLadder;
 use crate::node::{Delivery, MoneroNode, broadcast_through_ring};
-use crate::params::{ASSET, check_chain};
+use crate::params::check_chain;
 use crate::pending::InFlight;
-use crate::select::{Coin, Selection, Shortfall, select};
-use crate::send::Request;
 use crate::sign::{Signed, parse_signed, sign};
 use crate::state::{OwnedOutput, ScanState, timelock_now_secs};
 use crate::subaddress::Subaddress;
-use crate::sync::{Carried, Pass, Passed};
+use crate::sync::{Carried, Pass};
 use crate::watched::Watched;
 use crate::{fee, send, sync};
 
@@ -43,6 +40,7 @@ const MAX_RING_LAG_BLOCKS: u64 = 10;
 
 const FEE_TTL: Duration = Duration::from_secs(120);
 const DISTRIBUTION_TTL: Duration = Duration::from_secs(600);
+const LOOKAHEAD_STEP: u32 = 200;
 
 /// Has no `PendingTracker`. Builds reserve nothing, so two builds can share inputs, and a
 /// broadcast reserves its inputs before it sends.
@@ -57,11 +55,8 @@ pub struct MoneroAdapter {
     awaiting_broadcast: Mutex<VecDeque<Signed>>,
     fees: AsyncMutex<Option<Cached<FeeLadder>>>,
     distribution: AsyncMutex<Option<Cached<Arc<Distribution>>>>,
-    /// Two builds at once could draw a ring each for one coin.
-    building: AsyncMutex<()>,
     /// Its lock also makes `sync` single-flight.
     carried: AsyncMutex<Carried>,
-    should_go_on: AtomicBool,
 }
 
 struct FirstAttempt<'a> {
@@ -83,8 +78,13 @@ impl Drop for FirstAttempt<'_> {
 #[derive(Debug)]
 struct Cached<T> {
     value: T,
-    /// Counts from the answer, since a slow one could outlast its own window.
-    expires: Deadline,
+    at_millis: u64,
+}
+
+impl<T> Cached<T> {
+    fn is_fresh(&self, now_millis: u64, ttl: Duration) -> bool {
+        now_millis.saturating_sub(self.at_millis) < duration_millis(ttl)
+    }
 }
 
 impl fmt::Debug for MoneroAdapter {
@@ -131,9 +131,7 @@ impl MoneroAdapter {
             awaiting_broadcast: Mutex::new(VecDeque::new()),
             fees: AsyncMutex::new(None),
             distribution: AsyncMutex::new(None),
-            building: AsyncMutex::new(()),
             carried,
-            should_go_on: AtomicBool::new(false),
         })
     }
 
@@ -151,29 +149,33 @@ impl MoneroAdapter {
         let mut guard = self.state.lock();
         let mut has_widened = false;
         for subaddress in wanted {
-            has_widened |= guard.widen(subaddress, self.config.lookahead());
+            has_widened |= guard.widen(subaddress, LOOKAHEAD_STEP);
+        }
+        if has_widened {
+            guard.read_again();
         }
         has_widened
     }
 
     async fn ladder(&self) -> Result<FeeLadder, MoneroError> {
         let mut guard = self.fees.lock().await;
+        let now_millis = self.clock.elapsed_millis();
         if let Some(cached) = guard.as_ref()
-            && !cached.expires.is_expired(self.clock.as_ref())
+            && cached.is_fresh(now_millis, FEE_TTL)
         {
             return Ok(cached.value.clone());
         }
         let ladder = self.node.fee_ladder().await?;
-        let expires = self.clock.deadline_in(FEE_TTL);
-        *guard = Some(Cached { value: ladder.clone(), expires });
+        *guard = Some(Cached { value: ladder.clone(), at_millis: now_millis });
         Ok(ladder)
     }
 
     async fn distribution(&self, major: u32) -> Result<Arc<Distribution>, MoneroError> {
         let mut guard = self.distribution.lock().await;
+        let now_millis = self.clock.elapsed_millis();
         let oldest_height = self.state.lock().tip_height().saturating_sub(MAX_RING_LAG_BLOCKS);
         if let Some(cached) = guard.as_ref()
-            && !cached.expires.is_expired(self.clock.as_ref())
+            && cached.is_fresh(now_millis, DISTRIBUTION_TTL)
             && cached.value.height() >= oldest_height
         {
             let has_unlocked_since = self.state.lock().has_unlocked_since(
@@ -187,18 +189,8 @@ impl MoneroAdapter {
         }
         // A node that hasn't reached this height refuses it, and the pool asks the next one.
         let height = self.node.tip_height().await?.max(oldest_height);
-        let own: Vec<OutputPlace> = {
-            let guard = self.state.lock();
-            let now_secs = timelock_now_secs(self.clock.as_ref());
-            guard
-                .spendable_outputs(major, height, now_secs)
-                .into_iter()
-                .map(OwnedOutput::place)
-                .collect()
-        };
-        let fetched = Arc::new(self.node.distribution(height, &own).await?);
-        let expires = self.clock.deadline_in(DISTRIBUTION_TTL);
-        *guard = Some(Cached { value: Arc::clone(&fetched), expires });
+        let fetched = Arc::new(self.node.distribution(height).await?);
+        *guard = Some(Cached { value: Arc::clone(&fetched), at_millis: now_millis });
         Ok(fetched)
     }
 
@@ -213,7 +205,7 @@ impl MoneroAdapter {
     /// than every decoy in its ring.
     fn plan(
         &self,
-        parsed: &Request,
+        parsed: &send::Request,
         ladder: &FeeLadder,
         ring_height: u64,
     ) -> Result<send::Plan, MoneroError> {
@@ -222,30 +214,16 @@ impl MoneroAdapter {
         let from = self.account.address(major, minor);
         let now = timelock_now_secs(self.clock.as_ref());
         let guard = self.state.lock();
-        let spendable_outputs = guard.spendable_outputs(major, ring_height, now);
-        let coins: Vec<Coin> = spendable_outputs.iter().copied().map(Coin::from).collect();
-        let Selection { coins: chosen, input_count, left_out } =
-            select(&coins, parsed.subaddress, parsed.target_piconero, rate, self.config.max_inputs)
-                .map_err(|shortfall| match shortfall {
-                    Shortfall::Funds { needed, available } => {
-                        MoneroError::InsufficientFunds { asset: ASSET, needed, available }
-                    }
-                    Shortfall::Inputs => {
-                        MoneroError::TooManyInputs { maximum: self.config.max_inputs }
-                    }
-                })?;
-        let candidates = chosen
+        let spendable = guard.spendable_outputs(major, ring_height, now);
+        let mut coins = parsed.coins(spendable, rate, self.config.max_inputs);
+        let left_out = coins.split_off(coins.len().min(self.config.max_inputs));
+        let left_out = left_out.into_iter().map(|coin| u128::from(coin.amount())).sum();
+        let candidates = coins
             .into_iter()
-            .map(|at| {
-                let owned = spendable_outputs[at];
-                let key_image = owned.key_image();
-                Candidate {
-                    place: owned.place(),
-                    subaddress: owned.subaddress(),
-                    output: owned.output().clone(),
-                    key_image,
-                    ring: guard.sends().rings().get(&key_image).cloned(),
-                }
+            .map(|owned| Candidate {
+                output: owned.output().clone(),
+                key_image: owned.key_image(),
+                subaddress: owned.subaddress(),
             })
             .collect();
         Ok(send::Plan {
@@ -256,8 +234,7 @@ impl MoneroAdapter {
             priority,
             rate,
             candidates,
-            input_count,
-            left_out,
+            left_out: Amount::from_base_units(left_out),
             balance: guard.account_balance(major, ring_height, now),
             scan_gap: ring_height.max(guard.tip_height()).saturating_sub(guard.synced_height()),
         })
@@ -291,7 +268,6 @@ impl MoneroAdapter {
         let Signed {
             tx,
             txid,
-            tx_key,
             endpoint,
             key_images,
             build_height,
@@ -312,9 +288,7 @@ impl MoneroAdapter {
                 amount_piconero,
                 recipient,
                 subaddress,
-                tx_key: Some(tx_key),
                 endpoint,
-                offered_at_height: None,
             });
         }
         let mut attempt = FirstAttempt { state: &self.state, txid, is_reserved: false };
@@ -335,12 +309,6 @@ impl ChainAdapter for MoneroAdapter {
         let watched = Watched::from(addresses);
         // Lock order is state, then watched.
         let has_widened = self.widen_to(watched.subaddresses());
-        {
-            let mut guard = self.state.lock();
-            for subaddress in watched.subaddresses() {
-                guard.note_listed(subaddress);
-            }
-        }
         *self.watched.write() = Arc::new(watched);
         if has_widened {
             tracing::info!(
@@ -352,13 +320,14 @@ impl ChainAdapter for MoneroAdapter {
         Ok(())
     }
 
+    /// Has no timeout of its own. The engine's watchdog is the hard cutoff, and a timeout
+    /// at the deadline would discard the progress made.
     async fn sync(
         &self,
         deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut carried = self.carried.lock().await;
-        self.should_go_on.store(false, Ordering::Release);
         let watched = Arc::clone(&self.watched.read());
         let pass = Pass {
             node: &self.node,
@@ -371,45 +340,42 @@ impl ChainAdapter for MoneroAdapter {
             deadline,
             watched: &watched,
         };
-        let Passed { progress, should_go_on } = sync::run(&pass, &mut carried).await?;
-        self.should_go_on.store(should_go_on, Ordering::Release);
-        Ok(progress)
+        Ok(sync::run(&pass, &mut carried).await?)
     }
 
     async fn wait_activity(&self) {
-        if !self.should_go_on.load(Ordering::Acquire) {
+        let has_blocks_left = {
+            let state = self.state.lock();
+            state.synced_height() < state.tip_height()
+        };
+        if !has_blocks_left {
             pending::<()>().await;
         }
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
-        let parsed = Request::parse(request, &self.watched.read())?;
+        let parsed = send::Request::parse(request, &self.watched.read())?;
         let ladder = self.ladder().await?;
+        let (_, rate) = ladder.resolve(parsed.fee)?;
         // Same outputs and order as a build, but judged at the scan tip so a quote never
         // waits for a distribution.
-        let coins: Vec<Coin> = {
+        let amounts_piconero: Vec<u64> = {
             let guard = self.state.lock();
-            guard
-                .spendable_outputs(
-                    parsed.subaddress.major,
-                    guard.tip_height(),
-                    timelock_now_secs(self.clock.as_ref()),
-                )
-                .into_iter()
-                .map(Coin::from)
-                .collect()
+            let spendable = guard.spendable_outputs(
+                parsed.subaddress.major,
+                guard.tip_height(),
+                timelock_now_secs(self.clock.as_ref()),
+            );
+            let coins = parsed.coins(spendable, rate, self.config.max_inputs);
+            coins.into_iter().map(OwnedOutput::amount).collect()
         };
-        let (_, rate) = ladder.resolve(parsed.fee)?;
-        let Request { subaddress, target_piconero, .. } = parsed;
-        Ok(fee::quote(&self.config, &ladder, rate, &coins, subaddress, target_piconero))
+        Ok(fee::quote(&self.config, &ladder, rate, &amounts_piconero, parsed.target_piconero))
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        let parsed = Request::parse(request, &self.watched.read())?;
+        let parsed = send::Request::parse(request, &self.watched.read())?;
         let ladder = self.ladder().await?;
         let distribution = self.distribution(parsed.subaddress.major).await?;
-        // Before the plan reads the stored rings.
-        let _turn = self.building.lock().await;
         let plan = self.plan(&parsed, &ladder, distribution.height())?;
         let rings = RingMaker {
             node: self.node.as_ref(),
@@ -423,6 +389,9 @@ impl ChainAdapter for MoneroAdapter {
         {
             self.forget_distribution(&distribution).await;
         }
+        if matches!(built, Err(MoneroError::Decoys)) {
+            self.node.distrust(distribution.endpoint());
+        }
         Ok(built?)
     }
 
@@ -435,39 +404,40 @@ impl ChainAdapter for MoneroAdapter {
         Ok(answer)
     }
 
-    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         check_chain(tx.chain())?;
         let transaction = parse_signed(tx.raw.as_bytes())?;
         let txid = transaction.hash();
 
-        let (first_attempt, endpoint) = if let Some((attempt, endpoint)) =
-            self.reserve(&txid).await?
-        {
-            (Some(attempt), endpoint)
-        } else {
-            let guard = self.state.lock();
-            let sends = guard.sends();
-            let send = sends.to_follow_up().find(|send| send.txid == txid).ok_or_else(|| {
-                // It may have landed, or may yet if its first attempt is still out.
-                if sends.sent_from(&txid).is_some() {
-                    ChainError::unresolved(MoneroError::NotSignedHere)
-                } else {
-                    MoneroError::NotSignedHere.into()
-                }
-            })?;
-            if send.has_landed(&guard) {
-                return Ok(());
-            }
-            (None, send.endpoint.clone())
-        };
+        let (first_attempt, endpoint) =
+            if let Some((attempt, endpoint)) = self.reserve(&txid).await? {
+                (Some(attempt), endpoint)
+            } else {
+                let guard = self.state.lock();
+                let sends = guard.sends();
+                let endpoint = sends
+                    .to_follow_up()
+                    .find(|send| send.txid == txid)
+                    .map(|send| send.endpoint.clone())
+                    .ok_or_else(|| {
+                        // It may have landed, or may yet if its first attempt is still out.
+                        if sends.sent_from(&txid).is_some() {
+                            ChainError::unresolved(MoneroError::NotSignedHere)
+                        } else {
+                            MoneroError::NotSignedHere.into()
+                        }
+                    })?;
+                (None, endpoint)
+            };
 
         let delivered = broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction).await;
         let (error, is_absent) = match delivered {
             Ok(Delivery { reply: BroadcastReply::Accepted, .. }) => {
-                return Ok(());
+                return Ok(tx.txid.clone());
             }
             Ok(Delivery { reply: BroadcastReply::Refused(rejection), can_be_held_elsewhere }) => {
-                (MoneroError::Rejected(rejection), !can_be_held_elsewhere)
+                let is_absent = rejection.retry.proves_absent() && !can_be_held_elsewhere;
+                (MoneroError::Rejected(rejection), is_absent)
             }
             Err(error) => {
                 let is_unsent = error.is_unsent();
@@ -495,15 +465,6 @@ impl ChainAdapter for MoneroAdapter {
         Err(error.into())
     }
 
-    fn tx_key(&self, txid: &TxId) -> Option<Zeroizing<String>> {
-        check_chain(txid.chain()).ok()?;
-        let mut hash = [0; 32];
-        hex::decode_to_slice(txid.value(), &mut hash).ok()?;
-        let guard = self.state.lock();
-        let key = guard.sends().tx_key(&hash)?;
-        Some(key.with_bytes(|bytes| Zeroizing::new(hex::encode(bytes))))
-    }
-
     fn subaddresses(&self) -> Option<&dyn Subaddresses> {
         Some(self)
     }
@@ -519,7 +480,14 @@ impl Subaddresses for MoneroAdapter {
     }
 
     fn unlisted(&self) -> Vec<(u32, RangeInclusive<u32>)> {
-        self.state.lock().unlisted().into_iter().collect()
+        let paid = self.state.lock().unlisted();
+        let watched = self.watched.read();
+        // Another copy of the wallet may have handed out those down to the next row.
+        let first = |paid: Subaddress| {
+            let rows = watched.subaddresses().filter(|row| row.major == paid.major);
+            rows.filter(|row| row.minor < paid.minor).map(|row| row.minor + 1).max().unwrap_or(0)
+        };
+        paid.into_iter().map(|paid| (paid.major, first(paid)..=paid.minor)).collect()
     }
 }
 
@@ -535,7 +503,7 @@ mod tests {
 
     use super::*;
     use crate::daemon::MoneroConnector;
-    use crate::fixtures::{account, compressed, distributions_answer};
+    use crate::fixtures::account;
     use crate::node::{NodeChoice, PooledNode};
     use crate::params::CHAIN;
 
@@ -626,9 +594,7 @@ mod tests {
             amount_piconero: 1_000,
             recipient: "4AAA".to_owned(),
             subaddress: Subaddress::PRIMARY,
-            tx_key: None,
             endpoint: busy.url().to_owned(),
-            offered_at_height: None,
         });
 
         let raw = RawTx::from_bytes(tx.serialize());
@@ -642,57 +608,6 @@ mod tests {
             "expected the ready node to be offered a payment the busy one never read, but nothing \
              was submitted to it and the broadcast answered {sent:?}"
         );
-    }
-
-    /// Answers for the outputs of the last blocks before [`HEIGHT`].
-    async fn counting(counts: &[u64]) -> LoopbackHttp {
-        let start = HEIGHT - counts.len() as u64;
-        let counts = compressed(counts);
-        LoopbackHttp::start(move |request| {
-            let call: Value = serde_json::from_str(&request.body).unwrap_or_default();
-            let result = match (request.path(), call["method"].as_str()) {
-                ("/get_output_distribution.bin", _) => {
-                    let data = ("compressed_data", counts.as_slice());
-                    return ("200 OK", distributions_answer(1, 0, 0, start, data));
-                }
-                (_, Some("get_info")) => json!({
-                    "status": "OK", "nettype": "mainnet", "height": HEIGHT, "synchronized": true,
-                }),
-                (_, Some("on_get_block_hash")) => json!(GENESIS),
-                _ => {
-                    let refused = json!({"id": 0, "error": {"code": -32_700, "message": ""}});
-                    return ("200 OK", refused.to_string().into_bytes());
-                }
-            };
-            let answer = json!({"jsonrpc": "2.0", "id": 1, "result": result});
-            ("200 OK", answer.to_string().into_bytes())
-        })
-        .await
-        .expect("a loopback server")
-    }
-
-    #[tokio::test]
-    async fn bug_a_node_whose_counts_leave_out_a_coin_is_passed_over() {
-        // Blocks with ten outputs each, and the coin in the fifth of the last twenty.
-        let honest = [10; 20];
-        let mut flat = honest;
-        flat[3..].fill(0);
-        let coin = OutputPlace { height: HEIGHT - 16, index: 45 };
-        let (short, whole) = (counting(&flat).await, counting(&honest).await);
-        let (_runtime, node) = pooled(&[&short, &whole]);
-        let fetched = node.distribution(HEIGHT - 1, &[coin]).await.unwrap();
-        assert_eq!(fetched.endpoint(), whole.url(), "the ring comes from the honest node");
-
-        // Two nodes that agree mean that the coin is the one placed wrongly, which a build finds.
-        let more = [counting(&honest).await, counting(&honest).await, counting(&honest).await];
-        let (_runtime, node) = pooled(&more.each_ref());
-        let misplaced = OutputPlace { index: 1_000, ..coin };
-        let fetched = node.distribution(HEIGHT - 1, &[misplaced]).await.unwrap();
-        assert_eq!(fetched.endpoint(), more[1].url());
-        let asked = |server: &LoopbackHttp| {
-            server.requests().iter().any(|request| request.path().ends_with("distribution.bin"))
-        };
-        assert_eq!(more.each_ref().map(asked), [true, true, false]);
     }
 
     #[tokio::test]
@@ -717,16 +632,15 @@ mod tests {
         );
     }
 
-    const UNTRIED_PERMILLE: u16 = 750;
-
     #[tokio::test]
     async fn bug_a_node_that_is_catching_up_is_not_failed_for_the_blocks_it_lacks() {
+        const UNTRIED_PERMILLE: u16 = 750;
         let syncing = daemon(HEIGHT - 5, false, "BUSY").await;
         let synced = daemon(HEIGHT, true, "OK").await;
         let (runtime, node) = pooled(&[&syncing, &synced]);
         let tip = node.tip_height().await.unwrap();
         node.blocks(NodeChoice::Any, tip - 1..=tip).await.expect_err("the fake serves no blocks");
-        node.distribution(tip, &[]).await.expect_err("nor a distribution");
+        node.distribution(tip).await.expect_err("nor a distribution");
         let score =
             |daemon: &LoopbackHttp| runtime.health().entry(CHAIN, daemon.url()).score_permille;
         assert!(score(&syncing) >= UNTRIED_PERMILLE, "it lacks only what it has yet to download");

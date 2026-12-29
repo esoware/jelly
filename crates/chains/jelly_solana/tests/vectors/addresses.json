@@ -1,29 +1,8 @@
 {
     "_source": {
-        "derived": "Reproduced by an independent implementation over the standard test phrase and pinned here as a regression.",
-        "published": "trustwallet/wallet-core StoredKeyTests.cpp and TWSolanaAddressTests.cpp. The seeds are the phrases' own BIP-39 seeds with no passphrase, computed with Python's hashlib.",
+        "derived": "No published vector. Reproduced by an independent implementation over the standard test phrase and pinned here as a regression.",
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46."
     },
-    "published": [
-        {
-            "phrase": "team engine square letter hero song dizzy scrub tornado fabric divert saddle",
-            "seed": "eb6a1a6d7e0391b6f133fa2d98d0860d23ffdd28e6449d4c98fef6585c23afb57038ba52b0bad87d58948ced248f6b58d92533370a9848c80abfd2d5d1970053",
-            "path": "m/44'/501'/0'/0'",
-            "address": "CgWJeEWkiYqosy1ba7a3wn9HAQuHyK48xs3LM4SSDc1C"
-        },
-        {
-            "phrase": "team engine square letter hero song dizzy scrub tornado fabric divert saddle",
-            "seed": "eb6a1a6d7e0391b6f133fa2d98d0860d23ffdd28e6449d4c98fef6585c23afb57038ba52b0bad87d58948ced248f6b58d92533370a9848c80abfd2d5d1970053",
-            "path": "m/44'/501'/0'",
-            "address": "HiipoCKL8hX2RVmJTz3vaLy34hS2zLhWWMkUWtw85TmZ"
-        },
-        {
-            "phrase": "shoot island position soft burden budget tooth cruel issue economy destroy above",
-            "seed": "577cd910aede2582668a741d476b45e7998e905a4286f701b87b25923501f9d4ea19513b460bcccbc069ebbe4327a59af3d6463045c4b6fa21a5e7004ccfcc3e",
-            "path": "m/44'/501'/0'",
-            "address": "2bUBiBNZyD29gP1oV6de7nxowMLoDBtopMMTGgMvjG5m"
-        }
-    ],
     "derived": [
         {
             "path": "m/44'/501'/0'/0'",

@@ -11,6 +11,7 @@ wire_enum! {
         InvalidOutput => "invalid_output",
         TooFewOutputs => "too_few_outputs",
         TooBig => "too_big",
+        NotRelayed => "not_relayed",
         Unclassified => "unclassified",
     }
 }
@@ -26,6 +27,7 @@ impl BroadcastRefusal {
             | Self::InvalidOutput
             | Self::TooFewOutputs
             | Self::TooBig
+            | Self::NotRelayed
             | Self::Unclassified => RejectionKind::Unclassified,
         }
     }
@@ -39,6 +41,31 @@ impl BroadcastRefusal {
             | Self::TooFewOutputs
             | Self::TooBig => RetryPolicy::FinalEverywhere,
             Self::InvalidInput | Self::FeeTooLow | Self::Unclassified => RetryPolicy::DidNotLand,
+            Self::NotRelayed => RetryPolicy::TryAnotherEndpoint,
+        }
+    }
+
+    pub(crate) fn classify(reason: &str) -> Self {
+        let lower = reason.to_ascii_lowercase();
+        let has = |needle: &str| lower.contains(needle);
+        if has("double spend") || has("double_spend") {
+            Self::DoubleSpend
+        } else if has("invalid input") || has("invalid_input") {
+            Self::InvalidInput
+        } else if has("overspend") {
+            Self::Overspend
+        } else if has("fee") && (has("low") || has("small")) {
+            Self::FeeTooLow
+        } else if has("mixin") || has("ring size") {
+            Self::LowMixin
+        } else if has("invalid output") || has("invalid_output") {
+            Self::InvalidOutput
+        } else if has("too big") || has("too_big") {
+            Self::TooBig
+        } else if has("not relayed") || has("not_relayed") {
+            Self::NotRelayed
+        } else {
+            Self::Unclassified
         }
     }
 
@@ -86,6 +113,23 @@ mod tests {
             BroadcastRefusal::Unclassified,
         ] {
             assert_eq!(refusal.retry(), RetryPolicy::DidNotLand, "{refusal}");
+        }
+        assert_eq!(BroadcastRefusal::NotRelayed.retry(), RetryPolicy::TryAnotherEndpoint);
+    }
+
+    #[test]
+    fn the_text_fallback_recognizes_the_wordings_monerod_uses() {
+        let cases = [
+            ("Failed to check tx inputs: double spend", BroadcastRefusal::DoubleSpend),
+            ("tx uses invalid input", BroadcastRefusal::InvalidInput),
+            ("transaction fee is too low", BroadcastRefusal::FeeTooLow),
+            ("ring size is wrong", BroadcastRefusal::LowMixin),
+            ("transaction is too big", BroadcastRefusal::TooBig),
+            ("tx was not relayed", BroadcastRefusal::NotRelayed),
+            ("something else entirely", BroadcastRefusal::Unclassified),
+        ];
+        for (reason, expected) in cases {
+            assert_eq!(BroadcastRefusal::classify(reason), expected, "{reason}");
         }
     }
 

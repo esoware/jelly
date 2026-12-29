@@ -85,11 +85,10 @@ pub(crate) async fn resolve(
     let ledger = client.newest_ledger(clock).await?;
     if !is_current(ledger.close_time, clock.now_secs()?) {
         return Err(XrpError::Invalid(
-            "The newest XRP ledger your endpoints report does not match this computer's clock. \
-             Check the clock, or try another endpoint.",
+            "The newest XRP ledger does not match this computer's clock. Check the clock, or try another endpoint.",
         ));
     }
-    if states.sends.is_held(source_id) {
+    if !states.sends.at(source_id).is_empty() {
         return Err(XrpError::Busy);
     }
     let kind = send_kind(request)?;
@@ -109,8 +108,7 @@ pub(crate) async fn resolve(
             (fee_drops, normal_drops, sender.reserve_drops(&ledger)?)
         }
         SendKind::AccountDelete => {
-            let recipient = recipient.is_some().then_some(to.as_str());
-            check_deletable(client, &from, &sender, recipient, &ledger).await?;
+            check_deletable(client, &from, &sender, recipient.is_some(), &ledger).await?;
             (ledger.reserve_inc, Some(ledger.reserve_inc), 0)
         }
     };
@@ -126,12 +124,11 @@ pub(crate) async fn resolve(
         .ok_or(XrpError::Invalid("The XRP amount is too large."))?;
     if needed_drops > available_drops || amount_drops == 0 {
         let needed_drops = needed_drops.max(fee_drops + 1);
-        return Err(if needed_drops > balance_drops {
-            XrpError::Funds { needed_drops, available_drops: balance_drops }
-        } else {
-            let sendable_drops = available_drops.saturating_sub(fee_drops);
-            XrpError::Reserve { reserve_drops, sendable_drops }
-        });
+        if needed_drops > balance_drops {
+            return Err(XrpError::Funds { needed_drops, available_drops: balance_drops });
+        }
+        let sendable_drops = available_drops.saturating_sub(fee_drops);
+        return Err(XrpError::Reserve { reserve_drops, sendable_drops });
     }
     if recipient.is_none() && amount_drops < ledger.reserve_base {
         return Err(XrpError::Invalid(
@@ -151,9 +148,7 @@ pub(crate) async fn resolve(
         reserve_drops,
         base_reserve_drops: ledger.reserve_base,
         is_activation: recipient.is_none(),
-        is_unwanted: recipient.as_ref().is_some_and(AccountRoot::is_xrp_unwanted),
     };
-    payment.validate()?;
     if let Some(recipient) = &recipient {
         check_recipient(client, &payment, recipient, &ledger).await?;
     }
@@ -206,22 +201,12 @@ async fn check_deletable(
     client: &XrpClient,
     from: &str,
     sender: &AccountRoot,
-    recipient: Option<&str>,
+    has_recipient: bool,
     ledger: &Ledger,
 ) -> Result<(), XrpError> {
-    if recipient.is_none() {
+    if !has_recipient {
         return Err(XrpError::Invalid(
             "An account deletion can only pay an XRP account that already exists.",
-        ));
-    }
-    if sender.has_sponsored_others() {
-        return Err(XrpError::Invalid(
-            "This XRP account sponsors the reserves of others. All of those sponsorships must end before it can be deleted.",
-        ));
-    }
-    if sender.sponsor().is_some_and(|sponsor| recipient != Some(sponsor)) {
-        return Err(XrpError::Invalid(
-            "Another account sponsors the reserve of this XRP account, so it can be deleted only to that sponsor.",
         ));
     }
     if sender.has_unburned_nfts() {

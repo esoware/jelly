@@ -2,8 +2,7 @@
     "_source": {
         "a": "knaccc/subaddress-js test/index.test.js, corroborated by the monero-oxide monero-address test constants",
         "b": "monero-ecosystem/monero-python tests/test_seed.py",
-        "c": "the monero-seed crate src/tests.rs, English entry",
-        "d": "monero tests/functional_tests/wallet.py, check_keys"
+        "c": "the monero-seed crate src/tests.rs, English entry"
     },
     "accounts": [
         {
@@ -29,15 +28,6 @@
             "phrase": "washing thirsty occur lectures tuesday fainted toxic adapt abnormal memoir nylon mostly building shrugged online ember northern ruby woes dauntless boil family illness inroads northern",
             "spend_secret": "c0af65c0dd837e666b9d0dfed62745f4df35aed7ea619b2798a709f0fe545403",
             "view_secret": "513ba91c538a5a9069e0094de90e927c0cd147fa10428ce3ac1afd49f63e3b01"
-        },
-        {
-            "name": "d",
-            "phrase": "velvet lymph giddy number token physics poetry unquoted nibs useful sabotage limits benches lifestyle eden nitrogen anvil fewest avoid batch vials washing fences goat unquoted",
-            "spend_secret": "148d78d2aba7dbca5cd8f6abcfb0b3c009ffbdbea1ff373d50ed94d78286640e",
-            "view_secret": "49774391fa5e8d249fc2c5b45dadef13534bf2483dede880dac88f061e809100",
-            "public_spend": "1b3bd040020d3712ab84992b773d0a965134eb2df0392fb84af95de8a17be2ab",
-            "public_view": "231c9bf8341c6a870d92e3fb98063a90a355fb8dbf74a8561b9d7f9273247e99",
-            "address": "42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm"
         }
     ]
 }

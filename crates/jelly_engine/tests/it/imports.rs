@@ -1,5 +1,5 @@
-use jelly_core::{ChainId, CoreError, SecretText, WalletColor};
-use jelly_engine::{AddressRecord, PassphraseInput, WalletRecord};
+use jelly_core::{ChainId, CoreError, KeyError, SecretText, WalletColor};
+use jelly_engine::{AddressRecord, PassphraseInput};
 use jelly_keypair::test_util::TEST_PHRASE;
 use jelly_mnemonic::Mnemonic;
 
@@ -84,86 +84,18 @@ async fn monero_holds_no_standalone_keys() {
     assert!(harness.engine.list_addresses(Some(ChainId::Monero)).await.unwrap().is_empty());
 }
 
-async fn restore(harness: &Harness, phrase: &str) -> Result<WalletRecord, CoreError> {
-    let phrase = SecretText::new(phrase.to_owned());
-    let (color, password) = (WalletColor::default(), secret(PASSWORD));
-    harness
-        .engine
-        .import_seed_wallet("restored", color, password, phrase, PassphraseInput::None, None)
-        .await
-}
-
-/// The first from `MyTonWallet`'s `tonMnemonic.ts`, the second from tonlib-core.
 #[tokio::test]
 async fn bug_a_ton_phrase_is_named_when_restored_as_a_wallet() {
+    const TON_SEED: &str = "fancy carpet hello mandate penalty trial consider property top vicious exit rebuild tragic profit urban major total month holiday sudden rib gather media vicious";
     let harness = harness().await;
-    for phrase in [
-        "this solve pencil path magnet sea extra input kangaroo economy home define spoil anger \
-         arctic document van display devote monitor wedding exile jewel cause",
-        "fancy carpet hello mandate penalty trial consider property top vicious exit rebuild \
-         tragic profit urban major total month holiday sudden rib gather media vicious",
-    ] {
-        let refused = restore(&harness, phrase).await;
-        let Err(CoreError::InvalidInput { detail }) = &refused else {
-            panic!("{refused:?}");
-        };
-        assert_eq!(
-            detail,
-            "These words are not a wallet's seed phrase, but they match a TON one. Check them, or \
-             create a wallet and import them as a key on TON."
-        );
-    }
-    let mistyped = TWENTY_FOUR_WORDS.replace("lava", "trap");
-    let refused = restore(&harness, &mistyped).await;
+    let phrase = SecretText::new(TON_SEED.to_owned());
+    assert_eq!(harness.engine.second_reading(phrase.clone()).await.unwrap(), Some(ChainId::Ton));
+    let (color, passphrase) = (WalletColor::default(), PassphraseInput::None);
+    let refused =
+        harness.engine.import_seed_wallet("ton", color, secret(PASSWORD), phrase, passphrase).await;
+    let expected = KeyError::ChainSeedPhrase { chain: ChainId::Ton }.to_string();
     assert!(
-        matches!(&refused, Err(CoreError::InvalidInput { detail })
-            if detail == "The seed phrase checksum is incorrect. Check the words and their order."),
+        matches!(refused, Err(CoreError::InvalidInput { ref detail }) if *detail == expected),
         "{refused:?}"
     );
-    assert!(harness.engine.list_wallets().await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_monero_seed_is_named_when_restored_as_a_wallet() {
-    let harness = harness().await;
-    let polyseed = "pulse tone truth head invite orphan sock wet crumble oven price corn pilot \
-                    antenna luxury strategy";
-    let encrypted = "engage galaxy outside brand worry swear lounge day kitten need trade odor \
-                     section abandon battle bench";
-    for words in [MONERO_SEED, polyseed, encrypted] {
-        let refused = restore(&harness, words).await;
-        assert!(
-            matches!(&refused, Err(CoreError::InvalidInput { detail })
-                if detail == "These words restore only a Monero account. Create a wallet and \
-                              enter them as its Monero seed."),
-            "{refused:?}"
-        );
-    }
-    let refused = restore(&harness, &["zoo"; 16].join(" ")).await;
-    assert!(
-        matches!(&refused, Err(CoreError::InvalidInput { detail })
-            if detail == "Enter 12, 15, 18, 21 or 24 words. You entered 16."),
-        "{refused:?}"
-    );
-}
-
-/// Both found by search.
-#[tokio::test]
-async fn a_phrase_that_is_a_ton_one_too_is_restored_and_its_second_reading_told() {
-    let harness = harness().await;
-    for phrase in [
-        "nominee nation pyramid transfer wild elder ranch suspect honey spike finger hidden donor \
-         cliff useful disagree average walnut modify color profit coach system cat",
-        "scrub quote monster wealth depth crisp used female void beyond black ice liberty grain \
-         dawn health lunar chapter scale seminar pipe erase abandon mail",
-    ] {
-        restore(&harness, phrase).await.unwrap();
-        let reading = harness.engine.second_reading(SecretText::new(phrase.to_owned())).await;
-        assert_eq!(reading.unwrap(), Some(ChainId::Ton));
-        import(&harness, ChainId::Ton, phrase).await.expect("TON reads it as a key");
-    }
-    for phrase in [TEST_PHRASE, TWENTY_FOUR_WORDS] {
-        let reading = harness.engine.second_reading(SecretText::new(phrase.to_owned())).await;
-        assert_eq!(reading.unwrap(), None);
-    }
 }

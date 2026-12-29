@@ -73,11 +73,6 @@ impl Clock for BreakableClock {
     }
 }
 
-/// The database answers as it does on a full disk once its file would grow.
-pub async fn set_disk_full(engine: &WalletEngine, is_full: bool) {
-    engine.inner.store.set_disk_full(is_full).await;
-}
-
 /// Skips the routing that sends secret streams to the vault.
 pub async fn stored_scans(
     engine: &WalletEngine,

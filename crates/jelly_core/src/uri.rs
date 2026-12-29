@@ -16,9 +16,8 @@ pub struct PaymentUri<'a> {
 }
 
 impl PaymentUri<'_> {
-    /// Refuses a request that names a parameter twice, since nothing says which one counts, and one
-    /// with a `req-` parameter, which voids it for whoever can't meet that. The case of a name
-    /// doesn't matter, because a QR code often holds the whole request in upper case.
+    /// Refuses a parameter that is there twice, since nothing says which one counts, and a `req-` one,
+    /// which voids the request for whoever can't meet it.
     pub fn check(&self, chain: ChainId) -> Result<(), AddressError> {
         let mut names = BTreeSet::new();
         for (name, _) in self.params() {
@@ -32,11 +31,18 @@ impl PaymentUri<'_> {
 
     /// The amount in the parameter `name`, in whole coins of `chain`.
     pub fn coins(&self, name: &str, chain: ChainId) -> Result<Option<Amount>, AddressError> {
-        let parse = |text| {
-            let amount = Amount::parse(text, chain.native_decimals()).ok();
-            amount.filter(|amount| !amount.is_zero()).ok_or(AddressError::RequestedAmount { chain })
-        };
-        self.param(name).map(parse).transpose()
+        self.amount(name, chain, chain.native_decimals())
+    }
+
+    pub fn amount(
+        &self,
+        name: &str,
+        chain: ChainId,
+        decimals: u8,
+    ) -> Result<Option<Amount>, AddressError> {
+        let Some(text) = self.param(name) else { return Ok(None) };
+        let amount = Amount::parse(text, decimals).ok().filter(|amount| !amount.is_zero());
+        amount.map(Some).ok_or(AddressError::RequestedAmount { chain })
     }
 
     /// Decodes names but not values. An encoded address or amount fails validation.
@@ -48,19 +54,9 @@ impl PaymentUri<'_> {
     }
 
     pub fn param(&self, name: &str) -> Option<&str> {
+        // A QR code often holds the whole request in upper case.
         self.params().find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
     }
-}
-
-/// An amount that a request gives in base units.
-pub fn requested_units(text: &str, chain: ChainId) -> Result<Amount, AddressError> {
-    let is_digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    is_digits
-        .then(|| text.parse::<u128>().ok())
-        .flatten()
-        .filter(|units| *units > 0)
-        .map(Amount::from_base_units)
-        .ok_or(AddressError::RequestedAmount { chain })
 }
 
 pub fn payment_uri<'a>(scheme: &str, value: &'a str) -> Option<PaymentUri<'a>> {

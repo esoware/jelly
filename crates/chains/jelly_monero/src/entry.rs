@@ -1,22 +1,20 @@
 use std::ops::RangeInclusive;
 
 use jelly_core::{
-    AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedAccount, KeyError,
-    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport, check_requestable,
+    AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, KeyError, KeyKind,
+    KeyMaterial, PaymentRequest, ScriptKind, Transport, check_requestable,
 };
 use zeroize::Zeroizing;
 
 use crate::account::MoneroAccount;
 use crate::address;
-use crate::params::{self, CHAIN, FEE_RATE_UNIT};
-use crate::seed;
+use crate::params::{CHAIN, FEE_RATE_UNIT};
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: CHAIN,
     slip44: 128,
     key_kind: KeyKind::MoneroSpend,
     default_path: "m/44'/128'/{index}'",
-    search_paths: &[],
     script_kinds: &[],
     default_script: None,
     settled_confirmations: 10,
@@ -30,14 +28,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "monero",
-    address_family: CHAIN,
-    address_prefixes: &["4", "8"],
     explorer_tx_url: Some("https://xmrchain.net/tx/{txid}"),
     explorer_address_url: None,
     transports: &[Transport::MoneroRpc],
     can_bump_fee: false,
     can_cancel: false,
-    can_sign_messages: false,
     can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
@@ -89,23 +84,17 @@ impl ChainEntry for MoneroEntry {
         Ok(MoneroAccount::try_from(account)?.address(major, minor))
     }
 
-    fn import_account(
-        &self,
-        words: &str,
-        passphrase: Option<&SecretText>,
-    ) -> Result<ImportedAccount, KeyError> {
-        seed::import(words, passphrase)
-    }
-
     fn account_seed_words(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
         Ok(MoneroAccount::try_from(account)?.to_seed_words())
     }
 
-    fn account_view_key(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(MoneroAccount::try_from(account)?.view_key_hex())
-    }
-
+    /// wallet2's `get_approximate_blockchain_height`, with 90 days on each side for a clock set
+    /// wrong.
     fn height_range_at(&self, unix_secs: i64) -> Option<RangeInclusive<u64>> {
-        Some(params::height_range_at(unix_secs))
+        const MARGIN_BLOCKS: i64 = 90 * 720;
+        // Counts from the hard fork of August 2022, at block 2,689,608.
+        let likely = unix_secs.saturating_sub(1_656_629_118) / 120 + 2_689_608 - 33_600;
+        let height = |blocks: i64| u64::try_from(blocks).unwrap_or_default();
+        Some(height(likely - MARGIN_BLOCKS)..=height(likely + MARGIN_BLOCKS))
     }
 }

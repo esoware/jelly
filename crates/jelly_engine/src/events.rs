@@ -1,10 +1,9 @@
-use std::collections::BTreeSet;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use jelly_core::{CoreError, EventSink, ScanAdvance, TxRecord, WalletEvent};
 use jelly_store::TxWrite;
-use parking_lot::Mutex;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Events and cursor advances share one FIFO queue, so progress can't overtake the rows
@@ -48,18 +47,13 @@ pub(crate) struct Events {
     sender: mpsc::Sender<Inbound>,
     outbound: broadcast::Sender<WalletEvent>,
     losses: AtomicU64,
-    /// Addresses with a dropped row that no write of a reservation has failed for yet.
-    lost_rows: Mutex<BTreeSet<i64>>,
 }
 
 impl Events {
     pub(crate) fn new(capacity: usize) -> (Self, mpsc::Receiver<Inbound>) {
         let (sender, receiver) = mpsc::channel(capacity);
         let (outbound, _) = broadcast::channel(capacity);
-        (
-            Self { sender, outbound, losses: AtomicU64::new(0), lost_rows: Mutex::default() },
-            receiver,
-        )
+        (Self { sender, outbound, losses: AtomicU64::new(0) }, receiver)
     }
 
     /// Counts the times the pump dropped rows it couldn't persist. A scope read after a
@@ -68,19 +62,8 @@ impl Events {
         self.losses.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn record_loss(&self, address_ids: impl IntoIterator<Item = i64>) {
+    pub(crate) fn record_loss(&self) {
         self.losses.fetch_add(1, Ordering::SeqCst);
-        self.lost_rows.lock().extend(address_ids);
-    }
-
-    /// Whether a row of the address was dropped since the last call.
-    pub(crate) fn take_lost_rows(&self, address_id: i64) -> bool {
-        self.lost_rows.lock().remove(&address_id)
-    }
-
-    /// Whether nothing takes results to store anymore, after a shutdown or a failure.
-    pub(crate) fn is_stopped(&self) -> bool {
-        self.sender.is_closed()
     }
 
     pub(crate) fn sink(&self, wallet_id: i64) -> EngineSink {
@@ -98,6 +81,15 @@ impl Events {
         let (sender, receiver) = oneshot::channel();
         self.queue(Inbound::Settle(sender)).await;
         receiver.await.map_err(|_stopped| CoreError::Locked)
+    }
+
+    /// Also fails when rows were dropped after the count was `losses`.
+    pub(crate) async fn stored_since(&self, losses: u64) -> Result<(), CoreError> {
+        self.settled().await?;
+        if self.losses() == losses {
+            return Ok(());
+        }
+        Err(CoreError::storage("the sync results", io::Error::other("rows were dropped")))
     }
 
     pub(crate) fn publish(&self, event: WalletEvent) {

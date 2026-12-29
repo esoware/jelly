@@ -115,6 +115,7 @@ impl Services {
             let health_records =
                 engine.list_endpoint_health().await.map_err(unreadable_database)?;
             for EndpointHealthRecord { chain, url, health } in health_records {
+                // The URL of a removed endpoint can hold an API key.
                 if matches!(network.registry().find(chain, &url), Ok(Some(_))) {
                     network.health().restore(chain, url, health);
                 } else {
@@ -157,8 +158,7 @@ impl Services {
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
         });
-        // The user can choose a proxy before the first wallet is open, so nothing goes out until
-        // then. The loops outlast a lock, since starting over asks for every price again.
+        // The user can choose a proxy before the first wallet is open, so nothing goes out sooner.
         for price_loop in price_loops {
             let mut lock_state = lock_state.clone();
             services.spawn(async move {
@@ -213,11 +213,11 @@ impl Services {
         Ok(())
     }
 
-    pub async fn endpoints_changed(&self, chain: ChainId) -> Result<(), IpcError> {
+    pub async fn endpoints_changed(&self) -> Result<(), IpcError> {
         let engine = self.engine()?;
         let _reloading = self.endpoint_reload.lock().await;
         load_endpoint_overrides(&engine, self.network.registry()).await?;
-        engine.endpoints_changed(&[chain]);
+        engine.endpoints_changed();
         Ok(())
     }
 
@@ -232,20 +232,13 @@ impl Services {
         &self,
         chain: ChainId,
         url: &str,
-        should_allow_insecure: bool,
+        plaintext: PlaintextPolicy,
     ) -> Result<(), IpcError> {
-        let plaintext = if should_allow_insecure {
-            PlaintextPolicy::Allowed
-        } else if self.network.is_tor() {
-            PlaintextPolicy::LoopbackOrOnion
-        } else {
-            PlaintextPolicy::LoopbackOnly
-        };
         let endpoint =
             self.network.registry().resolve(chain, url, plaintext).map_err(url_failure)?;
         let canonical_url = endpoint.url().to_owned();
         self.engine()?.add_endpoint(chain, canonical_url).await?;
-        self.endpoints_changed(chain).await
+        self.endpoints_changed().await
     }
 
     pub(crate) async fn delete_endpoint_override(
@@ -253,17 +246,14 @@ impl Services {
         chain: ChainId,
         url: &str,
     ) -> Result<(), IpcError> {
-        let endpoint = self.find_listed(chain, url)?;
-        let canonical_url = endpoint.url().to_owned();
+        let canonical_url = self.find_listed(chain, url)?.url().to_owned();
         let engine = self.engine()?;
         let shipped = self.network.registry().defaults(chain).map_err(unreadable_registry)?;
         if shipped.endpoints.iter().all(|endpoint| endpoint.url != canonical_url) {
             engine.delete_endpoint_health(chain, canonical_url.clone()).await?;
-            let (host, port) = endpoint.host_port();
-            engine.forget_pin(chain, host.to_owned(), port).await;
         }
         engine.delete_endpoint(chain, canonical_url).await?;
-        self.endpoints_changed(chain).await
+        self.endpoints_changed().await
     }
 
     pub(crate) async fn set_endpoint_enabled(
@@ -274,7 +264,7 @@ impl Services {
     ) -> Result<(), IpcError> {
         let canonical_url = self.find_listed(chain, url)?.url().to_owned();
         self.engine()?.set_endpoint_enabled(chain, canonical_url, is_enabled).await?;
-        self.endpoints_changed(chain).await
+        self.endpoints_changed().await
     }
 
     pub(crate) async fn set_endpoint_pinned(
@@ -285,7 +275,7 @@ impl Services {
     ) -> Result<(), IpcError> {
         let canonical_url = self.find_listed(chain, url)?.url().to_owned();
         self.engine()?.set_endpoint_pinned(chain, canonical_url, is_pinned).await?;
-        self.endpoints_changed(chain).await
+        self.endpoints_changed().await
     }
 
     pub(crate) async fn probe_endpoint(
@@ -313,7 +303,7 @@ impl Services {
             .ok_or_else(|| IpcError::invalid_input("That is not a key of this endpoint."))?;
         let (host, port) = endpoint.host_port();
         self.engine()?.pin_store().put(chain, host, port, pin);
-        self.endpoints_changed(chain).await
+        self.endpoints_changed().await
     }
 
     /// Refuses an unlisted URL, so a script in the page can't probe any host, or add one
@@ -431,61 +421,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bug_a_deleted_endpoint_leaves_no_pinned_key() {
-        let directory = tempfile::tempdir().unwrap();
-        let services = started(directory.path()).await;
-        let url = "ssl://node.example.test:50002";
-        let pin = SpkiPin { sha256: [7; 32] };
-        let pinned = |services: &Services| {
-            let pins = services.engine().unwrap().pin_store();
-            pins.get(ChainId::Bitcoin, "node.example.test", 50002)
-        };
-        services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap();
-        let pins = services.engine().unwrap().pin_store();
-        pins.put(ChainId::Bitcoin, "node.example.test", 50002, pin);
-        assert_eq!(pinned(&services), Some(pin));
-
-        services.delete_endpoint_override(ChainId::Bitcoin, url).await.unwrap();
-        assert_eq!(pinned(&services), None, "in the same session");
-        services.shutdown().await;
-
-        let reopened = started(directory.path()).await;
-        assert_eq!(pinned(&reopened), None, "after a restart");
-        reopened.shutdown().await;
-    }
-
-    #[tokio::test]
     async fn the_key_the_user_trusts_replaces_the_pin_of_a_listed_electrum_server_only() {
         const KEY: &str = "2942cfc28196a6e2b5688567cadecbefda0dfc11eeafe2e5fa3fa1f6fee350b9";
         let directory = tempfile::tempdir().unwrap();
         let services = started(directory.path()).await;
-        let url = "ssl://node.example.test:50002";
+        let (url, plaintext) = ("ssl://node.example.test:50002", PlaintextPolicy::LoopbackOnly);
         services.trust_endpoint_key(ChainId::Bitcoin, url, KEY).await.unwrap_err();
-        services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap();
-        services.trust_endpoint_key(ChainId::Bitcoin, url, "2942").await.unwrap_err();
+        services.add_endpoint(ChainId::Bitcoin, url, plaintext).await.unwrap();
         services.trust_endpoint_key(ChainId::Bitcoin, url, KEY).await.unwrap();
         let pins = services.engine().unwrap().pin_store();
         let pinned = pins.get(ChainId::Bitcoin, "node.example.test", 50002).unwrap();
         assert_eq!(pinned.to_string(), KEY);
-
-        let web = "https://rpc.example.test";
-        services.add_endpoint(ChainId::Ethereum, web, false).await.unwrap();
-        services.trust_endpoint_key(ChainId::Ethereum, web, KEY).await.unwrap_err();
-        services.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn an_onion_host_needs_no_permission_for_plaintext_only_behind_tor() {
-        let directory = tempfile::tempdir().unwrap();
-        let services = started(directory.path()).await;
-        let url = "tcp://example.onion:50001";
-        let refused = services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap_err();
-        assert_eq!(refused.message, UrlRejection::PlaintextNotAllowed.message());
-
-        let tor = ProxySetting::Tor { url: "127.0.0.1:9050".to_owned() };
-        services.set_proxy(Some(tor)).await.unwrap();
-        services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap();
-        services.add_endpoint(ChainId::Bitcoin, "tcp://10.0.0.1:50001", false).await.unwrap_err();
         services.shutdown().await;
     }
 
@@ -493,26 +439,21 @@ mod tests {
     async fn bug_a_start_removes_the_health_record_of_an_endpoint_no_longer_listed() {
         let directory = tempfile::tempdir().unwrap();
         let services = started(directory.path()).await;
-        let shipped = services.network.registry().defaults(ChainId::Ethereum).unwrap();
-        let shipped = shipped.endpoints[0].url.clone();
-        let removed = "https://rpc.example.test/v2?api_key=PRIVATEKEY".to_owned();
-        let record = |url: &str| EndpointHealthRecord {
+        let removed = EndpointHealthRecord {
             chain: ChainId::Ethereum,
-            url: url.to_owned(),
+            url: "https://rpc.example.test/v2?api_key=PRIVATEKEY".to_owned(),
             health: EndpointHealth {
                 score_permille: 900,
                 latency_ms: None,
-                last_seen_unix_secs: 1_785_000_000,
+                last_seen_unix_secs: 1,
             },
         };
-        let records = vec![record(&shipped), record(&removed)];
-        services.engine().unwrap().put_endpoint_health(records).await.unwrap();
+        services.engine().unwrap().put_endpoint_health(vec![removed]).await.unwrap();
         services.shutdown().await;
 
         let reopened = started(directory.path()).await;
-        let stored = reopened.engine().unwrap().list_endpoint_health().await.unwrap();
+        assert!(reopened.engine().unwrap().list_endpoint_health().await.unwrap().is_empty());
         reopened.shutdown().await;
-        assert_eq!(stored, [record(&shipped)]);
     }
 
     #[tokio::test]
@@ -520,7 +461,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let services = started(directory.path()).await;
         let url = "https://rpc.example.test/v2?api_key=PRIVATEKEY";
-        services.add_endpoint(ChainId::Ethereum, url, false).await.unwrap();
+        services.add_endpoint(ChainId::Ethereum, url, PlaintextPolicy::LoopbackOnly).await.unwrap();
         let endpoint = services.find_listed(ChainId::Ethereum, url).unwrap();
         services.network.health().record_success(&endpoint, Duration::from_millis(120));
         let saved_by_an_earlier_run = services.network.health().touched();

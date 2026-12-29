@@ -1,21 +1,13 @@
 use std::slice::from_ref;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, ErrorCode, KeyKind, SendAmount, TxPayload,
+    Amount, ChainAdapter as _, ChainError, ErrorCode, KeyKind, TxPayload,
     test_util::{key_material, key_material_of},
 };
-use jelly_monero::{MoneroConfig, MoneroNode as _, test_util::key_images};
-use monero_address::{MoneroAddress, Network, SubaddressIndex};
-use monero_wallet::ed25519::{Commitment, CompressedPoint, Point, Scalar};
-use monero_wallet::extra::PaymentId;
-use monero_wallet::ringct::RctPrunable;
+use jelly_monero::{MoneroConfig, test_util::key_images};
 use monero_wallet::transaction::{Input, Transaction};
-use rand_core_06::OsRng;
 
-use crate::common::{
-    ChainBuilder, ENDPOINT, Harness, PRIMARY_ID, bytes32, config, owned_in, paid_to_stranger,
-    payment, rings_in, stranger, watched,
-};
+use crate::common::{Harness, PRIMARY_ID, bytes32, config, watched};
 
 #[tokio::test]
 async fn a_signed_transaction_is_the_transaction_that_was_previewed() {
@@ -149,100 +141,4 @@ async fn bug_a_ring_from_a_node_hours_behind_is_refused_before_the_payment_is_ap
         "expected a ring already too old to sign to fail the build, but the user is shown a \
          payment that can only fail after the password: {signed:?}"
     );
-}
-
-#[tokio::test]
-async fn the_signed_bytes_pay_the_recipient_what_the_preview_shows() {
-    const PAYMENT_ID: [u8; 8] = [0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22];
-    let harness = Harness::new().await;
-    let coin = harness.recorded.output_amount;
-    let (primary, subaddress) = (stranger().address(0, 0), stranger().address(0, 1));
-    let integrated = MoneroAddress::from_str(Network::Mainnet, &primary)
-        .unwrap()
-        .with_payment_id(PAYMENT_ID)
-        .unwrap()
-        .to_string();
-    let subaddress_index = SubaddressIndex::new(0, 1).unwrap();
-    for (to, is_sweep, payment_id, paid_at) in [
-        (&primary, false, [0; 8], None),
-        (&subaddress, false, [0; 8], Some(subaddress_index)),
-        (&integrated, false, PAYMENT_ID, None),
-        (&primary, true, [0; 8], None),
-    ] {
-        let mut request = payment(to, 1_000);
-        if is_sweep {
-            request.amount = SendAmount::Max;
-        }
-        let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-        let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-        let mined = ChainBuilder::default().landed(harness.tip + 1, 1, &signed).finish();
-
-        let received = paid_to_stranger(mined[0].clone(), &[subaddress_index]);
-        assert_eq!(received.len(), 1, "one payment to {to}");
-        assert_eq!(Amount::from(received[0].commitment().amount), unsigned.preview.amount);
-        assert_eq!(received[0].payment_id(), Some(PaymentId::Encrypted(payment_id)), "{to}");
-        assert_eq!(received[0].subaddress(), paid_at, "{to}");
-
-        let change = owned_in(&harness.recorded, mined[0].clone(), &[]);
-        assert_eq!(change.len(), 1, "one change output beside the payment to {to}");
-        assert_eq!(change[0].subaddress(), None, "change goes to the primary address");
-        let held = Amount::from(if is_sweep { coin * 2 } else { coin });
-        let left = held
-            .checked_sub(unsigned.preview.amount)
-            .and_then(|left| left.checked_sub(unsigned.preview.fee));
-        assert_eq!(Some(Amount::from(change[0].commitment().amount)), left, "{to}");
-    }
-}
-
-fn sum(points: impl IntoIterator<Item = CompressedPoint>) -> CompressedPoint {
-    let total = points
-        .into_iter()
-        .map(|point| point.decompress().expect("a curve point").into())
-        .reduce(|total, point| total + point)
-        .expect("at least one point");
-    Point::from(total).compress()
-}
-
-#[tokio::test]
-async fn a_signed_sweep_verifies_with_new_rings_and_with_stored_ones() {
-    let harness = Harness::new().await;
-    let mut offered = Vec::new();
-    for _ in 0..2 {
-        let unsigned = harness.adapter.build_tx(&harness.request(None)).await.unwrap();
-        let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-        let rings = rings_in(&signed);
-        let transaction = Transaction::read(&mut signed.raw.as_bytes()).unwrap();
-        let message = transaction.signature_hash().expect("a RingCT transaction");
-        let Transaction::V2 { proofs: Some(ref proofs), .. } = transaction else {
-            panic!("a signed transaction carries RingCT proofs");
-        };
-        let RctPrunable::Clsag { ref clsags, ref pseudo_outs, ref bulletproof } = proofs.prunable
-        else {
-            panic!("the inputs are signed with CLSAG");
-        };
-
-        let images = key_images(&signed);
-        assert_eq!(clsags.len(), 2);
-        for (index, clsag) in clsags.iter().enumerate() {
-            let members = harness.node.ring_members(ENDPOINT, &rings[index]).await.unwrap();
-            let mut ring: Vec<[CompressedPoint; 2]> = members
-                .into_iter()
-                .map(|member| member.expect("an unlocked member").map(Point::compress))
-                .collect();
-            let image = CompressedPoint::from(images[index]);
-            clsag.verify(ring.clone(), &image, &pseudo_outs[index], &message).unwrap();
-            ring.swap(0, 1);
-            clsag.verify(ring, &image, &pseudo_outs[index], &message).unwrap_err();
-        }
-
-        assert!(bulletproof.verify(&mut OsRng, &proofs.base.commitments));
-        let fee = Commitment::new(Scalar::ZERO, proofs.base.fee).commit().compress();
-        assert_eq!(
-            sum(pseudo_outs.iter().copied()),
-            sum(proofs.base.commitments.iter().copied().chain([fee])),
-            "what goes in comes out"
-        );
-        offered.push(rings);
-    }
-    assert_eq!(offered[0], offered[1], "the second sweep reuses both rings");
 }

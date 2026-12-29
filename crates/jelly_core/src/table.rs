@@ -52,10 +52,9 @@ impl ChainTable {
         let trimmed = self.refuse_foreign_scheme(chain, value)?;
         self.entry(chain)
             .validate_address(trimmed)
-            .map_err(|error| self.explain_address(chain, trimmed, error))
+            .map_err(|error| self.explain(chain, trimmed, error))
     }
 
-    /// Asks for `amount` of the coin. `address` can be in any spelling.
     pub fn payment_link(
         &self,
         chain: ChainId,
@@ -70,53 +69,32 @@ impl ChainTable {
         let trimmed = self.refuse_foreign_scheme(chain, value)?;
         self.entry(chain)
             .payment_request(trimmed)
-            .map_err(|error| self.explain_address(chain, trimmed, error))
+            .map_err(|error| self.explain(chain, trimmed, error))
     }
 
     pub fn token_contract(&self, chain: ChainId, value: &str) -> Result<String, KeyError> {
         let trimmed = trim_pasted(value);
-        self.entry(chain).token_contract(trimmed).map_err(|error| {
-            self.explain(chain, trimmed, error, |entry| entry.token_contract(trimmed).is_ok())
-        })
-    }
-
-    fn explain_address(&self, chain: ChainId, value: &str, error: AddressError) -> KeyError {
-        self.explain(chain, value, error, |entry| entry.validate_address(value).is_ok())
+        self.entry(chain)
+            .token_contract(trimmed)
+            .map_err(|error| self.explain(chain, trimmed, error))
     }
 
     /// Asks the other chains only after `chain` refused the text, since some share a format.
-    fn explain(
-        &self,
-        chain: ChainId,
-        value: &str,
-        error: AddressError,
-        is_accepted_by: impl Fn(&dyn ChainEntry) -> bool,
-    ) -> KeyError {
-        match error {
-            AddressError::Malformed { .. }
-            | AddressError::Invalid { .. }
-            | AddressError::Checksum { .. }
-            | AddressError::WrongLength { .. }
-            | AddressError::WrongNetwork { .. } => {}
-            AddressError::Empty { .. }
-            | AddressError::OtherChain { .. }
-            | AddressError::Name
-            | AddressError::Refused { .. }
-            | AddressError::NoTokens { .. }
-            | AddressError::UnsupportedRequest { .. }
-            | AddressError::RequestedAmount { .. }
-            | AddressError::AmountOutOfRange { .. }
-            | AddressError::Shielded => return KeyError::Address(error),
+    fn explain(&self, chain: ChainId, value: &str, error: AddressError) -> KeyError {
+        if matches!(error, AddressError::Refused { .. } | AddressError::NoTokens { .. }) {
+            return error.into();
         }
         if value.contains('.') && !value.contains([':', '/', '?']) {
-            return KeyError::Address(AddressError::Name);
+            return AddressError::Name.into();
         }
-        let mut accepting = self.entries.iter().filter(|entry| is_accepted_by(**entry));
-        KeyError::Address(accepting.next().map_or(error, |entry| AddressError::OtherChain {
+        let mut accepting =
+            self.entries.iter().filter(|entry| entry.validate_address(value).is_ok());
+        let explained = accepting.next().map_or(error, |entry| AddressError::OtherChain {
             found: entry.spec().chain,
             is_shared: accepting.next().is_some(),
             chain,
-        }))
+        });
+        explained.into()
     }
 
     fn refuse_foreign_scheme<'a>(

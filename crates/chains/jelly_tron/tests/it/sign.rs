@@ -3,13 +3,13 @@ use std::time::Duration;
 use jelly_core::ChainAdapter as _;
 use jelly_tron::{
     Route, TronConfig,
-    test_util::{OWNER_KEY, RECIPIENT, raw_data_hex},
+    test_util::{OWNER_KEY, RECIPIENT},
 };
 use serde_json::Value;
 
 use crate::common::{
     Answer, FakeNode, Harness, TRX, account, base, detail, fixture, funded, key_material, number,
-    ready, request, text, watched,
+    raw_data_hex, ready, request, text, watched,
 };
 
 #[tokio::test]

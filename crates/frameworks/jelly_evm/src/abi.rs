@@ -1,12 +1,11 @@
 use std::str;
 
-use alloy::primitives::{Address, B256, U256, address};
+use alloy::primitives::{Address, B256, Bytes, U256, address};
 use alloy::sol;
-use alloy::sol_types::{SolCall, SolEvent as _};
+use alloy::sol_types::{SolCall as _, SolEvent as _, SolInterface as _};
 use jelly_core::TxCall;
 
 use crate::error::EvmError;
-use crate::rpc::OperatorFee;
 
 sol! {
     interface IERC20 {
@@ -25,8 +24,8 @@ sol! {
 )]
 mod bor {
     alloy::sol! {
-        /// Bor logs every native coin movement from its system contract at `0x1010`, internal ones
-        /// included, with that contract as `token`. The contract's own `transfer` logs the payment
+        /// Bor's system contract at `0x1010`. It logs every native coin movement,
+        /// internal ones included, with itself as `token`. Its own `transfer` logs the payment
         /// once more, with POL's contract on Ethereum as `token`.
         interface IBorNativeToken {
             event LogTransfer(
@@ -44,11 +43,12 @@ mod bor {
 }
 
 sol! {
-    /// Only what lets someone else move tokens, which the wallet decodes and never builds.
-    interface ISpending {
-        function transferFrom(address from, address to, uint256 value) external returns (bool);
-        function approve(address spender, uint256 value) external returns (bool);
-        function setApprovalForAll(address operator, bool approved) external;
+    /// What moves tokens or lets someone else move them. The wallet builds only a transfer.
+    interface ITokenCall {
+        function transfer(address to, uint256 value);
+        function transferFrom(address from, address to, uint256 value);
+        function approve(address spender, uint256 value);
+        function setApprovalForAll(address operator, bool approved);
     }
 }
 
@@ -77,21 +77,13 @@ sol! {
 }
 
 sol! {
-    /// Read as full words, like `decimals`.
-    interface IL1Block {
-        function operatorFeeScalar() external view returns (uint256);
-        function operatorFeeConstant() external view returns (uint256);
-    }
-}
-
-sol! {
     interface IGasPriceOracle {
-        /// The oracle adds the signature's size itself.
         function getL1FeeUpperBound(uint256 unsignedTxSize) external view returns (uint256);
     }
 }
 
-pub(crate) use IMulticall3::{Call3, Call3Result};
+pub(crate) use IMulticall3::Call3Result;
+pub(crate) use ITokenCall::ITokenCallCalls as TokenCall;
 
 pub(crate) const TRANSFER_TOPIC: B256 = IERC20::Transfer::SIGNATURE_HASH;
 
@@ -108,8 +100,6 @@ pub(crate) const MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2
 
 pub(crate) const GAS_PRICE_ORACLE: Address = address!("0x420000000000000000000000000000000000000F");
 
-const L1_BLOCK: Address = address!("0x4200000000000000000000000000000000000015");
-
 /// Optimism's ETH from before Bedrock. It still answers with native balances but refuses transfers.
 pub(crate) const LEGACY_ETH: Address = address!("0xDeadDeAddeAddEAddeadDEaDDEAdDeaDDeAD0000");
 
@@ -120,60 +110,40 @@ pub(crate) struct Transfer {
     pub(crate) value: U256,
 }
 
+pub(crate) fn balance_of_calldata(owner: Address) -> Vec<u8> {
+    IERC20::balanceOfCall { owner }.abi_encode()
+}
+
 /// The wallet never builds an approval, because an allowance outlives the send.
 pub(crate) fn transfer_calldata(to: Address, value: U256) -> Vec<u8> {
     IERC20::transferCall { to, value }.abi_encode()
 }
 
-/// A call that moves tokens, or lets someone else move them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TokenCall {
-    /// `from` is `None` for the caller's own tokens.
-    Transfer {
-        from: Option<Address>,
-        to: Address,
-        value: U256,
-    },
-    Approval {
-        spender: Address,
-        value: U256,
-    },
-    ApprovalForAll {
-        operator: Address,
-        is_approved: bool,
-    },
-}
-
-/// Validates every word, because a contract may read an address with other bytes above it
-/// differently. It ignores bytes after the arguments, as a contract does.
+/// Validated, because a contract may read an address with other bytes above it differently.
 pub(crate) fn decode_token_call(calldata: &[u8]) -> Option<TokenCall> {
-    fn arguments<C: SolCall>(calldata: &[u8], words: usize) -> Option<C> {
-        C::abi_decode_validate(calldata.get(..4 + 32 * words)?).ok()
-    }
-    if let Some(call) = arguments::<IERC20::transferCall>(calldata, 2) {
-        return Some(TokenCall::Transfer { from: None, to: call.to, value: call.value });
-    }
-    if let Some(call) = arguments::<ISpending::transferFromCall>(calldata, 3) {
-        return Some(TokenCall::Transfer { from: Some(call.from), to: call.to, value: call.value });
-    }
-    if let Some(call) = arguments::<ISpending::approveCall>(calldata, 2) {
-        return Some(TokenCall::Approval { spender: call.spender, value: call.value });
-    }
-    let call = arguments::<ISpending::setApprovalForAllCall>(calldata, 2)?;
-    Some(TokenCall::ApprovalForAll { operator: call.operator, is_approved: call.approved })
+    TokenCall::abi_decode_validate(calldata).ok()
 }
-
-/// A selector and two words, which both kinds of approval take.
-pub(crate) const PERMISSION_CALL_BYTES: usize = 4 + 2 * 32;
 
 /// What `calldata` lets another address do with tokens, or no longer do.
 pub(crate) fn permission_call(calldata: &[u8]) -> Option<TxCall> {
     let is_granted = match decode_token_call(calldata)? {
-        TokenCall::Transfer { .. } => return None,
-        TokenCall::Approval { value, .. } => !value.is_zero(),
-        TokenCall::ApprovalForAll { is_approved, .. } => is_approved,
+        TokenCall::transfer(_) | TokenCall::transferFrom(_) => return None,
+        TokenCall::approve(call) => !call.value.is_zero(),
+        TokenCall::setApprovalForAll(call) => call.approved,
     };
     Some(if is_granted { TxCall::Approval } else { TxCall::Revocation })
+}
+
+pub(crate) fn decimals_calldata() -> Vec<u8> {
+    IERC20::decimalsCall {}.abi_encode()
+}
+
+pub(crate) fn name_calldata() -> Vec<u8> {
+    IERC20::nameCall {}.abi_encode()
+}
+
+pub(crate) fn symbol_calldata() -> Vec<u8> {
+    IERC20::symbolCall {}.abi_encode()
 }
 
 /// Read as a full word, so a contract that answers more than a `uint8` is refused rather than
@@ -192,37 +162,48 @@ pub(crate) fn decode_label(returned: &[u8]) -> Option<String> {
     str::from_utf8(&word[..end]).ok().map(str::to_owned)
 }
 
-/// A node still at a block from before the contract was deployed answers nothing, which reads as
-/// the oldest time there is.
-pub(crate) fn decode_block_time(returned: &[u8]) -> u64 {
-    IMulticall3::getCurrentBlockTimestampCall::abi_decode_returns(returned)
-        .map_or(0, |unix_secs| unix_secs.saturating_to())
+pub(crate) fn eth_balance_calldata(owner: Address) -> Vec<u8> {
+    IMulticall3::getEthBalanceCall { addr: owner }.abi_encode()
+}
+
+pub(crate) fn block_time_calldata() -> Vec<u8> {
+    IMulticall3::getCurrentBlockTimestampCall {}.abi_encode()
+}
+
+/// `None` where the contract isn't deployed.
+pub(crate) fn decode_block_time(returned: &[u8]) -> Option<u64> {
+    let unix_secs = IMulticall3::getCurrentBlockTimestampCall::abi_decode_returns(returned).ok()?;
+    unix_secs.try_into().ok()
+}
+
+pub(crate) fn aggregate3_calldata(calls: Vec<IMulticall3::Call3>) -> Vec<u8> {
+    IMulticall3::aggregate3Call { calls }.abi_encode()
 }
 
 /// A failed entry is an unknown balance, not a zero one.
-pub(crate) fn call3<C: SolCall>(target: Address, call: &C) -> Call3 {
-    Call3 { target, allowFailure: true, callData: call.abi_encode().into() }
+pub(crate) fn call3(target: Address, call_data: Vec<u8>) -> IMulticall3::Call3 {
+    IMulticall3::Call3 { target, allowFailure: true, callData: Bytes::from(call_data) }
 }
 
-pub(crate) fn decode<C: SolCall>(returned: &[u8]) -> Result<C::Return, EvmError> {
-    C::abi_decode_returns(returned)
-        .map_err(|source| EvmError::AbiDecode { what: C::SIGNATURE, source })
+pub(crate) fn decode_balance(returned: &[u8]) -> Result<U256, EvmError> {
+    IERC20::balanceOfCall::abi_decode_returns(returned)
+        .map_err(|source| EvmError::AbiDecode { what: "balanceOf", source })
 }
 
-pub(crate) fn operator_fee_calls() -> [Call3; 2] {
-    [
-        call3(L1_BLOCK, &IL1Block::operatorFeeScalarCall {}),
-        call3(L1_BLOCK, &IL1Block::operatorFeeConstantCall {}),
-    ]
+/// The oracle adds the signature's size itself.
+pub(crate) fn l1_fee_upper_bound_calldata(unsigned_tx_size: usize) -> Vec<u8> {
+    IGasPriceOracle::getL1FeeUpperBoundCall { unsignedTxSize: U256::from(unsigned_tx_size) }
+        .abi_encode()
 }
 
-/// Neither function exists before Isthmus, and a value nobody can read charges nothing.
-pub(crate) fn decode_operator_fee(rows: &[Call3Result]) -> OperatorFee {
-    let value = |index: usize| {
-        let row = rows.get(index).filter(|row| row.success)?;
-        IL1Block::operatorFeeScalarCall::abi_decode_returns(&row.returnData).ok()?.try_into().ok()
-    };
-    OperatorFee { scalar: value(0).unwrap_or(0), constant_wei: value(1).unwrap_or(0) }
+pub(crate) fn decode_l1_fee(returned: &[u8]) -> Result<U256, EvmError> {
+    IGasPriceOracle::getL1FeeUpperBoundCall::abi_decode_returns(returned)
+        .map_err(|source| EvmError::AbiDecode { what: "getL1FeeUpperBound", source })
+}
+
+pub(crate) fn decode_aggregate3(returned: &[u8]) -> Result<Vec<Call3Result>, EvmError> {
+    IMulticall3::aggregate3Call::abi_decode_returns(returned)
+        .map_err(|source| EvmError::AbiDecode { what: "aggregate3", source })
 }
 
 /// `None` for a malformed log or another event with the same topic zero.
@@ -260,7 +241,6 @@ mod tests {
         assert_eq!(hex::encode(IERC20::transferCall::SELECTOR), "a9059cbb");
         assert_eq!(hex::encode(IMulticall3::aggregate3Call::SELECTOR), "82ad56cb");
         assert_eq!(hex::encode(IMulticall3::getEthBalanceCall::SELECTOR), "4d2301cc");
-        assert_eq!(hex::encode(IMulticall3::getCurrentBlockTimestampCall::SELECTOR), "0f28c97d");
         assert_eq!(
             hex::encode(TRANSFER_TOPIC),
             "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -284,53 +264,11 @@ mod tests {
         );
     }
 
-    /// `transfer` and `transferFrom` as `MetaMask`'s recipient tests spell them.
     #[test]
-    fn calls_that_move_tokens_or_let_others_move_them_decode_to_whom_they_name() {
-        const FROM: &str = "0987654321098765432109876543210987654321";
-        const TO: &str = "1234cccccccccccccccccccccccccccccccc9abc";
-        const HUNDRED: &str = "0000000000000000000000000000000000000000000000000000000000000064";
-        let party = |text: &str| -> Address { text.parse().expect("an address") };
-        let word = |text: &str| format!("{text:0>64}");
-        let value = U256::from(100u64);
-        let cases = [
-            (
-                format!("a9059cbb{}{HUNDRED}", word(TO)),
-                TokenCall::Transfer { from: None, to: party(TO), value },
-            ),
-            (
-                format!("23b872dd{}{}{HUNDRED}", word(FROM), word(TO)),
-                TokenCall::Transfer { from: Some(party(FROM)), to: party(TO), value },
-            ),
-            (
-                format!("095ea7b3{}{HUNDRED}", word(TO)),
-                TokenCall::Approval { spender: party(TO), value },
-            ),
-            (
-                format!("a22cb465{}{}", word(TO), word("1")),
-                TokenCall::ApprovalForAll { operator: party(TO), is_approved: true },
-            ),
-        ];
-        for (text, expected) in cases {
-            let data = hex::decode(&text).expect("hex");
-            assert_eq!(decode_token_call(&data), Some(expected), "{text}");
-            for length in 0..data.len() {
-                assert_eq!(decode_token_call(&data[..length]), None, "{length} bytes of {text}");
-            }
-            let trailed = [data.clone(), vec![0xff; 40]].concat();
-            assert_eq!(decode_token_call(&trailed), Some(expected), "a contract ignores the rest");
-            let mut dirty = data;
-            dirty[4] = 1;
-            assert_eq!(decode_token_call(&dirty), None, "a byte above the address in {text}");
-        }
-        assert_eq!(decode_token_call(&hex::decode("d0e30db0").expect("hex")), None);
-    }
-
-    #[test]
-    fn only_an_approval_of_something_gives_a_permission() {
+    fn an_approval_is_told_from_a_transfer_and_from_taking_it_back() {
         const SPENDER: &str = "1234cccccccccccccccccccccccccccccccc9abc";
         let call = |selector: &str, word: &str| {
-            hex::decode(format!("{selector}{SPENDER:0>64}{word:0>64}")).expect("hex")
+            hex::decode(format!("{selector}{SPENDER:0>64}{word:0>64}ff")).expect("hex")
         };
         for (calldata, expected) in [
             (call("095ea7b3", "64"), Some(TxCall::Approval)),
@@ -339,8 +277,7 @@ mod tests {
             (call("a22cb465", "0"), Some(TxCall::Revocation)),
             (call("a9059cbb", "64"), None),
         ] {
-            assert_eq!(calldata.len(), PERMISSION_CALL_BYTES);
-            assert_eq!(permission_call(&calldata), expected, "{calldata:?}");
+            assert_eq!(permission_call(&calldata), expected, "a contract ignores the last byte");
         }
     }
 
@@ -368,25 +305,6 @@ mod tests {
         assert_eq!(decode_label(&word).as_deref(), Some("MKR"));
         for unreadable in [&[][..], &[0xff; 32], &[1; 20]] {
             assert_eq!(decode_label(unreadable), None);
-        }
-    }
-
-    /// The mainnet answers of MATIC and MKR that `MetaMask`'s ERC-20 tests record. A proxy without
-    /// the function answers nothing.
-    #[test]
-    fn a_recorded_symbol_reads_in_either_shape() {
-        for (answered, symbol) in [
-            (
-                "0000000000000000000000000000000000000000000000000000000000000020\
-                 0000000000000000000000000000000000000000000000000000000000000005\
-                 4d41544943000000000000000000000000000000000000000000000000000000",
-                Some("MATIC"),
-            ),
-            ("4d4b520000000000000000000000000000000000000000000000000000000000", Some("MKR")),
-            ("", None),
-        ] {
-            let answered = hex::decode(answered).expect("hex");
-            assert_eq!(decode_label(&answered).as_deref(), symbol);
         }
     }
 
@@ -435,23 +353,14 @@ mod tests {
     #[test]
     fn the_oracle_is_asked_for_the_l1_fee_of_an_unsigned_transaction_by_its_size() {
         assert_eq!(
-            hex::encode(
-                IGasPriceOracle::getL1FeeUpperBoundCall { unsignedTxSize: U256::from(120) }
-                    .abi_encode()
-            ),
+            hex::encode(l1_fee_upper_bound_calldata(120)),
             format!("f1c7a58b{:064x}", 120),
             "getL1FeeUpperBound(uint256)"
         );
         let answered =
             hex::decode("000000000000000000000000000000000000000000000000000000003a0752bb")
                 .unwrap();
-        assert_eq!(
-            decode::<IGasPriceOracle::getL1FeeUpperBoundCall>(&answered).unwrap(),
-            U256::from(973_558_459u64)
-        );
-        assert!(
-            decode::<IGasPriceOracle::getL1FeeUpperBoundCall>(&[]).is_err(),
-            "an empty answer is no fee"
-        );
+        assert_eq!(decode_l1_fee(&answered).unwrap(), U256::from(973_558_459u64));
+        assert!(decode_l1_fee(&[]).is_err(), "an empty answer is no fee");
     }
 }

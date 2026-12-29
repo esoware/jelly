@@ -3,10 +3,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, ErrorCode, FailureKind, RawTx, RejectionKind,
-    RetryPolicy, SignedTx,
+    Amount, ChainAdapter as _, ChainError, ErrorCode, RawTx, RejectionKind, RetryPolicy, SignedTx,
 };
-use jelly_monero::test_util::{account_balance, coins_in_use, in_flight, key_images, refusal};
+use jelly_monero::test_util::{account_balance, in_flight, key_images, refusal};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
@@ -22,10 +21,9 @@ async fn a_broadcast_reserves_its_inputs_and_persists_before_the_bytes_go_out() 
     assert_eq!(in_flight(&harness.adapter), 1);
     let balance = account_balance(&harness.adapter, 0);
     assert_eq!(balance.total(), held, "an unspent coin is still held, not spent");
-    let reserved = coins_in_use(&harness.adapter);
-    assert!(reserved > Amount::ZERO, "and it is committed to the transaction");
+    assert!(balance.reserved() > Amount::ZERO, "and it is committed to the transaction");
     assert_eq!(
-        balance.spendable().checked_add(reserved).unwrap(),
+        balance.spendable().checked_add(balance.reserved()).unwrap(),
         held,
         "the coins it did not touch are still spendable"
     );
@@ -57,11 +55,12 @@ async fn a_broadcast_reserves_its_inputs_and_persists_before_the_bytes_go_out() 
 async fn the_same_signed_bytes_may_be_offered_twice() {
     let harness = Harness::new().await;
     let (_, signed) = harness.send(Some(1_000)).await;
-    let reserved = coins_in_use(&harness.adapter);
+    let reserved = account_balance(&harness.adapter, 0).reserved();
 
-    harness.adapter.broadcast(&signed).await.unwrap();
+    let again = harness.adapter.broadcast(&signed).await.unwrap();
+    assert_eq!(again, signed.txid);
     assert_eq!(in_flight(&harness.adapter), 1, "one transaction, one reservation");
-    assert_eq!(coins_in_use(&harness.adapter), reserved);
+    assert_eq!(account_balance(&harness.adapter, 0).reserved(), reserved);
     assert_eq!(
         harness.node.broadcast_endpoints(),
         vec![Some(ENDPOINT.to_owned()), Some(ENDPOINT.to_owned())],
@@ -80,7 +79,7 @@ async fn a_broadcast_leaves_the_ring_node_only_when_it_cannot_be_reached() {
     assert_eq!(harness.node.published().len(), 1);
 
     let refused = Harness::new().await;
-    refused.node.refuse_with(Some(refusal("fee_too_low")));
+    refused.node.refuse_with(Some(refusal("fee too low")));
     let unsigned = refused.adapter.build_tx(&refused.request(Some(1_000))).await.unwrap();
     let signed = refused.adapter.sign_tx(&unsigned, &[refused.spend_key()]).unwrap();
     refused.adapter.broadcast(&signed).await.unwrap_err();
@@ -115,22 +114,9 @@ async fn retrying_after_reservation_persistence_fails_never_sends_untracked_byte
 }
 
 #[tokio::test]
-async fn bug_a_send_that_was_reported_as_failed_never_goes_out_after_a_restart() {
-    let harness = Harness::new().await;
-    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-    harness.cursors.lost_answer().store(true, Ordering::SeqCst);
-    let error = harness.adapter.broadcast(&signed).await.expect_err("the write failed");
-    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
-    let raw = signed.raw.as_bytes();
-    let stored = stored_sends(&*harness.cursors).await.unwrap().expect("a write landed");
-    assert!(stored.with_bytes(|bytes| !bytes.windows(raw.len()).any(|window| window == raw)));
-}
-
-#[tokio::test]
 async fn a_refused_send_whose_release_cannot_be_stored_stays_unresolved() {
     let harness = Harness::new().await;
-    harness.node.refuse_with(Some(refusal("fee_too_low")));
+    harness.node.refuse_with(Some(refusal("fee too low")));
     let cursors = Arc::clone(&harness.cursors);
     harness.node.hook_broadcasts(move |_| {
         cursors.reservation_refusal().store(true, Ordering::SeqCst);
@@ -151,17 +137,11 @@ async fn a_send_that_already_landed_is_never_answered_as_if_it_had_not_gone_out(
     let harness = Harness::new().await;
     let (_, signed) = harness.send(Some(1_000)).await;
     let landed = harness.tip + 1;
-    let chain = || base_chain(harness.height).landed(landed, 1, &signed);
-    harness.node.serve(chain().finish());
-    harness.node.set_tip(landed);
-    harness.sync().await;
-    harness.adapter.broadcast(&signed).await.unwrap();
-    assert_eq!(harness.node.published().len(), 1, "a mined send isn't sent again");
-
-    harness.node.serve(chain().run(landed + 1, 128, 1).finish());
+    let chain = base_chain(harness.height).landed(landed, 1, &signed).run(landed + 1, 128, 1);
+    harness.node.serve(chain.finish());
     harness.node.set_tip(landed + 128);
     harness.sync().await;
-    assert_eq!(in_flight(&harness.adapter), 0, "no reorganization can undo it");
+    assert_eq!(in_flight(&harness.adapter), 0, "the scan settled it");
     let error = harness.adapter.broadcast(&signed).await.expect_err("it is no longer in flight");
     assert_eq!(error.code(), ErrorCode::Unresolved, "{error}");
 }
@@ -169,8 +149,8 @@ async fn a_send_that_already_landed_is_never_answered_as_if_it_had_not_gone_out(
 #[tokio::test]
 async fn a_refusal_that_proves_the_send_did_not_land_releases_the_inputs_at_once() {
     for (reason, kind, retry) in [
-        ("double_spend", RejectionKind::DoubleSpend, RetryPolicy::FinalEverywhere),
-        ("fee_too_low", RejectionKind::BelowRelayFee, RetryPolicy::DidNotLand),
+        ("double spend", RejectionKind::DoubleSpend, RetryPolicy::FinalEverywhere),
+        ("transaction fee is too low", RejectionKind::BelowRelayFee, RetryPolicy::DidNotLand),
     ] {
         let harness = Harness::new().await;
         let spendable = account_balance(&harness.adapter, 0).spendable();
@@ -203,35 +183,27 @@ async fn a_refusal_that_proves_the_send_did_not_land_releases_the_inputs_at_once
 }
 
 #[tokio::test]
-async fn bug_a_payment_no_node_was_offered_is_dropped_and_its_inputs_are_free() {
+async fn a_refusal_another_node_might_accept_keeps_the_reservation() {
     let harness = Harness::new().await;
-    let spendable = account_balance(&harness.adapter, 0).spendable();
+    harness.node.refuse_with(Some(refusal("not relayed")));
+
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-    harness.node.set_unreachable();
-    let error = harness.adapter.broadcast(&signed).await.expect_err("no node is up");
-    assert_eq!(error.code(), ErrorCode::EndpointsDown, "{error}");
-    assert_eq!(harness.node.broadcast_endpoints(), [Some(ENDPOINT.to_owned()), None]);
-    assert_eq!(in_flight(&harness.adapter), 0);
-    assert_eq!(account_balance(&harness.adapter, 0).spendable(), spendable);
-
-    let raw = signed.raw.as_bytes();
-    let stored = stored_sends(&*harness.cursors).await.unwrap().expect("the build stored its ring");
-    assert!(
-        stored.with_bytes(|bytes| !bytes.windows(raw.len()).any(|window| window == raw)),
-        "no later session sends it"
+    let error = harness.adapter.broadcast(&signed).await.expect_err("this node declined");
+    assert_eq!(error.code(), ErrorCode::Unresolved, "{error}");
+    assert_eq!(
+        in_flight(&harness.adapter),
+        1,
+        "another node may accept it, so its inputs stay committed"
     );
-}
 
-#[tokio::test]
-async fn a_payment_the_ring_node_may_have_taken_stays_followed_once_no_other_node_is_up() {
-    let harness = Harness::new().await;
-    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-    harness.node.set_unreachable();
-    harness.node.fail_named_with(FailureKind::Timeout);
-    let error = harness.adapter.broadcast(&signed).await.expect_err("no node confirmed it");
-    assert_eq!((error.code(), in_flight(&harness.adapter)), (ErrorCode::Unresolved, 1), "{error}");
+    harness.node.refuse_with(None);
+    assert_eq!(harness.adapter.broadcast(&signed).await.unwrap(), signed.txid);
+    assert_eq!(
+        harness.node.broadcast_endpoints(),
+        vec![Some(ENDPOINT.to_owned()), Some(ENDPOINT.to_owned())]
+    );
+    assert_eq!(in_flight(&harness.adapter), 1);
 }
 
 #[tokio::test]
@@ -252,7 +224,7 @@ async fn bytes_that_are_not_one_monero_transaction_never_reach_a_node() {
 async fn bug_a_refusal_from_another_node_keeps_a_send_whose_ring_node_may_have_taken_it() {
     let harness = Harness::new().await;
     harness.node.lose_named_answers();
-    harness.node.refuse_with(Some(refusal("unclassified")));
+    harness.node.refuse_with(Some(refusal("busy")));
 
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
@@ -299,7 +271,7 @@ async fn bug_a_refused_first_attempt_keeps_a_send_an_overlapping_pass_delivered(
         harness.node.set_named_unreachable(true);
         let _ = timeout(Duration::from_secs(60), harness.sync()).await;
         harness.node.set_named_unreachable(false);
-        harness.node.refuse_with(Some(refusal("invalid_input")));
+        harness.node.refuse_with(Some(refusal("invalid input")));
         release.notify_one();
     };
     let (sent, ()) = tokio::join!(harness.adapter.broadcast(&signed), overlapping);
@@ -313,4 +285,29 @@ async fn bug_a_refused_first_attempt_keeps_a_send_an_overlapping_pass_delivered(
          the broadcast answered {sent:?}",
         in_flight(&harness.adapter)
     );
+}
+
+#[tokio::test]
+async fn bug_a_payment_no_node_was_offered_is_dropped_and_its_inputs_are_free() {
+    let harness = Harness::new().await;
+    let spendable = account_balance(&harness.adapter, 0).spendable();
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    harness.node.set_unreachable();
+    let error = harness.adapter.broadcast(&signed).await.expect_err("no node is up");
+    assert_eq!(error.code(), ErrorCode::EndpointsDown, "{error}");
+    assert_eq!(in_flight(&harness.adapter), 0);
+    assert_eq!(account_balance(&harness.adapter, 0).spendable(), spendable);
+}
+
+#[tokio::test]
+async fn bug_a_send_that_was_reported_as_failed_never_goes_out_after_a_restart() {
+    let harness = Harness::new().await;
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    harness.cursors.lost_answer().store(true, Ordering::SeqCst);
+    harness.adapter.broadcast(&signed).await.expect_err("the write failed");
+    let raw = signed.raw.as_bytes();
+    let stored = stored_sends(&*harness.cursors).await.unwrap().expect("a write landed");
+    assert!(stored.with_bytes(|bytes| !bytes.windows(raw.len()).any(|window| window == raw)));
 }

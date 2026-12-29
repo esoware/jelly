@@ -1,11 +1,4 @@
-use jelly_core::{Amount, ChainId, ChainSpec, CustomFee, FeeLevel, KeyKind, SearchPath, Transport};
-
-const SEARCH_PATHS: &[SearchPath] = &[
-    SearchPath::new("m/44'/60'/0'/0/{index}", None),
-    // Ledger's accounts, now and before.
-    SearchPath::new("m/44'/60'/{index}'/0/0", None),
-    SearchPath::new("m/44'/60'/0'/{index}", None),
-];
+use jelly_core::{Amount, ChainId, ChainSpec, CustomFee, FeeLevel, KeyKind, Transport};
 
 #[derive(Debug, Clone, Copy)]
 pub struct EvmSpec {
@@ -36,7 +29,6 @@ pub const fn chain_spec(network: EvmSpec) -> ChainSpec {
         slip44: 60,
         key_kind: KeyKind::Secp256k1,
         default_path: "m/44'/60'/0'/0/{index}",
-        search_paths: SEARCH_PATHS,
         script_kinds: &[],
         default_script: None,
         settled_confirmations,
@@ -50,14 +42,11 @@ pub const fn chain_spec(network: EvmSpec) -> ChainSpec {
         can_carry_data: true,
         // EIP-681 names every EVM network `ethereum` and tells them apart by chain id.
         uri_scheme: "ethereum",
-        address_family: ChainId::Ethereum,
-        address_prefixes: &["0x"],
         explorer_tx_url: Some(explorer_tx_url),
         explorer_address_url: Some(explorer_address_url),
         transports: &[Transport::HttpJsonrpc, Transport::WsJsonrpc, Transport::HistoryApi],
         can_bump_fee: true,
         can_cancel: true,
-        can_sign_messages: true,
         can_reread_history: true,
         can_delete_account: false,
         has_destination_tags: false,

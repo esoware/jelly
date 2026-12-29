@@ -5,15 +5,24 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, ContextMenuRequestedEventHandler, ProcessFailedEventHandler,
 };
+use windows::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 use windows::core::Interface as _;
 
 use crate::error::Win32Error;
 
+/// tao and muda load `uxtheme.dll` by name, which would find a planted one next to the exe.
+#[expect(unsafe_code, reason = "a foreign call that takes only a flag")]
+pub fn search_system_dlls_only() -> Result<(), Win32Error> {
+    // SAFETY: the call takes no pointer and changes only where later loads look.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.map_err(Win32Error::Call)
+}
+
 /// The page still receives every key.
 ///
-/// Handlers for the keys and the menu instead of webview settings, since the settings apply only
-/// from the next page load and a runtime update has broken the key setting before. The error page
-/// has only a setting.
+/// Handlers instead of webview settings, since the settings apply only from the next page load
+/// and a runtime update has broken the key setting before. The error page has only a setting.
 #[expect(unsafe_code, reason = "the webview's COM interfaces have no safe wrapper")]
 pub fn lock_down_webview(controller: &ICoreWebView2Controller) -> Result<(), Win32Error> {
     let mut token = 0;

@@ -1,9 +1,11 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, Clock as _, Deadline, SignedTx, TxDetection, TxDirection, TxOutcome,
-    test_util::{ControlledCursorStore, FailingClock, FakeClock, FakeEventSink, MemoryCursorStore},
+    Amount, ChainAdapter as _, Clock as _, CursorBytes, CursorScope, CursorStore as _, Deadline,
+    ReservationSlot, SignedTx, TxDetection, TxDirection, TxOutcome,
+    test_util::{
+        ControlledCursorStore, FailingClock, FakeClock, FakeEventSink, MemoryCursorStore, detected,
+    },
 };
 use jelly_solana::{Method, SolanaAdapter, SolanaConfig};
 use serde_json::json;
@@ -30,6 +32,8 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
         Arc::<ControlledCursorStore>::clone(&cursors),
         Arc::new(FakeClock::default()),
         Vec::new(),
+        None,
+        SolanaConfig::default(),
     );
     let watched = [common::watched(7, common::OWNER)];
     adapter.set_watch_set(&watched).await.unwrap();
@@ -67,7 +71,7 @@ async fn a_send_that_landed_is_reported_and_stops_being_followed() {
     assert_eq!(record.detection, TxDetection::Full);
     assert_eq!(record.amount, Amount::from_base_units(1_000));
     assert_eq!(record.counterparty.as_deref(), Some(PEER));
-    assert_eq!(record.height.value(), Some(common::SLOT - 5));
+    assert_eq!(record.height, Some(common::SLOT - 5));
     assert_eq!(record.confirmations, 6);
     assert_eq!(record.fee, None, "the fee the submission recorded is not overwritten");
     assert_eq!(harness.adapter.in_flight(), 0, "a voted transaction needs no more watching");
@@ -118,7 +122,7 @@ async fn a_token_send_that_landed_and_failed_settles_its_own_row_and_reads_as_th
     assert_eq!(own_row.amount, Amount::ZERO, "a failure never contributes to a total");
     assert_eq!(own_row.fee, Some(Amount::ZERO), "the fee was paid in SOL and is counted once");
     assert_eq!(own_row.rent, Some(Amount::ZERO), "a failed send opened no account");
-    assert_eq!(own_row.height.value(), Some(common::SLOT), "it no longer reads as pending");
+    assert_eq!(own_row.height, Some(common::SLOT), "it no longer reads as pending");
     assert_eq!(harness.adapter.in_flight(), 0);
 }
 
@@ -157,7 +161,7 @@ async fn a_send_whose_window_has_closed_is_reported_dead_with_no_fee() {
     let harness = Harness::priced().await;
     in_flight(&harness).await;
     harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-    harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
+    harness.node.set_tip(common::SLOT, common::EXPIRY_HEIGHT + 1);
 
     harness.sync().await.unwrap();
     let records = harness.records();
@@ -169,69 +173,10 @@ async fn a_send_whose_window_has_closed_is_reported_dead_with_no_fee() {
         Some(harness.clock.now_secs().unwrap()),
         "it is timed at the moment the wallet gave up on it"
     );
-    assert_eq!(record.height.value(), None, "it never reached a block");
+    assert_eq!(record.height, None, "it never reached a block");
     assert_eq!(record.amount, Amount::from_base_units(1_000), "what was attempted");
     assert_eq!(harness.adapter.in_flight(), 0);
     assert_eq!(harness.node.count(Method::SendTransaction), 0, "a dead transaction is not resent");
-}
-
-/// 0.5.0 stored whatever expiry the node gave.
-#[tokio::test]
-async fn bug_a_stored_send_that_never_expires_settles_and_frees_its_amount() {
-    const HALF: u64 = common::BALANCE_LAMPORTS / 2;
-    const LATER: u64 = common::BLOCK_HEIGHT + 2_000;
-    let cursors = Arc::new(MemoryCursorStore::new());
-    let original = Harness::over(SolanaConfig::default(), Arc::clone(&cursors));
-    original.node.priced();
-    original.node.always(Method::GetLatestBlockhash, Answer::ok(&blockhash(4_000_000_000)));
-    original.watch_owner().await.unwrap();
-    let payment = request(PEER, native(), HALF);
-    sent(&original, &payment).await;
-
-    let harness = Harness::over(SolanaConfig::default(), cursors);
-    harness.node.priced();
-    harness.watch_owner().await.unwrap();
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
-    harness.sync().await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 1, "it can still land");
-    harness.adapter.build_tx(&payment).await.expect_err("its amount is set aside");
-
-    harness.node.set_block_height(LATER).set_slot(common::SLOT + 1);
-    harness.node.always(Method::GetLatestBlockhash, Answer::ok(&blockhash(LATER + 150)));
-    harness.sync().await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 1, "a tip can be wrong, so it takes an hour as well");
-
-    harness.clock.advance(Duration::from_mins(65));
-    harness.node.set_slot(common::SLOT + 2);
-    harness.sync().await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 1, "its window ends some blocks past this tip");
-    harness.node.set_block_height(LATER + 2_000).set_slot(common::SLOT + 3);
-    harness.node.always(Method::GetLatestBlockhash, Answer::ok(&blockhash(LATER + 2_150)));
-    harness.sync().await.unwrap();
-    let records = harness.records();
-    assert!(records.iter().any(|record| record.outcome == TxOutcome::Failed), "{records:?}");
-    assert_eq!(harness.adapter.in_flight(), 0);
-    harness.adapter.build_tx(&payment).await.expect("its amount is free");
-}
-
-#[tokio::test]
-async fn a_tip_far_behind_shortens_no_send() {
-    let harness = Harness::priced().await;
-    in_flight(&harness).await;
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
-    harness.node.set_block_height(common::BLOCK_HEIGHT - 1_000);
-    harness.sync().await.unwrap();
-    harness.node.set_block_height(common::EXPIRY_HEIGHT);
-    harness.sync().await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 1, "its window is still open");
-    assert!(harness.records().is_empty());
-}
-
-fn blockhash(expiry_height: u64) -> serde_json::Value {
-    common::contextual(&json!({
-        "blockhash": common::BLOCKHASH,
-        "lastValidBlockHeight": expiry_height,
-    }))
 }
 
 /// One endpoint, two nodes. The one that reads the tip is past the window, and the one that has no
@@ -240,34 +185,30 @@ fn blockhash(expiry_height: u64) -> serde_json::Value {
 async fn bug_a_missing_status_from_a_node_that_is_behind_proves_nothing() {
     let harness = Harness::priced().await;
     in_flight(&harness).await;
-    harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
+    harness.node.set_tip(common::SLOT, common::EXPIRY_HEIGHT + 1);
     let silent_at =
         |slot: u64| Answer::ok(&json!({ "context": { "slot": slot }, "value": [null] }));
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
     harness.node.always(Method::GetSignatureStatuses, silent_at(common::SLOT - 1));
     harness.sync().await.unwrap();
-    assert!(harness.records().is_empty(), "it may have landed in the window's last block");
-    assert_eq!(harness.adapter.in_flight(), 1);
+    assert_eq!(harness.adapter.in_flight(), 1, "it may have landed in the window's last block");
 
+    harness.node.forget_calls();
     harness.node.always(Method::GetSignatureStatuses, silent_at(common::SLOT));
     harness.sync().await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0, "no node past the window has it");
+    let listing = &harness.node.calls_to(Method::GetSignaturesForAddress)[0];
+    let least_slot = format!(r#""minContextSlot":{}"#, common::SLOT);
+    assert!(listing.contains(&least_slot), "a node behind the tip lists nothing: {listing:?}");
 }
 
+/// The app can close between a broadcast and the record of it.
 #[tokio::test]
-async fn bug_a_listing_from_a_node_that_is_behind_proves_nothing() {
+async fn bug_a_pass_lists_a_payment_it_still_follows() {
     let harness = Harness::priced().await;
-    in_flight(&harness).await;
-    harness.node.set_slot(common::SLOT + 400).set_block_height(common::EXPIRY_HEIGHT + 390);
-    let silent = json!({ "context": { "slot": common::SLOT + 400 }, "value": [null] });
-    harness.node.always(Method::GetSignatureStatuses, Answer::ok(&silent));
-    harness.node.reach(common::SLOT + 10);
+    let signed = in_flight(&harness).await;
     harness.sync().await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 1, "the listing may miss the window's last blocks");
-
-    harness.node.reach(common::SLOT + 11);
-    harness.sync().await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 0);
+    let [pending] = detected(&harness.drain()).try_into().expect("the payment");
+    assert_eq!((pending.txid, pending.outcome), (signed.txid, TxOutcome::Unknown));
 }
 
 #[tokio::test]
@@ -275,7 +216,10 @@ async fn bug_a_send_older_than_the_nodes_ledger_is_not_reported_dead_on_its_sile
     let harness = Harness::priced().await;
     harness.node.always(
         Method::GetLatestBlockhash,
-        Answer::ok(&blockhash(common::BLOCK_HEIGHT - 1_000_000)),
+        Answer::ok(&common::contextual(&json!({
+            "blockhash": common::BLOCKHASH,
+            "lastValidBlockHeight": common::BLOCK_HEIGHT - 1_000_000,
+        }))),
     );
     in_flight(&harness).await;
 
@@ -301,12 +245,11 @@ async fn a_send_with_no_status_that_is_listed_for_its_payer_is_reported_landed()
     );
     harness.node.always(Method::GetTransaction, Answer::Unreachable);
     harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-    harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
+    harness.node.set_tip(common::SLOT, common::EXPIRY_HEIGHT + 1);
 
     harness.sync().await.expect_err("the walk cannot read the transaction");
     let records = harness.records();
-    let landed: Vec<_> =
-        records.iter().map(|record| (record.outcome, record.height.value())).collect();
+    let landed: Vec<_> = records.iter().map(|record| (record.outcome, record.height)).collect();
     assert_eq!(landed, [(TxOutcome::Success, Some(7))]);
     assert_eq!(harness.adapter.in_flight(), 0);
 }
@@ -320,6 +263,8 @@ async fn a_dead_send_is_left_untimed_when_the_clock_cannot_be_read() {
         Arc::new(MemoryCursorStore::new()),
         Arc::new(FailingClock),
         Vec::new(),
+        None,
+        SolanaConfig::default(),
     );
     adapter.set_watch_set(&[common::watched(7, common::OWNER)]).await.unwrap();
 
@@ -328,7 +273,7 @@ async fn a_dead_send_is_left_untimed_when_the_clock_cannot_be_read() {
     node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
     adapter.broadcast(&signed).await.unwrap();
     node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-    node.set_block_height(common::EXPIRY_HEIGHT + 1);
+    node.set_tip(common::SLOT, common::EXPIRY_HEIGHT + 1);
 
     let events = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &events).await.unwrap();
@@ -345,8 +290,7 @@ async fn the_window_is_judged_on_the_block_height_and_not_the_slot() {
     let harness = Harness::priced().await;
     in_flight(&harness).await;
     harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-    harness.node.set_slot(common::EXPIRY_HEIGHT * 2);
-    harness.node.set_block_height(common::EXPIRY_HEIGHT);
+    harness.node.set_tip(common::EXPIRY_HEIGHT * 2, common::EXPIRY_HEIGHT);
 
     harness.sync().await.unwrap();
     assert!(harness.records().is_empty(), "still in flight at exactly the last valid height");
@@ -382,11 +326,25 @@ async fn a_send_is_followed_up_again_after_a_restart() {
 }
 
 #[tokio::test]
+async fn a_discarded_build_stops_being_followed() {
+    let harness = Harness::priced().await;
+    let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+    harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1);
+
+    let tracker = harness.adapter.pending_tracker().expect("a pending tracker");
+    tracker.discard(&unsigned).await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 0);
+
+    tracker.discard(&unsigned).await.unwrap();
+}
+
+#[tokio::test]
 async fn an_abandoned_build_ages_out_of_the_pending_set() {
     let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-    harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
+    harness.node.set_tip(common::SLOT, common::EXPIRY_HEIGHT + 1);
 
     harness.sync().await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0);
@@ -394,10 +352,12 @@ async fn an_abandoned_build_ages_out_of_the_pending_set() {
 }
 
 mod endpoints {
+    use std::slice;
+    use std::time::Duration;
+
     use async_trait::async_trait;
     use jelly_net::NetError;
     use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaNode};
-    use std::slice;
 
     use super::*;
 
@@ -447,8 +407,7 @@ mod endpoints {
         ahead.priced();
         let behind = FakeNode::new();
         behind.priced();
-        behind.set_slot(BEHIND_SLOT);
-        behind.set_block_height(BEHIND_HEIGHT);
+        behind.set_tip(BEHIND_SLOT, BEHIND_HEIGHT);
         behind.always(
             Method::GetSignatureStatuses,
             Answer::ok(&json!({ "context": { "slot": BEHIND_SLOT }, "value": [null] })),
@@ -459,6 +418,8 @@ mod endpoints {
             Arc::new(MemoryCursorStore::new()),
             Arc::<FakeClock>::clone(&clock),
             Vec::new(),
+            None,
+            SolanaConfig::default(),
         );
         adapter.set_watch_set(&[common::watched(7, common::OWNER)]).await.unwrap();
 
@@ -466,7 +427,7 @@ mod endpoints {
         let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
         ahead.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
         adapter.broadcast(&signed).await.unwrap();
-        ahead.set_block_height(common::EXPIRY_HEIGHT + 1);
+        ahead.set_tip(common::SLOT, common::EXPIRY_HEIGHT + 1);
 
         let events = FakeEventSink::new();
         adapter.sync(clock.deadline_in(Duration::from_secs(60)), &events).await.unwrap();
@@ -493,4 +454,42 @@ async fn an_address_that_leaves_the_watch_set_takes_its_sends_with_it() {
     assert_eq!(harness.adapter.in_flight(), 1);
     harness.watch(&[common::watched(8, common::RECORDED)]).await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
+    let original = Harness::priced().await;
+    let signed = in_flight(&original).await;
+    for bytes in [
+        b"not json".as_slice(),
+        br#"{"version":99,"pending":[]}"#,
+        br#"{"version":1,"pending":[{}]}"#,
+    ] {
+        let cursors = Arc::new(MemoryCursorStore::new());
+        cursors
+            .reserve(
+                CursorScope::Address(7),
+                ReservationSlot::SolanaSends,
+                CursorBytes::copied(bytes),
+            )
+            .await
+            .unwrap();
+        let restarted = Harness::over(SolanaConfig::default(), Arc::clone(&cursors));
+        restarted.node.priced();
+        assert!(restarted.watch_owner().await.is_err());
+        assert!(restarted.watch_owner().await.is_err());
+        restarted.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap_err();
+        restarted.adapter.broadcast(&signed).await.unwrap_err();
+        restarted.sync().await.unwrap_err();
+        assert!(restarted.node.calls_to(Method::SendTransaction).is_empty());
+        assert_eq!(cursors.reserve_count(), 1);
+        assert!(
+            cursors
+                .load_reservation(CursorScope::Address(7), ReservationSlot::SolanaSends)
+                .await
+                .unwrap()
+                .unwrap()
+                .with_bytes(|stored| stored == bytes)
+        );
+    }
 }

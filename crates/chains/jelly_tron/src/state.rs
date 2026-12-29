@@ -1,13 +1,12 @@
 //! Cursors and sends persist as separate blobs, so a scan write can't overwrite a concurrent send.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::AtomicUsize;
 
 use jelly_core::{
-    BookedPayment, ControlWatch, CursorBytes, CursorScope, CursorStore, CustomToken, RawTx,
-    ReservationSlot, ScanStream, SendBook, SignedTx, TxId,
+    BookedPayment, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot, ScanStream,
+    SendBook, SignedTx, TxId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -17,20 +16,20 @@ use crate::cursor::{Stream, StreamCursor};
 use crate::error::TronError;
 use crate::pending::Tracked;
 use crate::token::TokenTable;
-use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::state";
 
 const SCAN_STREAM: ScanStream = ScanStream::TronTransfers;
 
+/// Version 1 walked from the newest row down and passed over a call that only burned TRX, so its
+/// histories are read again.
 const SCAN_VERSION: u8 = 2;
-/// Walked from the newest row down, and passed over a call that only burned TRX.
-const DOWNWARD_SCAN_VERSION: u8 = 1;
 const SENDS_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StreamCursors {
+    version: u8,
     native: StreamCursor,
     token: StreamCursor,
     internal: StreamCursor,
@@ -41,71 +40,27 @@ struct StreamCursors {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct ScanWire<'a> {
-    version: u8,
-    #[serde(flatten)]
-    streams: Cow<'a, StreamCursors>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SendsWire {
     version: u8,
-    pending: Vec<StoredSend>,
-}
-
-/// Only what is sent is stored.
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredSend {
-    #[serde(flatten)]
-    payment: Tracked,
-    #[serde(rename = "sent")]
-    is_sent: bool,
-}
-
-impl ScanWire<'_> {
-    fn encode(streams: &StreamCursors) -> Vec<u8> {
-        let wire = ScanWire { version: SCAN_VERSION, streams: Cow::Borrowed(streams) };
-        serde_json::to_vec(&wire).expect("the history cursors always serialize")
-    }
-
-    fn decode(bytes: &[u8]) -> Option<StreamCursors> {
-        let ScanWire { version, streams } = serde_json::from_slice(bytes).ok()?;
-        let streams = streams.into_owned();
-        match version {
-            SCAN_VERSION => Some(streams),
-            DOWNWARD_SCAN_VERSION => Some(StreamCursors {
-                custom_tokens: streams.custom_tokens,
-                ..StreamCursors::default()
-            }),
-            _ => None,
-        }
-    }
+    pending: Vec<Tracked>,
 }
 
 impl BookedPayment for Tracked {
     const SLOT: ReservationSlot = ReservationSlot::TronSends;
 
     fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let stored = |(payment, _): &(Self, SignedTx)| StoredSend {
-            payment: payment.clone(),
-            is_sent: true,
-        };
-        let pending = sent.iter().map(stored).collect();
+        let pending = sent.iter().map(|(payment, _)| payment.clone()).collect();
         let bytes = serde_json::to_vec(&SendsWire { version: SENDS_VERSION, pending })
             .expect("the sends in flight always serialize");
         CursorBytes::new(bytes)
     }
 
-    fn decode(address_id: i64, payload: &[u8]) -> Result<Vec<(Self, SignedTx)>, String> {
+    fn decode(_address_id: i64, payload: &[u8]) -> Result<Vec<(Self, SignedTx)>, String> {
         let wire: SendsWire = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
         if wire.version != SENDS_VERSION {
             return Err(format!("version {} is not supported", wire.version));
         }
-        let signed = |StoredSend { payment, is_sent }: StoredSend| {
-            if payment.address_id != address_id || !is_sent {
-                return Err(String::from("it was not sent from this address"));
-            }
+        let signed = |payment: Self| {
             let raw = hex::decode(&payment.raw).map_err(|error| error.to_string())?;
             let txid = TxId::new(CHAIN, &payment.txid);
             Ok((payment, SignedTx { raw: RawTx::from_bytes(raw), txid }))
@@ -115,6 +70,15 @@ impl BookedPayment for Tracked {
 }
 
 impl StreamCursors {
+    fn encode(&self) -> Vec<u8> {
+        let stored = Self { version: SCAN_VERSION, ..self.clone() };
+        serde_json::to_vec(&stored).expect("the history cursors always serialize")
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice::<Self>(bytes).ok().filter(|stored| stored.version == SCAN_VERSION)
+    }
+
     const fn get(&self, stream: Stream) -> &StreamCursor {
         match stream {
             Stream::Native => &self.native,
@@ -154,59 +118,28 @@ impl StreamCursors {
     }
 }
 
-/// The address the next pass goes on with, by ID.
-#[derive(Debug, Default)]
-pub(crate) struct Turn(AtomicI64);
-
-impl Turn {
-    pub(crate) fn pass_to(&self, next: &Watched) {
-        self.0.store(next.address_id, Ordering::Relaxed);
-    }
-
-    /// Every index of `watched` once, from the address whose turn it is.
-    pub(crate) fn order(&self, watched: &[Watched]) -> impl Iterator<Item = usize> + use<> {
-        let next_id = self.0.load(Ordering::Relaxed);
-        let first = watched.iter().position(|entry| entry.address_id == next_id);
-        let first = first.unwrap_or_default();
-        (first..watched.len()).chain(0..first)
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct States {
     pub(crate) sends: SendBook<Tracked>,
-    pub(crate) control: ControlWatch,
+    /// Counts on by one for each pass, or to where the last one ran out of time, so the same
+    /// addresses aren't always left out.
+    pub(crate) next_start: AtomicUsize,
     cursors: Arc<dyn CursorStore>,
     streams: Mutex<BTreeMap<i64, StreamCursors>>,
     custom_tokens: Vec<String>,
     claimed_millis: Mutex<BTreeSet<i64>>,
-    /// Tokens whose contract still answered the decimals they were added with.
-    checked: Mutex<BTreeSet<CustomToken>>,
-    pub(crate) balance_turn: Turn,
-    pub(crate) history_turn: Turn,
 }
 
 impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>, tokens: &TokenTable) -> Self {
         Self {
             sends: SendBook::new(Arc::clone(&cursors)),
-            control: ControlWatch::new(CHAIN),
+            next_start: AtomicUsize::new(0),
             cursors,
             streams: Mutex::default(),
             custom_tokens: tokens.custom_keys(),
             claimed_millis: Mutex::default(),
-            checked: Mutex::default(),
-            balance_turn: Turn::default(),
-            history_turn: Turn::default(),
         }
-    }
-
-    pub(crate) fn mark_checked(&self, token: CustomToken) {
-        self.checked.lock().insert(token);
-    }
-
-    pub(crate) fn is_checked(&self, token: CustomToken) -> bool {
-        self.checked.lock().contains(&token)
     }
 
     /// Reloads every cursor, so history whose events were dropped before commit is walked again.
@@ -220,7 +153,7 @@ impl States {
             let scope = CursorScope::Address(address_id);
             let mut streams = StreamCursors::default();
             if let Some(row) = scans.iter().find(|row| row.scope == scope) {
-                if let Some(stored) = row.cursor.with_bytes(ScanWire::decode) {
+                if let Some(stored) = row.cursor.with_bytes(StreamCursors::decode) {
                     streams = stored;
                 } else {
                     tracing::warn!(
@@ -271,13 +204,6 @@ impl States {
         timestamp_millis
     }
 
-    /// Whether an earlier send can still take from the balance the head reports.
-    pub(crate) fn has_open_send(&self, address_id: i64, head_millis: i64) -> bool {
-        self.sends.at(address_id).iter().filter(|send| send.is_sent()).any(|send| {
-            send.payment.height.is_none() && send.payment.expiration_millis > head_millis
-        })
-    }
-
     pub(crate) fn retain(&self, address_ids: &[i64]) {
         self.sends.retain(address_ids);
         self.streams.lock().retain(|id, _| address_ids.contains(id));
@@ -285,7 +211,7 @@ impl States {
 
     /// Durable once the transaction carrying this pass's rows commits, not when this returns.
     pub(crate) async fn persist_scan(&self, address_id: i64) -> Result<(), TronError> {
-        let Some(bytes) = self.streams.lock().get(&address_id).map(ScanWire::encode) else {
+        let Some(bytes) = self.streams.lock().get(&address_id).map(StreamCursors::encode) else {
             return Ok(());
         };
         self.cursors
@@ -297,8 +223,7 @@ impl States {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{HeldSend, SendStage, test_util::MemoryCursorStore};
-    use serde_json::Value;
+    use jelly_core::{CustomToken, HeldSend, SendStage, test_util::MemoryCursorStore};
 
     use super::*;
     use crate::fixtures::tracked;
@@ -314,36 +239,31 @@ mod tests {
         (send, SignedTx { raw, txid: TxId::new(CHAIN, txid) })
     }
 
-    /// Written by version 0.5.0.
-    const STORED_SEND: &str = r#"{"version":1,"pending":[{"txid":"aa","addressId":7,"owner":"TOwner",
+    #[tokio::test]
+    async fn a_send_version_0_5_0_stored_is_read_and_an_unreadable_one_blocks_every_send() {
+        const STORED: &str = r#"{"version":1,"pending":[{"txid":"aa","addressId":7,"owner":"TOwner",
             "recipient":"TPeer","asset":{"kind":"native","value":"tron"},"amount":"1000",
             "expirationMs":1000000,"raw":"0a00","sent":true}]}"#;
+        assert_eq!(Tracked::decode(7, STORED.as_bytes()), Ok(vec![adopted("aa", 7)]));
 
-    #[tokio::test]
-    async fn a_stored_send_is_read_and_a_damaged_one_blocks_every_send() {
-        for (bytes, is_read) in [
-            (STORED_SEND.to_owned(), true),
-            (STORED_SEND.replace("0a00", "0g00"), false),
-            (STORED_SEND.replace(r#""addressId":7"#, r#""addressId":8"#), false),
-            (STORED_SEND.replace(r#""sent":true"#, r#""sent":false"#), false),
-            (STORED_SEND.replace(r#""version":1"#, r#""version":99"#), false),
-            (r#"{"version":1,"pending":[{}]}"#.to_owned(), false),
-            ("not json".to_owned(), false),
-        ] {
+        for bytes in
+            ["not json", r#"{"version":99,"pending":[]}"#, r#"{"version":1,"pending":[{}]}"#]
+        {
             let (states, store) = states();
             let bytes = CursorBytes::copied(bytes.as_bytes());
-            let scope = CursorScope::Address(7);
-            store.reserve(scope, ReservationSlot::TronSends, bytes).await.unwrap();
-            assert_eq!(states.sends.load(&[7]).await.is_ok(), is_read);
-            assert_eq!(states.sends.ensure_readable().is_ok(), is_read);
-            let held = states.sends.all();
-            assert_eq!(held.len(), usize::from(is_read));
-            assert!(held.iter().all(|send| send.payment == tracked("aa", 7)));
+            store.reserve(CursorScope::Address(7), Tracked::SLOT, bytes).await.unwrap();
+            assert!(states.sends.load(&[7]).await.is_err());
+            assert!(states.sends.ensure_readable().is_err());
         }
-        let read = Tracked::decode(7, STORED_SEND.as_bytes()).unwrap();
-        let written = Tracked::encode(&read).with_bytes(<[u8]>::to_vec);
-        let written: Value = serde_json::from_slice(&written).unwrap();
-        assert_eq!(written, serde_json::from_str::<Value>(STORED_SEND).unwrap());
+    }
+
+    #[test]
+    fn a_scan_version_0_5_0_stored_is_walked_again() {
+        let stream =
+            r#"{"newest":"aa","newestMs":7,"resume":null,"backfill":"Fp1/9","complete":true}"#;
+        let stored =
+            format!(r#"{{"version":1,"native":{stream},"token":{stream},"internal":{stream}}}"#);
+        assert_eq!(StreamCursors::decode(stored.as_bytes()), None);
     }
 
     #[tokio::test]
@@ -367,38 +287,6 @@ mod tests {
         assert_eq!(fresh.cursor(7, Stream::Token), token);
         let stage = SendStage::Sent(signed);
         assert_eq!(fresh.sends.all(), [HeldSend { payment: send, stage }]);
-    }
-
-    #[tokio::test]
-    async fn a_scan_version_0_5_0_walked_downward_starts_over_and_keeps_its_tokens() {
-        let custom = CustomToken::new(CHAIN, "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz", 18).unwrap();
-        let tokens = TokenTable::new(&[custom]);
-        let [key] = tokens.custom_keys().try_into().unwrap();
-        let downward = r#"{"newest":"aa","newestMs":7,"resume":null,"backfill":"Fp1/9",
-            "complete":true}"#;
-        let upward = r#"{"fromMs":7,"complete":true}"#;
-        let known =
-            StreamCursor { from_millis: Some(7), is_complete: true, ..StreamCursor::default() };
-        for (version, stored, read, advances) in [
-            (1, downward, StreamCursor::default(), 1),
-            (2, upward, known, 1),
-            (3, upward, StreamCursor::default(), 2),
-        ] {
-            let store = Arc::new(MemoryCursorStore::new());
-            let bytes = format!(
-                r#"{{"version":{version},"native":{stored},"token":{stored},"internal":{stored},
-                    "customTokens":["{key}"]}}"#
-            );
-            let bytes = CursorBytes::copied(bytes.as_bytes());
-            store.advance(CursorScope::Address(7), SCAN_STREAM, bytes).await.unwrap();
-            let states = States::new(Arc::<MemoryCursorStore>::clone(&store), &tokens);
-            states.load(&[7]).await.unwrap();
-            for stream in Stream::ALL {
-                assert_eq!(states.cursor(7, stream), read, "version {version}");
-            }
-            assert_eq!(states.is_complete(7), version == 2);
-            assert_eq!(store.advance_count(), advances, "an unread version forgets the tokens");
-        }
     }
 
     #[tokio::test]

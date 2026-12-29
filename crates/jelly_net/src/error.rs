@@ -1,5 +1,4 @@
 use std::error::Error as StdError;
-use std::io;
 use std::time::Duration;
 
 use jelly_core::{
@@ -138,15 +137,6 @@ impl NetError {
         }
     }
 
-    /// For a broadcast an endpoint turned away and may still have kept.
-    #[must_use]
-    pub const fn possibly_sent(mut self) -> Self {
-        if let Self::AllFailed { ref mut has_sent, .. } = self {
-            *has_sent = true;
-        }
-        self
-    }
-
     /// An endpoint may have read the request, but none can have acted on it.
     pub const fn is_unsent(&self) -> bool {
         match *self {
@@ -186,24 +176,10 @@ impl NetError {
             !kind.is_unreachable()
                 && !matches!(kind, FailureKind::RateLimited | FailureKind::Unavailable)
         };
-        match *self {
-            Self::AllFailed { ref attempts, .. } => {
-                attempts.iter().any(|attempt| is_answer(attempt.kind))
-            }
-            Self::Endpoint { kind, .. } => is_answer(kind),
-            Self::Protocol { .. }
-            | Self::TooLarge { .. }
-            | Self::Status { .. }
-            | Self::Rpc { .. }
-            | Self::PassedOver { .. } => true,
-            Self::Timeout { .. }
-            | Self::RateLimited { .. }
-            | Self::WrongNetwork { .. }
-            | Self::NoEndpoints { .. }
-            | Self::NoneReady { .. }
-            | Self::InvalidUrl { .. }
-            | Self::Config { .. } => false,
+        if let Self::AllFailed { attempts, .. } = self {
+            return attempts.iter().any(|attempt| is_answer(attempt.kind));
         }
+        is_answer(self.kind())
     }
 
     pub const fn label(&self) -> Option<&EndpointLabel> {
@@ -296,24 +272,6 @@ impl From<UrlRejection> for NetError {
     fn from(reason: UrlRejection) -> Self {
         Self::InvalidUrl { reason }
     }
-}
-
-/// The first cause of type `E`. An `io::Error` hides what it wraps from `source`, so each is opened
-/// with `get_ref`.
-pub(crate) fn cause_of<'a, E: StdError + 'static>(
-    error: &'a (dyn StdError + 'static),
-) -> Option<&'a E> {
-    let mut cause = Some(error);
-    while let Some(current) = cause {
-        if let Some(found) = current.downcast_ref::<E>() {
-            return Some(found);
-        }
-        cause = match current.downcast_ref::<io::Error>().and_then(io::Error::get_ref) {
-            Some(wrapped) => Some(wrapped),
-            None => current.source(),
-        };
-    }
-    None
 }
 
 pub(crate) async fn within<T>(

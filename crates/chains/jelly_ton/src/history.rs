@@ -13,9 +13,7 @@
 
 use std::mem::take;
 
-use jelly_core::{
-    Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRetraction, clean_reference,
-};
+use jelly_core::{Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRetraction};
 use serde::{Deserialize, Serialize};
 use tonlib_core::types::TonAddress;
 
@@ -89,9 +87,7 @@ struct Sent {
     amount: Amount,
     fee_nanogram: u64,
     counterparty: Option<String>,
-    /// The comment it carries, empty for none.
-    #[serde(default)]
-    reference: Option<String>,
+    comment: Option<String>,
     awaits: Vec<Await>,
     /// Those past the first of each part. Every contract on a jetton's way can return what it
     /// didn't spend, under one query id.
@@ -159,44 +155,23 @@ impl Orphan {
         self.value_nanogram.saturating_sub(self.fee_nanogram)
     }
 
-    /// What this returns of `part`, if it is one of its returns.
-    fn returned_of(&self, part: &Await) -> Option<Returned> {
-        let is_first = part.returned_by.is_none();
+    fn is_return_of(&self, part: &Await) -> bool {
         match (self.back, &part.part) {
-            (Back::Excess { query_id }, Part::Jetton { query_id: sent, .. })
-                if query_id == *sent =>
-            {
-                Some(Returned { amount: Amount::ZERO, value_nanogram: 0 })
-            }
+            (Back::Excess { query_id }, Part::Jetton { query_id: sent, .. }) => query_id == *sent,
             (
                 Back::JettonBounce { query_id } | Back::RecipientBounce { query_id },
-                Part::Jetton { query_id: sent, amount },
-            ) if is_first && query_id == *sent => {
-                Some(Returned { amount: *amount, value_nanogram: 0 })
-            }
-            (Back::Bounce, Part::Bounce { to, value_nanogram })
-                if is_first && *to == self.from && *value_nanogram >= self.value_nanogram =>
-            {
-                Some(Returned {
-                    amount: Amount::from(*value_nanogram),
-                    value_nanogram: *value_nanogram,
-                })
+                Part::Jetton { query_id: sent, .. },
+            ) => part.returned_by.is_none() && query_id == *sent,
+            (Back::Bounce, Part::Bounce { to, value_nanogram: sent }) => {
+                part.returned_by.is_none() && *to == self.from && *sent >= self.value_nanogram
             }
             (
-                Back::Excess { .. }
-                | Back::JettonBounce { .. }
-                | Back::RecipientBounce { .. }
-                | Back::Bounce,
-                Part::Jetton { .. } | Part::Bounce { .. },
-            ) => None,
+                Back::Excess { .. } | Back::JettonBounce { .. } | Back::RecipientBounce { .. },
+                Part::Bounce { .. },
+            )
+            | (Back::Bounce, Part::Jetton { .. }) => false,
         }
     }
-}
-
-struct Returned {
-    amount: Amount,
-    /// The Gram among it. What doesn't come back of it is a cost.
-    value_nanogram: u64,
 }
 
 impl Sent {
@@ -209,7 +184,7 @@ impl Sent {
         };
         is_within_fee
             && orphan.utime <= self.utime.saturating_add(RETURN_WINDOW_SECONDS)
-            && self.awaits.iter().any(|part| orphan.returned_of(part).is_some())
+            && self.awaits.iter().any(|part| orphan.is_return_of(part))
     }
 
     fn has_absorbed(&self, txid: &str) -> bool {
@@ -219,16 +194,40 @@ impl Sent {
 
     fn absorb(&mut self, orphan: &Orphan) -> Result<(), TonError> {
         let Self { awaits, amount, fee_nanogram, outcome, excesses, .. } = self;
-        let (part, returned) = awaits
+        let part = awaits
             .iter_mut()
-            .filter_map(|part| orphan.returned_of(part).map(|returned| (part, returned)))
-            .min_by_key(|(part, _)| part.returned_by.is_some())
+            .filter(|part| orphan.is_return_of(part))
+            .min_by_key(|part| part.returned_by.is_some())
             .expect("a send absorbs only a return it claims");
-        *amount = amount.saturating_sub(returned.amount);
+        let refund_nanogram = orphan.refund_nanogram();
         let lost_nanogram = orphan.fee_nanogram.saturating_sub(orphan.value_nanogram);
-        let charged_nanogram = add_u64(*fee_nanogram, returned.value_nanogram)?;
-        *fee_nanogram =
-            add_u64(charged_nanogram.saturating_sub(orphan.refund_nanogram()), lost_nanogram)?;
+        match (&part.part, orphan.back) {
+            (Part::Jetton { .. }, Back::Excess { .. }) => {
+                *fee_nanogram =
+                    add_u64(fee_nanogram.saturating_sub(refund_nanogram), lost_nanogram)?;
+            }
+            (Part::Jetton { amount: returned, .. }, Back::JettonBounce { .. }) => {
+                *amount = amount.saturating_sub(*returned);
+                *fee_nanogram =
+                    add_u64(fee_nanogram.saturating_sub(refund_nanogram), lost_nanogram)?;
+            }
+            (Part::Jetton { amount: returned, .. }, Back::RecipientBounce { .. }) => {
+                *amount = amount.saturating_sub(*returned);
+            }
+            (Part::Bounce { value_nanogram, .. }, Back::Bounce) => {
+                *amount = amount.saturating_sub(Amount::from(*value_nanogram));
+                // The part of the bounced value that didn't come back is a cost.
+                *fee_nanogram = add_u64(
+                    add_u64(*fee_nanogram, *value_nanogram)?.saturating_sub(refund_nanogram),
+                    lost_nanogram,
+                )?;
+            }
+            (Part::Jetton { .. }, Back::Bounce)
+            | (
+                Part::Bounce { .. },
+                Back::Excess { .. } | Back::JettonBounce { .. } | Back::RecipientBounce { .. },
+            ) => unreachable!("a return claims only a part of its own kind"),
+        }
         if part.returned_by.is_some() {
             excesses.push(orphan.txid.clone());
         } else {
@@ -248,8 +247,8 @@ struct Movement {
     fee_nanogram: u64,
     /// `None` for a burn, which pays nobody.
     targets: Vec<Option<TonAddress>>,
-    /// One for each target.
-    comments: Vec<Option<String>>,
+    /// Of the last message.
+    comment: Option<String>,
     awaits: Vec<Await>,
 }
 
@@ -257,13 +256,6 @@ impl Movement {
     const fn target(&self) -> Option<&TonAddress> {
         match self.targets.as_slice() {
             [target] => target.as_ref(),
-            _ => None,
-        }
-    }
-
-    fn comment(&self) -> Option<String> {
-        match self.comments.as_slice() {
-            [comment] => comment.clone(),
             _ => None,
         }
     }
@@ -310,7 +302,7 @@ impl Reader<'_> {
                 let movements = self.movements(tx)?;
                 self.send(tx, movements, returns, &mut reading)?;
             }
-            // An earlier release recorded one.
+            // Jelly 0.5.0 recorded one.
             Inbound::Internal { value_nanogram: 0, is_bounced: false, .. }
                 if tx.outbound.is_empty() =>
             {
@@ -390,7 +382,9 @@ impl Reader<'_> {
         let Inbound::Internal { ref from, is_bounced, ref body, .. } = tx.inbound else {
             return Ok(reading);
         };
-        let mut refused_query_id = None;
+        // Not every wallet contract returns a transfer it could not carry out. A stranger can send
+        // one that fails too, with the query id of the owner's.
+        let is_dropped = from == self.owner && tx.phases.is_aborted && !tx.phases.is_bounced;
         match (is_bounced, read_body(body)) {
             (false, Body::InternalTransfer { amount, from: sender, comment })
                 if amount > 0 && !tx.phases.is_aborted =>
@@ -407,40 +401,33 @@ impl Reader<'_> {
                     direction,
                     Amount::from_base_units(amount),
                 )
-                .confirmed_near(self.tip, Some(i64::from(tx.utime)), self.tip);
+                .confirmed_at(self.tip, Some(i64::from(tx.utime)), self.tip)
+                .stand_in_height();
                 // A mint names no sender.
                 if sender != TonAddress::NULL {
                     record = record.counterparty(non_bounceable(&sender));
                 }
-                if let Some(comment) = comment {
-                    record = record.reference(&comment);
-                }
-                reading.records.push(record.build());
+                let mut record = record.build();
+                record.reference = comment;
+                reading.records.push(record);
             }
-            (true, Body::Bounced { op: INTERNAL_TRANSFER | BURN_NOTIFICATION, query_id }) => {
-                refused_query_id = Some(query_id);
-            }
-            // Not every wallet contract returns a transfer it could not carry out. A stranger can
-            // send it one that fails too, with the query id of the owner's.
-            (false, Body::Transfer { query_id, .. } | Body::Burn { query_id, .. })
-                if from == self.owner && tx.phases.is_aborted && !tx.phases.is_bounced =>
+            (true, Body::Bounced { op: INTERNAL_TRANSFER | BURN_NOTIFICATION, query_id })
+            | (false, Body::Transfer { query_id, .. } | Body::Burn { query_id, .. })
+                if is_bounced || is_dropped =>
             {
-                refused_query_id = Some(query_id);
+                let orphan = Orphan {
+                    back: Back::RecipientBounce { query_id },
+                    lt: tx.lt,
+                    utime: tx.utime,
+                    height: self.tip,
+                    txid: tx.txid.clone(),
+                    from: from.to_hex(),
+                    value_nanogram: 0,
+                    fee_nanogram: 0,
+                };
+                self.receive(orphan, returns, &mut reading)?;
             }
             (true | false, _) => {}
-        }
-        if let Some(query_id) = refused_query_id {
-            let orphan = Orphan {
-                back: Back::RecipientBounce { query_id },
-                lt: tx.lt,
-                utime: tx.utime,
-                height: self.tip,
-                txid: tx.txid.clone(),
-                from: from.to_hex(),
-                value_nanogram: 0,
-                fee_nanogram: 0,
-            };
-            self.receive(orphan, returns, &mut reading)?;
         }
         Ok(reading)
     }
@@ -553,7 +540,7 @@ impl Reader<'_> {
                 amount: Amount::from_base_units(movement.amount),
                 fee_nanogram: movement.fee_nanogram,
                 counterparty: target.as_ref().map(non_bounceable),
-                reference: movement.comment(),
+                comment: movement.comment.filter(|_| movement.targets.len() == 1),
                 awaits: if is_failed { Vec::new() } else { movement.awaits },
                 excesses: Vec::new(),
             };
@@ -602,15 +589,12 @@ impl Reader<'_> {
             Some((_, movement)) => {
                 let target = movement.target();
                 let left = u128::from(left_nanogram);
-                let (direction, amount, counterparty, comment) = if movement.amount >= left {
-                    (TxDirection::Outgoing, movement.amount - left, target, movement.comment())
+                let (direction, amount, counterparty) = if movement.amount >= left {
+                    (TxDirection::Outgoing, movement.amount - left, target)
                 } else {
-                    (TxDirection::Incoming, left - movement.amount, Some(relayer), None)
+                    (TxDirection::Incoming, left - movement.amount, Some(relayer))
                 };
-                let mut record =
-                    self.gram(tx, direction, amount, movement.fee_nanogram, counterparty);
-                record.reference = comment.as_deref().map(clean_reference);
-                record
+                self.gram(tx, direction, amount, movement.fee_nanogram, counterparty)
             }
             None if left_nanogram > 0 => {
                 self.gram(tx, TxDirection::Incoming, u128::from(left_nanogram), 0, Some(relayer))
@@ -627,7 +611,7 @@ impl Reader<'_> {
             Body::Transfer { query_id, amount, destination, comment } => {
                 (query_id, amount, Some(destination), comment)
             }
-            Body::Burn { query_id, amount } => (query_id, amount, None, Some(String::new())),
+            Body::Burn { query_id, amount } => (query_id, amount, None, None),
             Body::InternalTransfer { .. }
             | Body::Notification { .. }
             | Body::Excesses { .. }
@@ -657,7 +641,7 @@ impl Reader<'_> {
                     add_u64(message.value_nanogram, message.fee_nanogram)?,
                 )?;
                 movement.targets.push(target);
-                movement.comments.push(comment);
+                movement.comment = comment;
                 movement.awaits.push(Await {
                     part: Part::Jetton { query_id, amount: Amount::from_base_units(amount) },
                     returned_by: None,
@@ -666,7 +650,7 @@ impl Reader<'_> {
                 native.amount += u128::from(message.value_nanogram);
                 native.fee_nanogram = add_u64(native.fee_nanogram, message.fee_nanogram)?;
                 native.targets.push(Some(message.to.clone()));
-                native.comments.push(read_comment(&mut message.body.parser()));
+                native.comment = read_comment(&message.body);
                 if message.is_bounceable {
                     native.awaits.push(Await {
                         part: Part::Bounce {
@@ -701,14 +685,14 @@ impl Reader<'_> {
         )
         .fee(Amount::from(sent.fee_nanogram))
         .outcome(sent.outcome)
-        .confirmed_near(sent.height, Some(i64::from(sent.utime)), self.tip);
+        .confirmed_at(sent.height, Some(i64::from(sent.utime)), self.tip)
+        .stand_in_height();
         if let Some(counterparty) = &sent.counterparty {
             record = record.counterparty(counterparty);
         }
-        if let Some(reference) = &sent.reference {
-            record = record.reference(reference);
-        }
-        record.build()
+        let mut record = record.build();
+        record.reference.clone_from(&sent.comment);
+        record
     }
 
     fn receipt(&self, orphan: &Orphan) -> Result<TxRecord, TonError> {
@@ -724,14 +708,17 @@ impl Reader<'_> {
         )
         .fee(Amount::from(orphan.fee_nanogram))
         .counterparty(non_bounceable(&from))
-        .confirmed_near(orphan.height, Some(i64::from(orphan.utime)), self.tip)
+        .confirmed_at(orphan.height, Some(i64::from(orphan.utime)), self.tip)
+        .stand_in_height()
         .build())
     }
 
     fn native(&self, tx: &Tx) -> Result<TxRecord, TonError> {
-        let (incoming_nanogram, payer) = match tx.inbound {
-            Inbound::Internal { ref from, value_nanogram, .. } => (value_nanogram, Some(from)),
-            Inbound::External | Inbound::None => (0, None),
+        let (incoming_nanogram, payer, received) = match tx.inbound {
+            Inbound::Internal { ref from, value_nanogram, ref body, .. } => {
+                (value_nanogram, Some(from), Some(body))
+            }
+            Inbound::External | Inbound::None => (0, None, None),
         };
         let mut outgoing_nanogram = 0;
         let mut fee_nanogram = tx.fee_nanogram;
@@ -749,18 +736,14 @@ impl Reader<'_> {
             return Ok(record);
         }
         let is_outgoing = outgoing_nanogram > incoming_nanogram;
-        let (counterparty, body) = match (is_outgoing, tx.outbound.as_slice(), &tx.inbound) {
-            (true, [only], _) => (Some(&only.to), Some(&only.body)),
-            (true, _, _) => (None, None),
-            (false, _, Inbound::Internal { body, .. }) => (payer, Some(body)),
-            (false, _, Inbound::External | Inbound::None) => (payer, None),
+        let (direction, counterparty, body) = match tx.outbound.as_slice() {
+            [only] if is_outgoing => (TxDirection::Outgoing, Some(&only.to), Some(&only.body)),
+            _ if is_outgoing => (TxDirection::Outgoing, None, None),
+            _ => (TxDirection::Incoming, payer, received),
         };
-        let direction = if is_outgoing { TxDirection::Outgoing } else { TxDirection::Incoming };
         let amount_nanogram = u128::from(outgoing_nanogram.abs_diff(incoming_nanogram));
         let mut record = self.gram(tx, direction, amount_nanogram, fee_nanogram, counterparty);
-        if let Some(comment) = body.and_then(|body| read_comment(&mut body.parser())) {
-            record.reference = Some(clean_reference(&comment));
-        }
+        record.reference = body.and_then(|body| read_comment(body));
         Ok(record)
     }
 
@@ -782,7 +765,8 @@ impl Reader<'_> {
         )
         .fee(Amount::from(fee_nanogram))
         // The provider doesn't say which block, so the tip at detection stands in.
-        .confirmed_near(self.tip, Some(i64::from(tx.utime)), self.tip);
+        .confirmed_at(self.tip, Some(i64::from(tx.utime)), self.tip)
+        .stand_in_height();
         if let Some(counterparty) = counterparty {
             record = record.counterparty(non_bounceable(counterparty));
         }
@@ -794,10 +778,8 @@ impl Reader<'_> {
 mod tests {
     use std::slice::from_ref;
 
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use jelly_core::{CustomToken, TokenId, test_util::assert_reads_any};
-    use serde_json::{Value, json};
-    use tonlib_core::cell::{ArcCell, Cell, CellBuilder};
+    use jelly_core::{CustomToken, TokenId};
+    use tonlib_core::cell::{Cell, CellBuilder};
     use tonlib_core::tlb_types::block::msg_address::MsgAddress;
     use tonlib_core::tlb_types::primitives::either::{EitherRef, EitherRefLayout};
     use tonlib_core::tlb_types::tep::jetton::{
@@ -806,11 +788,10 @@ mod tests {
     use tonlib_core::tlb_types::tlb::TLB as _;
 
     use super::*;
-    use crate::client::base64_bytes;
-    use crate::fixtures::{address, changed_cells, rows};
+    use crate::client::Position;
+    use crate::fixtures::{address, rows};
     use crate::message::comment_body;
     use crate::tx::{AccountTx, Phases};
-    use crate::{boc, client::Position};
 
     const NATIVE: AssetId = AssetId::Native(CHAIN);
     const USDT: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
@@ -878,28 +859,6 @@ mod tests {
     }
 
     #[test]
-    fn a_real_telegram_wallets_payments_and_key_change_are_read() {
-        // Newest first: a receipt, a jetton's notice, a relayed send, the key change, a relayed
-        // send that deployed the wallet, and the receipt before it.
-        let owner = address("UQD4d2pzr-W4jzh1wOd52HrsH7rRagzkSUPC3_jCgMxmKz_L");
-        let rows = rows(include_str!("../tests/fixtures/telegram_wallet.json"));
-        let records = walk(&reader(&owner, &[]), &mut Returns::default(), &rows);
-        // Each relayed send costs what it paid out, less the Gram its relayer attached.
-        assert_eq!(
-            moved(&records, NATIVE),
-            [
-                (TxDirection::Incoming, 60_000_000),
-                (TxDirection::Incoming, 1),
-                (TxDirection::Outgoing, 109_361_330 - 322_605),
-                (TxDirection::Outgoing, 0),
-                (TxDirection::Outgoing, 100_000_000 - 322_603),
-                (TxDirection::Incoming, 210_000_000),
-            ]
-        );
-        assert!(records.iter().all(|record| record.outcome == TxOutcome::Success));
-    }
-
-    #[test]
     fn a_bounced_incoming_transfer_reads_as_a_failed_receipt_of_nothing() {
         // On mainnet, a bounceable 86492 nanogram reached an undeployed account, which skipped
         // compute and bounced 19825 back, keeping nothing.
@@ -918,36 +877,6 @@ mod tests {
             record.direction,
             record.amount.base_units()
         );
-    }
-
-    #[test]
-    fn a_send_whose_only_message_was_skipped_is_a_failed_send_of_nothing() {
-        // Mainnet sends of Gram and of USDT that the wallet accepted. Neither was aborted, and the
-        // one action of each was skipped.
-        for (row, owner, txid, fee_nanogram) in [
-            (
-                include_str!("../tests/fixtures/skipped_gram.json"),
-                "UQD70btWHfH1rH9t0rp_QdNM5ZUt1eLG74KsvM4iXjmckRuf",
-                "df50dd7d73235dbae633cb52fc56b58d41d2cb5cbfc79ea0424f3ba457bb3d1f",
-                2_713_210,
-            ),
-            (
-                include_str!("../tests/fixtures/skipped_usdt.json"),
-                "UQCZtnMuh6LDmnglxhRDX9f4xJSZy8FZRJ4D8mhow9VpqlxW",
-                "f2210d1542f44d9c52193adf421a6aa8f2eca23959f08c74330eb7ecff023b0e",
-                2_255_794,
-            ),
-        ] {
-            let row: AccountTx = serde_json::from_str(row).unwrap();
-            let owner = address(owner);
-            let record = one(walk(&reader(&owner, &[]), &mut Returns::default(), from_ref(&row)));
-            assert_eq!(record.txid.value(), txid);
-            assert_eq!(
-                (record.asset, record.direction, record.outcome),
-                (NATIVE, TxDirection::Outgoing, TxOutcome::Failed)
-            );
-            assert_eq!((record.amount, fee(&record)), (Amount::ZERO, fee_nanogram));
-        }
     }
 
     #[test]
@@ -1271,72 +1200,6 @@ mod tests {
         assert_eq!(fee(&sent), 13_949_624);
     }
 
-    fn received(lt: u64, from: &TonAddress, value_nanogram: u64, bounced: Option<Cell>) -> Tx {
-        let is_bounced = bounced.is_some();
-        let body = bounced.unwrap_or_default().to_arc();
-        Tx {
-            lt,
-            previous: Position { lt: 0, hash: [0; 32] },
-            utime: 1,
-            txid: format!("tx {lt}"),
-            fee_nanogram: 0,
-            inbound: Inbound::Internal { from: from.clone(), value_nanogram, is_bounced, body },
-            outbound: Vec::new(),
-            phases: Phases::default(),
-        }
-    }
-
-    #[test]
-    fn bug_a_message_that_carries_nothing_leaves_no_record() {
-        let owner = TonAddress::new(0, [1; 32].into());
-        let stranger = TonAddress::new(0, [2; 32].into());
-        let reader = reader(&owner, &[]);
-        let read = |value_nanogram| {
-            let tx = received(1, &stranger, value_nanogram, None);
-            reader.wallet_tx(&tx, &mut Returns::default()).unwrap()
-        };
-        let nothing = read(0);
-        assert!(nothing.records.is_empty(), "{nothing:?}");
-        // An earlier release recorded it.
-        assert_eq!(nothing.retractions[0].txid.value(), "tx 1");
-        assert_eq!(moved(&read(1).records, NATIVE), [(TxDirection::Incoming, 1)]);
-    }
-
-    #[test]
-    fn bug_a_transfer_returned_in_the_newer_bounce_format_fails_its_send() {
-        let owner = TonAddress::new(0, [1; 32].into());
-        let wallet = TonAddress::new(0, [2; 32].into());
-        let wallets = [JettonWallet { token: TokenId::UsdtJetton.into(), address: wallet.clone() }];
-        let reader = reader(&owner, &wallets);
-        let mut body = CellBuilder::new();
-        body.store_u32(32, TRANSFER).unwrap().store_u64(64, 7).unwrap();
-        body.store_coins(&5_000_000u32.into()).unwrap().store_address(&wallet).unwrap();
-        let body = body.build().unwrap();
-        let sent = Tx {
-            inbound: Inbound::External,
-            outbound: vec![Outbound {
-                to: wallet.clone(),
-                value_nanogram: 50_000_000,
-                fee_nanogram: 0,
-                is_bounceable: true,
-                body: body.clone().to_arc(),
-            }],
-            ..received(1, &owner, 0, None)
-        };
-        let mut bounce = CellBuilder::new();
-        bounce.store_u32(32, 0xffff_fffe).unwrap().store_child(body).unwrap();
-        let bounce = received(2, &wallet, 49_000_000, Some(bounce.build().unwrap()));
-        let mut returns = Returns::default();
-        let sent = one(reader.wallet_tx(&sent, &mut returns).unwrap().records);
-        assert_eq!((sent.outcome, sent.amount.base_units()), (TxOutcome::Success, 5_000_000));
-        let returned = reader.wallet_tx(&bounce, &mut returns).unwrap();
-        assert_eq!(returned.retractions[0].txid.value(), "tx 2", "it is no receipt of Gram");
-        let failed = one(returned.records);
-        assert_eq!(failed.txid.value(), "tx 1");
-        assert_eq!((failed.outcome, failed.amount.base_units()), (TxOutcome::Failed, 0));
-        assert_eq!(fee(&failed), 1_000_000);
-    }
-
     #[test]
     fn bug_burned_jettons_read_as_jettons_that_left() {
         // A mainnet V4R2 wallet burns 15.410122693 tsTON, TEP-74's `burn#595f07bc`, to unstake.
@@ -1368,121 +1231,116 @@ mod tests {
         assert_eq!(record.counterparty, Some(non_bounceable(&relayer)));
     }
 
-    /// The first of the two USDT payments was sent with "test comment".
+    fn received(from: &TonAddress, value_nanogram: u64, is_bounced: bool, body: &Cell) -> Tx {
+        Tx {
+            lt: 2,
+            previous: Position { lt: 0, hash: [0; 32] },
+            utime: 1,
+            txid: String::from("received"),
+            fee_nanogram: 0,
+            inbound: Inbound::Internal {
+                from: from.clone(),
+                value_nanogram,
+                is_bounced,
+                body: body.clone().to_arc(),
+            },
+            outbound: Vec::new(),
+            phases: Phases::default(),
+        }
+    }
+
     #[test]
-    fn a_payment_carries_its_comment_or_says_that_it_has_none() {
+    fn bug_a_message_that_carries_nothing_is_no_receipt() {
+        let owner = TonAddress::new(0, [1; 32].into());
+        let stranger = TonAddress::new(0, [2; 32].into());
+        let tx = received(&stranger, 0, false, &Cell::default());
+        let reading = reader(&owner, &[]).wallet_tx(&tx, &mut Returns::default()).unwrap();
+        assert!(reading.records.is_empty(), "{reading:?}");
+        assert_eq!(reading.retractions.len(), 1, "an earlier release recorded it");
+    }
+
+    #[test]
+    fn bug_a_transfer_the_senders_own_wallet_refused_fails_its_send() {
+        let owner = TonAddress::new(0, [1; 32].into());
+        let wallet = TonAddress::new(0, [2; 32].into());
+        let wallets = [JettonWallet { token: TokenId::UsdtJetton.into(), address: wallet.clone() }];
+        let reader = reader(&owner, &wallets);
+        let mut transfer = CellBuilder::new();
+        transfer.store_u32(32, TRANSFER).unwrap().store_u64(64, 7).unwrap();
+        transfer.store_coins(&5_000_000u32.into()).unwrap().store_address(&wallet).unwrap();
+        let transfer = transfer.build().unwrap();
+        let mut newer_bounce = CellBuilder::new();
+        newer_bounce.store_u32(32, 0xffff_fffe).unwrap().store_child(transfer.clone()).unwrap();
+        let bounced = received(&wallet, 49_000_000, true, &newer_bounce.build().unwrap());
+        let aborted = |from: &TonAddress| Tx {
+            phases: Phases { is_aborted: true, ..Phases::default() },
+            ..received(from, 50_000_000, false, &transfer)
+        };
+        let sent = Tx {
+            lt: 1,
+            txid: String::from("sent"),
+            inbound: Inbound::External,
+            outbound: vec![Outbound {
+                to: wallet.clone(),
+                value_nanogram: 50_000_000,
+                fee_nanogram: 0,
+                is_bounceable: true,
+                body: transfer.clone().to_arc(),
+            }],
+            ..received(&wallet, 0, false, &transfer)
+        };
+        for (answer, is_wallets_own, expected) in [
+            (bounced, false, Some((TxOutcome::Failed, 1_000_000))),
+            (aborted(&owner), true, Some((TxOutcome::Failed, 50_000_000))),
+            // A stranger can send the wallet one that fails, with the same query id.
+            (aborted(&TonAddress::new(0, [3; 32].into())), true, None),
+        ] {
+            let mut returns = Returns::default();
+            reader.wallet_tx(&sent, &mut returns).unwrap();
+            let reading = if is_wallets_own {
+                reader.jetton_tx(&answer, &wallets[0], &mut returns)
+            } else {
+                reader.wallet_tx(&answer, &mut returns)
+            };
+            let records = reading.unwrap().records;
+            assert_eq!(records.first().map(|record| (record.outcome, fee(record))), expected);
+        }
+    }
+
+    #[test]
+    fn a_payment_carries_its_comment() {
         let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
         let wallets = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
         let reader = reader(&owner, &wallets);
-        let references = |records: &[TxRecord]| -> Vec<Option<String>> {
-            records.iter().map(|record| record.reference.clone()).collect()
-        };
-        let text = |text: &str| Some(text.to_owned());
-        let rows_of_owner = rows(include_str!("../tests/fixtures/usdt_owner.json"));
-        let sent = walk(&reader, &mut Returns::default(), &rows_of_owner);
-        let sent: Vec<TxRecord> = sent.into_iter().filter(|record| record.asset == USDT).collect();
-        assert_eq!(references(&sent), [text("test comment"), text("")]);
+        let owner_rows = rows(include_str!("../tests/fixtures/usdt_owner.json"));
+        let sent = walk(&reader, &mut Returns::default(), &owner_rows);
+        let sent = sent.iter().filter(|record| record.asset == USDT);
+        let comments: Vec<Option<&str>> = sent.map(|record| record.reference.as_deref()).collect();
+        assert_eq!(comments, [Some("test comment"), Some("")]);
 
-        // The jetton wallet of the recipient reads what that payment sent it.
-        let rows_of_wallet = rows(include_str!("../tests/fixtures/usdt_wallet.json"));
-        let mut payment = rows_of_wallet[0].read(&wallets[0].address).unwrap();
-        let arrival = payment.outbound.remove(0);
-        payment.inbound = Inbound::Internal {
-            from: wallets[0].address.clone(),
-            value_nanogram: arrival.value_nanogram,
-            is_bounced: false,
-            body: arrival.body,
-        };
+        // The jetton wallet of the recipient reads what the first payment sent it.
+        let wallet_rows = rows(include_str!("../tests/fixtures/usdt_wallet.json"));
+        let arrival = wallet_rows[0].read(&wallets[0].address).unwrap().outbound.remove(0);
+        let arrival = received(&wallets[0].address, 1, false, &arrival.body);
         let recipient = address("EQAU3o5-Sp1MYRpw3U7b_wmARxqI49LxiFhEoVCxpUKjTdgh");
         let reader = Reader { owner: &recipient, ..reader };
-        let arrived = reader.jetton_tx(&payment, &wallets[0], &mut Returns::default()).unwrap();
-        assert_eq!(references(&arrived.records), [text("test comment")]);
+        let arrived = reader.jetton_tx(&arrival, &wallets[0], &mut Returns::default()).unwrap();
+        assert_eq!(one(arrived.records).reference.as_deref(), Some("test comment"));
 
-        let mut funding = rows_of_owner[4].read(&owner).unwrap();
-        let encrypted = {
-            let mut body = CellBuilder::new();
-            body.store_u32(32, 0x2167_da4b).unwrap().store_slice(&[7; 64]).unwrap();
-            body.build().unwrap()
-        };
         let long = "\u{1f600}".repeat(256);
-        for (sent, expected) in [
-            (comment_body(None).unwrap(), ""),
-            (comment_body(Some("deposit 42")).unwrap(), "deposit 42"),
-            (comment_body(Some(&long)).unwrap(), long.as_str()),
-            (encrypted, "Encrypted comment"),
-        ] {
-            if let Inbound::Internal { ref mut body, .. } = funding.inbound {
-                *body = sent.to_arc();
-            }
-            let reader = Reader { owner: &owner, ..reader };
-            let received =
-                one(reader.wallet_tx(&funding, &mut Returns::default()).unwrap().records);
-            assert_eq!(references(&[received]), [text(expected)]);
-        }
-    }
-
-    /// A node writes the cells, and names their hash, their time, and their owner itself.
-    fn read_as_stated(cell: &ArcCell) -> Option<()> {
-        let mut parser = cell.parser();
-        parser.load_u8(4).ok()?;
-        let owner = TonAddress::new(0, parser.load_tonhash().ok()?);
-        let lt = parser.load_u64(64).ok()?;
-        parser.load_tonhash().ok()?;
-        parser.load_u64(64).ok()?;
-        let utime = parser.load_u32(32).ok()?;
-        let boc = cell.to_boc(false).expect("the cell serializes");
-        let row: AccountTx = serde_json::from_value(json!({
-            "utime": utime,
-            "data": STANDARD.encode(boc),
-            "transaction_id": {
-                "lt": lt.to_string(),
-                "hash": STANDARD.encode(Cell::cell_hash(cell).as_slice()),
-            },
-        }))
-        .expect("the row has its fields");
-        let tx = row.read(&owner).ok()?;
-        let sender =
-            if let Inbound::Internal { ref from, .. } = tx.inbound { Some(from) } else { None };
-        let addresses = tx.outbound.iter().map(|sent| &sent.to).chain(sender);
-        let token = Token::from(TokenId::UsdtJetton);
-        let wallets: Vec<JettonWallet> =
-            addresses.map(|address| JettonWallet { token, address: address.clone() }).collect();
-        for wallets in [&[], wallets.as_slice()] {
-            let reader = reader(&owner, wallets);
-            let mut returns = Returns::default();
-            returns.hold();
-            let _ = reader.wallet_tx(&tx, &mut returns);
-            for wallet in wallets {
-                let _ = reader.jetton_tx(&tx, wallet, &mut returns);
-            }
-            let _ = reader.claim(&mut returns, 0);
-            let _ = reader.expire(0, &mut returns);
-            let _ = reader.settle(&mut returns);
-        }
-        Some(())
+        let gram = received(&wallets[0].address, 1, false, &comment_body(Some(&long)).unwrap());
+        let gram = one(reader.wallet_tx(&gram, &mut Returns::default()).unwrap().records);
+        assert_eq!(gram.reference.as_deref(), Some(long.as_str()));
     }
 
     #[test]
-    fn a_changed_transaction_is_read_or_refused_but_never_panics() {
-        let recordings = [
-            include_str!("../tests/fixtures/added_wallet.json"),
-            include_str!("../tests/fixtures/history.json"),
-            include_str!("../tests/fixtures/native_bounces.json"),
-            include_str!("../tests/fixtures/recipient_bounce_wallet.json"),
-            include_str!("../tests/fixtures/telegram_wallet.json"),
-            include_str!("../tests/fixtures/usdt_bounce_owner.json"),
-            include_str!("../tests/fixtures/usdt_owner.json"),
-            include_str!("../tests/fixtures/usdt_swap_excesses.json"),
-            include_str!("../tests/fixtures/usdt_wallet.json"),
-        ];
-        let cells: Vec<ArcCell> = recordings
-            .into_iter()
-            .flat_map(|text| serde_json::from_str::<Vec<Value>>(text).unwrap())
-            .map(|row| boc::root(&base64_bytes(row["data"].as_str().unwrap()).unwrap()).unwrap())
-            .collect();
-        assert!(cells.iter().all(|cell| read_as_stated(cell).is_some()), "each reads unchanged");
-        assert_reads_any(2_048, changed_cells(cells), |cell| {
-            let _ = read_as_stated(&cell);
-        });
+    fn a_send_whose_only_message_was_skipped_is_a_failed_send_of_nothing() {
+        // A mainnet send that the wallet accepted and did not abort.
+        let row: AccountTx =
+            serde_json::from_str(include_str!("../tests/fixtures/skipped_gram.json")).unwrap();
+        let owner = address("UQD70btWHfH1rH9t0rp_QdNM5ZUt1eLG74KsvM4iXjmckRuf");
+        let record = one(walk(&reader(&owner, &[]), &mut Returns::default(), from_ref(&row)));
+        assert_eq!((record.outcome, record.amount), (TxOutcome::Failed, Amount::ZERO));
+        assert_eq!((record.direction, fee(&record)), (TxDirection::Outgoing, 2_713_210));
     }
 }

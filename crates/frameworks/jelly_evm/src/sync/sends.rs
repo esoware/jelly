@@ -1,45 +1,32 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::mem;
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{AssetId, TxId, TxRecord, TxRetraction, WalletEvent, confirmations};
+use jelly_core::{AssetId, Deadline, TxId, TxRecord, TxRetraction, WalletEvent, confirmations};
 
 use super::balances::Explained;
 use super::{Carried, PassInputs, TARGET, name_placeholder, store_cursor};
-use crate::client::{Found, Place};
+use crate::client::{Place, Recheck};
 use crate::cursor::ScanCursor;
 use crate::error::EvmError;
 use crate::ledger::{InFlight, Observation, Tracked};
 use crate::params::EvmParams;
-use crate::record;
 use crate::rpc::{Execution, Landing, Receipt};
-use crate::sent_set::{self, TakenNonce};
 use crate::watched::{Watched, address_of};
+use crate::{record, sent_set};
 
 /// Every node still finds a transaction this recent. Past it, silence may only mean that the
 /// node forgot, as 48 Club's does within ten days on BNB Smart Chain.
 const FOUND_FOR_SECS: u64 = 86_400;
 
+/// How often a send that a node lists as pending goes out again, since a rollup's replica keeps a
+/// copy even once its sequencer lost it.
 const UNMINED_STEP_SECS: u64 = 900;
 
 /// Pocket Network's gateway gives each call of a batch to a node of its own and accepts one about
 /// 45 seconds behind, so a node that counts a payment can sit beside others that don't have it yet.
-const REPLACED_AFTER: Duration = Duration::from_mins(5);
-
-/// Geth finds a transaction for 2,350,000 blocks by default, which is five days on Base. A send first
-/// missed while it could be found counts as missing for this long after.
-const MISSED_FOR_SECS: u64 = 3 * 86_400;
-
-impl TakenNonce {
-    /// A node that trails the first one still counts the nonce as free, which says nothing.
-    const fn is_disproved(self, at_block: u64, place: &Place, is_nonce_taken: bool) -> bool {
-        match place {
-            Place::Unknown => false,
-            Place::Block(_) | Place::Mined(_) => true,
-            Place::Nowhere | Place::Mempool => !is_nonce_taken && at_block >= self.at_block,
-        }
-    }
-}
+const REPLACED_AFTER: Duration = Duration::from_mins(2);
 
 /// The depth past which reth's full node keeps a transaction but not its receipt.
 const RECEIPT_BLOCKS: u32 = 10_064;
@@ -50,12 +37,8 @@ fn spent_by(tracked: &Tracked, receipt: &Receipt) -> Explained {
         Execution::Unknown => return Explained::Wholly,
         Execution::Reverted => 0,
         Execution::Succeeded => {
-            let is_native = matches!(tracked.intent().asset, AssetId::Native(_));
-            if is_native && tracked.intent().to != tracked.intent().from {
-                tracked.intent().amount.base_units()
-            } else {
-                0
-            }
+            let is_native = matches!(tracked.asset, AssetId::Native(_));
+            if is_native && tracked.to != tracked.from { tracked.amount.base_units() } else { 0 }
         }
     };
     fee.checked_add(value).map_or(Explained::Wholly, Explained::Spent)
@@ -79,14 +62,14 @@ pub(super) struct Credit {
 impl Credit {
     fn of(watched: &[Watched], tracked: &Tracked, receipt: &Receipt) -> Option<Self> {
         if receipt.execution() != Execution::Succeeded
-            || !matches!(tracked.intent().asset, AssetId::Native(_))
-            || tracked.intent().to == tracked.intent().from
+            || !matches!(tracked.asset, AssetId::Native(_))
+            || tracked.to == tracked.from
         {
             return None;
         }
         Some(Self {
-            address_id: address_of(watched, tracked.intent().to)?,
-            wei: tracked.intent().amount.base_units(),
+            address_id: address_of(watched, tracked.to)?,
+            wei: tracked.amount.base_units(),
             txid: receipt.transaction_hash,
         })
     }
@@ -134,7 +117,7 @@ pub(super) async fn poll_sends(
     let recovery = {
         let mut ledger = inputs.ledger.lock();
         let owners: BTreeSet<Address> =
-            ledger.settlements().iter().map(|entry| entry.tracked.intent().from).collect();
+            ledger.settlements().iter().map(|entry| entry.tracked.from).collect();
         for owner in owners {
             let committed = address_of(watched, owner).and_then(|id| cursors.get(&id));
             if let Some(cursor) = committed
@@ -154,15 +137,15 @@ pub(super) async fn poll_sends(
     let mut recovered_income = Vec::new();
     let mut credits = Vec::new();
     for entry in recovery {
-        changed.insert(entry.tracked.intent().from);
-        let Some(address_id) = address_of(watched, entry.tracked.intent().from) else { continue };
+        changed.insert(entry.tracked.from);
+        let Some(address_id) = address_of(watched, entry.tracked.from) else { continue };
         let cursor = cursors.entry(address_id).or_default();
         if cursor.settled_through < entry.checkpoint {
             let mut record = match &entry.receipt {
                 Some(receipt) => record::of_receipt(&entry.tracked, address_id, receipt, tip),
                 None => record::of_replaced(&entry.tracked, address_id, entry.txid),
             };
-            cursor.claim(entry.tracked.intent().from, &mut record);
+            cursor.claim(entry.tracked.from, &mut record);
             inputs.events.emit(WalletEvent::TxDetected(record)).await;
             if entry.receipt.as_ref().is_none_or(has_reverted)
                 && let Some(retraction) = income_retraction(watched, &entry.tracked, entry.txid)
@@ -173,7 +156,7 @@ pub(super) async fn poll_sends(
         if let Some(receipt) = &entry.receipt {
             recovered_spends.push(Spend {
                 address_id,
-                nonce: entry.tracked.nonce(),
+                nonce: entry.tracked.nonce,
                 spent: Some(spent_by(&entry.tracked, receipt)),
             });
             if let Some(credit) = Credit::of(watched, &entry.tracked, receipt)
@@ -184,21 +167,40 @@ pub(super) async fn poll_sends(
             }
         }
     }
-    let in_flight = inputs.ledger.lock().watching();
-    let sent: Vec<TxRecord> = {
-        let ledger = inputs.ledger.lock();
-        let of_sent = |entry: &InFlight| {
-            let address_id = address_of(watched, entry.from)?;
-            Some(record::of_sent(ledger.entry(entry.txid)?, address_id, entry.txid))
-        };
-        let answered = in_flight.iter().filter(|entry| !ledger.is_in_first_attempt(entry.txid));
-        answered.filter_map(of_sent).collect()
-    };
-    for record in sent {
-        inputs.events.emit(WalletEvent::TxDetected(record)).await;
+    let unlisted = inputs.ledger.lock().take_unlisted();
+    for sent in unlisted {
+        if let Some((address_id, txid)) = address_of(watched, sent.from).zip(sent.txid()) {
+            let record = record::of_sent(&sent, address_id, txid);
+            inputs.events.emit(WalletEvent::TxDetected(record)).await;
+        }
     }
-    carried.replaced_at.retain(|txid, _| in_flight.iter().any(|entry| entry.txid == *txid));
-    let found = find(inputs, &in_flight, tip).await;
+    let mut in_flight = inputs.ledger.lock().watching();
+    let txids: Vec<B256> = in_flight.iter().map(|entry| entry.txid).collect();
+    let mut receipts = match inputs.client.receipts(&txids).await {
+        Ok(receipts) => receipts,
+        Err(error) => {
+            tracing::warn!(target: TARGET, %error, "the pending sends could not be looked up");
+            let ledger = inputs.ledger.lock();
+            // Defers the judgment of a balance that already counts one of them.
+            recovered_spends.extend(mem::take(&mut in_flight).into_iter().filter_map(|entry| {
+                let address_id = address_of(watched, entry.from)?;
+                Some(Spend { address_id, nonce: ledger.entry(entry.txid)?.nonce, spent: None })
+            }));
+            Vec::new()
+        }
+    };
+    let recheck = recheck(inputs, &in_flight, &receipts, tip).await;
+    if let Some(found) = &recheck {
+        for (entry, receipt) in in_flight.iter().zip(&mut receipts) {
+            if let Some(Place::Block(landing)) = found.place_of(entry.txid)
+                && confirmations(Some(landing.height), tip) > RECEIPT_BLOCKS
+            {
+                let old = inputs.client.old_receipt(entry.txid).await;
+                *receipt = Some(old.unwrap_or_else(|| Receipt::unstated(entry.txid, landing)));
+            }
+        }
+    }
+
     let Verdicts {
         spends,
         credits: new_credits,
@@ -207,15 +209,19 @@ pub(super) async fn poll_sends(
         retractions,
         dropped,
         confirmed,
-        taken_nonces,
         landings,
         retired,
-        mut resends,
+        resends,
         unmined,
-    } = match &found {
-        Some(found) => judge(inputs, watched, cursors, &in_flight, found, carried, tip),
-        None => unjudged(inputs, watched, &in_flight),
-    };
+    } = judge(
+        inputs,
+        watched,
+        cursors,
+        &in_flight.into_iter().zip(receipts).collect::<Vec<_>>(),
+        recheck.as_ref(),
+        &mut carried.replaced_at,
+        tip,
+    );
     credits.extend(new_credits);
     for mut record in recovered_income.into_iter().chain(records) {
         name_placeholder(cursors, watched, &mut record);
@@ -246,35 +252,28 @@ pub(super) async fn poll_sends(
     for txid in confirmed {
         inputs.events.emit(WalletEvent::TxConfirmed(txid)).await;
     }
+    resend(inputs, &resends).await;
     {
         let mut ledger = inputs.ledger.lock();
-        for (txid, taken) in taken_nonces {
-            ledger.note_taken_nonce(txid, taken);
-        }
         for (txid, landing) in landings {
             ledger.land(txid, landing);
         }
-        if let Some(found) = &found {
+        if let Some(found) = &recheck {
             let step_blocks = inputs.params.blocks_in(UNMINED_STEP_SECS);
-            for (txid, is_in_mempool) in unmined {
-                let marked = ledger.mark_unmined(txid, found.at_block, step_blocks);
-                let Some((owner, was_marked)) = marked else { continue };
-                touched.insert(owner);
-                // A rollup's replica keeps a copy of what it passed on, even once its sequencer
-                // lost it.
-                if was_marked && is_in_mempool {
-                    resends.push(txid);
-                }
-            }
+            touched.extend(
+                unmined
+                    .into_iter()
+                    .filter_map(|txid| ledger.mark_unmined(txid, found.at_block, step_blocks)),
+            );
         }
         for (txid, receipt) in retired {
             let Some(tracked) = ledger.entry(txid) else { continue };
-            let Some(address_id) = address_of(watched, tracked.intent().from) else { continue };
+            let Some(address_id) = address_of(watched, tracked.from) else { continue };
             let committed = cursors.get(&address_id).map_or(0, |cursor| cursor.settled_through);
-            ledger.retire(txid, receipt, committed);
+            ledger.retire(txid, receipt, committed)?;
         }
         for entry in ledger.settlements() {
-            if let Some(address_id) = address_of(watched, entry.tracked.intent().from) {
+            if let Some(address_id) = address_of(watched, entry.tracked.from) {
                 let cursor = cursors.entry(address_id).or_default();
                 cursor.settled_through = cursor.settled_through.max(entry.checkpoint);
             }
@@ -283,7 +282,6 @@ pub(super) async fn poll_sends(
             cursor.own_income.retain(|txid| ledger.was_sent(*txid));
         }
     }
-    resend(inputs, &resends).await;
     changed.extend(touched);
     for owner in changed {
         sent_set::store(inputs.cursors, inputs.ledger, inputs.writing, watched, owner).await?;
@@ -294,54 +292,38 @@ pub(super) async fn poll_sends(
 
 /// Reads nonces at the confirmation depth, so a nonce counts as taken only where a
 /// receipt would have retired the send that took it.
-///
-/// `None` when no endpoint gives even the receipts, which must not cost the pass its balances.
-async fn find(inputs: &PassInputs<'_>, in_flight: &[InFlight], tip: u64) -> Option<Found> {
-    if in_flight.is_empty() {
+async fn recheck(
+    inputs: &PassInputs<'_>,
+    in_flight: &[InFlight],
+    receipts: &[Option<Receipt>],
+    tip: u64,
+) -> Option<Recheck> {
+    let unresolved: Vec<InFlight> = in_flight
+        .iter()
+        .zip(receipts)
+        .filter(|(_, receipt)| receipt.as_ref().and_then(Receipt::landing).is_none())
+        .map(|(entry, _)| *entry)
+        .collect();
+    if unresolved.is_empty() {
         return None;
     }
-    let owners: BTreeSet<Address> = in_flight.iter().map(|entry| entry.from).collect();
-    let owners: Vec<Address> = owners.into_iter().collect();
-    let txids: Vec<B256> = in_flight.iter().map(|entry| entry.txid).collect();
+    let mut owners: Vec<Address> = unresolved.iter().map(|entry| entry.from).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    let txids: Vec<B256> = unresolved.iter().map(|entry| entry.txid).collect();
     let target = u64::from(inputs.params.confirmations_target.max(1));
     let at_block = tip.saturating_sub(target - 1);
-    let mut found = match inputs.client.find(&owners, at_block, &txids).await {
-        Ok(found) => found,
+    match inputs.client.recheck(&owners, at_block, &txids).await {
+        Ok(found) => Some(found),
         Err(error) => {
             tracing::warn!(
                 target: TARGET,
                 %error,
-                "the pending sends could not be looked up; those without a receipt stay as they are"
+                "the unresolved sends could not be rechecked; they stay pending this pass"
             );
-            let receipts = inputs.client.receipts(&txids, 0).await.ok()?;
-            let place_of = |receipt: Option<Receipt>| {
-                let mined = receipt.filter(|receipt| receipt.landing().is_some());
-                mined.map_or(Place::Unknown, |receipt| Place::Mined(Box::new(receipt)))
-            };
-            let places = receipts.into_iter().map(place_of).collect();
-            Found { at_block, nonces: Vec::new(), places }
-        }
-    };
-    for (txid, place) in txids.iter().zip(&mut found.places) {
-        if let Place::Block(landing) = *place
-            && confirmations(Some(landing.height), tip) > RECEIPT_BLOCKS
-        {
-            let receipt = inputs.client.old_receipt(*txid).await;
-            let receipt = receipt.unwrap_or_else(|_| Receipt::unstated(*txid, landing));
-            *place = Place::Mined(Box::new(receipt));
+            None
         }
     }
-    Some(found)
-}
-
-/// Defers the judgment of a balance that already counts one of the sends.
-fn unjudged(inputs: &PassInputs<'_>, watched: &[Watched], in_flight: &[InFlight]) -> Verdicts {
-    let ledger = inputs.ledger.lock();
-    let spends = in_flight.iter().filter_map(|entry| {
-        let address_id = address_of(watched, entry.from)?;
-        Some(Spend { address_id, nonce: ledger.entry(entry.txid)?.nonce(), spent: None })
-    });
-    Verdicts { spends: spends.collect(), ..Verdicts::default() }
 }
 
 /// A refusal is expected once another transaction took the nonce. The next pass
@@ -376,12 +358,10 @@ struct Verdicts {
     retractions: Vec<TxRetraction>,
     dropped: Vec<B256>,
     confirmed: Vec<TxId>,
-    taken_nonces: Vec<(B256, Option<TakenNonce>)>,
     landings: Vec<(B256, Option<Landing>)>,
     retired: Vec<(B256, Option<Receipt>)>,
     resends: Vec<B256>,
-    /// Each with whether a node still holds it.
-    unmined: Vec<(B256, bool)>,
+    unmined: Vec<B256>,
 }
 
 fn has_reverted(receipt: &Receipt) -> bool {
@@ -390,16 +370,11 @@ fn has_reverted(receipt: &Receipt) -> bool {
 
 /// Takes back the row [`record::of_own_income`] made for a payment that never arrived.
 fn income_retraction(watched: &[Watched], tracked: &Tracked, txid: B256) -> Option<TxRetraction> {
-    if !matches!(tracked.intent().asset, AssetId::Native(_))
-        || tracked.intent().to == tracked.intent().from
-    {
+    if !matches!(tracked.asset, AssetId::Native(_)) || tracked.to == tracked.from {
         return None;
     }
-    let address_id = address_of(watched, tracked.intent().to)?;
-    Some(TxRetraction {
-        address_id,
-        txid: TxId::new(tracked.intent().asset.chain(), txid.to_string()),
-    })
+    let address_id = address_of(watched, tracked.to)?;
+    Some(TxRetraction { address_id, txid: TxId::new(tracked.asset.chain(), txid.to_string()) })
 }
 
 fn would_be_found(
@@ -420,40 +395,30 @@ fn judge(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
     cursors: &BTreeMap<i64, ScanCursor>,
-    in_flight: &[InFlight],
-    found: &Found,
-    carried: &mut Carried,
+    polled: &[(InFlight, Option<Receipt>)],
+    recheck: Option<&Recheck>,
+    replaced_at: &mut HashMap<B256, Deadline>,
     tip: u64,
 ) -> Verdicts {
-    let Carried { replaced_at, indexing_by_address, .. } = carried;
     let chain = inputs.params.chain;
     let target = inputs.params.confirmations_target;
     let unix_secs = inputs.clock.now_secs().ok();
     let ledger = inputs.ledger.lock();
-    let polled = || in_flight.iter().zip(&found.places);
-    let landed_deep: BTreeSet<(Address, u64)> = polled()
-        .filter_map(|(entry, place)| {
-            let Place::Mined(receipt) = place else { return None };
-            let height = receipt.landing()?.height;
+    let landed_deep: BTreeSet<(Address, u64)> = polled
+        .iter()
+        .filter_map(|(entry, receipt)| {
+            let height = receipt.as_ref()?.landing()?.height;
             let tracked = ledger.entry(entry.txid)?;
-            (confirmations(Some(height), tip) >= target)
-                .then_some((tracked.intent().from, tracked.nonce()))
+            (confirmations(Some(height), tip) >= target).then_some((tracked.from, tracked.nonce))
         })
         .collect();
     let mut verdicts = Verdicts::default();
-    for (entry, place) in polled() {
+    for (entry, receipt) in polled {
         let Some(address_id) = address_of(watched, entry.from) else { continue };
         let Some(tracked) = ledger.entry(entry.txid) else { continue };
-        let receipt = match place {
-            Place::Mined(receipt) => Some(receipt.as_ref()),
-            Place::Unknown | Place::Nowhere | Place::Mempool | Place::Block(_) => None,
-        };
-        let observed = tracked.observe(receipt);
+        let observed = tracked.observe(receipt.as_ref());
         if let Observation::Landed { receipt, landing, should_report } = observed {
             replaced_at.remove(&entry.txid);
-            if tracked.taken_nonce.is_some() {
-                verdicts.taken_nonces.push((entry.txid, None));
-            }
             let depth = confirmations(Some(landing.height), tip);
             if should_report || depth >= target {
                 verdicts.records.push(record::of_receipt(tracked, address_id, receipt, tip));
@@ -475,26 +440,19 @@ fn judge(
             verdicts.touched.insert(entry.from);
             verdicts.spends.push(Spend {
                 address_id,
-                nonce: tracked.nonce(),
+                nonce: tracked.nonce,
                 spent: Some(spent_by(tracked, receipt)),
             });
             continue;
         }
-        let is_nonce_taken =
-            found.nonce_of(tracked.intent().from).is_some_and(|nonce| nonce > tracked.nonce());
-        let mut taken_nonce = tracked
-            .taken_nonce
-            .filter(|taken| !taken.is_disproved(found.at_block, place, is_nonce_taken));
-        if taken_nonce.is_none() {
-            replaced_at.remove(&entry.txid);
-        }
-        let missed_for = inputs.params.blocks_in(MISSED_FOR_SECS);
-        let can_be_found = taken_nonce.map_or_else(
-            || would_be_found(tracked, inputs.params, unix_secs, tip),
-            |taken| taken.can_be_found && taken.at_block.abs_diff(found.at_block) <= missed_for,
-        );
-        let is_forgotten = is_nonce_taken && *place == Place::Nowhere && !can_be_found;
-        let is_still_mined = is_forgotten || matches!(place, Place::Block(_));
+        let place = recheck.and_then(|found| found.place_of(entry.txid));
+        let is_nonce_taken = recheck
+            .and_then(|found| found.nonce_of(tracked.from))
+            .is_some_and(|nonce| nonce > tracked.nonce);
+        let is_forgotten = is_nonce_taken
+            && place == Some(Place::Nowhere)
+            && !would_be_found(tracked, inputs.params, unix_secs, tip);
+        let is_still_mined = is_forgotten || matches!(place, Some(Place::Block(_)));
         if observed == Observation::Unlanded && !is_still_mined {
             tracing::warn!(
                 target: TARGET,
@@ -505,66 +463,53 @@ fn judge(
             verdicts.landings.push((entry.txid, None));
             verdicts.touched.insert(entry.from);
         }
-        let mut is_replaced = landed_deep.contains(&(tracked.intent().from, tracked.nonce()));
-        if is_nonce_taken && !is_still_mined {
-            let taken =
-                *taken_nonce.get_or_insert(TakenNonce { at_block: found.at_block, can_be_found });
-            let replaced_after = inputs.params.blocks_in(REPLACED_AFTER.as_secs());
-            // Across a restart only the chain says how long it has been, because a clock can jump.
-            let has_waited = replaced_at.get(&entry.txid).map_or_else(
-                || found.at_block.saturating_sub(taken.at_block) >= replaced_after,
-                |until| until.is_expired(inputs.clock),
-            );
-            replaced_at
+        let is_lost = is_nonce_taken && place.is_some() && !is_still_mined;
+        if recheck.is_some() && !is_lost {
+            replaced_at.remove(&entry.txid);
+        }
+        let has_waited = is_lost
+            && replaced_at
                 .entry(entry.txid)
-                .or_insert_with(|| inputs.clock.deadline_in(REPLACED_AFTER));
-            is_replaced |= has_waited;
-        }
-        if taken_nonce != tracked.taken_nonce {
-            verdicts.taken_nonces.push((entry.txid, taken_nonce));
-            verdicts.touched.insert(entry.from);
-        }
-        if is_forgotten {
-            let mined = indexing_by_address
-                .get(&address_id)
-                .and_then(|state| state.mined_at(tracked.nonce()));
-            is_replaced |= mined.is_some_and(|txid| txid != entry.txid);
-        }
-        if is_replaced {
+                .or_insert_with(|| inputs.clock.deadline_in(REPLACED_AFTER))
+                .is_expired(inputs.clock);
+        if landed_deep.contains(&(tracked.from, tracked.nonce)) || has_waited {
             verdicts.retired.push((entry.txid, None));
             verdicts.records.push(record::of_replaced(tracked, address_id, entry.txid));
             verdicts.retractions.extend(income_retraction(watched, tracked, entry.txid));
             verdicts.touched.insert(entry.from);
             continue;
         }
-        if !is_nonce_taken && *place != Place::Unknown {
-            verdicts.unmined.push((entry.txid, *place == Place::Mempool));
-            if *place == Place::Nowhere {
+        if let Some(found) = recheck.filter(|_| !is_nonce_taken) {
+            verdicts.unmined.push(entry.txid);
+            let is_due = tracked.unmined_height.is_some_and(|known| {
+                found.at_block.abs_diff(known) >= inputs.params.blocks_in(UNMINED_STEP_SECS)
+            });
+            if place == Some(Place::Nowhere) || (place == Some(Place::Mempool) && is_due) {
                 verdicts.resends.push(entry.txid);
             }
         }
         // The balance reflects whatever took the nonce, and no node may ever say what that was.
         let spent = is_forgotten.then_some(Explained::Wholly);
-        verdicts.spends.push(Spend { address_id, nonce: tracked.nonce(), spent });
+        verdicts.spends.push(Spend { address_id, nonce: tracked.nonce, spent });
     }
     verdicts
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy::consensus::TxEip1559;
     use jelly_core::{Amount, ChainId, TokenId};
 
     use super::*;
+    use crate::fee::FeePair;
     use crate::fixtures::address;
-    use crate::payload::{EvmPayload, Intent};
+    use crate::payload::Intent;
 
     #[test]
     fn a_landing_accounts_for_its_fee_and_only_the_native_value_it_paid_away() {
         let send = |asset: AssetId, to: Address| {
             let amount = Amount::from_base_units(1_000);
             let intent = Intent { from: address(1), asset, to, amount, is_send_max: false };
-            Tracked::held(EvmPayload::new(TxEip1559::default(), intent))
+            Tracked::held(intent, 0, FeePair::new(0, 0).expect("a pair"))
         };
         let receipt = |status: Option<u8>| Receipt {
             status,

@@ -55,22 +55,55 @@ async fn an_rpc_error_reaches_the_caller_as_the_rpc_variant() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_wait_canceled_during_the_wake_floor_keeps_its_wake() {
+async fn a_notification_wait_does_not_block_new_registrations() {
     let fake = subscribing_fake();
     let client = client(&fake).await;
-    let floor = Duration::from_secs(5);
-    let cancel_within_the_floor = async || {
-        let waited = timeout(Duration::from_secs(1), client.wait_notice(floor)).await;
-        assert!(waited.is_err(), "the floor has not elapsed: {waited:?}");
-        timeout(Duration::from_secs(1), client.wait_notice(NO_FLOOR))
-            .await
-            .expect("cancellation retains the wake")
-            .expect("the wake is an activity hint");
-    };
     client.register(&[heads()]).await.expect("the registration goes out");
-    cancel_within_the_floor().await;
+    client.wait_notice(NO_FLOOR).await.expect("the gap cover");
+    let waiting = client.wait_notice(NO_FLOOR);
+    tokio::pin!(waiting);
+    let subscriptions = [heads(), logs()];
+    tokio::select! {
+        biased;
+        outcome = &mut waiting => panic!("no push was sent: {outcome:?}"),
+        registered = timeout(Duration::from_secs(1), client.register(&subscriptions)) => {
+            registered
+                .expect("registration is not blocked by the waiter")
+                .expect("the grown set registers");
+        }
+    }
+    assert_eq!(fake.calls_to("eth_subscribe").len(), 2);
     fake.push_notification("eth_subscription", r#"{"result":1}"#);
-    cancel_within_the_floor().await;
+    timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("the push wakes the wait")
+        .expect("the woken wait is an activity hint");
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_during_the_wake_floor_does_not_consume_a_canceled_fresh_wake() {
+    let fake = subscribing_fake();
+    let client = client(&fake).await;
+    client.register(&[heads()]).await.expect("the registration goes out");
+    let floor = Duration::from_secs(5);
+    {
+        let waiting = client.wait_notice(floor);
+        tokio::pin!(waiting);
+        let subscriptions = [heads()];
+        tokio::select! {
+            biased;
+            outcome = &mut waiting => panic!("the floor has not elapsed: {outcome:?}"),
+            registered = timeout(Duration::from_secs(1), client.register(&subscriptions)) => {
+                registered
+                    .expect("the wake floor does not lock registrations")
+                    .expect("the same set registers");
+            }
+        }
+    }
+    timeout(Duration::from_secs(1), client.wait_notice(NO_FLOOR))
+        .await
+        .expect("cancellation retains the fresh wake")
+        .expect("the fresh wake is an activity hint");
 }
 
 #[tokio::test(start_paused = true)]
@@ -218,9 +251,6 @@ async fn bug_a_websocket_handshake_refused_with_429_is_a_rate_limit() {
     );
 }
 
-/// Two keepalive intervals.
-const SILENCE_LIMIT: Duration = Duration::from_secs(60);
-
 #[tokio::test(start_paused = true)]
 async fn bug_a_websocket_that_stops_answering_is_closed() {
     let fake = subscribing_fake();
@@ -228,14 +258,11 @@ async fn bug_a_websocket_that_stops_answering_is_closed() {
     client.register(&[heads()]).await.expect("the registration goes out");
     client.wait_notice(NO_FLOOR).await.expect("the gap cover");
 
-    let quiet = timeout(SILENCE_LIMIT * 10, client.wait_notice(NO_FLOOR)).await;
+    let quiet = timeout(Duration::from_mins(10), client.wait_notice(NO_FLOOR)).await;
     assert!(quiet.is_err(), "a peer that answers pings stays connected: {quiet:?}");
-
     fake.stall_sockets();
-    let silent = timeout(SILENCE_LIMIT + Duration::from_secs(1), client.wait_notice(NO_FLOOR));
-    silent.await.expect("two keepalives").expect_err("the peer went silent");
-    client.register(&[heads()]).await.expect("a new socket");
-    assert_eq!(fake.sockets_opened(), 2);
+    let silent = timeout(Duration::from_secs(61), client.wait_notice(NO_FLOOR)).await;
+    silent.expect("two keepalives").expect_err("the peer went silent");
 }
 
 #[tokio::test(start_paused = true)]
@@ -245,8 +272,6 @@ async fn bug_an_error_that_names_no_request_closes_the_websocket() {
     client.register(&[heads()]).await.expect("the registration goes out");
     client.wait_notice(NO_FLOOR).await.expect("the gap cover");
 
-    fake.push_text(
-        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}"#,
-    );
+    fake.push_text(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"no"}}"#);
     client.wait_notice(NO_FLOOR).await.expect_err("no activity, but a refused request");
 }

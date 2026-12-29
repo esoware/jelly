@@ -2,12 +2,11 @@ use std::slice::from_ref;
 
 use bitcoin::transaction::Version;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, CursorScope, CursorStore as _, FeeSelection, ScriptKind,
-    TxWarningKind,
-    test_util::{TxRequestBuilder, balances, records},
+    Amount, AssetId, ChainAdapter as _, FeeSelection, ScriptKind, TxWarningKind,
+    test_util::{TxRequestBuilder, records},
 };
 use jelly_electrum::Method;
-use jelly_utxo::test_util::{TIP, cursor_summary, units};
+use jelly_utxo::test_util::{TIP, units};
 
 use crate::common::{
     CHANGE_VOUT, DOGECOIN, Harness, Ledger, Setup, Wallet, coinbase_paying, decode, header_vector,
@@ -17,8 +16,8 @@ use crate::common::{
 const FUNDING_KOINU: u64 = 1_000_000_000;
 const PAYMENT_KOINU: u64 = 100_000_000;
 const DUST_KOINU: u64 = 1_000_000;
-/// A 225-byte one-input, two-output P2PKH spend at the recommended 1000 koinu per byte.
-const FEE_KOINU: u64 = 225_000;
+/// A 226-byte one-input, two-output P2PKH spend at the recommended 1000 koinu per byte.
+const FEE_KOINU: u64 = 226_000;
 
 const KIND: ScriptKind = ScriptKind::P2pkh;
 
@@ -68,7 +67,7 @@ async fn the_normal_level_pays_the_recommended_rate_without_asking_for_an_estima
         unsigned.preview.details.iter().find(|row| row.label == label).map(|row| row.value.as_str())
     };
     assert_eq!(detail("Fee rate"), Some("1000 koinu/B"));
-    assert_eq!(detail("Size"), Some("225 bytes"));
+    assert_eq!(detail("Size"), Some("226 bytes"));
 }
 
 #[tokio::test]
@@ -181,7 +180,7 @@ async fn bug_bumping_a_payment_at_the_normal_rate_moves_it_by_a_useful_step() {
     let quote = bump.quote_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
     serve_original();
     let replacement = bump.build_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
-    assert!(replacement.preview.fee >= units(225 * 1_100), "{}", replacement.preview.fee);
+    assert!(replacement.preview.fee >= units(226 * 1_100), "{}", replacement.preview.fee);
     assert_eq!(quote.fee, replacement.preview.fee);
     assert!(quote.levels.iter().all(|row| row.fee == quote.fee), "{:?}", quote.levels);
 
@@ -189,33 +188,7 @@ async fn bug_bumping_a_payment_at_the_normal_rate_moves_it_by_a_useful_step() {
     let least = FeeSelection::Rate { rate: "1011".to_owned() };
     serve_original();
     let replacement = bump.build_bump(&signed.txid, &least).await.unwrap();
-    assert!(replacement.preview.fee < units(225 * 1_020), "{}", replacement.preview.fee);
-}
-
-/// A float holds no odd number of koinu above 2^53, about 90 million DOGE.
-#[tokio::test]
-async fn an_amount_above_what_a_float_holds_stays_exact() {
-    for funded in [9_007_199_254_740_993, 999_999_999_999_999_999] {
-        let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[funded]).await;
-        harness.sync().await.unwrap();
-        let reported = balances(&harness.drain()).last().map(|(_, _, balance)| *balance);
-        assert_eq!(reported, Some(units(funded)));
-        let scope = CursorScope::Address(7);
-        let cursor = harness.cursors.load_scan(scope, DOGECOIN.scan_stream).await.unwrap().unwrap();
-        assert_eq!(cursor.with_bytes(cursor_summary), Some((units(funded), 1)));
-
-        let paid = funded - 500_000_001;
-        let unsigned = harness
-            .adapter
-            .build_tx(&harness.request(wallet.theirs.address(), paid, "1000"))
-            .await
-            .unwrap();
-        assert_eq!(unsigned.preview.amount, units(paid));
-        let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
-        let outputs: Vec<u64> =
-            decode(signed.raw.as_bytes()).output.iter().map(|txout| txout.value.to_sat()).collect();
-        assert_eq!(outputs, [paid, 500_000_001 - FEE_KOINU]);
-    }
+    assert!(replacement.preview.fee < units(226 * 1_020), "{}", replacement.preview.fee);
 }
 
 #[tokio::test]

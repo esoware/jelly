@@ -1,12 +1,9 @@
-use std::collections::BTreeSet;
-
 use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 use monero_address::AddressType;
 
 use crate::fee::{MoneroPriority, PAYMENT_AND_CHANGE};
 use crate::params::{ASSET, CHAIN, FEE_RATE_UNIT, RING_LEN};
 use crate::send::{Built, Plan};
-use crate::subaddress::Subaddress;
 
 const STALE_SCAN_WARN_BLOCKS: u64 = 720;
 
@@ -63,7 +60,7 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
     }
     let set_aside = [
         ("Still locked", plan.balance.locked()),
-        ("Set aside for pending sends", plan.balance.reserved),
+        ("Set aside for pending sends", plan.balance.reserved()),
     ];
     for (label, amount) in set_aside.into_iter().filter(|(_, amount)| !amount.is_zero()) {
         details.push(TxDetail::new(label, CHAIN.format_amount(amount)));
@@ -88,36 +85,21 @@ fn warnings(plan: &Plan, built: &Built) -> Vec<TxWarning> {
             "This payment uses the selected coins exactly and leaves no change.",
         ));
     }
-    let spent = plan.candidates.iter().take(built.input_count);
-    let spent_from: BTreeSet<Subaddress> = spent.map(|coin| coin.subaddress).collect();
-    match spent_from.len() {
-        1 if spent_from.contains(&plan.subaddress) => {}
-        1 => warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            "The coins of the chosen address do not cover this, so it spends those of another address in this account.",
-        )),
-        count => warnings.push(TxWarning::new(
+    let mut spent = plan.candidates.iter().take(built.input_count);
+    if spent.any(|coin| coin.subaddress != plan.subaddress) {
+        warnings.push(TxWarning::new(
             TxWarningKind::Caution,
-            format!(
-                "This spends coins of {count} addresses in this account together, which can show others that all of them are yours."
-            ),
-        )),
+            "The chosen address does not cover this alone, so it also spends coins of other addresses in this account. That can show others that all of them are yours.",
+        ));
     }
-    let overflow = CHAIN.format_amount(Amount::from_base_units(plan.left_out.amount_piconero));
-    match plan.left_out.count {
-        0 => {}
-        1 => warnings.push(TxWarning::new(
+    if plan.target_piconero.is_none() && !plan.left_out.is_zero() {
+        warnings.push(TxWarning::new(
             TxWarningKind::Note,
             format!(
-                "One transaction can't spend every coin, so this leaves out 1 coin holding {overflow}. Send the maximum again to move it."
+                "One transaction can't spend every coin, so this leaves {} behind. Send the maximum again to move the rest.",
+                CHAIN.format_amount(plan.left_out)
             ),
-        )),
-        count => warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            format!(
-                "One transaction can't spend every coin, so this leaves out {count} coins holding {overflow}. Send the maximum again to move them."
-            ),
-        )),
+        ));
     }
     warnings
 }

@@ -18,7 +18,7 @@ import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { createSignal } from "@/lib/signal.ts"
 import type { Signal } from "@/lib/signal.ts"
 
-export function useSignal<T>(signal: Signal<T>): T {
+function useSignal<T>(signal: Signal<T>): T {
     return useSyncExternalStore(signal.subscribe, signal.get, signal.get)
 }
 
@@ -60,10 +60,12 @@ function judge(currency: FiatCurrency, quotes: Readonly<Record<string, Quote>>):
     priceState.set({ currency, quotes, judgedAtUnixSecs: unixSecondsOf(Date.now()) })
 }
 
-export function judgePrices(): void {
+const JUDGE_PRICES_MS = 60_000
+
+setInterval(() => {
     const { currency, quotes } = priceState.get()
     judge(currency, quotes)
-}
+}, JUDGE_PRICES_MS)
 
 export function setPrices(snapshot: PriceSnapshot): void {
     const quotes: Record<string, Quote> = {}

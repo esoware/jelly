@@ -71,8 +71,8 @@ function roundFiat(value: bigint, fractionDigits: number): bigint {
 }
 
 export function fiatInputText(value: bigint, currency: FiatCurrency): string {
-    const { fractionDigits } = CURRENCIES[currency]
-    return formatAmount(roundFiat(value, fractionDigits), PRICE_DECIMALS, { shouldGroup: false })
+    const rounded = roundFiat(value, CURRENCIES[currency].fractionDigits)
+    return formatAmount(rounded, PRICE_DECIMALS, { shouldGroup: false })
 }
 
 interface FormatFiatOptions {

@@ -3,8 +3,5 @@ mod common;
 mod delete;
 mod entry;
 mod pending;
-mod search;
 mod send;
-mod send_rules;
-mod stored;
 mod sync;

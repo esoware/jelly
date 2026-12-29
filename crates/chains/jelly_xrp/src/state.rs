@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jelly_core::{
-    BookedPayment, ControlWatch, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot,
-    ScanAdvance, ScanStream, SendBook, SignedTx, TxId,
+    BookedPayment, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot, ScanStream,
+    SendBook, SignedTx, TxId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,6 @@ use crate::error::XrpError;
 use crate::node::NewestLedger;
 use crate::payload::Payment;
 use crate::sign;
-use crate::watched::Watched;
 
 const TARGET: &str = "jelly::xrp::state";
 const SENDS_VERSION: u8 = 1;
@@ -54,7 +53,6 @@ impl BookedPayment for Payment {
     }
 
     fn decode(_address_id: i64, payload: &[u8]) -> Result<Vec<(Self, SignedTx)>, String> {
-        const MISMATCH: &str = "it does not match its hash";
         let wire: Sends = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
         if wire.version != SENDS_VERSION {
             return Err(format!("version {} is not supported", wire.version));
@@ -63,9 +61,9 @@ impl BookedPayment for Payment {
             return Ok(Vec::new());
         };
         payment.validate().map_err(|error| error.to_string())?;
-        let raw = hex::decode(&blob).map_err(|_| MISMATCH)?;
+        let raw = hex::decode(&blob).map_err(|error| error.to_string())?;
         if sign::txid(&raw) != hash {
-            return Err(String::from(MISMATCH));
+            return Err(String::from("it does not match its hash"));
         }
         let signed = SignedTx { raw: RawTx::from_bytes(raw), txid: TxId::new(CHAIN, hash) };
         Ok(vec![(payment, signed)])
@@ -75,59 +73,46 @@ impl BookedPayment for Payment {
 #[derive(Debug)]
 pub(crate) struct States {
     pub(crate) sends: SendBook<Payment>,
-    pub(crate) control: ControlWatch,
     cursors: Arc<dyn CursorStore>,
-    /// Where the next pass goes on with the balances, and with the histories.
-    pub(crate) next_balance: AtomicI64,
-    pub(crate) next_history: AtomicI64,
+    passes: AtomicUsize,
     balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
     /// How far this run read histories whose start no server keeps.
-    recent: Mutex<BTreeMap<i64, Cursor>>,
+    pub(crate) recent: Mutex<BTreeMap<i64, Cursor>>,
 }
 
 impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
         Self {
             sends: SendBook::new(Arc::clone(&cursors)),
-            control: ControlWatch::new(CHAIN),
             cursors,
-            next_balance: AtomicI64::new(0),
-            next_history: AtomicI64::new(0),
+            passes: AtomicUsize::new(0),
             balance_ledgers: Mutex::default(),
             recent: Mutex::default(),
         }
     }
 
-    pub(crate) async fn cursors(
-        &self,
-        watched: &[Watched],
-    ) -> Result<BTreeMap<i64, Cursor>, XrpError> {
-        let scopes: Vec<CursorScope> =
-            watched.iter().map(|entry| CursorScope::Address(entry.address_id)).collect();
-        let stored = self.cursors.load_scans(&scopes, &[ScanStream::XrpTransactions]).await?;
-        let read = |row: ScanAdvance| {
-            let address_id = row.scope.address_id()?;
-            let cursor = row.cursor.with_bytes(Cursor::decode).unwrap_or_else(|error| {
-                tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
-                Cursor::default()
-            });
-            Some((address_id, cursor))
-        };
-        Ok(stored.into_iter().filter_map(read).collect())
+    /// Each pass starts one address further on, so one that runs out of time doesn't always leave
+    /// out the same ones.
+    pub(crate) fn begin_pass(&self) -> usize {
+        self.passes.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, XrpError> {
+        let stored = self
+            .cursors
+            .load_scan(CursorScope::Address(address_id), ScanStream::XrpTransactions)
+            .await?;
+        let Some(stored) = stored else { return Ok(Cursor::default()) };
+        Ok(stored.with_bytes(Cursor::decode).unwrap_or_else(|error| {
+            tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
+            Cursor::default()
+        }))
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), XrpError> {
         let scope = CursorScope::Address(address_id);
         self.cursors.advance(scope, ScanStream::XrpTransactions, cursor.encode()).await?;
         Ok(())
-    }
-
-    pub(crate) fn take_recent(&self, address_id: i64) -> Option<Cursor> {
-        self.recent.lock().remove(&address_id)
-    }
-
-    pub(crate) fn keep_recent(&self, address_id: i64, cursor: Cursor) {
-        self.recent.lock().insert(address_id, cursor);
     }
 
     pub(crate) fn admit_balance(

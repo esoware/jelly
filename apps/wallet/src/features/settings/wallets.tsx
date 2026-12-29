@@ -86,14 +86,7 @@ function EditWalletDialog({ wallet, ...dialog }: EditWalletDialogProps) {
             submitLabel="Save"
             isSubmitDisabled={!canSave}
             isBusy={save.isPending}
-            failure={
-                save.error === null
-                    ? null
-                    : {
-                          title: "Could not update the wallet",
-                          message: describeFailure(save.error),
-                      }
-            }
+            error={save.error === null ? null : describeFailure(save.error)}
             onSubmit={() => {
                 save.mutate()
             }}

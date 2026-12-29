@@ -132,7 +132,6 @@ impl PriceHistoryLoader {
         }
     }
 
-    /// The longest wait a provider named, and whether none was reached.
     async fn load(&self, missing: &mut Vec<CandleRequest>) -> (Option<Duration>, bool) {
         let mut in_flight = JoinSet::new();
         for request in &*missing {
@@ -140,7 +139,7 @@ impl PriceHistoryLoader {
             let fetch = Arc::clone(&self.fetch);
             let clock = Arc::clone(&self.clock);
             in_flight.spawn(async move {
-                let body = fetch.fetch(request.request()).await?;
+                let body = fetch.fetch_candles(&request).await?;
                 let now_unix_secs = clock.now_secs()?;
                 let mut candles = request.decode(&body, now_unix_secs)?;
                 let last_closed_unix_secs = kraken::last_closed_unix_secs(&body)?;
@@ -155,13 +154,10 @@ impl PriceHistoryLoader {
 
         let mut loaded = Vec::new();
         let mut retry_after = None;
-        let mut is_unreachable = true;
+        let mut is_unreachable = false;
         while let Some(answered) = in_flight.join_next().await {
             match answered {
-                Ok(Ok(series)) => {
-                    is_unreachable = false;
-                    loaded.push(series);
-                }
+                Ok(Ok(series)) => loaded.push(series),
                 Ok(Err(error)) => {
                     tracing::warn!(target: TARGET, %error, "a price history request failed");
                     let asked = self
@@ -170,7 +166,7 @@ impl PriceHistoryLoader {
                         .ok()
                         .and_then(|now_unix_secs| error.retry_after(now_unix_secs));
                     retry_after = retry_after.max(asked);
-                    is_unreachable &= error.is_unreachable();
+                    is_unreachable |= error.is_unreachable();
                 }
                 Err(error) => {
                     tracing::warn!(target: TARGET, %error, "a price history task didn't finish");
@@ -236,8 +232,10 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::fetch::{PriceRequest, RestingFetch};
-    use crate::fixtures::{candles_asked, kraken_market_key, ohlc_body, rate_limited};
+    use crate::fetch::RestingFetch;
+    use crate::fixtures::{kraken_market_key, ohlc_body, rate_limited};
+    use crate::llama::TokenQuoteRequest;
+    use crate::quote::QuoteRequest;
 
     /// The fake clock's start, a UTC midnight.
     const TODAY_UNIX_SECS: i64 = 1_767_225_600;
@@ -261,7 +259,7 @@ mod tests {
     fn one_daily_request_per_ticker_and_rate_never_per_chain() {
         let requests = daily_requests();
         assert_eq!(requests.len(), Ticker::all().count() + FiatCurrency::COUNT - 1);
-        let urls: BTreeSet<_> = requests.iter().map(|request| request.request().url()).collect();
+        let urls: BTreeSet<_> = requests.iter().map(CandleRequest::url).collect();
         assert_eq!(urls.len(), requests.len());
         for url in urls {
             assert!(url.starts_with("https://api.kraken.com/0/public/OHLC?pair="));
@@ -324,8 +322,11 @@ mod tests {
 
     #[async_trait]
     impl Fetch for HistoryFetch {
-        async fn fetch(&self, request: &PriceRequest) -> Result<String, PriceError> {
-            let (market, _) = candles_asked(request).ok_or(PriceError::Refused)?;
+        async fn fetch_quotes(&self, _request: &QuoteRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
+        }
+
+        async fn fetch_candles(&self, request: &CandleRequest) -> Result<String, PriceError> {
             self.call_count.fetch_add(1, Ordering::SeqCst);
             if let Some(barrier) = &self.barrier {
                 barrier.wait().await;
@@ -333,7 +334,7 @@ mod tests {
             if let Some(wait) = self.retry_after {
                 return Err(rate_limited(wait));
             }
-            if market == Market::Asset(Ticker::of(Coin::Btc))
+            if request.market() == Market::Asset(Ticker::of(Coin::Btc))
                 && self
                     .btc_refusals
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
@@ -341,12 +342,16 @@ mod tests {
             {
                 return Err(PriceError::Refused);
             }
-            let pair = kraken_market_key(market);
+            let pair = kraken_market_key(request.market());
             let answer = body(pair, &[(YESTERDAY_UNIX_SECS, "2"), (TODAY_UNIX_SECS, "3")]);
             let Some(last_unix_secs) = self.last_committed_unix_secs else { return Ok(answer) };
             let mut answer: serde_json::Value = serde_json::from_str(&answer)?;
             answer["result"]["last"] = last_unix_secs.into();
             Ok(answer.to_string())
+        }
+
+        async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
         }
     }
 

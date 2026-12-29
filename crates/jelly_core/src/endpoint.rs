@@ -147,7 +147,7 @@ impl fmt::Debug for EndpointOverride {
     }
 }
 
-/// Persisted, so it never holds a monotonic-clock value.
+/// Persisted, so it never holds a monotonic-clock value such as a quarantine deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointHealth {
     /// As of `last_seen_unix_secs`.

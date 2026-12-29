@@ -1,4 +1,3 @@
-use jelly_core::TokenId;
 use jelly_optimism::PARAMS;
 
 #[test]
@@ -12,7 +11,7 @@ fn no_token_is_a_bridged_copy() {
         "0x7F5c764cBc14f9669B88837ca1490cCa17c31607",
         "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58",
     ];
-    for token in TokenId::on(PARAMS.chain) {
+    for token in PARAMS.tokens {
         assert!(!bridged.contains(&token.contract()), "{token:?} is the bridged USDC.e or USDT");
     }
 }

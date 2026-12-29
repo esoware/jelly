@@ -6,7 +6,6 @@ mod build;
 mod chain;
 mod clock;
 mod coin;
-mod control;
 mod cursor;
 mod endpoint;
 mod entry;
@@ -39,8 +38,8 @@ mod wire;
 pub mod test_util;
 
 pub use crate::adapter::{
-    AddressSearch, ChainAdapter, FeeBump, PendingTracker, Resender, ScriptProbe, Subaddresses,
-    TxCancel, UnseenTx, sole_key,
+    ChainAdapter, FeeBump, PendingTracker, Resender, ScriptProbe, Subaddresses, TxCancel, UnseenTx,
+    sole_key,
 };
 pub use crate::address::{Address, AddressError, DerivationPath, KeySource, WatchedAddress};
 pub use crate::amount::{Amount, DecimalError, FeeRate};
@@ -51,7 +50,6 @@ pub use crate::build::{
 pub use crate::chain::ChainId;
 pub use crate::clock::{Backoff, Clock, ClockError, Deadline, SystemClock, duration_millis};
 pub use crate::coin::Coin;
-pub use crate::control::{AddressControl, ControlUpdate, ControlWatch};
 pub use crate::cursor::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
     ScanStream,
@@ -60,7 +58,7 @@ pub use crate::endpoint::{
     EndpointAttempt, EndpointHealth, EndpointHealthRecord, EndpointLabel, EndpointOverride,
     FailureKind,
 };
-pub use crate::entry::{AccountKeyFormat, ChainEntry, ImportedAccount, ImportedKey};
+pub use crate::entry::{AccountKeyFormat, ChainEntry, ImportedKey};
 pub use crate::error::{
     BoxedSource, ChainError, CoreError, ErrorCode, KeyError, Rejection, RejectionKind, RetryPolicy,
 };
@@ -76,8 +74,8 @@ pub use crate::pin::{PinStore, SpkiPin};
 pub use crate::proxy::ProxySetting;
 pub use crate::random::{EntropyError, full_jitter, random_bytes, random_fill};
 pub use crate::record::{
-    ReplacedTx, TxCall, TxDetection, TxDirection, TxHeight, TxOutcome, TxRecord, TxRecordBuilder,
-    TxSource, clean_reference, confirmations,
+    ReplacedTx, TxCall, TxDetection, TxDirection, TxOutcome, TxRecord, TxRecordBuilder,
+    clean_reference, confirmations,
 };
 pub use crate::request::{PaymentRequest, RequestedAsset};
 pub use crate::script::ScriptKind;
@@ -86,13 +84,13 @@ pub use crate::send::{
     HeldSend, RawTx, SendAmount, SendStage, SignedTx, TxDetail, TxPayload, TxPreview, TxRequest,
     TxWarning, TxWarningKind, UnsignedTx,
 };
-pub use crate::send_book::{BookedPayment, SendBook, SendBookError, Undelivered};
-pub use crate::spec::{ChainSpec, SearchPath};
+pub use crate::send_book::{BookedPayment, SendBook, Undelivered};
+pub use crate::spec::ChainSpec;
 pub use crate::table::ChainTable;
 pub use crate::token::{
     CustomToken, Token, TokenFacts, TokenId, TokenLogo, TokenReader, clean_label,
 };
 pub use crate::transport::Transport;
 pub use crate::txid::{PendingTxId, TxId};
-pub use crate::uri::{PaymentUri, check_requestable, payment_uri, requested_units};
-pub use crate::wallet::{DatabasePart, PassphrasePolicy, WalletColor};
+pub use crate::uri::{PaymentUri, check_requestable, payment_uri};
+pub use crate::wallet::{PassphrasePolicy, WalletColor};

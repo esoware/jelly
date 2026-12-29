@@ -1,6 +1,6 @@
 use jelly_core::{
     AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey, KeyError,
-    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SearchPath, SecretText, Transport,
+    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport,
 };
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
@@ -9,7 +9,7 @@ use spl_token_2022_interface::native_mint::ID as NATIVE_MINT_2022;
 use spl_token_interface::native_mint::ID as NATIVE_MINT;
 use zeroize::Zeroizing;
 
-use crate::address::{self, Payment};
+use crate::address;
 use crate::config::CHAIN;
 use crate::keypair;
 
@@ -18,13 +18,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 501,
     key_kind: KeyKind::Ed25519Seed,
     default_path: "m/44'/501'/{index}'/0'",
-    search_paths: &[
-        SearchPath::new("m/44'/501'/{index}'/0'", None),
-        // Trust Wallet's, and two more that MyTonWallet restores from.
-        SearchPath::new("m/44'/501'/{index}'", None),
-        SearchPath::new("m/501'/{index}'/0'/0'", None),
-        SearchPath::new("m/44'/501'", None),
-    ],
     script_kinds: &[],
     default_script: None,
     settled_confirmations: 1,
@@ -38,14 +31,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "solana",
-    address_family: CHAIN,
-    address_prefixes: &[],
     explorer_tx_url: Some("https://solscan.io/tx/{txid}"),
     explorer_address_url: Some("https://solscan.io/account/{address}"),
     transports: &[Transport::HttpJsonrpc, Transport::WsJsonrpc],
     can_bump_fee: false,
     can_cancel: false,
-    can_sign_messages: false,
     can_reread_history: true,
     can_delete_account: false,
     has_destination_tags: false,
@@ -71,9 +61,7 @@ impl ChainEntry for SolanaEntry {
     }
 
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
-        let Payment { recipient, amount, memo } = Payment::parse(value)?;
-        let request = PaymentRequest::to(recipient.to_string()).of_coin(amount);
-        Ok(PaymentRequest { comment: memo, ..request })
+        address::payment_request(value)
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {

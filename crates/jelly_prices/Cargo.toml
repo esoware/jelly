@@ -27,6 +27,5 @@ tracing     = { workspace = true }
 
 [dev-dependencies]
 jelly_core = { workspace = true, features = ["test-util"] }
-jelly_net  = { workspace = true, features = ["test-util"] }
 
 tokio = { workspace = true, features = ["test-util"] }

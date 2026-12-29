@@ -125,6 +125,8 @@ pub(crate) fn refusal_of(failure: Option<&TransactionFailure>) -> BroadcastRefus
     failure.map_or(BroadcastRefusal::Unclassified, |error| BroadcastRefusal::classify(error.name()))
 }
 
+/// A refusal is a value, not an error, so the pool doesn't try another endpoint that would
+/// say the same.
 #[derive(Debug, Clone)]
 pub enum BroadcastReply {
     Accepted { endpoint: EndpointLabel, signature: String },
@@ -133,11 +135,11 @@ pub enum BroadcastReply {
 
 impl BroadcastReply {
     /// Public for a scripted [`crate::SolanaNode`]. Some gateways strip `data`, so the
-    /// preflight codes also mark a refusal. Agave forwards nothing it answers with one of these.
+    /// preflight codes also mark a refusal, and Agave forwards nothing it answers with one of them.
     pub fn read(endpoint: &EndpointLabel, body: &str) -> Result<Self, NetError> {
-        let envelope: Envelope<'_> = serde_json::from_str(body).map_err(|source| {
-            unparsed(endpoint, &source, "the answer is not a json-rpc response")
-        })?;
+        let unreadable =
+            |source| unparsed(endpoint, &source, "the answer to a broadcast is unreadable");
+        let envelope: Envelope<'_> = serde_json::from_str(body).map_err(unreadable)?;
         if let Some(failure) = envelope.error {
             let is_refused = failure.data.as_ref().is_some_and(|data| data.err.is_some())
                 || matches!(
@@ -159,24 +161,20 @@ impl BroadcastReply {
         let raw = envelope.result.ok_or_else(|| {
             NetError::protocol(endpoint, "the answer carries neither a result nor an error")
         })?;
-        let signature = serde_json::from_str(raw.get())
-            .map_err(|source| unparsed(endpoint, &source, "the result is not a signature"))?;
+        let signature = serde_json::from_str(raw.get()).map_err(unreadable)?;
         Ok(Self::Accepted { endpoint: endpoint.clone(), signature })
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Attempt<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
     First,
-    /// Goes to an endpoint that isn't in `had_by`, if one is up.
-    Rebroadcast {
-        had_by: &'a [EndpointLabel],
-    },
+    Rebroadcast,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Delivery {
-    Accepted { endpoint: EndpointLabel },
+    Accepted,
     AlreadyLanded,
 }
 
@@ -184,12 +182,12 @@ pub(crate) async fn deliver(
     client: &SolanaClient,
     raw: &[u8],
     signature: &str,
-    attempt: Attempt<'_>,
+    attempt: Attempt,
 ) -> Result<Delivery, SolanaError> {
     match client.send_transaction(raw, attempt).await? {
         BroadcastReply::Accepted { endpoint, signature: echoed } => {
             if echoed == signature {
-                Ok(Delivery::Accepted { endpoint })
+                Ok(Delivery::Accepted)
             } else {
                 Err(SolanaError::SignatureEcho { endpoint })
             }

@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use jelly_core::{
-    Address, AddressSearch, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore,
-    CustomToken, Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts,
-    TokenReader, TxRequest, Undelivered, UnsignedTx, WatchedAddress, sole_key,
+    ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
+    EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxId,
+    TxRequest, Undelivered, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex as AsyncMutex;
@@ -21,7 +21,7 @@ use crate::node::TronNode;
 use crate::params::ParamCache;
 use crate::payload::TronPayload;
 use crate::pending::Tracked;
-use crate::send::{self, Inputs, Purpose};
+use crate::send::{self, Inputs};
 use crate::state::States;
 use crate::sync::{self, PassInputs};
 use crate::token::TokenTable;
@@ -91,10 +91,10 @@ impl TronAdapter {
     async fn resolve(
         &self,
         request: &TxRequest,
-        purpose: Purpose,
+        states: Option<&States>,
     ) -> Result<send::Plan, TronError> {
         let address_id = request.sole_source().ok_or(TronError::NotOneSource)?;
-        self.states.sends.ensure_readable()?;
+        self.states.sends.ensure_readable().map_err(TronError::Cursor)?;
         let watched = self.watch_set();
         let sender = watched
             .iter()
@@ -106,29 +106,9 @@ impl TronAdapter {
             params: self.params.get(&self.client, self.clock.as_ref()).await,
             tokens: &self.tokens,
             clock: self.clock.as_ref(),
-            states: &self.states,
+            states,
         };
-        send::resolve(&inputs, request, sender, purpose).await
-    }
-
-    async fn deliver(&self, tx: &SignedTx) -> Result<(), Undelivered> {
-        match broadcast::deliver(&self.client, tx.raw.as_bytes()).await {
-            Ok(BroadcastReply::Accepted { txid: echoed, .. }) => {
-                // Harmless, since follow-up only asks about our own txid.
-                if echoed.is_some_and(|echoed| !echoed.is_empty() && echoed != tx.txid.value()) {
-                    tracing::warn!(
-                        target: TARGET,
-                        "the endpoint echoed a txid other than the one it was sent"
-                    );
-                }
-                Ok(())
-            }
-            Ok(BroadcastReply::Refused { rejection, .. }) => Err(Undelivered {
-                is_absent: rejection.retry.proves_absent(),
-                error: TronError::Rejected(rejection).into(),
-            }),
-            Err(error) => Err(Undelivered { is_absent: error.is_unsent(), error: error.into() }),
-        }
+        send::resolve(&inputs, request, sender).await
     }
 }
 
@@ -146,7 +126,7 @@ impl ChainAdapter for TronAdapter {
             .map(|entry| entry.address_id)
             .collect();
         if !admitted.is_empty() {
-            self.states.sends.load(&admitted).await.map_err(TronError::from)?;
+            self.states.sends.load(&admitted).await?;
             self.states.load(&admitted).await?;
         }
         self.states.retain(&ids);
@@ -160,9 +140,9 @@ impl ChainAdapter for TronAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut gates = self.pass.lock().await;
-        self.states.sends.ensure_readable().map_err(TronError::from)?;
+        self.states.sends.ensure_readable()?;
         if self.is_hurried.swap(false, Ordering::AcqRel) {
-            gates.values_mut().for_each(Gate::hurry);
+            gates.clear();
         }
         let watched = self.watch_set();
         self.states.load(&watched.iter().map(|entry| entry.address_id).collect::<Vec<_>>()).await?;
@@ -181,12 +161,12 @@ impl ChainAdapter for TronAdapter {
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
-        let plan = self.resolve(request, Purpose::Quote).await?;
+        let plan = self.resolve(request, None).await?;
         Ok(plan.quote(request.amount, &self.tokens)?)
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        let plan = self.resolve(request, Purpose::Build).await?;
+        let plan = self.resolve(request, Some(&self.states)).await?;
         Ok(plan.unsigned(&self.tokens)?)
     }
 
@@ -214,16 +194,33 @@ impl ChainAdapter for TronAdapter {
         Ok(self.states.sends.track(vec![address_id], send, signed))
     }
 
-    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let chain = tx.chain();
         if chain != CHAIN {
             return Err(TronError::ForeignChain { chain }.into());
         }
-        self.states.sends.submit(tx, async |_send| self.deliver(tx).await).await
-    }
-
-    fn address_search(&self) -> Option<&dyn AddressSearch> {
-        Some(self)
+        let deliver = async |_send| match broadcast::deliver(&self.client, tx.raw.as_bytes()).await
+        {
+            Ok(BroadcastReply::Accepted { txid: echoed }) => {
+                // Harmless, since follow-up only asks about our own txid.
+                if echoed.is_some_and(|echoed| !echoed.is_empty() && echoed != tx.txid.value()) {
+                    tracing::warn!(
+                        target: TARGET,
+                        "the endpoint echoed a txid other than the one it was sent"
+                    );
+                }
+                Ok(())
+            }
+            Ok(BroadcastReply::Refused(rejection)) => Err(Undelivered {
+                is_absent: rejection.retry.proves_absent(),
+                error: TronError::Rejected(rejection).into(),
+            }),
+            Err(error) => Err(Undelivered {
+                is_absent: matches!(&error, TronError::Net(inner) if inner.is_unsent()),
+                error: error.into(),
+            }),
+        };
+        self.states.sends.submit(tx, deliver).await
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
@@ -240,44 +237,6 @@ impl TokenReader for TronAdapter {
     async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
         let contract = address::Body::parse("the token", contract)?;
         Ok(self.client.token_facts(&contract).await?)
-    }
-}
-
-#[async_trait]
-impl AddressSearch for TronAdapter {
-    /// Keyless endpoints take a few requests a second, and each address takes several.
-    fn gap_limit(&self) -> u32 {
-        5
-    }
-
-    /// Tokens alone don't activate an account.
-    async fn search(
-        &self,
-        addresses: &[Address],
-        found: &(dyn Fn(Address) + Send + Sync),
-    ) -> Result<(), ChainError> {
-        let now_millis = self.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
-        let head = self.client.newest_head(now_millis).await?;
-        for address in addresses {
-            let body = address::Body::parse("searched address", address.value())?;
-            let account = self.client.account(address.value(), &head).await?;
-            let mut is_used = account.is_activated();
-            for &token in self.tokens.all() {
-                if is_used {
-                    break;
-                }
-                is_used = match self.client.token_balance(&body, token, &head).await {
-                    Ok(balance) => !balance.is_zero(),
-                    // The contract's own fault.
-                    Err(TronError::CallFailed { .. }) => false,
-                    Err(error) => return Err(error.into()),
-                };
-            }
-            if is_used {
-                found(address.clone());
-            }
-        }
-        Ok(())
     }
 }
 

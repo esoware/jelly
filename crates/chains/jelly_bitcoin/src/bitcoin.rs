@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, SearchPath, Transport,
+    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
-    AddressRefusal, Auction, Base58Versions, BlockProof, BumpMethod, DustRule, FeeMarket,
-    KnownBlock, UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
+    AddressRefusal, Auction, Base58Versions, BumpMethod, DustRule, FeeMarket, KnownBlock,
+    UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
 };
 
 const FEE_RATE_UNIT: &str = "sat/vB";
@@ -17,29 +17,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 0,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/84'/0'/0'/0/{index}",
-    search_paths: &[
-        SearchPath::new("m/84'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
-        SearchPath::new("m/86'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2tr)),
-        SearchPath::new("m/49'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
-        SearchPath::new("m/44'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
-        // The rest are the others in Electrum's `bip39_wallet_formats.json`.
-        SearchPath::new("m/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
-        SearchPath::new("m/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
-        SearchPath::new("m/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
-        SearchPath::new("m/84'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
-        SearchPath::new("m/84'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
-        SearchPath::new("m/49'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
-        SearchPath::new("m/49'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
-        SearchPath::new("m/44'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
-        SearchPath::new("m/44'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
-        // Samourai's: change of a mix, before and after a mix, and Ricochet.
-        SearchPath::new("m/84'/0'/2147483644'/{change}/{index}", Some(ScriptKind::P2wpkh)),
-        SearchPath::new("m/84'/0'/2147483645'/{change}/{index}", Some(ScriptKind::P2wpkh)),
-        SearchPath::new("m/84'/0'/2147483646'/{change}/{index}", Some(ScriptKind::P2wpkh)),
-        SearchPath::new("m/44'/0'/2147483647'/{change}/{index}", Some(ScriptKind::P2pkh)),
-        SearchPath::new("m/49'/0'/2147483647'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
-        SearchPath::new("m/84'/0'/2147483647'/{change}/{index}", Some(ScriptKind::P2wpkh)),
-    ],
     script_kinds: &[
         ScriptKind::P2tr,
         ScriptKind::P2wpkh,
@@ -58,14 +35,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "bitcoin",
-    address_family: ChainId::Bitcoin,
-    address_prefixes: &["bc1q", "bc1p", "1", "3"],
     explorer_tx_url: Some("https://mempool.space/tx/{txid}"),
     explorer_address_url: Some("https://mempool.space/address/{address}"),
     transports: &[Transport::ElectrumSsl, Transport::FeeApi],
     can_bump_fee: true,
     can_cancel: true,
-    can_sign_messages: true,
     can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
@@ -76,14 +50,13 @@ pub const SPEC: ChainSpec = ChainSpec {
     needs_account_key: false,
 };
 
-const LIGHTNING: &str =
-    "This is a Lightning invoice, which Jelly cannot pay. Ask for a Bitcoin address.";
-
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
     refusals: &[
-        AddressRefusal { prefix: "lightning:", message: LIGHTNING },
-        AddressRefusal { prefix: "lnbc", message: LIGHTNING },
+        AddressRefusal {
+            prefix: "lnbc",
+            message: "This is a Lightning invoice, which Jelly cannot pay. Ask for a Bitcoin address.",
+        },
         AddressRefusal {
             prefix: "sp1",
             message: "This is a silent payment address, which Jelly cannot pay. Ask for a regular Bitcoin address.",
@@ -119,24 +92,10 @@ pub const PARAMS: UtxoParams = UtxoParams {
         ],
     }),
     is_merge_mined: false,
-    // 13 public servers gave this root on 2026-12-28, running Fulcrum, ElectrumX, and Blockstream's
-    // electrs. The blocks Electrum ships the hashes of are under it.
-    block_proof: Some(BlockProof {
-        height: 975_000,
-        root: [
-            0xe6, 0x35, 0x39, 0x05, 0xd4, 0x7d, 0x84, 0x47, 0xa4, 0x63, 0xb8, 0x41, 0x3e, 0x57,
-            0x76, 0x89, 0x6c, 0x0c, 0x09, 0xc5, 0x53, 0xc6, 0x19, 0xfc, 0x9c, 0xc1, 0xa4, 0x03,
-            0x3b, 0x34, 0x5a, 0x87,
-        ],
-        // 64 times as easy as the next block.
-        max_target: 0x1779_6b00,
-        has_short_txs: true,
-    }),
     scan_stream: ScanStream::BitcoinElectrumStatus,
     dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(750)),
     min_relay_fee: FeeRate::from_sat_per_kwu(25),
     incremental_relay_fee: FeeRate::from_sat_per_kwu(25),
-    max_stated_floor: FeeRate::from_sat_per_kwu(12_500),
     max_money: Amount::from_base_units(21_000_000 * 100_000_000),
     // Core's `DEFAULT_TRANSACTION_MINFEE` of 1000 sat/kvB.
     min_tx_fee: FeeRate::from_sat_per_kwu(250),
@@ -151,13 +110,11 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // Core 28 replaces a payment whether or not it signals. Signaling lets older nodes
     // take the user's own bump.
     should_signal_replacement: true,
-    // What nodes from before Core 29.1 want a replacement to add.
-    bump_method: Some(BumpMethod::Replace { level_step: FeeRate::from_sat_per_kwu(250) }),
+    bump_method: Some(BumpMethod::Replace),
     has_height_locktime: true,
     has_fork_id: false,
     has_cash_tokens: false,
     has_slp_tokens: false,
-    message_magic: "Bitcoin Signed Message:\n",
     block_interval_seconds: 600,
     coinbase_maturity: 100,
     pegout_maturity: 0,

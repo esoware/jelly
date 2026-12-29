@@ -1,12 +1,11 @@
 use std::time::Duration;
 
 use crate::params::MEMPOOL_BLOCKS;
-use crate::window::Lookahead;
 
 /// Defaults suit public remote nodes, which rate-limit wide block ranges.
 #[derive(Debug, Clone)]
 pub struct MoneroConfig {
-    /// The first request of a pass, and every one for blocks already read.
+    /// The most in one request for blocks already read, and in the first ones.
     pub batch_blocks: u64,
     pub max_batch_blocks: u64,
     pub blocks_per_pass: u64,
@@ -40,10 +39,6 @@ impl Default for MoneroConfig {
 impl MoneroConfig {
     pub(crate) const fn resend_blocks(&self) -> u64 {
         self.abandon_after_blocks.saturating_sub(MEMPOOL_BLOCKS)
-    }
-
-    pub(crate) const fn lookahead(&self) -> Lookahead {
-        Lookahead { major: self.lookahead_major, minor: self.lookahead_minor }
     }
 }
 

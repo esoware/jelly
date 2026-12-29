@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use jelly_vault::{
     Argon2Params, BlobContent, BlobKind, MasterKey, MasterKeyStore as _, SecretBlob, Vault,
-    VaultError,
+    VaultError, VaultPassword,
     test_util::{FailingKeyStore, password},
 };
+use secrecy::SecretString;
 use zeroize::Zeroizing;
 
 use crate::common::{TempVault, WALLET_ID, missing_entry_id};
@@ -30,7 +31,10 @@ fn assert_no_secret(label: &str, rendered: &str) {
 
 #[test]
 fn a_vault_password_redacts() {
-    assert_no_secret("VaultPassword", &format!("{:?}", password(PASSWORD)));
+    assert_no_secret(
+        "VaultPassword",
+        &format!("{:?}", VaultPassword::new(SecretString::from(PASSWORD))),
+    );
 }
 
 #[test]

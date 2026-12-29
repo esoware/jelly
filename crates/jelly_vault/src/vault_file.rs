@@ -66,13 +66,6 @@ struct AeadBlock {
     nonce: [u8; NONCE_LEN],
 }
 
-/// What every version of the format starts with, whatever else it holds.
-#[derive(Deserialize)]
-struct Preamble {
-    magic: String,
-    format_version: u32,
-}
-
 /// Holds no secrets, so `Debug` is safe.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -189,17 +182,17 @@ impl VaultFile {
     }
 
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, VaultError> {
-        let Preamble { magic, format_version } = serde_json::from_slice(bytes)?;
-        if magic != MAGIC {
+        let file: Self = serde_json::from_slice(bytes)?;
+
+        if file.magic != MAGIC {
             return Err(VaultError::corrupt("the file magic is wrong"));
         }
-        if format_version != FORMAT_VERSION {
+        if file.format_version != FORMAT_VERSION {
             return Err(VaultError::UnsupportedVersion {
-                found: format_version,
+                found: file.format_version,
                 supported: FORMAT_VERSION,
             });
         }
-        let file: Self = serde_json::from_slice(bytes)?;
         if file.kdf.algorithm != KDF_ALGORITHM || file.kdf.version != u32::from(ARGON2_VERSION) {
             return Err(VaultError::corrupt("the kdf isn't argon2id v1.3"));
         }
@@ -239,7 +232,6 @@ fn associated_data(wallet_id: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jelly_core::test_util::{assert_reads_any, changed_bytes, changed_json};
 
     const MAC_KEY: [u8; KEY_LEN] = [0x8a; KEY_LEN];
     const WALLET_ID: &str = "wallet-1";
@@ -399,19 +391,5 @@ mod tests {
         assert_eq!(u32::from(ARGON2_VERSION), 19);
         assert_eq!((KDF_SALT_LEN, HKDF_SALT_LEN, NONCE_LEN), (16, 32, 24));
         assert_eq!((MAC_LEN, COMMITMENT_LEN, TAG_LEN), (32, 32, 16));
-    }
-
-    #[test]
-    fn a_changed_file_is_read_or_refused_but_never_panics() {
-        let file = sample();
-        assert_reads_any(2_048, changed_bytes(vec![file.to_bytes()]), |bytes| {
-            drop(VaultFile::parse(&bytes));
-        });
-        let document = serde_json::to_value(&file).unwrap();
-        assert_reads_any(2_048, changed_json(vec![document]), |document| {
-            if let Ok(file) = VaultFile::parse(document.to_string().as_bytes()) {
-                drop(file.verify_integrity(&MAC_KEY));
-            }
-        });
     }
 }

@@ -103,9 +103,11 @@ mod tests {
     use tokio::task::yield_now;
 
     use super::*;
+    use crate::candle::CandleRequest;
     use crate::error::PriceError;
-    use crate::fetch::PriceRequest;
     use crate::fixtures::settle;
+    use crate::llama::TokenQuoteRequest;
+    use crate::quote::QuoteRequest;
 
     const BTC: AssetId = AssetId::Native(ChainId::Bitcoin);
     const ETH: AssetId = AssetId::Native(ChainId::Ethereum);
@@ -119,16 +121,21 @@ mod tests {
 
     #[async_trait]
     impl Fetch for RefusingFetch {
-        async fn fetch(&self, request: &PriceRequest) -> Result<String, PriceError> {
-            if !request.url().contains("/OHLC?") {
-                return Err(PriceError::Refused);
-            }
+        async fn fetch_quotes(&self, _request: &QuoteRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
+        }
+
+        async fn fetch_candles(&self, _request: &CandleRequest) -> Result<String, PriceError> {
             // One dropped at its first poll is never sent.
             yield_now().await;
             self.candle_requests.fetch_add(1, Ordering::SeqCst);
             if let Some(held_refusals) = &self.held_refusals {
                 let _permit = held_refusals.acquire().await.expect("the semaphore stays open");
             }
+            Err(PriceError::Refused)
+        }
+
+        async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
             Err(PriceError::Refused)
         }
     }

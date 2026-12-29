@@ -1931,21 +1931,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cuprate-cryptonight"
-version = "0.1.0"
-source = "git+https://github.com/Cuprate/cuprate?rev=9b561eaccda2c899ce6c081e82b7a6406bf6505f#9b561eaccda2c899ce6c081e82b7a6406bf6505f"
-dependencies = [
- "digest 0.10.7",
- "groestl",
- "jh",
- "keccak 0.1.6",
- "seq-macro",
- "sha3 0.10.9",
- "skein",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "curve25519-dalek"
 version = "4.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3162,15 +3147,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "groestl"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "343cfc165f92a988fd60292f7a0bfde4352a5a0beff9fbec29251ca4e9676e4d"
-dependencies = [
- "digest 0.10.7",
-]
-
-[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3351,12 +3327,6 @@ checksum = "271e0d19bcb473b6675739a2b536076b24a082316cb5199ad918edce10c599e8"
 dependencies = [
  "arrayvec",
 ]
-
-[[package]]
-name = "hex-literal"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fe2267d4ed49bc07b63801559be28c718ea06c4738b7a03c94df7386d2cde46"
 
 [[package]]
 name = "hex-literal"
@@ -3847,7 +3817,6 @@ name = "jelly"
 version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
- "image",
  "jelly",
  "jelly_chains",
  "jelly_core",
@@ -3858,9 +3827,9 @@ dependencies = [
  "jelly_vault",
  "jelly_win32",
  "parking_lot",
- "quircs",
  "rusqlite",
  "rustix",
+ "secrecy",
  "serde",
  "serde_json",
  "specta",
@@ -3948,9 +3917,6 @@ name = "jelly_chains"
 version = "0.5.0"
 dependencies = [
  "async-trait",
- "bitcoin",
- "bs58",
- "hex",
  "jelly_arbitrum",
  "jelly_avalanche",
  "jelly_base",
@@ -3959,13 +3925,9 @@ dependencies = [
  "jelly_bsc",
  "jelly_core",
  "jelly_dogecoin",
- "jelly_electrum",
- "jelly_engine",
  "jelly_ethereum",
- "jelly_evm",
  "jelly_keypair",
  "jelly_litecoin",
- "jelly_mnemonic",
  "jelly_monero",
  "jelly_net",
  "jelly_optimism",
@@ -3973,14 +3935,8 @@ dependencies = [
  "jelly_solana",
  "jelly_ton",
  "jelly_tron",
- "jelly_utxo",
- "jelly_vault",
  "jelly_xrp",
  "jelly_zcash",
- "parking_lot",
- "proptest",
- "serde_json",
- "tempfile",
  "tokio",
  "tracing",
 ]
@@ -4053,6 +4009,7 @@ dependencies = [
  "jelly_store",
  "jelly_vault",
  "parking_lot",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -4096,7 +4053,6 @@ dependencies = [
  "jelly_optimism",
  "jelly_polygon",
  "parking_lot",
- "proptest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4165,9 +4121,6 @@ name = "jelly_monero"
 version = "0.5.0"
 dependencies = [
  "async-trait",
- "cuprate-cryptonight",
- "curve25519-dalek 5.1.0",
- "futures-util",
  "hex",
  "jelly_core",
  "jelly_keypair",
@@ -4180,17 +4133,13 @@ dependencies = [
  "monero-seed",
  "monero-wallet",
  "parking_lot",
- "pbkdf2 0.13.0",
- "polyseed",
  "proptest",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "unicode-normalization",
  "zeroize",
 ]
 
@@ -4202,7 +4151,6 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "futures-util",
- "hex",
  "hyper-util",
  "jelly_core",
  "jelly_net",
@@ -4272,7 +4220,6 @@ dependencies = [
  "jelly_net",
  "jelly_solana",
  "parking_lot",
- "proptest",
  "serde",
  "serde_json",
  "solana-compute-budget-interface",
@@ -4303,7 +4250,6 @@ version = "0.5.0"
 dependencies = [
  "hex",
  "jelly_core",
- "jelly_store",
  "parking_lot",
  "rusqlite",
  "serde_json",
@@ -4345,7 +4291,6 @@ dependencies = [
  "jelly_net",
  "parking_lot",
  "pbkdf2 0.13.0",
- "proptest",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -4371,7 +4316,6 @@ dependencies = [
  "jelly_net",
  "jelly_tron",
  "parking_lot",
- "proptest",
  "prost",
  "serde",
  "serde_json",
@@ -4387,7 +4331,6 @@ name = "jelly_utxo"
 version = "0.5.0"
 dependencies = [
  "async-trait",
- "base64 0.23.1",
  "bitcoin",
  "hex",
  "jelly_bitcoin",
@@ -4459,7 +4402,6 @@ dependencies = [
  "jelly_keypair",
  "jelly_net",
  "parking_lot",
- "proptest",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -4485,24 +4427,12 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "zcash_address",
  "zcash_primitives",
  "zcash_protocol",
  "zcash_script",
  "zcash_transparent",
  "zeroize",
-]
-
-[[package]]
-name = "jh"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f65735f9e73adc203417d2e05352aef71d7e832ec090f65de26c96c9ec563aa5"
-dependencies = [
- "digest 0.10.7",
- "hex-literal 0.4.1",
- "ppv-lite86",
 ]
 
 [[package]]
@@ -5149,7 +5079,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34ea5d3fd87ca6106220a281213ae2f8c9dd0e29e6363b888de68b3b29e193d0"
 dependencies = [
  "curve25519-dalek 4.1.3",
- "hex-literal 1.1.0",
+ "hex-literal",
  "monero-borromean",
  "monero-bulletproofs",
  "monero-clsag",
@@ -6071,20 +6001,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "polyseed"
-version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-wallet-util?rev=011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1#011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1"
-dependencies = [
- "pbkdf2 0.12.2",
- "rand_core 0.6.4",
- "sha2 0.10.9",
- "std-shims",
- "subtle",
- "thiserror 1.0.69",
- "zeroize",
-]
-
-[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6256,17 +6172,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "quircs"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d71dee9e56835add6f9c26227e6c690b19eda9414f5affc666c3ec833ba140dc"
-dependencies = [
- "num-derive 0.4.2",
- "num-traits",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7104,12 +7009,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "seq-macro"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
-
-[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7428,16 +7327,6 @@ name = "siphasher"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
-
-[[package]]
-name = "skein"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96a90a220ab98dbbfeabeae7c558a79f37839c10b9ef55c77082a741a463cab7"
-dependencies = [
- "digest 0.10.7",
- "threefish",
-]
 
 [[package]]
 name = "slab"
@@ -8879,12 +8768,6 @@ checksum = "d050e60b33d41c19108b32cea32164033a9013fe3b46cbd4457559bfbf77afaa"
 dependencies = [
  "num_cpus",
 ]
-
-[[package]]
-name = "threefish"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a693d0c8cf16973fac5a93fbe47b8c6452e7097d4fcac49f3d7a18e39c76e62e"
 
 [[package]]
 name = "tiff"

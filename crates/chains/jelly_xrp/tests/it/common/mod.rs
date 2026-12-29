@@ -15,7 +15,6 @@ use jelly_net::NetError;
 use jelly_xrp::{Method, XrpAdapter, XrpError, XrpNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::sync::Notify;
 
 pub(crate) const OWNER: &str = "rfxdLwsZnoespnTDDb1Xhvbc8EFNdztaoq";
 pub(crate) const RECIPIENT: &str = "rU893viamSnsfP3zjzM2KPxjqZjXSXK6VF";
@@ -23,7 +22,6 @@ const SECRET: &str = "a5576c0f63da10e584568c8d134569ff44017b0a249eb70657127ae04f
 pub(crate) const BUSY: &str = "Wait for the pending XRP payment to finish before sending again.";
 const RIPPLE_EPOCH_UNIX_SECONDS: i64 = 946_684_800;
 pub(crate) const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
-pub(crate) const LSF_DISALLOW_XRP: u32 = 0x0008_0000;
 pub(crate) const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 pub(crate) const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 
@@ -44,9 +42,6 @@ pub(crate) struct Sender {
     pub(crate) minted_nftokens: Option<u32>,
     /// The last ledger that changed the account.
     pub(crate) previous_ledger: Option<u32>,
-    pub(crate) sponsor: Option<String>,
-    pub(crate) sponsoring_owner_count: Option<u32>,
-    pub(crate) sponsoring_account_count: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -60,16 +55,9 @@ pub(crate) struct State {
     pub(crate) recipient: Recipient,
     pub(crate) is_validated: bool,
     pub(crate) has_no_endpoint_ready: bool,
-    pub(crate) has_timeouts: bool,
     pub(crate) fee: String,
     pub(crate) ledger: u32,
     pub(crate) has_submission_error: bool,
-    /// No endpoint can be offered a payment.
-    pub(crate) is_unreachable: bool,
-    pub(crate) gate: Option<Arc<Gate>>,
-    /// How far the newest ledger is behind the computer's clock.
-    pub(crate) lag_secs: i64,
-    pub(crate) has_history_error: bool,
     pub(crate) engine_result: String,
     /// The oldest ledger the servers keep.
     pub(crate) first_ledger: u32,
@@ -92,9 +80,6 @@ impl Default for State {
                 is_funded: true,
                 minted_nftokens: None,
                 previous_ledger: None,
-                sponsor: None,
-                sponsoring_owner_count: None,
-                sponsoring_account_count: None,
             },
             object_pages: VecDeque::new(),
             recipient: Recipient {
@@ -106,14 +91,9 @@ impl Default for State {
             },
             is_validated: true,
             has_no_endpoint_ready: false,
-            has_timeouts: false,
             fee: String::from("10"),
             ledger: 90_000_000,
             has_submission_error: false,
-            is_unreachable: false,
-            gate: None,
-            lag_secs: 0,
-            has_history_error: false,
             engine_result: String::from("tesSUCCESS"),
             first_ledger: 0,
             tx: None,
@@ -124,18 +104,13 @@ impl Default for State {
     }
 }
 
-/// Holds each submission back until the test opens it.
-#[derive(Debug, Default)]
-pub(crate) struct Gate {
-    pub(crate) reached: Notify,
-    pub(crate) open: Notify,
-}
-
 #[derive(Debug)]
 pub(crate) struct Node {
     pub(crate) state: Mutex<State>,
     pub(crate) clock: Arc<FakeClock>,
     pub(crate) cursors: Arc<MemoryCursorStore>,
+    /// Keeps a history read waiting while a test holds it.
+    pub(crate) history: tokio::sync::Mutex<()>,
 }
 
 impl Node {
@@ -144,6 +119,7 @@ impl Node {
             state: Mutex::new(State::default()),
             clock: Arc::new(FakeClock::default()),
             cursors: Arc::new(MemoryCursorStore::new()),
+            history: tokio::sync::Mutex::default(),
         })
     }
 
@@ -175,6 +151,9 @@ impl Node {
 #[async_trait]
 impl XrpNode for Node {
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
+        if method == Method::AccountTx {
+            let _history = self.history.lock().await;
+        }
         let mut state = self.state.lock();
         state.calls.push((method, params.clone()));
         match method {
@@ -183,12 +162,8 @@ impl XrpNode for Node {
                 Ok(json!({"state":{"validated_ledger":{
                     "seq":state.ledger, "hash":"AB".repeat(32), "reserve_base":state.reserve_base,
                     "reserve_inc":state.reserve_inc,
-                    "close_time":now_unix_secs - state.lag_secs - RIPPLE_EPOCH_UNIX_SECONDS,
+                    "close_time":now_unix_secs - RIPPLE_EPOCH_UNIX_SECONDS,
                 }}}))
-            }
-            Method::AccountInfo if state.has_timeouts => {
-                let attempt = EndpointAttempt::new(endpoint(), FailureKind::Timeout, "");
-                Err(all_failed(method, attempt))
             }
             Method::AccountInfo if state.has_no_endpoint_ready => {
                 Err(NetError::NoneReady { chain: ChainId::Xrp, operation: method.as_str() }.into())
@@ -209,11 +184,6 @@ impl XrpNode for Node {
                         "OwnerCount":if is_sender {state.owner_count} else {0},
                         "Flags":if is_sender {state.sender.flags} else {state.recipient.flags},
                         "PreviousTxnLgrSeq":if is_sender {state.sender.previous_ledger} else {None},
-                        "Sponsor":if is_sender {state.sender.sponsor.as_deref()} else {None},
-                        "SponsoringOwnerCount":
-                            if is_sender {state.sender.sponsoring_owner_count} else {None},
-                        "SponsoringAccountCount":
-                            if is_sender {state.sender.sponsoring_account_count} else {None},
                         "MintedNFTokens":if is_sender {state.sender.minted_nftokens} else {None},
                         "AMMID":if is_sender {None} else {state.recipient.amm_id.as_deref()},
                     }}),
@@ -231,29 +201,21 @@ impl XrpNode for Node {
                 json!({"account":params["account"],"account_objects":[],"validated":true,
                     "marker":marker})
             })),
-            Method::Tx => Ok(state
-                .tx
-                .clone()
-                .unwrap_or_else(|| json!({"error":"txnNotFound","searched_all":false}))),
-            Method::AccountTx => {
-                if state.has_history_error {
-                    let attempt = EndpointAttempt::new(endpoint(), FailureKind::Timeout, "");
-                    return Err(all_failed(method, attempt));
-                }
-                let ledger = |name: &str| params[name].as_u64().expect("the range is named");
-                let first_ledger = u64::from(state.first_ledger);
-                if ledger("ledger_index_max") < first_ledger {
-                    let attempt = EndpointAttempt::new(endpoint(), FailureKind::MissingData, "");
-                    return Err(all_failed(method, attempt));
-                }
-                Ok(state.pages.pop_front().unwrap_or_else(|| {
-                    json!({
-                        "account":params["account"],"validated":true,"transactions":[],
-                        "ledger_index_min":ledger("ledger_index_min").max(first_ledger),
-                        "ledger_index_max":params["ledger_index_max"],
-                    })
-                }))
+            Method::Tx => Ok(state.tx.clone().unwrap_or_else(|| json!({"error":"txnNotFound"}))),
+            Method::AccountTx
+                if params["ledger_index_max"].as_u64() < Some(state.first_ledger.into()) =>
+            {
+                let (chain, operation) = (ChainId::Xrp, "");
+                let attempts = vec![EndpointAttempt::new(endpoint(), FailureKind::MissingData, "")];
+                Err(NetError::AllFailed { chain, operation, attempts, has_sent: true }.into())
             }
+            Method::AccountTx => Ok(state.pages.pop_front().unwrap_or_else(|| {
+                json!({
+                    "account":params["account"],"validated":true,"transactions":[],
+                    "ledger_index_min":params["ledger_index_min"].as_u64().max(Some(state.first_ledger.into())),
+                    "ledger_index_max":params["ledger_index_max"],
+                })
+            })),
             Method::ServerInfo | Method::LedgerEntry | Method::Submit => {
                 panic!("the adapter sends no {} call", method.as_str())
             }
@@ -261,18 +223,7 @@ impl XrpNode for Node {
     }
 
     async fn broadcast(&self, blob: &str, _should_fail_hard: bool) -> Result<Value, XrpError> {
-        let gate = self.state.lock().gate.clone();
-        if let Some(gate) = gate {
-            gate.reached.notify_one();
-            gate.open.notified().await;
-        }
-        {
-            let mut state = self.state.lock();
-            if state.is_unreachable {
-                return Err(NetError::NoEndpoints { chain: ChainId::Xrp }.into());
-            }
-            state.submissions.push(blob.to_owned());
-        }
+        self.state.lock().submissions.push(blob.to_owned());
         let saved = self
             .cursors
             .load_reservation(CursorScope::Address(1), ReservationSlot::XrpSends)
@@ -289,12 +240,6 @@ impl XrpNode for Node {
         }
         Ok(json!({"engine_result":state.engine_result}))
     }
-}
-
-pub(crate) fn all_failed(method: Method, attempt: EndpointAttempt) -> XrpError {
-    let operation = method.as_str();
-    let attempts = vec![attempt];
-    NetError::AllFailed { chain: ChainId::Xrp, operation, attempts, has_sent: true }.into()
 }
 
 pub(crate) fn key() -> KeyMaterial {

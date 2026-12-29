@@ -1,11 +1,11 @@
 #[cfg(windows)]
 mod backdrop;
 
+use std::sync::atomic::{AtomicI64, Ordering};
 #[cfg(windows)]
 use std::time::Duration;
 
 use jelly_core::{Clock as _, SystemClock, wire_enum};
-use parking_lot::Mutex;
 use specta::Type;
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
@@ -113,36 +113,27 @@ pub(crate) fn open_main(app: &App) -> Result<(), AppError> {
     Ok(())
 }
 
-/// The wall clock, since the monotonic one stands still while macOS and Linux sleep.
 fn sync_on_return(window: &WebviewWindow) {
     let handle = window.app_handle().clone();
-    let left_at_unix_secs = Mutex::new(None);
+    // The monotonic clock stands still while macOS and Linux sleep.
+    let now_unix_secs = || SystemClock.now_secs().unwrap_or_default();
+    let left_at_unix_secs = AtomicI64::new(now_unix_secs());
     window.on_window_event(move |event| {
-        let WindowEvent::Focused(is_focused) = *event else {
-            return;
-        };
-        let now_unix_secs = SystemClock.now_secs().ok();
+        let WindowEvent::Focused(is_focused) = *event else { return };
         if !is_focused {
-            *left_at_unix_secs.lock() = now_unix_secs;
+            left_at_unix_secs.store(now_unix_secs(), Ordering::Relaxed);
             return;
         }
-        let away_secs = left_at_unix_secs
-            .lock()
-            .take()
-            .zip(now_unix_secs)
-            .map_or(0, |(left, now)| now.saturating_sub(left));
-        if away_secs < RETURN_AFTER_SECS {
+        if now_unix_secs() - left_at_unix_secs.load(Ordering::Relaxed) < RETURN_AFTER_SECS {
             return;
         }
-        if let Some(services) = handle.state::<AppState>().services_now() {
-            // Window events arrive outside the runtime, where the tracker can't spawn.
-            async_runtime::spawn(async move {
-                if let Ok(engine) = services.engine() {
-                    // Refused only while no wallet is open.
-                    services.spawn(async move { drop(engine.sync_now(None).await) });
-                }
-            });
-        }
+        let Some(services) = handle.state::<AppState>().services_now() else { return };
+        let Ok(engine) = services.engine() else { return };
+        // Window events arrive outside the runtime.
+        let runtime = async_runtime::handle();
+        let _entered = runtime.inner().enter();
+        // Refused only while no wallet is open.
+        services.spawn(async move { drop(engine.sync_now(None).await) });
     });
 }
 

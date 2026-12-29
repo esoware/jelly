@@ -2,15 +2,14 @@ import { hashKey } from "@tanstack/react-query"
 import type { QueryClient, QueryKey } from "@tanstack/react-query"
 import type { RegisteredRouter } from "@tanstack/react-router"
 
-import { resetAddressSearches } from "@/address-search.ts"
 import { events } from "@/ipc/bindings.gen.ts"
 import type { ChainId, LockState, StartupStatus, TxDetected } from "@/ipc/bindings.gen.ts"
 import { ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
 import { allChains, installCustomTokens } from "@/lib/chain.ts"
 import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { isHiddenAsset } from "@/lib/token.ts"
-import { describeIncomingTx, isWorthAnnouncing } from "@/lib/tx.ts"
-import { addressKeys, addressQueries } from "@/query/address.ts"
+import { describeIncomingTx } from "@/lib/tx.ts"
+import { addressQueries } from "@/query/address.ts"
 import { appQueries } from "@/query/app.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactQueries } from "@/query/contact.ts"
@@ -22,7 +21,6 @@ import { txKeys, txPageQuery, txQueries } from "@/query/tx.ts"
 import { ensureLockState, walletKeys, walletQueries } from "@/query/wallet.ts"
 import {
     currentPrices,
-    judgePrices,
     recordStartupStatus,
     resetPrices,
     setPriceHistory,
@@ -58,7 +56,6 @@ async function prefetchSession(client: QueryClient): Promise<void> {
 }
 
 const INVALIDATE_DEBOUNCE_MS = 250
-const JUDGE_PRICES_MS = 60_000
 const KEPT_ON_LOCK_HASHES = new Set([
     hashKey(walletQueries.lockState().queryKey),
     hashKey(walletQueries.all().queryKey),
@@ -92,9 +89,9 @@ async function announceIncoming(client: QueryClient, detected: TxDetected): Prom
         }
         const page = await client.query({ ...txQueries.page(query), staleTime: 0, retry: false })
         const entry = page.rows.at(0)
-        const prices = currentPrices()
-        if (entry !== undefined && isWorthAnnouncing(entry, prices)) {
-            notify.success("Incoming transaction", describeIncomingTx(entry, prices))
+        const description = entry === undefined ? null : describeIncomingTx(entry, currentPrices())
+        if (description !== null) {
+            notify.success("Incoming transaction", description)
         }
     } catch {}
 }
@@ -118,9 +115,10 @@ async function loadStartupStatus(client: QueryClient): Promise<void> {
 
 async function followLockState(router: RegisteredRouter, state: LockState): Promise<void> {
     const routeIds = new Set(router.state.matches.map((match) => match.routeId))
-    const hasLockedOnSetup =
-        state.kind === "locked" && state.reason !== "requested" && routeIds.has("/setup")
-    if ((state.kind === "locked" && routeIds.has("/_unlocked")) || hasLockedOnSetup) {
+    const hasLostSession =
+        state.kind === "locked" &&
+        (routeIds.has("/_unlocked") || (routeIds.has("/setup") && state.reason !== "requested"))
+    if (hasLostSession) {
         await router.navigate({ to: "/unlock", replace: true })
     } else if (state.kind === "unlocked" && routeIds.has("/unlock")) {
         await router.navigate({ to: "/wallet", replace: true })
@@ -138,7 +136,6 @@ async function retireSession(
         client.removeQueries({ predicate: (query) => !KEPT_ON_LOCK_HASHES.has(query.queryHash) })
         client.getMutationCache().clear()
         installCustomTokens([])
-        resetAddressSearches()
         resetPrices()
     }
 }
@@ -154,21 +151,16 @@ function applyLockState(client: QueryClient, router: RegisteredRouter, state: Lo
     if (state.kind === "locked") {
         if (state.reason === "idle") {
             notify.warning("The wallet locked automatically", "Unlock the wallet to continue.")
-        } else if (state.reason === "failed") {
-            notify.failure(
-                "The wallet locked automatically",
-                "Jelly can no longer save what it syncs. Restart Jelly.",
-            )
         }
         void retireSession(client, router, state)
         return
     }
 
-    const { walletId } = state
-    client.setQueryData(settingQueries.all().queryKey, (settings) =>
-        settings === undefined ? settings : { ...settings, lastWalletId: walletId },
-    )
     void client.invalidateQueries({ queryKey: walletKeys.root, refetchType: "none" })
+    client.setQueryData(
+        settingQueries.all().queryKey,
+        (settings) => settings && { ...settings, lastWalletId: state.walletId },
+    )
     startUnlockedSession(client)
     void followLockState(router, state)
 }
@@ -226,10 +218,6 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
         scheduleInvalidation(txKeys.root)
     })
 
-    subscribe(events.addressControlsChanged, () => {
-        scheduleInvalidation(addressKeys.root)
-    })
-
     subscribe(events.loadingChainsChanged, () => {
         scheduleInvalidation(chainQueries.loading().queryKey)
     })
@@ -240,7 +228,6 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
 
     subscribe(events.startupChanged, recordStartupStatus)
 
-    setInterval(judgePrices, JUDGE_PRICES_MS)
     subscribe(events.pricesChanged, setPrices)
     subscribe(events.priceHistoryChanged, setPriceHistory)
 

@@ -17,13 +17,10 @@ mod public_dns;
 mod registry;
 mod retry_after;
 mod runtime;
-mod shuffle;
 mod spki;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 mod tls;
-#[cfg(windows)]
-mod windows_proxy;
 mod ws;
 
 pub use crate::connect::{Connect, IDENTITY_TIMEOUT, Identity, IdentityCheck, NoIdentity};
@@ -47,4 +44,4 @@ pub use crate::proxy::{RouteKind, SystemRoute};
 pub use crate::registry::{EndpointRegistry, EndpointStatus};
 pub use crate::retry_after::RetryAfter;
 pub use crate::runtime::NetRuntime;
-pub use crate::ws::{DialedSockets, Sockets, WsClient, WsConnector, WsSubscription};
+pub use crate::ws::{DialedSockets, WsClient, WsConnector, WsSockets, WsSubscription};

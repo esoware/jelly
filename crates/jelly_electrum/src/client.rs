@@ -1,21 +1,20 @@
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bitcoin::{ScriptBuf, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FailureKind, FeeRate, Transport};
-use jelly_net::{Identity, NetError, Sockets, TimeoutPolicy};
+use jelly_net::{Identity, NetError, TimeoutPolicy, WsSockets};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::{Interval, MissedTickBehavior, interval, timeout};
+use tokio::time::timeout;
 
-use crate::chain::{ElectrumChain, OldBlocks};
+use crate::chain::ElectrumChain;
 use crate::connection::Connection;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo};
 use crate::header::Tip;
 use crate::history::HistoryEntry;
-use crate::rpc_socket::MAX_BATCHES_IN_FLIGHT;
 use crate::unspent::Unspent;
 #[cfg(feature = "test-util")]
 use crate::version::ProtocolVersion;
@@ -27,8 +26,6 @@ const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Leaves half of [`RECONNECT_TIMEOUT`] to dial the same server again.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
-const WATCH_FLOOR: Duration = Duration::from_secs(2);
-
 const _: () = assert!(
     RECONNECT_TIMEOUT.as_millis()
         < TimeoutPolicy::for_transport(Transport::ElectrumSsl).per_attempt.as_millis(),
@@ -36,14 +33,10 @@ const _: () = assert!(
 );
 
 pub struct ElectrumClient {
-    sockets: Box<dyn Sockets>,
+    sockets: Box<dyn WsSockets>,
     chain: ElectrumChain,
     cached: AsyncMutex<Option<Cached>>,
     sockets_opened: AtomicU64,
-    /// One, once the server refused more.
-    batches_in_flight: AtomicUsize,
-    /// Outlives a socket, or a server that keeps hanging up would set the pace.
-    wakes: AsyncMutex<Interval>,
 }
 
 struct Cached {
@@ -64,20 +57,15 @@ impl ElectrumClient {
     /// Defers the chain proof to first use, so [`Self::verify_identity`] reports a wrong
     /// chain as a mismatch instead of a failed connect.
     pub(crate) async fn open(
-        sockets: Box<dyn Sockets>,
+        sockets: Box<dyn WsSockets>,
         chain: ElectrumChain,
     ) -> Result<Self, ElectrumError> {
-        let connection =
-            Arc::new(Connection::open(sockets.as_ref(), chain, MAX_BATCHES_IN_FLIGHT).await?);
-        let mut wakes = interval(WATCH_FLOOR);
-        wakes.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let connection = Arc::new(Connection::open(sockets.as_ref(), chain).await?);
         Ok(Self {
             sockets,
             chain,
             cached: AsyncMutex::new(Some(Cached { connection, is_proved: false })),
             sockets_opened: AtomicU64::new(1),
-            batches_in_flight: AtomicUsize::new(MAX_BATCHES_IN_FLIGHT),
-            wakes: AsyncMutex::new(wakes),
         })
     }
 
@@ -120,32 +108,12 @@ impl ElectrumClient {
         self.read(async |connection| connection.block_headers(heights).await).await
     }
 
-    /// The header of the block that holds each of `mined`. `None` where the server can't show that
-    /// it does. A chain without a [`BlockProof`] has to believe the server.
-    ///
-    /// [`BlockProof`]: crate::chain::BlockProof
-    pub async fn inclusions(
-        &self,
-        mined: &[(Txid, u32)],
-        old_blocks: OldBlocks,
-    ) -> Result<Vec<Option<block::Header>>, ElectrumError> {
-        self.read(async |connection| connection.inclusions(mined, old_blocks).await).await
-    }
-
     /// `ElectrumX` and Blockstream's electrs refuse an address with a long history.
     pub async fn histories(
         &self,
         scripts: &[ScriptBuf],
     ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
         self.read(async |connection| connection.histories(scripts).await).await
-    }
-
-    /// Leaves out what makes [`Self::histories`] cheap to repeat, for addresses nobody watches.
-    pub async fn histories_once(
-        &self,
-        scripts: &[ScriptBuf],
-    ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
-        self.read(async |connection| connection.histories_once(scripts).await).await
     }
 
     pub async fn unspents(
@@ -180,17 +148,10 @@ impl ElectrumClient {
         self.read(async |connection| connection.mempool_info().await).await
     }
 
-    /// Doesn't wait for a push on a fresh registration, so the caller also syncs after a
+    /// Returns at once on a fresh registration, so the caller also syncs after a
     /// reconnect. Canceling the wait loses no push.
-    ///
-    /// Each wake is a whole sync, so one comes at most every two seconds. The first after a quiet
-    /// spell is immediate.
     pub async fn watch(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
-        let connection = self.connection().await?;
-        connection.wait(scripts).await?;
-        self.wakes.lock().await.tick().await;
-        connection.mark_read().await;
-        Ok(())
+        self.connection().await?.watch(scripts).await
     }
 
     /// Never retries, since a transport failure leaves the outcome unknown. Look the txid
@@ -211,7 +172,7 @@ impl ElectrumClient {
     /// may not have been sent. A ping proves nothing was.
     async fn answering_connection(&self) -> Result<Arc<Connection>, ElectrumError> {
         let connection = self.connection().await?;
-        if timeout(PING_TIMEOUT, connection.is_answering()).await.unwrap_or(false) {
+        if timeout(PING_TIMEOUT, connection.ping()).await.is_ok_and(|pong| pong.is_ok()) {
             return Ok(connection);
         }
         self.discard(&connection).await;
@@ -240,9 +201,7 @@ impl ElectrumClient {
     }
 
     async fn dial(&self) -> Result<Connection, ElectrumError> {
-        let batches_in_flight = self.batches_in_flight.load(Ordering::Relaxed);
-        let connection =
-            Connection::open(self.sockets.as_ref(), self.chain, batches_in_flight).await?;
+        let connection = Connection::open(self.sockets.as_ref(), self.chain).await?;
         self.sockets_opened.fetch_add(1, Ordering::Relaxed);
 
         connection.prove().await?;
@@ -264,11 +223,7 @@ impl ElectrumClient {
     {
         let connection = self.connection().await?;
         let outcome = call(Arc::clone(&connection)).await;
-        let is_crowded = matches!(outcome, Err(ElectrumError::Crowded { .. }));
-        if is_crowded {
-            self.batches_in_flight.store(1, Ordering::Relaxed);
-        }
-        if is_crowded || matches!(outcome, Err(ElectrumError::Closed { .. })) {
+        if matches!(outcome, Err(ElectrumError::Closed { .. })) {
             self.discard(&connection).await;
             let fresh = self.connection().await?;
             return call(fresh).await;

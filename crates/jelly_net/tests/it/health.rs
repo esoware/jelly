@@ -82,17 +82,6 @@ fn a_stored_record_decays_toward_the_baseline_by_its_own_age() {
 }
 
 #[test]
-fn bug_a_record_from_a_clock_that_ran_ahead_starts_to_age_now() {
-    let fixture = fixture();
-    let ahead = fixture.clock.now_secs().expect("a fake clock") + 86_400;
-    let stored =
-        EndpointHealth { score_permille: 100, latency_ms: None, last_seen_unix_secs: ahead };
-    fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored);
-    fixture.clock.advance(Duration::from_hours(1));
-    assert_eq!(fixture.entry().score_permille, 425);
-}
-
-#[test]
 fn a_restored_record_is_touched_only_once_an_outcome_reaches_it() {
     let fixture = fixture();
     let now = fixture.clock.now_secs().expect("a fake clock");

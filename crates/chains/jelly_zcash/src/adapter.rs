@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Address, AddressSearch, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock,
-    CursorStore, Deadline, EventSink, FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee,
-    PendingTracker, SendAmount, SignedTx, TxPayload, TxRequest, UnsignedTx, WatchedAddress,
+    Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
+    FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
+    TxId, TxPayload, TxRequest, UnsignedTx, WatchedAddress,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -68,7 +68,7 @@ impl ZcashAdapter {
                 ));
             }
             let tip = self.client.signing_tip(self.clock.as_ref()).await?;
-            if tip.height >= payment.expiry_height || tip.branch != decoded.consensus_branch_id() {
+            if tip.height >= payment.expiry_height || tip.branch != payment.branch() {
                 return Err(ZcashError::Expired);
             }
             self.states.mark_sent(&payment).await
@@ -103,7 +103,6 @@ impl ZcashAdapter {
 impl ChainAdapter for ZcashAdapter {
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let _guard = self.gate.lock().await;
-        self.states.ensure_readable()?;
         let resolved = watched::resolve(addresses)?;
         let address_ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
         let current = self.watch_set();
@@ -112,10 +111,7 @@ impl ChainAdapter for ZcashAdapter {
             .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
-        if !admitted.is_empty() {
-            self.states.load(&admitted).await?;
-        }
-        self.states.retain(&address_ids);
+        self.states.load(&address_ids, &admitted).await?;
         *self.watch.write() = Arc::from(resolved);
         Ok(())
     }
@@ -163,13 +159,9 @@ impl ChainAdapter for ZcashAdapter {
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let _guard = self.gate.lock().await;
         let Resolved { payment, .. } = self.resolve(request).await?;
-        let tx = UnsignedTx {
-            preview: preview::of(&payment),
-            payload: TxPayload::new(payment.clone()),
-            replaces: None,
-        };
         self.states.hold(&payment);
-        Ok(tx)
+        let preview = preview::of(&payment);
+        Ok(UnsignedTx { preview, payload: TxPayload::new(payment), replaces: None })
     }
 
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
@@ -180,12 +172,12 @@ impl ChainAdapter for ZcashAdapter {
         Ok(signed)
     }
 
-    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let _guard = self.gate.lock().await;
         let txid = tx.txid.value();
         let can_have_landed = self.submitted.read().contains(txid) || self.states.is_own_send(txid);
         match self.submit(tx, can_have_landed).await {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(tx.txid.clone()),
             Err(error) if can_have_landed && !matches!(error, ChainError::Unresolved(_)) => {
                 Err(ChainError::unresolved(error))
             }
@@ -193,28 +185,8 @@ impl ChainAdapter for ZcashAdapter {
         }
     }
 
-    fn address_search(&self) -> Option<&dyn AddressSearch> {
-        Some(self)
-    }
-
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
-    }
-}
-
-#[async_trait]
-impl AddressSearch for ZcashAdapter {
-    async fn search(
-        &self,
-        addresses: &[Address],
-        found: &(dyn Fn(Address) + Send + Sync),
-    ) -> Result<(), ChainError> {
-        for address in addresses {
-            if !self.client.is_unused(address.value()).await? {
-                found(address.clone());
-            }
-        }
-        Ok(())
     }
 }
 

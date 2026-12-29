@@ -9,18 +9,5 @@
         "rawData": "0a02a63d2208437d27f93863a48840a08fc3c6ff335a67080112630a2d747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e5472616e73666572436f6e747261637412320a15419d8a62f656a8d1615c1294fd71e9cfb3e4855a4f121541e28b3cfd4e0e909077821478e9fcb86b84be786e18c0843d70b1cfbfc6ff33",
         "txid": "e6d52456973379e38e85e1c0401aad0cc86951ba4e673a365f3e3cd33bff408c",
         "signed": "0a85010a02a63d2208437d27f93863a48840a08fc3c6ff335a67080112630a2d747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e5472616e73666572436f6e747261637412320a15419d8a62f656a8d1615c1294fd71e9cfb3e4855a4f121541e28b3cfd4e0e909077821478e9fcb86b84be786e18c0843d70b1cfbfc6ff33124140d65da68fa7330541b2b63071c0f65fbf40227f3843e9d75cd9a16fb14c545c73b6ef9cc37df15a70c2afb46016efbf4e578d5b74167c6c35079bb5d39a7d0601"
-    },
-    "published": {
-        "_source": "trustwallet/wallet-core Tron/SignerTests.cpp, SignTransfer. The block reference is the one its Tron/DeserializationTests.cpp gives for the same block.",
-        "secret": "2d8f68944bdbfbc0769542fba8fc2d2a3de67393334471624364c7006da2aa54",
-        "from": "TJRyWwFs9wTFGZg3JbrVriFbNfCug5tDeC",
-        "to": "THTR75o8xXAgCTQqpiot2AFRAjvW1tSbVV",
-        "amountSun": 2000000,
-        "refBlockBytes": "7b3b",
-        "refBlockHash": "b21ace8d6ac20e7e",
-        "timestampMs": 1539295479000,
-        "expirationMs": 1539331479000,
-        "txid": "dc6f6d9325ee44ab3c00528472be16e1572ab076aa161ccd12515029869d0451",
-        "signature": "ede769f6df28aefe6a846be169958c155e23e7e5c9621d2e8dce1719b4d952b63e8a8bf9f00e41204ac1bf69b1a663dacdf764367e48e4a5afcd6b055a747fb200"
     }
 }

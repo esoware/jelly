@@ -70,13 +70,14 @@ async fn an_edit_keeps_the_chain_and_refuses_a_duplicate() {
 
     let edit = ContactEdit {
         address: String::from("TMoved"),
-        reference: String::new(),
+        reference: String::from("4711"),
         name: String::from("Renamed"),
         note: Some(String::from("Exchange")),
     };
     let edited = harness.store.update_contact(wallet.id, first.id, edit).await.unwrap();
     assert_eq!(edited.chain, ChainId::Tron);
     assert_eq!(edited.address, "TMoved");
+    assert_eq!(edited.reference, "4711");
     assert_eq!(edited.name, "Renamed");
     assert_eq!(edited.note.as_deref(), Some("Exchange"));
     assert_eq!(edited.id, first.id);

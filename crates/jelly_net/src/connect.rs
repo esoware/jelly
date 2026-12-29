@@ -6,7 +6,6 @@ use async_trait::async_trait;
 
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
-use crate::proxy::DIRECT_CONNECT_TIMEOUT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Identity {
@@ -25,10 +24,6 @@ pub const IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[async_trait]
 pub trait Connect<C>: Send + Sync + fmt::Debug {
-    fn connect_timeout(&self) -> Duration {
-        DIRECT_CONNECT_TIMEOUT
-    }
-
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<C>, NetError>;
 
     async fn identify(&self, endpoint: &Endpoint, connection: &C) -> Result<Identity, NetError>;

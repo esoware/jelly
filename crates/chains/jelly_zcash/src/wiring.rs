@@ -13,7 +13,7 @@ pub async fn build(
     request: &BuildRequest,
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
     let pool = network.primary_pool(&SPEC, blockbook(network))?;
-    let node = PooledNode::new(pool, Arc::clone(network.clock()), READ_SPACING);
+    let node = PooledNode::new(pool, READ_SPACING);
     let adapter = ZcashAdapter::new(
         Arc::new(node),
         Arc::clone(&request.cursors),

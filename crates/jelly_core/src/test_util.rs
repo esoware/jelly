@@ -1,9 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs;
 use std::io;
 use std::mem::take;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -13,14 +11,12 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
-use crate::adapter::ChainAdapter;
 use crate::address::{Address, DerivationPath, KeySource, WatchedAddress};
 use crate::amount::Amount;
 use crate::asset::AssetId;
 use crate::build::BuildRequest;
 use crate::chain::ChainId;
 use crate::clock::{Clock, ClockError, duration_millis};
-use crate::control::AddressControl;
 use crate::cursor::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
     ScanStream,
@@ -30,29 +26,9 @@ use crate::error::{ChainError, CoreError, KeyError};
 use crate::event::{BalanceUpdate, EventSink, WalletEvent};
 use crate::fee::FeeSelection;
 use crate::pin::{PinStore, SpkiPin};
-use crate::record::{TxRecord, TxSource};
+use crate::record::TxRecord;
 use crate::secret::{KeyKind, KeyMaterial};
 use crate::send::{SendAmount, TxRequest};
-
-mod changed;
-mod send_rules;
-
-pub use self::changed::{JsonChange, assert_reads_any, changed_bytes, changed_json, json_change};
-pub use self::send_rules::{
-    ExpiringRig, Offer, SendRig, a_discarded_build_leaves_nothing_behind,
-    a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing,
-    a_pass_offers_an_unclear_payment_again_as_the_same_bytes,
-    a_payment_no_endpoint_was_offered_is_dropped_and_never_sent,
-    a_payment_stored_by_a_write_that_reported_a_failure_is_never_sent,
-    a_payment_that_could_not_be_stored_is_never_sent,
-    a_payment_that_may_have_left_stays_followed_once_no_endpoint_is_up,
-    a_payment_that_was_never_recorded_is_listed_after_a_restart,
-    a_payment_whose_end_was_lost_is_reported_again,
-    a_second_attempt_that_cannot_be_stored_is_unresolved,
-    an_unclear_broadcast_survives_a_discard_and_a_restart,
-    an_unreadable_stored_send_blocks_everything_and_is_left_as_it_was,
-    watching_the_same_address_again_brings_no_settled_send_back,
-};
 
 pub const MARKER: &str = "zzzzmarker";
 pub const MARKER_PHRASE: &str = "zzzzmarker qqqqsecret abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -91,7 +67,7 @@ pub fn endpoint() -> EndpointLabel {
 /// Without what every pass says about a send still on its way, which [`detected`] has too.
 pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {
     let mut records = detected(events);
-    records.retain(|record| record.source != TxSource::Broadcast);
+    records.retain(|record| !record.is_only_broadcast());
     records
 }
 
@@ -110,19 +86,6 @@ pub fn balance_updates(events: &[WalletEvent]) -> Vec<BalanceUpdate> {
         .filter_map(|event| {
             if let WalletEvent::BalanceChanged(update) = event {
                 Some(update.clone())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-pub fn controls(events: &[WalletEvent]) -> Vec<(i64, AddressControl)> {
-    events
-        .iter()
-        .filter_map(|event| {
-            if let WalletEvent::ControlChanged(update) = event {
-                Some((update.address_id, update.control))
             } else {
                 None
             }
@@ -440,6 +403,11 @@ impl MemoryCursorStore {
         }
     }
 
+    fn lose_answer(&self) -> Result<(), CoreError> {
+        let is_lost = AtomicBool::new(self.is_losing_answer.swap(false, Ordering::SeqCst));
+        Self::refuse_if(&is_lost)
+    }
+
     fn refuse_if(flag: &AtomicBool) -> Result<(), CoreError> {
         if flag.load(Ordering::SeqCst) {
             let refused = io::Error::other("the store refused the write");
@@ -511,138 +479,19 @@ impl CursorStore for MemoryCursorStore {
         self.pause_if(&self.is_pausing_reservations).await;
         self.reserve_count.fetch_add(1, Ordering::SeqCst);
         self.reservations.lock().insert((scope, slot), payload);
-        let is_lost = AtomicBool::new(self.is_losing_answer.swap(false, Ordering::SeqCst));
-        Self::refuse_if(&is_lost)
+        self.lose_answer()
     }
 
     async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
         Self::refuse_if(&self.is_refusing_reservations)?;
+        self.pause_if(&self.is_pausing_reservations).await;
         self.reserve_count.fetch_add(1, Ordering::SeqCst);
         let mut held = self.reservations.lock();
         for HeldReservation { scope, slot, payload } in reservations {
             held.insert((scope, slot), payload);
         }
-        let is_lost = AtomicBool::new(self.is_losing_answer.swap(false, Ordering::SeqCst));
-        Self::refuse_if(&is_lost)
+        self.lose_answer()
     }
-}
-
-/// The rows of a store as a release wrote them, in `tests/stored/<release>/<name>.txt` of the
-/// crate that wrote them.
-///
-/// Each line is an address or `wallet`, a stream or slot, and a payload, which is in hex unless it
-/// is JSON.
-pub struct StoredCase {
-    pub release: String,
-    pub name: String,
-    rows: String,
-}
-
-impl fmt::Debug for StoredCase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.release, self.name)
-    }
-}
-
-impl StoredCase {
-    pub async fn restore(&self, cursors: &dyn CursorStore) {
-        for line in self.rows.lines() {
-            let mut fields = line.splitn(3, ' ');
-            let mut field = || fields.next().expect("a row has three fields");
-            let scope = match field() {
-                "wallet" => CursorScope::Wallet,
-                address_id => CursorScope::Address(address_id.parse().expect("an address id")),
-            };
-            let (name, payload) = (field(), field());
-            let bytes = if payload.starts_with('{') {
-                payload.as_bytes().to_vec()
-            } else {
-                hex::decode(payload).expect("a payload is json or hex")
-            };
-            let payload = CursorBytes::new(bytes);
-            let written = if let Some(stream) = ScanStream::parse(name) {
-                cursors.advance(scope, stream, payload).await
-            } else {
-                let slot = ReservationSlot::parse(name).expect("a stream or a slot");
-                cursors.reserve(scope, slot, payload).await
-            };
-            written.expect("the store takes it");
-        }
-    }
-}
-
-fn stored_rows(cursors: &MemoryCursorStore) -> String {
-    let scans = cursors.scans.lock();
-    let reservations = cursors.reservations.lock();
-    let scans = scans.iter().map(|((scope, stream), bytes)| (scope, stream.as_str(), bytes));
-    let sends = reservations.iter().map(|((scope, slot), bytes)| (scope, slot.as_str(), bytes));
-    let mut lines: Vec<String> = scans
-        .chain(sends)
-        .map(|(scope, name, payload)| {
-            let owner =
-                scope.address_id().map_or_else(|| String::from("wallet"), |id| id.to_string());
-            let payload = payload.with_bytes(|bytes| match str::from_utf8(bytes) {
-                Ok(text) if text.starts_with('{') => text.to_owned(),
-                _ => hex::encode(bytes),
-            });
-            format!("{owner} {name} {payload}\n")
-        })
-        .collect();
-    lines.sort();
-    lines.concat()
-}
-
-/// Leaves a release that is recorded alone, because this version writes other bytes.
-pub fn record_stored(directory: &str, release: &str, cases: &[(&str, &MemoryCursorStore)]) {
-    let directory = Path::new(directory).join(release);
-    if directory.exists() {
-        return;
-    }
-    fs::create_dir_all(&directory).expect("the directory is made");
-    for (name, cursors) in cases {
-        fs::write(directory.join(format!("{name}.txt")), stored_rows(cursors))
-            .expect("the rows are written");
-    }
-}
-
-/// What each release up to and including `latest` stored.
-pub fn stored_cases(directory: &str, latest: &str) -> Vec<StoredCase> {
-    let is_recorded = Path::new(directory).join(latest).exists();
-    assert!(is_recorded, "record what {latest} stores with `just stored`");
-    let sorted = |directory: &Path| {
-        let entries = fs::read_dir(directory).expect("the directory is there");
-        let mut paths: Vec<PathBuf> =
-            entries.map(|entry| entry.expect("its entries read").path()).collect();
-        paths.sort();
-        paths
-    };
-    let stem = |path: &Path| path.file_stem().expect("a name").to_string_lossy().into_owned();
-    sorted(Path::new(directory))
-        .iter()
-        .flat_map(|release| sorted(release).into_iter().map(move |file| (release.clone(), file)))
-        .map(|(release, file)| StoredCase {
-            release: release.file_name().expect("a name").to_string_lossy().into_owned(),
-            name: stem(&file),
-            rows: fs::read_to_string(&file).expect("the rows read"),
-        })
-        .collect()
-}
-
-/// Those of `addresses` that `adapter` finds in use, as it hands them out, and how it ends.
-pub async fn search_for(
-    adapter: &dyn ChainAdapter,
-    chain: ChainId,
-    addresses: &[&str],
-) -> (Vec<String>, Result<(), ChainError>) {
-    let addresses: Vec<Address> = addresses
-        .iter()
-        .map(|address| Address::assume_canonical(chain, (*address).to_owned()))
-        .collect();
-    let found = Mutex::new(Vec::new());
-    let hand_over = |address: Address| found.lock().push(address.into_value());
-    let search = adapter.address_search().expect("the chain can be searched");
-    let outcome = search.search(&addresses, &hand_over).await;
-    (found.into_inner(), outcome)
 }
 
 pub fn key_material(kind: KeyKind, fill: u8) -> KeyMaterial {
@@ -661,7 +510,6 @@ pub fn build_request(chains: &[ChainId]) -> BuildRequest {
         api_keys: BTreeMap::new(),
         restore_heights: BTreeMap::new(),
         account_keys: BTreeMap::new(),
-        imported_accounts: BTreeSet::new(),
         tokens: Vec::new(),
     }
 }

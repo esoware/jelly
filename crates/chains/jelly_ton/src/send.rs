@@ -1,26 +1,20 @@
 use jelly_core::{
     Amount, AssetId, Clock, ClockError, FeeSelection, SendAmount, Token, TxRequest, random_bytes,
 };
-use tonlib_core::types::TonAddress;
 
 use crate::address::{TonDestination, non_bounceable};
 use crate::client::{Account, AccountState, TonClient, UNREASONABLE_FEE};
 use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
-use crate::cursor::Known;
 use crate::error::TonError;
-use crate::jetton::{attached_nanogram, listed_wallet, master};
+use crate::jetton::{attached_nanogram, master};
 use crate::payload::{Payment, Transfer};
 use crate::state::States;
 use crate::watched::Watched;
 
-const VALIDITY_SECONDS: u32 = 300;
+const VALIDITY_SECONDS: i64 = 300;
 
 const CHOOSE_SOURCE: &str = "Choose a TON source address.";
-/// A jetton wallet or a master has no way to send on the tokens it owns.
-const RESCALED: TonError = TonError::Invalid(
-    "This token's contract answers with other decimals than when you added it. Remove the token \
-     and add it again, or try another endpoint.",
-);
+/// Neither a jetton wallet nor a master can send on tokens of its own.
 const TOKEN_CONTRACT: TonError = TonError::Invalid(
     "This is the address of a token contract, and tokens sent to it are lost. Enter the \
      recipient's wallet address.",
@@ -41,6 +35,7 @@ struct Sender<'a> {
     is_deploy: bool,
     valid_until: u32,
     tip: u64,
+    comment: Option<String>,
 }
 
 impl Sender<'_> {
@@ -89,21 +84,14 @@ pub(crate) async fn resolve(
         .iter()
         .find(|entry| entry.address_id == source_id)
         .ok_or(TonError::Invalid(CHOOSE_SOURCE))?;
-    if states.sends.is_held(source_id) {
+    if !states.sends.at(source_id).is_empty() {
         return Err(TonError::Busy);
     }
-    let mut destination = TonDestination::parse(&request.to)
+    let destination = TonDestination::parse(&request.to)
         .map_err(|_| TonError::Invalid("Enter a valid TON mainnet address or payment request."))?;
-    if let Some(comment) = request.comment.as_ref().filter(|comment| !comment.is_empty()) {
-        if comment.len() > MAX_COMMENT_BYTES {
-            return Err(TonError::Invalid("Use a comment of at most 1024 bytes."));
-        }
-        if destination.comment.is_some() {
-            return Err(TonError::Invalid(
-                "The payment request already includes a comment. Clear this field to use it.",
-            ));
-        }
-        destination.comment = Some(comment.clone());
+    let comment = request.comment.clone().filter(|comment| !comment.is_empty());
+    if comment.as_ref().is_some_and(|comment| comment.len() > MAX_COMMENT_BYTES) {
+        return Err(TonError::Invalid("Use a comment of at most 1024 bytes."));
     }
     if destination.address == source.address {
         return Err(TonError::Invalid("Choose a different recipient address."));
@@ -121,10 +109,9 @@ pub(crate) async fn resolve(
             }
         }
     }
-    let known = states.known(source).await?;
+    let seen = states.seen(source_id);
     // A state from before the last send would hand out its sequence number again.
-    let is_usable =
-        |tip: u64, account: &Account| account.is_timely(clock) && !known.is_ahead_of(tip, account);
+    let is_usable = |tip: u64, account: &Account| seen.can_follow(tip, account, clock);
     let (tip, account) = client.head(&source.address, is_usable).await?;
     let now_unix_secs = clock.now_secs()?;
     if !account.is_timely(clock) {
@@ -137,30 +124,22 @@ pub(crate) async fn resolve(
         return Err(TonError::Invalid("The TON node is not up to date. Try again shortly."));
     }
     let (seqno, is_deploy) = account.sequence(&source.pubkey, source.version)?;
-    let expiry = [request.expires_at_unix_secs, destination.expires_at_unix_secs];
-    let expiry = expiry.into_iter().flatten().min().unwrap_or(i64::MAX);
-    if expiry <= now_unix_secs {
-        return Err(TonError::Invalid(
-            "This payment link has expired. Ask the recipient for a new one.",
-        ));
-    }
-    let valid_until =
-        u32::try_from(now_unix_secs.saturating_add(i64::from(VALIDITY_SECONDS)).min(expiry))
-            .map_err(|_| TonError::Clock(ClockError::OutOfRange))?;
+    let expires_at_unix_secs = request.expires_at_unix_secs.unwrap_or(i64::MAX);
+    let valid_until = u32::try_from((now_unix_secs + VALIDITY_SECONDS).min(expires_at_unix_secs))
+        .map_err(|_| TonError::Clock(ClockError::OutOfRange))?;
     let sender = Sender {
         source,
-        balance_nanogram: account.balance_nanogram(),
+        balance_nanogram: account.balance_nanogram,
         before_lt: account.last_transaction_id.lt,
         seqno,
         is_deploy,
         valid_until,
         tip,
+        comment,
     };
     let payment = match jetton {
         None => native_payment(client, &sender, request.amount, destination).await?,
-        Some(token) => {
-            jetton_payment(inputs, &known, &sender, request.amount, destination, token).await?
-        }
+        Some(token) => jetton_payment(client, &sender, request.amount, destination, token).await?,
     };
     payment.validate()?;
     Ok((source_id, payment))
@@ -186,8 +165,7 @@ async fn native_payment(
     if amount_nanogram == 0 || amount_nanogram > balance_nanogram {
         return Err(funds(amount_nanogram.max(1)));
     }
-    let TonDestination { address: recipient, is_bounceable: bounce_flag, comment, .. } =
-        destination;
+    let TonDestination { address: recipient, is_bounceable: bounce_flag } = destination;
     // A raw address has no bounce flag, so bounce only to a deployed contract. An undeployed
     // account must keep the payment.
     let is_bounceable = if bounce_flag == Some(false) {
@@ -207,7 +185,7 @@ async fn native_payment(
             client,
             recipient.to_base64_url_flags(!is_bounceable, false),
             is_max,
-            Transfer::Native { amount_nanogram, is_bounceable, comment },
+            Transfer::Native { amount_nanogram, is_bounceable, comment: sender.comment.clone() },
         )
         .await?;
     let amount_nanogram = if is_max {
@@ -228,66 +206,29 @@ async fn native_payment(
     Ok(payment)
 }
 
-/// The jetton wallet to spend from. A node can name one of another token the user holds, and that
-/// token would be spent instead.
-async fn own_wallet(
-    inputs: &Inputs<'_>,
-    known: &Known,
-    sender: &Sender<'_>,
-    token: Token,
-) -> Result<TonAddress, TonError> {
-    const UNEXPECTED: TonError = TonError::Invalid(
-        "The endpoint names a wallet for this token that Jelly does not expect. Try another \
-         endpoint, or update Jelly.",
-    );
-    let Inputs { client, states, .. } = *inputs;
-    let Watched { address_id, address: ref owner, .. } = *sender.source;
-    let named = client.jetton_wallet_address(token, owner, sender.tip).await;
-    if let Some(listed) = listed_wallet(token, owner)? {
-        // The issuer can have given its wallets other code since this release.
-        return if named.is_ok_and(|named| named != listed) { Err(UNEXPECTED) } else { Ok(listed) };
-    }
-    let named = named?;
-    for other in states.tokens().filter(|other| *other != token) {
-        if listed_wallet(other, owner)?.as_ref() == Some(&named) || known.has_wallet(other, &named)
-        {
-            return Err(UNEXPECTED);
-        }
-    }
-    if !known.has_wallet(token, &named) {
-        states.ask_again(address_id, token);
-    }
-    Ok(named)
-}
-
 async fn jetton_payment(
-    inputs: &Inputs<'_>,
-    known: &Known,
+    client: &TonClient,
     sender: &Sender<'_>,
     amount: SendAmount,
     destination: TonDestination,
     token: Token,
 ) -> Result<Payment, TonError> {
-    let Inputs { client, states, .. } = *inputs;
-    if let Token::Custom(custom) = token
-        && !states.is_checked(custom)
+    if matches!(token, Token::Custom(_))
+        && client.on_chain_decimals(token).await?.is_some_and(|answer| answer != token.decimals())
     {
-        if !client.is_scaled_as_added(custom).await? {
-            return Err(RESCALED);
-        }
-        states.mark_checked(custom);
+        return Err(TonError::Invalid(
+            "This token's contract answers with other decimals than when you added it. Remove the \
+             token and add it again, or try another endpoint.",
+        ));
     }
     let owner = &sender.source.address;
-    let wallet = own_wallet(inputs, known, sender, token).await?;
-    if destination.address == wallet {
-        return Err(TOKEN_CONTRACT);
-    }
-    let data = if client.account(&wallet, sender.tip).await?.state == AccountState::Active {
-        Some(client.jetton_data(&wallet, owner, token, sender.tip).await?)
+    let wallet = client.jetton_wallet_address(token, owner, sender.tip).await?;
+    let account = client.account(&wallet, sender.tip).await?;
+    let balance = if account.state == AccountState::Active {
+        client.jetton_balance(&wallet, owner, token, sender.tip).await?
     } else {
-        None
+        Amount::ZERO
     };
-    let balance = data.as_ref().map_or(Amount::ZERO, |data| data.balance);
     let value = match amount {
         SendAmount::Exact { value } => value,
         SendAmount::Max => balance,
@@ -299,9 +240,7 @@ async fn jetton_payment(
             available: balance,
         });
     }
-    if let Some(data) = data
-        && data.has_code_of(&client.account(&destination.address, sender.tip).await?)
-    {
+    if client.account(&destination.address, sender.tip).await?.code == account.code {
         return Err(TOKEN_CONTRACT);
     }
     let query_id = u64::from_be_bytes(
@@ -319,7 +258,7 @@ async fn jetton_payment(
                 amount: value,
                 query_id,
                 attached_nanogram: attached_nanogram(token),
-                comment: destination.comment,
+                comment: sender.comment.clone(),
             },
         )
         .await?;

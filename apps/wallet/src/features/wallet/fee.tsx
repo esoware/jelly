@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query"
+import { hashKey, keepPreviousData, useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import type { ReactNode } from "react"
 
@@ -9,7 +9,7 @@ import {
     withEstimatedGas,
 } from "@/features/wallet/fee-form.ts"
 import type { FeeForm } from "@/features/wallet/fee-form.ts"
-import type { ChainId, FeeLevel, FeeQuote, FeeSelection, LevelFee } from "@/ipc/bindings.gen.ts"
+import type { ChainId, FeeLevel, FeeQuote, FeeSelection } from "@/ipc/bindings.gen.ts"
 import { hasCode } from "@/ipc/client.ts"
 import { chainMeta, nativeAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
@@ -31,7 +31,7 @@ type FeeEstimate =
     | { status: "unquotable" }
     | { status: "estimating" }
     | { status: "quoted"; quote: FeeQuote }
-    | { status: "failed"; message: string; isRefused: boolean; isUnderfunded: boolean }
+    | { status: "failed"; message: string; isRefused: boolean }
 
 interface FeeQuoteState {
     estimate: FeeEstimate
@@ -47,19 +47,20 @@ export function quoteOf(state: FeeQuoteState): FeeQuote | null {
     return state.estimate.status === "quoted" ? state.estimate.quote : null
 }
 
-export function isUnderfunded(state: FeeQuoteState): boolean {
-    return state.isCurrent && state.estimate.status === "failed" && state.estimate.isUnderfunded
-}
+const QUOTE_DELAY_MS = 400
 
 export function useFeeQuote(
     target: QuoteTarget,
     fee: FeeSelection | null,
     isEnabled = true,
 ): FeeQuoteState {
+    const options = txQueries.quote(target, fee)
+    const hash = hashKey(options.queryKey)
+    const isSettled = useSettled(hash, QUOTE_DELAY_MS) === hash
     const result = useQuery({
-        ...txQueries.quote(target, fee),
+        ...options,
         placeholderData: keepPreviousData,
-        enabled: isEnabled,
+        enabled: isEnabled && isSettled,
     })
     const isQuotable = fee !== null && canQuote(target)
     let estimate: FeeEstimate = { status: "unquotable" }
@@ -68,7 +69,6 @@ export function useFeeQuote(
             status: "failed",
             message: describeFailure(result.error),
             isRefused: hasCode(result.error, "invalid_input"),
-            isUnderfunded: hasCode(result.error, "insufficient_funds"),
         }
     } else if (isQuotable) {
         estimate =
@@ -79,7 +79,7 @@ export function useFeeQuote(
     return {
         estimate,
         isCurrent: !result.isPlaceholderData,
-        isFetching: result.isFetching,
+        isFetching: result.isFetching || (isQuotable && !isSettled),
     }
 }
 
@@ -304,8 +304,6 @@ function FeeReadout({ title, chain, state, problem = null, control }: FeeReadout
     )
 }
 
-export const QUOTE_DELAY_MS = 400
-
 function customOf(form: FeeForm | null): Parsed<FeeSelection> | null {
     return form === null ? null : buildCustomFee(form)
 }
@@ -332,17 +330,13 @@ function FeeDialog({
     const [editedForm, setEditedForm] = useState(() =>
         fee.kind === "level" ? null : feeForm(chain, fee),
     )
-    const quotedForm = useSettled(editedForm, QUOTE_DELAY_MS)
-    const isSettled = quotedForm === editedForm
     const seedForm = feeForm(chain, levelCustom === null ? null : withEstimatedGas(levelCustom))
     const form = editedForm ?? seedForm
-    const quoted = customOf(quotedForm ?? seedForm)
-    const draftQuote = useFeeQuote(target, quoted?.isOk === true ? quoted.value : null, open)
     const draft = customOf(form)
     const draftFee = draft?.isOk === true ? draft.value : null
+    const draftQuote = useFeeQuote(target, draftFee, open)
     const draftEstimate = draftQuote.estimate
     const isDraftChecked =
-        isSettled &&
         draftQuote.isCurrent &&
         (draftEstimate.status === "quoted" ||
             (draftEstimate.status === "failed" && !draftEstimate.isRefused))
@@ -369,7 +363,7 @@ function FeeDialog({
             <FeeReadout
                 title="Total fee"
                 chain={chain}
-                state={isSettled ? draftQuote : { ...draftQuote, isFetching: true }}
+                state={draftQuote}
                 problem={draft === null || draft.isOk ? null : draft.error}
             />
         </FormDialog>
@@ -377,34 +371,6 @@ function FeeDialog({
 }
 
 type LevelChoice = FeeLevel | "custom"
-
-function isMarketUnread(chain: ChainId, state: FeeQuoteState): boolean {
-    return chainMeta(chain).customFee === "rate" && quoteOf(state)?.levels.length === 0
-}
-
-function levelLabel(choice: LevelChoice, isUnread: boolean): string {
-    if (choice === "custom") {
-        return "Custom"
-    }
-    return isUnread ? "Lowest" : LEVEL_LABELS[choice]
-}
-
-interface LevelCostProps {
-    chain: ChainId
-    row: LevelFee
-}
-
-function LevelCost({ chain, row }: LevelCostProps) {
-    const { fee, targetBlocks } = row
-    return (
-        <>
-            {targetBlocks === null
-                ? null
-                : `${String(targetBlocks)} ${targetBlocks === 1 ? "block" : "blocks"} · `}
-            <CryptoAmount amount={fee} asset={nativeAsset(chain)} />
-        </>
-    )
-}
 
 interface LevelSelectProps {
     chain: ChainId
@@ -417,8 +383,7 @@ interface LevelSelectProps {
 function LevelSelect({ chain, fee, quote, onFeeChange, onEdit }: LevelSelectProps) {
     const { feeLevels, customFee } = chainMeta(chain)
     const choice: LevelChoice = fee.kind === "level" ? fee.level : "custom"
-    const isUnread = isMarketUnread(chain, quote)
-    const lowestLevel = choice === "custom" ? "normal" : choice
+    const native = nativeAsset(chain)
     return (
         <span className="flex items-center gap-1">
             {choice === "custom" ? (
@@ -437,22 +402,27 @@ function LevelSelect({ chain, fee, quote, onFeeChange, onEdit }: LevelSelectProp
                 }}
             >
                 <SelectTrigger size="sm" className="w-28">
-                    {levelLabel(choice, isUnread)}
+                    {choice === "custom" ? "Custom" : LEVEL_LABELS[choice]}
                 </SelectTrigger>
                 <SelectPopup>
-                    {(isUnread ? [lowestLevel] : feeLevels).map((level) => {
-                        const priced = quoteOf(quote)?.levels.find((row) => row.level === level)
+                    {feeLevels.map((level) => {
+                        const cost = quoteOf(quote)?.levels.find((row) => row.level === level)
                         return (
                             <SelectItem
                                 key={level}
                                 value={level}
                                 description={
-                                    priced === undefined ? undefined : (
-                                        <LevelCost chain={chain} row={priced} />
+                                    cost === undefined ? undefined : (
+                                        <>
+                                            {cost.targetBlocks === null
+                                                ? null
+                                                : `${String(cost.targetBlocks)} block${cost.targetBlocks === 1 ? "" : "s"} · `}
+                                            <CryptoAmount amount={cost.fee} asset={native} />
+                                        </>
                                     )
                                 }
                             >
-                                {levelLabel(level, isUnread)}
+                                {LEVEL_LABELS[level]}
                             </SelectItem>
                         )
                     })}
@@ -499,12 +469,6 @@ export function FeeSection({ chain, target, fee, quote, onFeeChange }: FeeSectio
                     )
                 }
             />
-            {fee.kind === "level" && isMarketUnread(chain, quote) ? (
-                <p className="text-caption text-warn">
-                    Jelly could not read the current network fees. You can still send at the lowest
-                    rate or enter a custom one.
-                </p>
-            ) : null}
             {customFee === null ? null : (
                 <FeeDialog
                     key={openCount}

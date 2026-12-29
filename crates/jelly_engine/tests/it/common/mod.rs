@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    AdapterBuilder, AdapterSet, Address, AddressSearch, Amount, AssetId, BalanceUpdate,
-    BuildRequest, ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorBytes,
-    CursorScope, CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeSelection, KeyMaterial,
-    PendingTracker, PhraseLength, RawTx, Rejection, RejectionKind, ReplacedTx, Resender,
-    ReservationSlot, RetryPolicy, ScanStream, ScriptProbe, SecretText, SendAmount, SignedTx,
-    SkipReason, Subaddresses, TokenFacts, TokenReader, TxCancel, TxDirection, TxId, TxPayload,
-    TxPreview, TxRecord, TxRequest, UnseenTx, UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
+    AdapterBuilder, AdapterSet, Address, Amount, AssetId, BalanceUpdate, BuildRequest,
+    ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorBytes, CursorScope,
+    CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeSelection, KeyMaterial, PendingTracker,
+    PhraseLength, RawTx, Rejection, RejectionKind, ReplacedTx, Resender, RetryPolicy, ScanStream,
+    ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason, Subaddresses, TokenFacts,
+    TokenReader, TxCancel, TxDirection, TxId, TxPayload, TxPreview, TxRecord, TxRequest, UnseenTx,
+    UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
 };
 use jelly_engine::{
     AddressRecord, CreatedWallet, EngineConfig, EngineDeps, PassphraseInput, WalletEngine,
@@ -22,6 +22,7 @@ use jelly_engine::{
 };
 use jelly_vault::{MasterKeyStore, test_util::MemoryKeyStore};
 use parking_lot::Mutex;
+use secrecy::SecretString;
 use tempfile::TempDir;
 use tokio::sync::{
     Mutex as AsyncMutex, Notify,
@@ -29,13 +30,12 @@ use tokio::sync::{
     watch,
 };
 use tokio::time::sleep;
-use zeroize::Zeroizing;
 
 pub(crate) const PASSWORD: &str = "correct horse battery staple";
 pub(crate) const OTHER_PASSWORD: &str = "trombone marmalade ninety";
 
-pub(crate) fn secret(value: &str) -> SecretText {
-    SecretText::new(value.to_owned())
+pub(crate) fn secret(value: &str) -> SecretString {
+    SecretString::from(value)
 }
 
 pub(crate) struct Harness<K = MemoryKeyStore> {
@@ -97,7 +97,6 @@ impl<K: MasterKeyStore> Harness<K> {
                 secret(PASSWORD),
                 PhraseLength::Twelve,
                 passphrase,
-                None,
             )
             .await
             .expect("the wallet is created")
@@ -123,15 +122,15 @@ pub(crate) fn stored(value: &str) -> PassphraseInput {
 #[derive(Debug, Default)]
 pub(crate) struct FakeState {
     watch_sets: watch::Sender<u64>,
-    sync_starts: watch::Sender<u64>,
-    /// Like the adapters that let one task at a time read their state, a pass holds it to the end
-    /// and a send waits for it.
-    gate: AsyncMutex<()>,
     broadcasts: AtomicU64,
     pub(crate) signs: AtomicU64,
     pub(crate) signed_key_counts: Mutex<Vec<usize>>,
     pub(crate) windows: Mutex<Vec<(u32, u32)>>,
     pub(crate) unlisted: Mutex<Vec<(u32, RangeInclusive<u32>)>>,
+    /// Like the adapters whose sends wait for a running pass.
+    gate: AsyncMutex<()>,
+    pub(crate) should_panic_next_sync: AtomicBool,
+    pub(crate) resent: Mutex<Vec<TxId>>,
     pass_number: AtomicU64,
     pub(crate) last_watch_set: Mutex<Vec<WatchedAddress>>,
     last_from: Mutex<Vec<String>>,
@@ -140,20 +139,9 @@ pub(crate) struct FakeState {
     built_previews: Mutex<Vec<TxPreview>>,
     discards: AtomicUsize,
     pub(crate) should_fail_watch_set: AtomicBool,
-    pub(crate) should_hang_watch_set: AtomicBool,
     pub(crate) should_fail_sync: AtomicBool,
-    pub(crate) hurries: AtomicU64,
-    /// Holds a pass until `unpark`.
-    pub(crate) should_park_sync: AtomicBool,
-    pub(crate) unpark: Notify,
     pub(crate) should_hang_sync: AtomicBool,
-    pub(crate) should_panic_next_sync: AtomicBool,
     pub(crate) should_hang_reads: AtomicBool,
-    pub(crate) should_hang_broadcast: AtomicBool,
-    /// Where the adapter finds that the payment expired.
-    pub(crate) expires_at: Mutex<Option<Step>>,
-    /// Like the chains that follow a send, stores the bytes before they go out.
-    pub(crate) should_reserve: AtomicBool,
     pub(crate) read_started: Notify,
     pub(crate) has_unread_history: AtomicBool,
     pub(crate) is_behind: AtomicBool,
@@ -176,20 +164,7 @@ pub(crate) struct FakeState {
     pub(crate) used_addresses: Mutex<Vec<String>>,
     pub(crate) probes: Mutex<Vec<Vec<String>>>,
     pub(crate) should_fail_probe: AtomicBool,
-    pub(crate) should_probe_imports_only: AtomicBool,
-    /// How a probe ends once it has handed out what it found.
-    pub(crate) probe_ending: Mutex<ProbeEnding>,
     pub(crate) token_facts: Mutex<Option<TokenFacts>>,
-    pub(crate) tx_key: Mutex<Option<(TxId, &'static str)>>,
-    pub(crate) unseen: Mutex<Vec<UnseenTx>>,
-    pub(crate) resent: Mutex<Vec<TxId>>,
-    /// Every address a search asked about, by lookup.
-    pub(crate) searched: Mutex<Vec<Vec<String>>>,
-    /// The next lookups of a search that no server answers.
-    pub(crate) unanswered_searches: AtomicU64,
-    /// Once it has handed out what it found.
-    pub(crate) should_hang_search: AtomicBool,
-    pub(crate) are_all_used: AtomicBool,
 }
 
 impl FakeState {
@@ -271,15 +246,6 @@ impl FakeState {
         handed.wait_for(|&so_far| so_far >= count).await.expect("the state owns the sender");
     }
 
-    pub(crate) fn sync_starts(&self) -> u64 {
-        *self.sync_starts.borrow()
-    }
-
-    pub(crate) async fn sync_starts_reach(&self, count: u64) {
-        let mut started = self.sync_starts.subscribe();
-        started.wait_for(|&so_far| so_far >= count).await.expect("the state owns the sender");
-    }
-
     pub(crate) fn broadcast_count(&self) -> u64 {
         self.broadcasts.load(Ordering::SeqCst)
     }
@@ -347,9 +313,6 @@ impl FakeAdapter {
 impl ChainAdapter for FakeAdapter {
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         self.state.watch_sets.send_modify(|handed| *handed += 1);
-        if self.state.should_hang_watch_set.load(Ordering::SeqCst) {
-            pending::<()>().await;
-        }
         if self.state.should_fail_watch_set.load(Ordering::SeqCst) {
             return Err(ChainError::rpc("the fake watch set was refused"));
         }
@@ -362,16 +325,10 @@ impl ChainAdapter for FakeAdapter {
         _deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
-        self.state.sync_starts.send_modify(|started| *started += 1);
-        let _gate = self.state.gate.lock().await;
         self.state.has_unread_history.store(false, Ordering::SeqCst);
-        assert!(
-            !self.state.should_panic_next_sync.swap(false, Ordering::SeqCst),
-            "the fake pass panicked"
-        );
-        if self.state.should_park_sync.load(Ordering::SeqCst) {
-            self.state.unpark.notified().await;
-        }
+        let _gate = self.state.gate.lock().await;
+        let should_panic = self.state.should_panic_next_sync.swap(false, Ordering::SeqCst);
+        assert!(!should_panic, "the fake pass panicked");
         if self.state.should_hang_sync.load(Ordering::SeqCst) {
             sleep(Duration::from_secs(3600)).await;
         }
@@ -427,10 +384,6 @@ impl ChainAdapter for FakeAdapter {
         }
     }
 
-    fn hurry(&self) {
-        self.state.hurries.fetch_add(1, Ordering::SeqCst);
-    }
-
     async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
         self.state.read_from_node().await;
         Ok(FeeQuote {
@@ -442,7 +395,6 @@ impl ChainAdapter for FakeAdapter {
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        let _gate = self.state.gate.lock().await;
         let amount = match request.amount {
             SendAmount::Exact { value } => value,
             SendAmount::Max => Amount::from_base_units(10_000),
@@ -450,6 +402,7 @@ impl ChainAdapter for FakeAdapter {
         let from: Vec<String> =
             request.from_address_ids.iter().map(|id| self.watched_address(*id)).collect();
         self.state.last_from.lock().clone_from(&from);
+        let _gate = self.state.gate.lock().await;
         let preview = TxPreview {
             destination_tag: request.destination_tag,
             comment: request.comment.clone(),
@@ -466,9 +419,6 @@ impl ChainAdapter for FakeAdapter {
         if !self.state.built_previews.lock().contains(&tx.preview) {
             return Err(ChainError::signing("the preview is not one this adapter built"));
         }
-        if *self.state.expires_at.lock() == Some(Step::Sign) {
-            return Err(ChainError::Expired);
-        }
         self.state.signed_key_counts.lock().push(keys.len());
         if let Some((clock, by)) = self.state.sign_delay.lock().as_ref() {
             clock.advance(*by);
@@ -480,22 +430,8 @@ impl ChainAdapter for FakeAdapter {
         })
     }
 
-    async fn broadcast(&self, _tx: &SignedTx) -> Result<(), ChainError> {
-        let _gate = self.state.gate.lock().await;
-        if self.state.should_reserve.load(Ordering::SeqCst) {
-            let from = self.state.last_watch_set.lock().first().expect("a watched address").id;
-            let signed = CursorBytes::new(vec![7; 1 << 16]);
-            let slot = ReservationSlot::EvmNonces;
-            self.cursors.reserve(CursorScope::Address(from), slot, signed).await?;
-        }
-        if *self.state.expires_at.lock() == Some(Step::Broadcast) {
-            return Err(ChainError::Expired);
-        }
+    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         self.state.broadcasts.fetch_add(1, Ordering::SeqCst);
-        if self.state.should_hang_broadcast.load(Ordering::SeqCst) {
-            self.state.read_started.notify_one();
-            sleep(Duration::from_secs(3600)).await;
-        }
         if self.state.is_unreachable.load(Ordering::SeqCst) {
             return Err(ChainError::endpoints_down(self.chain, "broadcast", Vec::new()));
         }
@@ -521,13 +457,7 @@ impl ChainAdapter for FakeAdapter {
         if let Some(clock) = self.state.clock_broken_on_broadcast.lock().as_ref() {
             clock.set_broken(true);
         }
-        Ok(())
-    }
-
-    fn tx_key(&self, txid: &TxId) -> Option<Zeroizing<String>> {
-        let held = self.state.tx_key.lock();
-        let (sent, key) = held.as_ref()?;
-        (sent == txid).then(|| Zeroizing::new((*key).to_owned()))
+        Ok(tx.txid.clone())
     }
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {
@@ -555,10 +485,6 @@ impl ChainAdapter for FakeAdapter {
         self.chain.is_utxo().then_some::<&dyn Resender>(self)
     }
 
-    fn address_search(&self) -> Option<&dyn AddressSearch> {
-        (self.chain != ChainId::Monero).then_some::<&dyn AddressSearch>(self)
-    }
-
     fn token_reader(&self) -> Option<&dyn TokenReader> {
         Some(self)
     }
@@ -572,59 +498,14 @@ impl TokenReader for FakeAdapter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Step {
-    Sign,
-    Broadcast,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) enum ProbeEnding {
-    #[default]
-    Finished,
-    Failed,
-    Hung,
-}
-
 #[async_trait]
 impl Resender for FakeAdapter {
     fn unseen(&self) -> Vec<UnseenTx> {
-        self.state.unseen.lock().clone()
+        vec![UnseenTx { txid: TxId::new(self.chain, "signed-0"), can_resend: true }]
     }
 
     async fn resend(&self, txid: &TxId) -> Result<(), ChainError> {
         self.state.resent.lock().push(txid.clone());
-        self.state.read_from_node().await;
-        let refusal = self.state.refusal.lock().clone();
-        refusal.map_or(Ok(()), |refusal| Err(ChainError::unresolved(ChainError::Rejected(refusal))))
-    }
-}
-
-#[async_trait]
-impl AddressSearch for FakeAdapter {
-    async fn search(
-        &self,
-        addresses: &[Address],
-        found: &(dyn Fn(Address) + Send + Sync),
-    ) -> Result<(), ChainError> {
-        let asked = addresses.iter().map(|address| address.value().to_owned()).collect();
-        self.state.searched.lock().push(asked);
-        let is_unanswered = |left: u64| left.checked_sub(1);
-        let unanswered = &self.state.unanswered_searches;
-        if unanswered.try_update(Ordering::SeqCst, Ordering::SeqCst, is_unanswered).is_ok() {
-            return Err(ChainError::endpoints_down(self.chain, "address search", Vec::new()));
-        }
-        let used = self.state.used_addresses.lock().clone();
-        let are_all_used = self.state.are_all_used.load(Ordering::SeqCst);
-        for address in addresses {
-            if are_all_used || used.iter().any(|known| known == address.value()) {
-                found(address.clone());
-            }
-        }
-        if self.state.should_hang_search.load(Ordering::SeqCst) {
-            self.state.read_started.notify_one();
-            return pending().await;
-        }
         Ok(())
     }
 }
@@ -632,39 +513,24 @@ impl AddressSearch for FakeAdapter {
 #[async_trait]
 impl ScriptProbe for FakeAdapter {
     async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError> {
-        let found = Mutex::new(Vec::new());
-        self.find_used(addresses, &|address| found.lock().push(address)).await?;
-        Ok(found.into_inner())
-    }
-
-    async fn find_used(
-        &self,
-        addresses: &[Address],
-        found: &(dyn Fn(Address) + Send + Sync),
-    ) -> Result<(), ChainError> {
         self.state
             .probes
             .lock()
             .push(addresses.iter().map(|address| address.value().to_owned()).collect());
-        if self.state.should_fail_probe.load(Ordering::SeqCst) {
-            return Err(ChainError::rpc("the fake probe was refused"));
-        }
-        let used = self.state.used_addresses.lock().clone();
-        addresses
+        let used = self.state.used_addresses.lock();
+        let used: Vec<Address> = addresses
             .iter()
             .filter(|address| used.iter().any(|known| known == address.value()))
             .cloned()
-            .for_each(found);
-        let ending = *self.state.probe_ending.lock();
-        match ending {
-            ProbeEnding::Finished => Ok(()),
-            ProbeEnding::Failed => Err(ChainError::rpc("a later lookup was refused")),
-            ProbeEnding::Hung => pending().await,
+            .collect();
+        if used.is_empty() && self.state.should_fail_probe.load(Ordering::SeqCst) {
+            return Err(ChainError::rpc("the fake probe was refused"));
         }
+        Ok(used)
     }
 
     fn should_check_derived_keys(&self) -> bool {
-        !self.state.should_probe_imports_only.load(Ordering::SeqCst)
+        !self.chain.is_utxo()
     }
 }
 
@@ -726,7 +592,6 @@ impl FeeBump for FakeAdapter {
 #[async_trait]
 impl PendingTracker for FakeAdapter {
     async fn discard(&self, _tx: &UnsignedTx) -> Result<(), ChainError> {
-        let _gate = self.state.gate.lock().await;
         self.state.discards.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -759,7 +624,6 @@ pub(crate) struct FakeBuilder {
 impl FakeBuilder {
     pub(crate) fn install(&self, chains: &[ChainId]) {
         *self.chains.lock() = chains.to_vec();
-        self.skips.lock().clear();
     }
 
     pub(crate) fn hold_next_build(&self) {

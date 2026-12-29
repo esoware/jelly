@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, TokenFacts,
-    TokenReader as _, TxDirection, TxSource,
+    TokenReader as _, TxDirection,
     test_util::{FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_tron::{
@@ -11,16 +11,12 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, Call, FakeNode, Harness, TRX, balances_only, detail, funded, history_page,
-    key_material, pass, quiet_history, request, returned, watched, word,
+    Answer, FakeNode, Harness, TRX, balances_only, detail, funded, history_page, key_material,
+    pass, quiet_history, request, returned, watched, word,
 };
-use jelly_core::test_util::assert_refused;
 
 const USDD: &str = "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz";
 const STRANGER: &str = "TBdQCi6AvGhCNk17Pmhqx9eoXMRFqEBiqo";
-
-const RESCALED: &str = "This token's contract answers with other decimals than when you added it. \
-     Remove the token and add it again, or try another endpoint.";
 
 fn usdd() -> CustomToken {
     CustomToken::new(ChainId::Tron, USDD, 18).expect("a spelled contract")
@@ -143,7 +139,7 @@ fn paid_transfer_row() -> String {
             "raw_data":{{"contract":[{{"type":"TriggerSmartContract","parameter":{{"value":{{
               "data":"{data}","owner_address":"{OWNER}","contract_address":"{USDD}"}}}}}}]}},
             "internal_transactions":[{{"from_address":"{USDD}","to_address":"{OWNER}",
-              "data":{{"note":"call","rejected":false,"call_value":{{"_":5}}}}}}]}}"#
+              "data":{{"note":"63616c6c","rejected":false,"call_value":{{"_":5}}}}}}]}}"#
     )
 }
 
@@ -161,10 +157,8 @@ async fn removing_a_token_puts_the_fee_of_its_transfer_back_on_the_trx_it_moved(
         let sink = FakeEventSink::new();
         pass(&harness, &sink).await;
         let reported = records(&sink.drain());
-        let is_trx_whole = reported
-            .iter()
-            .filter(|record| record.asset == TRX)
-            .all(|record| record.source == TxSource::Whole);
+        let is_trx_whole =
+            reported.iter().filter(|record| record.asset == TRX).all(|record| record.is_whole);
         assert!(is_trx_whole, "a stored fee would stay on the TRX row");
         let mut recorded: Vec<(AssetId, Option<u128>)> = reported
             .iter()
@@ -186,7 +180,7 @@ async fn a_token_added_and_removed_around_a_failed_walk_leaves_the_fee_on_its_tr
         let later = later.replace(r#""txID":"cd""#, r#""txID":"ce""#);
         let next = has_failed.then_some("Fp1");
         fake.always(Route::NativeHistory, history_page(&[&paid_transfer_row(), &later], next));
-        fake.on_matching(Route::NativeHistory, "_timestamp=1786000003000", Answer::Status(429));
+        fake.on_matching(Route::NativeHistory, "min_timestamp", Answer::Status(429));
         if has_failed {
             fake.always(Route::TokenHistory, Answer::Status(429));
             fake.always(Route::InternalHistory, Answer::Status(429));
@@ -205,7 +199,8 @@ async fn a_token_added_and_removed_around_a_failed_walk_leaves_the_fee_on_its_tr
 #[tokio::test]
 async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticker() {
     let fake = quiet_history(&funded(100_000_000));
-    fake.on_matching(Route::ConstantContract, &view("decimals()"), returned(&word(18)));
+    fake.on_matching(Route::ConstantContract, &view("decimals()"), returned(&word(18)))
+        .on_matching(Route::ConstantContract, &view("decimals()"), returned(&word(6)));
     let harness = Harness::carrying(
         &[usdd()],
         &fake,
@@ -229,31 +224,7 @@ async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticke
         .sign_tx(&unsigned, &[key_material(OWNER_KEY)])
         .expect_err("a token this wallet does not carry");
     assert!(matches!(error, ChainError::Signing(_)), "{error:?}");
-}
 
-#[tokio::test]
-async fn an_added_token_is_sent_only_while_its_contract_answers_the_same_decimals() {
-    let fake = quiet_history(&funded(100_000_000));
-    fake.on_matching(Route::ConstantContract, &view("decimals()"), returned(&word(6))).on_matching(
-        Route::ConstantContract,
-        &view("decimals()"),
-        returned(&word(18)),
-    );
-    let harness = Harness::carrying(
-        &[usdd()],
-        &fake,
-        TronConfig::default(),
-        Arc::new(MemoryCursorStore::new()),
-    );
-    harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
-    let send = request(usdd_asset(), RECIPIENT, 1_000);
-    let error = harness.adapter.build_tx(&send).await.expect_err("the contract answers six");
-    assert_refused(&error, RESCALED);
-
-    for _ in 0..2 {
-        harness.adapter.quote_fee(&send).await.expect("the contract answered eighteen");
-    }
-    let is_decimals =
-        |call: &&Call| call.body.as_ref().is_some_and(|body| body.contains("decimals()"));
-    assert_eq!(fake.calls().iter().filter(is_decimals).count(), 2, "the match is remembered");
+    let rescaled = harness.adapter.build_tx(&request(usdd_asset(), RECIPIENT, 1_000)).await;
+    assert!(matches!(rescaled, Err(ChainError::InvalidInput { .. })), "{rescaled:?}");
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    Address, ChainAdapter, ChainId, Clock as _, SystemClock, WalletEvent,
+    Address, ChainAdapter, ChainId, Clock as _, ScriptKind, SystemClock, WalletEvent,
     test_util::{FakeEventSink, MemoryPinStore, build_request},
 };
 use jelly_net::Network;
@@ -37,7 +37,7 @@ async fn mainnet_read_smoke() {
     assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(_))));
 }
 
-/// wallet-core's Trust Wallet test phrase holds funds in V4R2 and never used another version.
+/// wallet-core's Trust Wallet test phrase holds funds in V4R2 and never used V3R2.
 #[tokio::test]
 #[ignore = "Queries public mainnet accounts and depends on TON Center availability."]
 async fn mainnet_probe_finds_the_wallet_version_a_key_was_used_under() {
@@ -46,15 +46,14 @@ async fn mainnet_probe_finds_the_wallet_version_a_key_was_used_under() {
         .import_key("c38f49de2fb13223a9e7d37d5d0ffbdd89a5eb7c8b0ee4d1c299f2cefe7dc4a0", None)
         .unwrap()
         .material;
-    let candidates: Vec<Address> = jelly_ton::SPEC.script_kinds[1..]
-        .iter()
-        .map(|&script| {
+    let candidates: Vec<Address> = [ScriptKind::TonV4r2, ScriptKind::TonV3r2]
+        .map(|script| {
             Address::assume_canonical(
                 ChainId::Ton,
                 jelly_ton::ENTRY.address(&key, Some(script)).unwrap(),
             )
         })
-        .collect();
+        .into();
     assert_eq!(candidates[0].value(), "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx");
     let used = adapter.script_probe().unwrap().used(&candidates).await.unwrap();
     assert_eq!(used, [candidates[0].clone()]);

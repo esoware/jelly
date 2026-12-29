@@ -33,9 +33,6 @@ pub struct BuildRequest {
     /// below it only costs scan time.
     pub restore_heights: BTreeMap<ChainId, u64>,
     pub account_keys: BTreeMap<ChainId, Arc<KeyMaterial>>,
-    /// Their account key came from another wallet, so it can have been paid before the chain's
-    /// derived accounts existed.
-    pub imported_accounts: BTreeSet<ChainId>,
     /// On every chain. A token the user hid keeps syncing, so showing it again misses nothing.
     pub tokens: Vec<CustomToken>,
 }
@@ -70,7 +67,6 @@ impl fmt::Debug for BuildRequest {
             .field("api_keys_for", &self.api_keys.keys())
             .field("restore_heights", &self.restore_heights)
             .field("account_keys_for", &self.account_keys.keys())
-            .field("imported_accounts", &self.imported_accounts)
             .field("tokens", &self.tokens)
             .finish()
     }
@@ -105,9 +101,6 @@ wire_enum! {
         NoKeys => "no_keys",
         /// The next rebuild retries.
         BuildFailed => "build_failed",
-        /// What the chain keeps beside the vault doesn't open, until the user starts it over with a
-        /// new restore height.
-        StateDamaged => "state_damaged",
     }
 }
 

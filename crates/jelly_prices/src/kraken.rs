@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use jelly_core::{Coin, FiatCurrency};
+use jelly_core::{Coin, EndpointLabel, FiatCurrency};
 use serde::{
     Deserialize,
     de::{DeserializeOwned, IgnoredAny},
@@ -11,6 +11,10 @@ use crate::ticker::Ticker;
 
 pub(crate) const HOST: &str = "api.kraken.com";
 
+pub(crate) fn label() -> EndpointLabel {
+    EndpointLabel::new("https", HOST, None)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Listed {
     /// `XXBTZUSD` is dollars per bitcoin and `USDJPY` yen per dollar, as the book holds
@@ -20,7 +24,8 @@ pub(crate) enum Listed {
     Inverted,
 }
 
-/// Kraken refuses a whole request that names any unlisted pair.
+/// Kraken refuses a whole request that names any unlisted pair, so the tables name only
+/// listed pairs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pair {
     pub(crate) canonical: &'static str,

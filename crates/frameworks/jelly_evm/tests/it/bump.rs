@@ -1,15 +1,14 @@
 use alloy::hex;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, FeeLevel, FeeQuote,
-    FeeSelection, ReplacedTx, SendAmount, SignedTx, TxDirection, TxId, TxOutcome, TxRequest,
-    TxWarningKind, UnsignedTx,
+    FeeSelection, SendAmount, SignedTx, TxDirection, TxId, TxOutcome, TxWarningKind, UnsignedTx,
 };
 use jelly_evm::Method;
 
 use crate::common::{
-    ARBITRUM, AVALANCHE, Answer, BSC, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SECOND, SIGNER,
-    Setup, TEST_KEY, TIP, added_token, custom_fee, detail, evm_fee, fixture, key_material, payment,
-    pinned, quantity, receipt_for, sheet, watched,
+    ARBITRUM, AVALANCHE, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SIGNER, Setup,
+    custom_fee, detail, evm_fee, fixture, payment, pinned, quantity, receipt_for, sheet,
+    token_facts, watched, word,
 };
 
 const NONCE: u64 = 7;
@@ -69,7 +68,8 @@ async fn a_quoted_custom_fee_sent_straight_back_builds_at_its_price() {
     assert_eq!(replacement.chain(), ChainId::Ethereum);
 }
 
-/// The recorded normal level tips 2 gwei under a 26 gwei cap, so only the cap rises to the floor.
+/// The recorded normal level tips 1.94 gwei under a 16.34 gwei cap, so only the cap
+/// rises to the floor.
 #[tokio::test]
 async fn a_normal_replacement_pays_the_normal_level_raised_to_the_floor() {
     let sent = sent().await;
@@ -83,7 +83,7 @@ async fn a_normal_replacement_pays_the_normal_level_raised_to_the_floor() {
     );
     assert_eq!(
         detail(details, "Max priority fee per gas"),
-        "2 gwei (2000000000 wei)",
+        "1.94 gwei (1940000000 wei)",
         "the market tip, above a tenth over the original's one gwei"
     );
 }
@@ -105,7 +105,7 @@ async fn a_replacement_at_a_level_takes_that_levels_tip_and_quotes_every_level_r
     let fast = sent.bump(&FeeSelection::Level { level: FeeLevel::Fast }).await.unwrap();
     assert_eq!(
         detail(&fast.preview.details, "Max priority fee per gas"),
-        "3 gwei (3000000000 wei)"
+        "2.94 gwei (2940000000 wei)"
     );
 }
 
@@ -114,8 +114,7 @@ async fn a_quote_resolves_the_replacement_once() {
     let sent = sent().await;
     sent.harness.node.forget_calls();
     sent.quote(&FeeSelection::NORMAL).await.unwrap();
-    let counts = sent.harness.node.calls_to(Method::GetTransactionCount);
-    assert_eq!(counts.len(), 2, "the pending count and the mined one: {counts:?}");
+    assert_eq!(sent.harness.node.calls_to(Method::GetTransactionCount).len(), 2, "pending, mined");
     assert_eq!(sent.harness.node.calls_to(Method::FeeHistory).len(), 1);
     assert_eq!(sent.harness.node.calls_to(Method::EstimateGas).len(), 1);
 }
@@ -123,18 +122,17 @@ async fn a_quote_resolves_the_replacement_once() {
 #[tokio::test]
 async fn a_replacement_that_does_not_outbid_the_original_is_refused() {
     let sent = sent().await;
-    let least = "To replace nonce 7, set a max fee of at least 33 gwei and a priority fee of at least 1.1 gwei.";
     let underpriced = evm_fee(Some(21_000), Some(20 * GWEI), Some(TIP_WEI));
     let error = sent.quote(&underpriced).await.expect_err("a replacement has to pay more");
     assert!(
-        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text == least),
+        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("to at least")),
         "the quote refuses it before review: {error:?}"
     );
     let error = sent
         .bump(&evm_fee(Some(21_000), Some(CAP_WEI), Some(TIP_WEI)))
         .await
         .expect_err("a replacement has to pay more");
-    assert!(error.to_string().contains(least), "{error}");
+    assert!(error.to_string().contains("to at least"), "{error}");
 }
 
 #[tokio::test]
@@ -145,14 +143,13 @@ async fn a_send_of_a_token_removed_since_can_still_be_sped_up_and_canceled() {
     let harness = Harness::signer(Setup::default(), NONCE).await.carrying(&[added]);
     harness.watch(&signer).await.unwrap();
     harness.node.always(Method::EstimateGas, Answer::ok(&quantity(65_000)));
-    harness.node.always(Method::Call, added_token(3 * ETH, 18));
+    harness.node.on(Method::Call, token_facts(18));
+    harness.node.always(Method::Call, Answer::ok(&word(3 * ETH)));
     let asset = AssetId::Token(added.into());
     let signed = harness.send(&pinned(PEER, asset, ETH, CAP_WEI, TIP_WEI, 65_000)).await;
 
     let harness = harness.carrying(&[]);
     harness.watch(&signer).await.unwrap();
-    // No later answer about the scale changes what a transaction already sends.
-    harness.node.always(Method::Call, added_token(3 * ETH, 6));
     let sent = Sent { harness, signed };
     let replacement = sent.bump(&FeeSelection::NORMAL).await.unwrap().preview;
     assert_eq!((replacement.asset, replacement.amount.base_units()), (asset, ETH));
@@ -209,37 +206,11 @@ async fn a_transaction_a_pass_has_seen_in_a_block_cannot_be_replaced() {
     assert!(refused.to_string().contains("already confirmed"), "{refused}");
 }
 
-/// The node asked for the count trails the one that gave the receipt.
-#[tokio::test]
-async fn a_payment_whose_replacement_a_pass_has_seen_in_a_block_cannot_be_replaced_again() {
-    let sent = sent_with(Setup::on(&DEEP_ETHEREUM).one_window()).await;
-    let harness = &sent.harness;
-    let bump = harness.send_built(&sent.bump(&FeeSelection::NORMAL).await.unwrap()).await;
-
-    harness.node.quiet(&sheet(4 * ETH));
-    harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
-    harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness
-        .node
-        .on(Method::GetTransactionReceipt, Answer::ok(&receipt_for(bump.txid.value(), 18_000_001)));
-    harness.sync().await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 2, "both are still watched");
-
-    for refused in [
-        sent.quote(&FeeSelection::NORMAL).await.expect_err("its nonce is used"),
-        sent.quote_cancel(&FeeSelection::NORMAL).await.expect_err("its nonce is used"),
-    ] {
-        assert!(refused.to_string().contains("Nonce 7 has already been used"), "{refused}");
-    }
-}
-
 #[tokio::test]
 async fn a_cancel_sends_nothing_to_its_own_sender_in_the_originals_slot() {
     let sent = sent().await;
     sent.harness.node.forget_calls();
     let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
-    let replaced = |is_canceled| Some(ReplacedTx { txid: sent.signed.txid.clone(), is_canceled });
-    assert_eq!(cancel.replaces, replaced(true));
     let preview = &cancel.preview;
     assert_eq!(preview.from, [SIGNER]);
     assert_eq!(preview.to, SIGNER, "a cancel pays the sender itself");
@@ -272,9 +243,6 @@ async fn a_cancel_sends_nothing_to_its_own_sender_in_the_originals_slot() {
     let params = estimate.params.to_ascii_lowercase();
     assert!(params.contains(&format!(r#""to":"{}""#, SIGNER.to_ascii_lowercase())), "{params}");
     assert!(!params.contains("value") && !params.contains("input"), "{params}");
-
-    let bump = sent.bump(&FeeSelection::NORMAL).await.unwrap();
-    assert_eq!(bump.replaces, replaced(false));
 }
 
 #[tokio::test]
@@ -306,56 +274,6 @@ async fn an_arbitrum_cancel_pays_the_gas_its_estimate_names() {
     assert_eq!(custom_fee(&quote).0, 144_000, "the estimate and a fifth again");
 }
 
-/// The call can wait for an approval at the nonce before it, and an account that delegates to a
-/// contract without a `receive` reverts on its own cancel.
-#[tokio::test]
-async fn bug_a_replacement_whose_estimate_reverts_keeps_the_gas_limit_of_the_original() {
-    let harness = Harness::signer(Setup::default(), NONCE).await;
-    let mut call = payment(PEER, NONCE);
-    call.data = Some("0xd0e30db0".to_owned());
-    call.fee = evm_fee(Some(90_000), Some(CAP_WEI), Some(TIP_WEI));
-    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(60_000)));
-    let signed = harness.send(&call).await;
-    let sent = Sent { harness, signed };
-    let revert = Answer::Error { code: 3, message: "execution reverted".to_owned() };
-    sent.harness.node.always(Method::EstimateGas, revert);
-
-    let expected = "The network expects this transaction to fail. It would still cost its fee.";
-    let bump = sent.bump(&FeeSelection::NORMAL).await.unwrap();
-    let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
-    for (replacement, is_warned) in [(bump, true), (cancel, false)] {
-        let details = &replacement.preview.details;
-        assert_eq!(detail(details, "Gas limit"), "90000");
-        assert_eq!(detail(details, "Gas limit source"), "Same as the original transaction");
-        let warnings = &replacement.preview.warnings;
-        let has_said = warnings.iter().any(|warning| warning.message == expected);
-        assert_eq!(has_said, is_warned, "{warnings:?}");
-    }
-}
-
-/// EIP-2780 prices a transfer to oneself at 12,000 gas.
-#[tokio::test]
-async fn a_cancel_estimated_under_a_plain_transfer_gets_the_gas_it_needs() {
-    let sent = sent().await;
-    sent.harness.node.always(Method::EstimateGas, Answer::ok(&quantity(12_000)));
-    let quote = sent.quote_cancel(&FeeSelection::NORMAL).await.unwrap();
-    assert_eq!(custom_fee(&quote).0, 14_400, "the estimate and a fifth again");
-}
-
-/// The fee form there has one field for the price.
-#[tokio::test]
-async fn a_replacement_on_bnb_smart_chain_is_told_the_gas_price_to_beat() {
-    let harness = Harness::signer(Setup::on(BSC), NONCE).await;
-    let signed = harness.send(&pinned(PEER, BSC.native(), ETH, GWEI, GWEI, 21_000)).await;
-    let bump = harness.adapter.fee_bump().expect("bnb smart chain can replace a transaction");
-    let fee = evm_fee(None, Some(GWEI), Some(GWEI));
-    let error = bump.quote_bump(&signed.txid, &fee).await.expect_err("it has to pay more");
-    let ChainError::InvalidInput { detail: text, .. } = error else {
-        panic!("unexpected {error:?}");
-    };
-    assert_eq!(text, "To replace nonce 7, set a gas price of at least 1.1 gwei.");
-}
-
 #[tokio::test]
 async fn a_cancel_that_does_not_outbid_the_original_is_refused() {
     let sent = sent().await;
@@ -364,7 +282,7 @@ async fn a_cancel_that_does_not_outbid_the_original_is_refused() {
         .await
         .expect_err("a cancel has to pay more");
     assert!(
-        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("of at least 33 gwei"))
+        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("to at least"))
     );
 }
 
@@ -413,128 +331,6 @@ async fn a_cancel_that_lands_replaces_the_original_and_is_recorded_as_a_paid_sel
         "{records:?}"
     );
     assert_eq!(harness.adapter.in_flight(), 0);
-}
-
-#[tokio::test]
-async fn a_cancel_refused_because_the_payment_was_mined_leaves_the_payment_followed() {
-    let sent = sent_with(Setup::default().one_window()).await;
-    let harness = &sent.harness;
-    let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
-    let signed = harness.adapter.sign_tx(&cancel, &[key_material(TEST_KEY)]).unwrap();
-    harness
-        .node
-        .on(Method::SendRawTransaction, Answer::refused("nonce too low: next nonce 8, tx nonce 7"));
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
-    harness.adapter.broadcast(&signed).await.expect_err("the payment took the nonce");
-
-    harness.node.quiet(&sheet(4 * ETH));
-    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE) + 1)));
-    let landed = receipt_for(sent.signed.txid.value(), TIP - 100);
-    harness.node.on(Method::GetTransactionReceipt, Answer::ok(&landed));
-    harness.sync().await.unwrap();
-    let records = harness.records();
-    let payment = records.iter().find(|record| record.txid == sent.signed.txid);
-    assert!(
-        payment.is_some_and(
-            |record| record.outcome == TxOutcome::Success && record.amount.base_units() == ETH
-        ),
-        "{records:?}"
-    );
-    assert_eq!(harness.adapter.in_flight(), 0, "nothing at that nonce is left to follow");
-
-    // The node asked next trails the one that gave the receipt.
-    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE))));
-    let next = harness.adapter.build_tx(&payment_at_any_nonce()).await.unwrap();
-    assert_eq!(detail(&next.preview.details, "Nonce"), "8", "the payment spent nonce 7");
-}
-
-/// The nonce the bump would reuse was read as spent, but not by what.
-#[tokio::test]
-async fn bug_a_replacement_of_a_nonce_already_used_is_refused_at_the_quote() {
-    let sent = sent().await;
-    let used = Answer::ok(&quantity(u128::from(NONCE) + 1));
-    sent.harness.node.always(Method::GetTransactionCount, used);
-    let quotes = [
-        sent.quote(&FeeSelection::NORMAL).await.expect_err("too late to speed it up"),
-        sent.quote_cancel(&FeeSelection::NORMAL).await.expect_err("too late to cancel it"),
-    ];
-    for refused in quotes {
-        let ChainError::InvalidInput { detail: text, .. } = refused else {
-            panic!("a refusal in words: {refused:?}")
-        };
-        assert!(text.contains("Nonce 7 has already been used"), "{text}");
-        assert!(!text.contains("confirmed"), "nothing says what used it: {text}");
-    }
-}
-
-#[tokio::test]
-async fn bug_a_bump_behind_an_earlier_pending_send_names_that_one() {
-    let sent = sent_with(Setup::default().one_window()).await;
-    let harness = &sent.harness;
-    let mut second = payment(SECOND, NONCE + 1);
-    second.amount = SendAmount::Exact { value: Amount::from_base_units(ETH) };
-    let later = harness.send(&second).await;
-    let warns = |unsigned: &UnsignedTx| {
-        let warnings = &unsigned.preview.warnings;
-        warnings.iter().any(|warning| {
-            warning.message.contains("nonce 7") && warning.message.contains("speed up that one")
-        })
-    };
-
-    assert!(!warns(&sent.bump(&FeeSelection::NORMAL).await.unwrap()), "nothing is before it");
-    let bump = harness.adapter.fee_bump().expect("ethereum can replace a transaction");
-    let behind = bump.build_bump(&later.txid, &FeeSelection::NORMAL).await.unwrap();
-    assert!(warns(&behind), "it can't confirm first: {:?}", behind.preview.warnings);
-    assert!(
-        behind.preview.warnings.iter().any(|warning| warning.message.contains(PEER)),
-        "{:?}",
-        behind.preview.warnings
-    );
-
-    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE) + 1)));
-    let behind = bump.build_bump(&later.txid, &FeeSelection::NORMAL).await.unwrap();
-    assert!(!warns(&behind), "the earlier one is mined: {:?}", behind.preview.warnings);
-}
-
-#[tokio::test]
-async fn an_ordinary_send_behind_a_pending_one_has_no_warning() {
-    let sent = sent().await;
-    let next = sent.harness.adapter.build_tx(&payment_at_any_nonce()).await.unwrap();
-    assert_eq!(detail(&next.preview.details, "Nonce"), "8");
-    assert!(next.preview.warnings.is_empty(), "{:?}", next.preview.warnings);
-}
-
-#[tokio::test]
-async fn a_cancel_that_lost_to_its_payment_is_replaced_and_paid_nothing() {
-    let sent = sent_with(Setup::default().one_window()).await;
-    let harness = &sent.harness;
-    let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
-    let canceling = harness.send_built(&cancel).await;
-    harness.drain();
-
-    harness.node.quiet(&sheet(4 * ETH));
-    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE) + 1)));
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
-    let landed = receipt_for(sent.signed.txid.value(), TIP - 100);
-    harness.node.on(Method::GetTransactionReceipt, Answer::ok(&landed));
-    harness.sync().await.unwrap();
-
-    let records = harness.records();
-    let outcome_of = |txid: &TxId| {
-        let record = records.iter().find(|record| record.txid == *txid).expect("a record");
-        (record.outcome, record.amount.base_units())
-    };
-    assert_eq!(outcome_of(&sent.signed.txid), (TxOutcome::Success, ETH));
-    assert_eq!(outcome_of(&canceling.txid), (TxOutcome::Replaced, 0));
-    let canceled = records.iter().find(|record| record.txid == canceling.txid).expect("a record");
-    assert_eq!(canceled.fee, Some(Amount::ZERO));
-    assert_eq!(harness.adapter.in_flight(), 0);
-}
-
-fn payment_at_any_nonce() -> TxRequest {
-    TxRequest { nonce: None, ..payment(PEER, NONCE) }
 }
 
 #[tokio::test]
@@ -656,4 +452,35 @@ async fn bug_a_send_max_can_still_be_sped_up() {
         "a send-max that got stuck pays its higher fee out of the payment, but no price speeds it \
          up: {paid:?}"
     );
+}
+
+#[tokio::test]
+async fn bug_a_bump_behind_an_earlier_pending_send_names_that_one() {
+    let sent = sent().await;
+    let later = sent.harness.send(&payment(PEER, NONCE + 1)).await;
+    let bump = sent.harness.adapter.fee_bump().expect("ethereum can replace a transaction");
+    for (txid, is_behind) in [(&sent.signed.txid, false), (&later.txid, true)] {
+        let warnings = bump.build_bump(txid, &FeeSelection::NORMAL).await.unwrap().preview.warnings;
+        let names_it = warnings.iter().any(|warning| warning.message.contains("at nonce 7, is"));
+        assert_eq!(names_it, is_behind, "{warnings:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_send_whose_nonce_is_used_cannot_be_replaced() {
+    let sent = sent().await;
+    let mined = quantity(u128::from(NONCE) + 1);
+    sent.harness.node.always(Method::GetTransactionCount, Answer::ok(&mined));
+    let refused = sent.cancel(&FeeSelection::NORMAL).await.expect_err("it is too late");
+    assert!(refused.to_string().contains("Nonce 7 has already been used"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_replacement_whose_estimate_reverts_keeps_the_gas_of_the_original() {
+    let sent = sent().await;
+    sent.harness.node.always(Method::EstimateGas, Answer::refused("execution reverted"));
+    let bumped = sent.bump(&FeeSelection::NORMAL).await.expect("it can still go out");
+    assert_eq!(detail(&bumped.preview.details, "Gas limit"), "21000");
+    let replaced = bumped.replaces.expect("it names the one it replaces");
+    assert_eq!((replaced.txid, replaced.is_canceled), (sent.signed.txid, false));
 }

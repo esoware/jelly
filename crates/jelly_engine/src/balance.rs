@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::WalletEngine;
 
+/// A part of a balance that can't be spent now.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeldAmount {
@@ -27,7 +28,6 @@ pub struct BalanceRecord {
     pub asset: AssetId,
     /// With all that is held.
     pub amount: Amount,
-    /// What can't be spent now, and why.
     pub held: Vec<HeldAmount>,
 }
 
@@ -50,27 +50,18 @@ pub struct AssetTotal {
 impl WalletEngine {
     pub async fn list_balances(&self) -> Result<Vec<BalanceRecord>, CoreError> {
         let session = self.require_session().await?;
-        let keyless_ids = self.keyless_ids().await?;
         let rows = self.inner.store.list_balances(session.wallet_id()).await?;
-        let is_ours = |row: &BalanceUpdate| !keyless_ids.contains(&row.address_id);
-        Ok(rows.into_iter().filter(is_ours).map(BalanceRecord::from).collect())
+        Ok(rows.into_iter().map(BalanceRecord::from).collect())
     }
 
     pub async fn list_balance_totals(&self) -> Result<Vec<AssetTotal>, CoreError> {
         let session = self.require_session().await?;
-        let keyless_ids = self.keyless_ids().await?;
-        let totals = self.inner.store.balance_totals(session.wallet_id(), keyless_ids).await?;
+        let totals = self.inner.store.balance_totals(session.wallet_id()).await?;
         let total = |(asset, AssetBalance { amount, held })| AssetTotal {
             asset,
             amount,
             held: held_amounts(held),
         };
         Ok(totals.into_iter().map(total).collect())
-    }
-
-    /// The addresses whose last known balances no pass reads again and no payment can spend.
-    async fn keyless_ids(&self) -> Result<Vec<i64>, CoreError> {
-        let keyless = self.list_mismatched_addresses().await?;
-        Ok(keyless.into_iter().map(|address| address.id).collect())
     }
 }

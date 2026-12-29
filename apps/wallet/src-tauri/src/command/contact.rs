@@ -1,8 +1,8 @@
 use jelly_core::ChainId;
 use jelly_engine::ContactRecord;
-use tauri::{AppHandle, State};
+use tauri::State;
 
-use crate::command::{save_file, with_engine};
+use crate::command::with_engine;
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -15,8 +15,7 @@ pub(crate) async fn list_contacts(
     with_engine(&state, async move |engine| engine.list_contacts().await).await
 }
 
-/// `reference` is the destination tag or comment that the contact needs, which a payment link in
-/// `address` can carry too.
+/// `reference` is the destination tag or comment that the contact needs.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn add_contact(
@@ -59,18 +58,4 @@ pub(crate) async fn delete_contact(
     contact_id: i64,
 ) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| engine.delete_contact(contact_id).await).await
-}
-
-/// Writes the contacts and address labels to the downloads folder, shows the file in the file
-/// manager, and returns its name.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn save_contacts_file(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<String, IpcError> {
-    save_file(&app, &state, async move |engine, directory| {
-        engine.save_contacts_file(directory).await
-    })
-    .await
 }

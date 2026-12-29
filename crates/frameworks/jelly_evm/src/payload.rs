@@ -1,15 +1,13 @@
 use alloy::consensus::TxEip1559;
 use alloy::eips::eip2930::AccessList;
 use alloy::primitives::{Address, Bytes, TxKind, U256};
-use jelly_core::{Amount, AssetId, UnsignedTx};
-use serde::{Deserialize, Serialize};
+use jelly_core::{Amount, AssetId};
 
 use crate::abi;
 use crate::error::EvmError;
 use crate::fee::FeePair;
 use crate::params::EvmParams;
 use crate::token::TokenMeta;
-use crate::units;
 
 /// Every consensus field lives in one [`TxEip1559`], so the preview, the signature
 /// hash, and the broadcast bytes can't disagree.
@@ -21,15 +19,13 @@ pub(crate) struct EvmPayload {
 
 /// A token transfer's `to` is the contract and its `value` is zero, so this
 /// records who was paid and how much.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Intent {
     pub(crate) from: Address,
     pub(crate) asset: AssetId,
     pub(crate) to: Address,
     pub(crate) amount: Amount,
     /// The coin was sent whole, so a dearer replacement pays its fee out of the amount.
-    #[serde(default)]
     pub(crate) is_send_max: bool,
 }
 
@@ -38,24 +34,12 @@ impl EvmPayload {
         Self { tx, intent }
     }
 
-    /// The one that a build made.
-    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, EvmError> {
-        tx.payload.read().ok_or(EvmError::Payload)
-    }
-
     pub(crate) const fn tx(&self) -> &TxEip1559 {
         &self.tx
     }
 
     pub(crate) const fn fee(&self) -> Result<FeePair, EvmError> {
         FeePair::new(self.tx.max_fee_per_gas, self.tx.max_priority_fee_per_gas)
-    }
-
-    /// What the network sets aside until it is mined.
-    pub(crate) fn max_cost_wei(&self) -> Result<u128, EvmError> {
-        units::cost("max fee", self.tx.max_fee_per_gas, self.tx.gas_limit)?
-            .checked_add(units::to_u128("value", self.tx.value)?)
-            .ok_or(EvmError::FeeOverflow { field: "total cost" })
     }
 
     pub(crate) fn calldata(&self) -> Option<Bytes> {
@@ -81,7 +65,6 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
-    /// A draft refuses calldata for a token, whose contract it would go to and not to `to`.
     pub(crate) fn of(
         token: Option<TokenMeta>,
         to: Address,
@@ -89,8 +72,8 @@ impl Shape {
         calldata: Option<&Bytes>,
     ) -> Self {
         match token {
-            Some(token) => {
-                Self { to: token.address(), value: 0, input: transfer_input(to, amount) }
+            Some(metadata) => {
+                Self { to: metadata.address(), value: 0, input: transfer_input(to, amount) }
             }
             None => Self { to, value: amount, input: calldata.cloned().unwrap_or_default() },
         }
@@ -166,8 +149,8 @@ mod tests {
     #[test]
     fn calldata_rides_beside_the_coin() {
         let data = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]);
-        let call = Shape::of(None, address(2), COIN, Some(&data));
-        assert_eq!(call, Shape { to: address(2), value: COIN, input: data });
+        let raw = Shape::of(None, address(2), COIN, Some(&data));
+        assert_eq!(raw, Shape { to: address(2), value: COIN, input: data });
     }
 
     #[test]

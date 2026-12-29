@@ -1,17 +1,11 @@
 import { IconApple, IconArrowDownToLine, IconLinux, IconWindows } from "@jelly/icons"
 
 import downloadArt from "@/assets/download.avif"
-import { BUILDS, checksumsUrl, downloadUrl, useLatestVersion } from "@/lib/release.ts"
+import { BUILDS, downloadUrl, useLatestVersion } from "@/lib/release.ts"
 import { NEW_TAB, RELEASES_URL } from "@/lib/site.ts"
 import { PLATFORM_NAMES, useSystem } from "@/lib/system.ts"
 import { Banner } from "@/ui/banner.tsx"
 import { LinkButton } from "@/ui/link-button.tsx"
-
-const HASH_COMMANDS = [
-    { platform: "windows", command: "Get-FileHash <file>" },
-    { platform: "macos", command: "shasum -a 256 <file>" },
-    { platform: "linux", command: "sha256sum <file>" },
-] as const
 
 const PLATFORMS = [
     {
@@ -113,50 +107,25 @@ export function DownloadPage() {
                 </section>
             ))}
 
-            <section className="grid gap-x-12 gap-y-6 rounded-xl bg-surface p-6 md:grid-cols-[1fr_1.5fr] md:p-8">
-                <div className="space-y-2">
-                    <h2 className="text-title">Check your download</h2>
-                    <p className="text-pretty text-fg-muted">
-                        Jelly is not signed by a publisher your system knows, so the warning looks
-                        the same for a file someone tampered with. Check the file before you open
-                        it.
-                    </p>
-                </div>
-                <div className="space-y-5">
-                    <div className="space-y-2">
-                        <p className="text-pretty">
-                            Compare the hash of your file with its line in{" "}
-                            <a
-                                href={checksumsUrl(version)}
-                                {...NEW_TAB}
-                                className="text-accent-text underline underline-offset-4"
-                            >
-                                SHA256SUMS
-                            </a>
-                            . They have to match, apart from upper and lower case.
-                        </p>
-                        <dl className="space-y-1">
-                            {HASH_COMMANDS.map(({ platform, command }) => (
-                                <div key={platform} className="flex flex-wrap gap-x-3">
-                                    <dt className="w-20 text-fg-muted">
-                                        {PLATFORM_NAMES[platform]}
-                                    </dt>
-                                    <dd className="font-mono text-caption">{command}</dd>
-                                </div>
-                            ))}
-                        </dl>
-                    </div>
-                    <div className="space-y-2">
-                        <p className="text-pretty">
-                            That does not help if someone changed the release itself. The
-                            attestation does, since it proves that our GitHub workflow built the
-                            file. It takes the GitHub CLI and a GitHub account.
-                        </p>
-                        <p className="font-mono text-caption">
-                            gh attestation verify &lt;file&gt; --repo esoware/jelly
-                        </p>
-                    </div>
-                </div>
+            <section className="space-y-2 rounded-xl bg-surface p-6 text-pretty md:p-8">
+                <h2 className="text-title">Check your download</h2>
+                <p>
+                    Jelly is not signed by a publisher your system knows, so a file someone tampered
+                    with shows the same warning. Before you open the file, compare its hash with the
+                    one in{" "}
+                    <a
+                        href={`${RELEASES_URL}/latest/download/SHA256SUMS`}
+                        {...NEW_TAB}
+                        className="text-accent-text underline underline-offset-4"
+                    >
+                        SHA256SUMS
+                    </a>
+                    . Get-FileHash prints it on Windows, shasum -a 256 on macOS, and sha256sum on
+                    Linux. The GitHub CLI also proves that our workflow built the file:
+                </p>
+                <p className="font-mono text-caption">
+                    gh attestation verify &lt;file&gt; --repo esoware/jelly
+                </p>
             </section>
 
             <p className="pt-5 text-center text-fg-muted">

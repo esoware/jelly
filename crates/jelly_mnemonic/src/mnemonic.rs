@@ -1,6 +1,5 @@
 use std::fmt;
 use std::iter;
-use std::ops::RangeInclusive;
 
 use bip39::Language;
 use hmac::{Hmac, KeyInit as _, Mac as _};
@@ -14,14 +13,6 @@ use zeroize::Zeroizing;
 const SEED_ROUNDS: u32 = 2048;
 
 const SEED_SALT_PREFIX: &str = "mnemonic";
-
-/// BIP-39 words differ within their first four letters, so metal backups often hold no more.
-const UNIQUE_PREFIX_LETTERS: usize = 4;
-
-const ELECTRUM_SEED_VERSION: &[u8] = b"Seed version";
-
-/// Electrum has never issued a shorter or longer seed from this word list.
-const ELECTRUM_SEED_WORDS: RangeInclusive<usize> = 12..=25;
 
 /// The library's `zeroize` feature wipes the word indices on drop.
 pub struct Mnemonic(bip39::Mnemonic);
@@ -43,18 +34,13 @@ impl Mnemonic {
 
     pub fn parse(phrase: &str) -> Result<Self, KeyError> {
         let phrase = normalize_phrase(phrase);
-        bip39::Mnemonic::parse_in_normalized(Language::English, &phrase).map(Self).map_err(
-            |error| {
-                let error = key_error(error);
-                let is_well_spelled =
-                    matches!(error, KeyError::PhraseChecksum | KeyError::InvalidWordCount { .. });
-                if is_well_spelled && is_electrum_seed(&phrase) {
-                    KeyError::ElectrumSeed
-                } else {
-                    error
-                }
-            },
-        )
+        let parsed = bip39::Mnemonic::parse_in_normalized(Language::English, &phrase);
+        let is_misread =
+            matches!(parsed, Err(bip39::Error::InvalidChecksum | bip39::Error::BadWordCount(_)));
+        if is_misread && is_electrum_seed(&phrase) {
+            return Err(KeyError::ElectrumSeed);
+        }
+        parsed.map(Self).map_err(key_error)
     }
 
     pub fn phrase(&self) -> Zeroizing<String> {
@@ -103,35 +89,28 @@ fn key_error(error: bip39::Error) -> KeyError {
 
 /// Electrum's `is_new_seed`. The hash starts with 01, 100, 101, or 102.
 fn is_electrum_seed(phrase: &str) -> bool {
-    if !ELECTRUM_SEED_WORDS.contains(&phrase.split(' ').count()) {
-        return false;
-    }
-    let mut mac = Hmac::<Sha512>::new_from_slice(ELECTRUM_SEED_VERSION)
-        .expect("HMAC takes a key of any length");
+    let mut mac = Hmac::<Sha512>::new_from_slice(b"Seed version").expect("any length is a key");
     mac.update(phrase.as_bytes());
-    let hash = Zeroizing::new(<[u8; 64]>::from(mac.finalize().into_bytes()));
-    matches!(*hash, [0x01, ..] | [0x10, 0x00..=0x2f, ..])
+    let hash: [u8; 64] = mac.finalize().into_bytes().into();
+    matches!(hash, [0x01, ..] | [0x10, 0x00..=0x2f, ..])
 }
 
-/// BIP-39 requires only NFKD. The rest lets a phrase pasted with odd spacing, capitals, quotes,
-/// or list numbers parse, since the library matches words exactly.
+/// BIP-39 requires only NFKD. The rest lets a phrase pasted with odd spacing, capitals, or
+/// list numbers parse, since the library matches words exactly.
 fn normalize_phrase(phrase: &str) -> Zeroizing<String> {
-    let words: Vec<Zeroizing<String>> = phrase_words(phrase)
-        .map(|word| complete(collect_secret(word.chars().flat_map(char::to_lowercase).nfkd())))
-        .collect();
-    join_words(words.iter().map(|word| word.chars()))
+    let phrase = join_words(
+        phrase_words(phrase).map(|word| word.chars().flat_map(char::to_lowercase).nfkd()),
+    );
+    join_words(phrase.split(' ').map(|word| complete(word).chars()))
 }
 
-/// Leaves a word that several listed ones start with for the parser to refuse.
-fn complete(word: Zeroizing<String>) -> Zeroizing<String> {
-    let is_listed = Language::English.find_word(&word).is_some();
-    if is_listed || word.chars().count() < UNIQUE_PREFIX_LETTERS {
-        return word;
+/// BIP-39 words differ within their first four letters, so metal backups often hold no more.
+fn complete(word: &str) -> &str {
+    let mut listed = Language::English.words_by_prefix_iter(word);
+    match (listed.next(), listed.next()) {
+        (Some(only), None) if word.len() >= 4 => only,
+        _ => word,
     }
-    let mut candidates = Language::English.words_by_prefix_iter(&word);
-    let only = candidates.next().filter(|_| candidates.next().is_none());
-    drop(candidates);
-    only.map_or(word, |only| Zeroizing::new(only.to_owned()))
 }
 
 fn join_words(

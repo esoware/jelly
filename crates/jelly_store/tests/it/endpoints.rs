@@ -120,5 +120,8 @@ async fn health_survives_a_round_trip_and_is_keyed_by_chain_and_url() {
     assert_eq!(bitcoin.health.score_permille, 500);
     let row = rows.iter().find(|row| row.chain == ChainId::Ethereum).expect("ethereum");
     assert_eq!(row.url, "https://rpc.example.com");
-    assert_eq!(row.health, health("", 750).health);
+    let health = &row.health;
+    assert_eq!(health.score_permille, 750);
+    assert_eq!(health.latency_ms, Some(240));
+    assert_eq!(health.last_seen_unix_secs, 1_700_000_000);
 }

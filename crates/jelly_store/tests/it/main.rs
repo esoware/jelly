@@ -9,8 +9,6 @@ mod endpoints;
 mod format;
 mod history;
 mod pins;
-mod salvage;
 mod schema;
 mod tokens;
-mod upgrade;
 mod wallets;

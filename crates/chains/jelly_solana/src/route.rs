@@ -10,7 +10,7 @@ use spl_token_2022_interface::extension::transfer_fee::instruction::transfer_che
 use spl_token_interface::instruction::transfer_checked;
 
 use crate::config::NATIVE;
-use crate::fee::Budget;
+use crate::fee::ComputeUnits;
 use crate::token::SolanaToken;
 
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +31,10 @@ impl Leg {
 /// The memo program, version 3. Its instruction is the text itself.
 pub(crate) const MEMO_PROGRAM: Pubkey =
     Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+/// Without a limit, a transfer is charged for 64 MiB of loaded accounts, which costs it priority.
+/// The largest token program takes less than a fifth of this one.
+const LOADED_DATA_LIMIT_BYTES: u32 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Route {
@@ -86,37 +90,47 @@ impl Route {
     }
 
     /// Idempotent creation makes a recipient account that appears before landing a no-op.
-    /// The price instruction is present at any price, so the simulation measures the transaction
-    /// that gets sent.
-    fn instructions(&self, amount: u64, budget: Budget) -> Vec<Instruction> {
-        let Budget { units, micro_lamports_per_unit, loaded_data_bytes } = budget;
+    /// Every compute-budget instruction is present at any price, so the simulation measures
+    /// the transaction that gets sent.
+    fn instructions(
+        &self,
+        amount: u64,
+        units: ComputeUnits,
+        micro_lamports_per_unit: u64,
+    ) -> Vec<Instruction> {
         let mut instructions = Vec::with_capacity(6);
         instructions.push(ComputeBudgetInstruction::set_compute_unit_limit(units.limit()));
         instructions
             .push(ComputeBudgetInstruction::set_compute_unit_price(micro_lamports_per_unit));
-        instructions.extend(
-            loaded_data_bytes.map(ComputeBudgetInstruction::set_loaded_accounts_data_size_limit),
-        );
-        if let Leg::Token { token, .. } = self.leg
-            && self.is_account_creation()
-        {
-            instructions.push(create_associated_token_account_idempotent(
-                &self.payer,
-                &self.recipient,
-                &token.mint(),
-                &token.program(),
-            ));
-        }
-        // Right before the transfer, where an account that requires a memo looks for it.
-        instructions.extend(self.memo.as_ref().map(|memo| Instruction {
+        instructions.push(ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+            LOADED_DATA_LIMIT_BYTES,
+        ));
+        // An account that requires a memo looks for it right before the transfer.
+        let memo = self.memo.as_ref().map(|memo| Instruction {
             program_id: MEMO_PROGRAM,
             accounts: Vec::new(),
             data: memo.as_bytes().to_vec(),
-        }));
-        instructions.push(match self.leg {
-            Leg::Native => system_instruction::transfer(&self.payer, &self.recipient, amount),
+        });
+        match self.leg {
+            Leg::Native => {
+                instructions.extend(memo);
+                instructions.push(system_instruction::transfer(
+                    &self.payer,
+                    &self.recipient,
+                    amount,
+                ));
+            }
             Leg::Token { token, source, destination } => {
-                if token.is_token_2022() {
+                if self.is_account_creation() {
+                    instructions.push(create_associated_token_account_idempotent(
+                        &self.payer,
+                        &self.recipient,
+                        &token.mint(),
+                        &token.program(),
+                    ));
+                }
+                instructions.extend(memo);
+                let transfer = if token.is_token_2022() {
                     // The signed zero fee prevents an issuer fee change from reducing the payment.
                     transfer_checked_with_fee(
                         &token.program(),
@@ -141,14 +155,21 @@ impl Route {
                         token.decimals(),
                     )
                 }
-                .expect("a carried token names its own token program")
+                .expect("a carried token names its own token program");
+                instructions.push(transfer);
             }
-        });
+        }
         instructions
     }
 
-    pub(crate) fn compile(&self, amount: u64, budget: Budget, blockhash: Hash) -> VersionedMessage {
-        let instructions = self.instructions(amount, budget);
+    pub(crate) fn compile(
+        &self,
+        amount: u64,
+        units: ComputeUnits,
+        micro_lamports_per_unit: u64,
+        blockhash: Hash,
+    ) -> VersionedMessage {
+        let instructions = self.instructions(amount, units, micro_lamports_per_unit);
         let message = Message::new_with_blockhash(&instructions, Some(&self.payer), &blockhash);
         VersionedMessage::Legacy(message)
     }
@@ -176,13 +197,12 @@ mod tests {
     use spl_token_2022_interface::instruction::TokenInstruction;
 
     use super::*;
-    use crate::fee::{ComputeUnits, UnitSource};
+    use crate::fee::UnitSource;
     use crate::fixtures::{OWNER, PEER, listed, usdc};
     use crate::program;
 
-    fn budget(limit: u32) -> Budget {
-        let units = ComputeUnits::new(limit, UnitSource::Simulated);
-        Budget { units, micro_lamports_per_unit: 0, loaded_data_bytes: None }
+    fn units(limit: u32) -> ComputeUnits {
+        ComputeUnits::new(limit, UnitSource::Simulated)
     }
 
     #[test]
@@ -191,7 +211,7 @@ mod tests {
         assert!(!route.is_account_creation(), "a native transfer never creates a token account");
         assert_eq!(route.writable_accounts(), vec![OWNER.to_string(), PEER.to_string()]);
         assert_eq!(route.shape(), Shape { kind: TransferKind::Native, is_account_creation: false });
-        assert_eq!(route.instructions(1, budget(500)).len(), 3);
+        assert_eq!(route.instructions(1, units(500), 0).len(), 4);
     }
 
     #[test]
@@ -201,11 +221,11 @@ mod tests {
         assert_eq!(writable.len(), 3);
         assert!(!writable.contains(&PEER.to_string()), "{writable:?}");
         assert_eq!(route.shape(), Shape { kind: TransferKind::Token, is_account_creation: true });
-        let instructions = route.instructions(1, budget(500));
-        assert_eq!(instructions.len(), 4, "creation is included");
+        let instructions = route.instructions(1, units(500), 0);
+        assert_eq!(instructions.len(), 5, "creation is included");
 
         route.has_destination_account = true;
-        assert_eq!(route.instructions(1, budget(500)).len(), 3);
+        assert_eq!(route.instructions(1, units(500), 0).len(), 4);
         assert_eq!(route.shape(), Shape { kind: TransferKind::Token, is_account_creation: false });
     }
 
@@ -217,9 +237,10 @@ mod tests {
             route.shape(),
             Shape { kind: TransferKind::Token2022, is_account_creation: true }
         );
+        assert_ne!(route.shape(), Route::token(OWNER, PEER, usdc()).shape());
         for has_destination in [false, true] {
             route.has_destination_account = has_destination;
-            let instructions = route.instructions(2_500_000, budget(80_000));
+            let instructions = route.instructions(2_500_000, units(80_000), 0);
             let transfer = instructions.last().unwrap();
             assert_eq!(transfer.program_id, token.program());
             assert!(matches!(
@@ -236,8 +257,8 @@ mod tests {
             );
             assert_eq!(transfer.accounts[0].pubkey, token.account_of(&OWNER));
             assert_eq!(transfer.accounts[2].pubkey, token.account_of(&PEER));
-            assert_eq!(instructions.len(), if has_destination { 3 } else { 4 });
-            let message = route.compile(2_500_000, budget(80_000), Hash::default());
+            assert_eq!(instructions.len(), if has_destination { 4 } else { 5 });
+            let message = route.compile(2_500_000, units(80_000), 0, Hash::default());
             let decoded = program::decode_message(&message);
             let last = decoded.last().unwrap();
             assert_eq!(last.program, "Token-2022");
@@ -250,13 +271,17 @@ mod tests {
     fn the_compute_budget_instructions_are_there_at_any_price() {
         let route = Route::native(OWNER, PEER);
         for price in [0, 1, u64::MAX] {
-            let instructions =
-                route.instructions(1, Budget { micro_lamports_per_unit: price, ..budget(500) });
-            assert_eq!(instructions.len(), 3, "{price}");
+            let instructions = route.instructions(1, units(500), price);
+            assert_eq!(instructions.len(), 4, "{price}");
             let programs: Vec<Pubkey> = instructions.iter().map(|entry| entry.program_id).collect();
             assert_eq!(
                 programs,
-                vec![COMPUTE_BUDGET_PROGRAM, COMPUTE_BUDGET_PROGRAM, SYSTEM_PROGRAM]
+                vec![
+                    COMPUTE_BUDGET_PROGRAM,
+                    COMPUTE_BUDGET_PROGRAM,
+                    COMPUTE_BUDGET_PROGRAM,
+                    SYSTEM_PROGRAM
+                ]
             );
         }
     }

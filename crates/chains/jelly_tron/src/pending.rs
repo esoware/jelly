@@ -1,14 +1,15 @@
 //! After an ambiguous failure, resend the identical bytes. A fresh timestamp would make a
 //! second payment.
 
-use jelly_core::{
-    Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder, TxSource,
-};
+use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::error::TronError;
 use crate::raw::{self, Header};
-use crate::rpc::{BLOCK_MILLIS, BlockRef, TransactionInfo};
+use crate::rpc::{BlockRef, ContractResult, TransactionInfo};
+
+/// java-tron's `ChainConstant.BLOCK_PRODUCED_INTERVAL`. Two blocks are never closer.
+pub(crate) const BLOCK_MILLIS: i64 = 3_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,10 +37,6 @@ impl Tracked {
         Ok(raw::decode(&raw_data)?.header)
     }
 
-    pub(crate) const fn is_call(&self) -> bool {
-        matches!(self.asset, AssetId::Token(_))
-    }
-
     fn record(&self, moved: Amount, outcome: TxOutcome) -> TxRecordBuilder {
         let direction = if self.recipient == self.owner {
             TxDirection::SelfTransfer
@@ -57,20 +54,22 @@ impl Tracked {
         .counterparty(self.recipient.clone())
     }
 
-    /// For one whose submission never got to record it.
     pub(crate) fn sent_record(&self) -> TxRecord {
-        self.record(self.amount, TxOutcome::Unknown).source(TxSource::Broadcast).build()
+        self.record(self.amount, TxOutcome::Unknown).build()
     }
 
     pub(crate) fn landed_record(&self, landed: &Landed, tip_height: u64) -> TxRecord {
-        let has_failed = landed.outcome == TxOutcome::Failed;
-        let moved = if has_failed { Amount::ZERO } else { self.amount };
+        let (outcome, moved) = if landed.result.is_success() {
+            (TxOutcome::Success, self.amount)
+        } else {
+            (TxOutcome::Failed, Amount::ZERO)
+        };
         let mut record = self
-            .record(moved, landed.outcome)
+            .record(moved, outcome)
             .fee(Amount::from(landed.fee_sun))
             .confirmed_at(landed.height, landed.timestamp_millis.map(millis_to_secs), tip_height);
-        if self.is_call() {
-            record = record.source(TxSource::Call);
+        if matches!(self.asset, AssetId::Token(_)) {
+            record = record.read_from_call();
         }
         record.build()
     }
@@ -92,7 +91,7 @@ pub(crate) struct Landed {
     pub(crate) height: u64,
     pub(crate) timestamp_millis: Option<i64>,
     pub(crate) fee_sun: u64,
-    pub(crate) outcome: TxOutcome,
+    pub(crate) result: ContractResult,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,18 +106,13 @@ pub(crate) enum Verdict {
 }
 
 /// `is_held` while a block could still take the send.
-pub(crate) fn verdict(
-    info: &TransactionInfo,
-    is_call: bool,
-    is_held: bool,
-    tip: &BlockRef,
-) -> Verdict {
+pub(crate) fn verdict(info: &TransactionInfo, is_held: bool, tip: &BlockRef) -> Verdict {
     if let Some(height) = info.height() {
         let landed = Landed {
             height,
             timestamp_millis: info.timestamp_millis(),
             fee_sun: info.fee_sun(),
-            outcome: info.outcome(is_call),
+            result: info.result(),
         };
         return Verdict::Landed { landed, is_settled: tip.has_settled(height) };
     }
@@ -134,7 +128,7 @@ pub(crate) fn last_height(header: &Header, tip: &BlockRef) -> u64 {
     let blocks_since = tip.number.wrapping_sub(named) % (1 << 16);
     let window_millis = header.expiration_millis.saturating_sub(header.timestamp_millis);
     let window_blocks = u64::try_from(window_millis / BLOCK_MILLIS).unwrap_or_default() + 1;
-    tip.number.saturating_sub(blocks_since).saturating_add(window_blocks)
+    tip.number.saturating_sub(blocks_since) + window_blocks
 }
 
 /// java-tron refuses a transaction whose expiration isn't after the head block's timestamp.
@@ -160,16 +154,16 @@ mod tests {
     #[test]
     fn a_receipt_means_it_landed_and_it_settles_once_it_is_deep_enough() {
         let receipt = info(r#"{"id":"aa","blockNumber":100,"blockTimeStamp":1000,"fee":265000}"#);
-        let shallow = verdict(&receipt, false, false, &tip(100, 0));
+        let shallow = verdict(&receipt, false, &tip(100, 0));
         let Verdict::Landed { landed, is_settled } = shallow else {
             panic!("a receipt is a landing");
         };
         assert_eq!(landed.height, 100);
         assert_eq!(landed.fee_sun, 265_000);
-        assert_eq!(landed.outcome, TxOutcome::Success);
+        assert_eq!(landed.result, ContractResult::Success);
         assert!(!is_settled, "one block deep is not solidified");
 
-        let deep = verdict(&receipt, false, false, &tip(118, 0));
+        let deep = verdict(&receipt, false, &tip(118, 0));
         assert!(matches!(deep, Verdict::Landed { is_settled: true, .. }));
     }
 
@@ -185,27 +179,31 @@ mod tests {
             built_on + 65_737,
             "the block's low bits come round again, which only makes the wait longer"
         );
-        let before_wrap = Header { ref_block_bytes: [0xff, 0xf0], ..header };
-        assert_eq!(last_height(&before_wrap, &tip(0x1_0002, 0)), 0xfff0 + 201);
-        let named = Header { ref_block_bytes: [0xff, 0xff], ..before_wrap };
-        assert_eq!(last_height(&named, &tip(u64::MAX, 0)), u64::MAX, "no height makes it panic");
     }
 
     #[test]
     fn only_a_landed_token_send_is_marked_as_read_from_its_call() {
-        let landed =
-            Landed { height: 9, timestamp_millis: None, fee_sun: 0, outcome: TxOutcome::Success };
+        let landed = Landed {
+            height: 9,
+            timestamp_millis: None,
+            fee_sun: 0,
+            result: ContractResult::Success,
+        };
         let token =
             Tracked { asset: AssetId::Token(TokenId::UsdtTrc20.into()), ..tracked("aa", 7) };
-        assert_eq!(token.landed_record(&landed, 9).source, TxSource::Call);
-        assert_ne!(tracked("aa", 7).landed_record(&landed, 9).source, TxSource::Call);
+        assert!(token.landed_record(&landed, 9).is_from_call);
+        assert!(!tracked("aa", 7).landed_record(&landed, 9).is_from_call);
     }
 
     #[test]
     fn a_send_to_the_spending_address_itself_is_reported_as_one() {
         let entry = Tracked { recipient: String::from("TOwner"), ..tracked("aa", 7) };
-        let landed =
-            Landed { height: 1, timestamp_millis: None, fee_sun: 0, outcome: TxOutcome::Success };
+        let landed = Landed {
+            height: 1,
+            timestamp_millis: None,
+            fee_sun: 0,
+            result: ContractResult::Success,
+        };
         assert_eq!(entry.landed_record(&landed, 1).direction, TxDirection::SelfTransfer);
         assert_eq!(entry.expired_record(9).direction, TxDirection::SelfTransfer);
     }

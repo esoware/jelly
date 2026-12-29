@@ -1,25 +1,26 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
-use jelly_core::{AddressControl, Clock, RawTx};
+use jelly_core::{Clock, RawTx};
 use jelly_net::NetError;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::time::sleep;
 
 use crate::config::MAX_DROPS;
-use crate::error::{XrpError, is_missing_everywhere};
+use crate::error::XrpError;
 use crate::method::Method;
-use crate::node::{NewestLedger, XrpNode, printable_code};
+use crate::node::{NewestLedger, XrpNode};
 use crate::payload::{Payment, SendKind};
 use crate::record::{ledger_index, transaction_hash};
 
-const TARGET: &str = "jelly::xrp::client";
 const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
-const LSF_DISALLOW_XRP: u32 = 0x0008_0000;
 const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 const REFERENCE_FEE_DROPS: u64 = 10;
+const LEDGER_WAIT: Duration = Duration::from_secs(1);
 const DELETION_SEQUENCE_GAP: u32 = 256;
 // Up-to-date servers behind one address can be this far apart.
 const MAX_LEDGER_LAG: u64 = 2;
@@ -28,6 +29,9 @@ const OBJECT_PAGE_LIMITS: [u32; 3] = [400, 400, 200];
 const HISTORY_PAGE_LIMIT: u32 = 200;
 // rippled raises a lower limit to this.
 const MIN_HISTORY_PAGE_LIMIT: u32 = 10;
+
+pub(crate) const NODE_BEHIND: XrpError =
+    XrpError::Invalid("The XRP node is not up to date. Try again shortly.");
 
 #[derive(Debug)]
 pub(crate) struct XrpClient {
@@ -60,7 +64,7 @@ pub(crate) struct AccountRoot {
     pub(crate) sequence: u32,
     owner_count: u32,
     flags: u32,
-    /// The last ledger in which a transaction changed the account.
+    /// The last ledger that changed the account.
     #[serde(rename = "PreviousTxnLgrSeq")]
     pub(crate) previous_ledger: Option<u32>,
     #[serde(rename = "FirstNFTokenSequence")]
@@ -69,47 +73,9 @@ pub(crate) struct AccountRoot {
     minted_nftokens: Option<u32>,
     #[serde(rename = "BurnedNFTokens")]
     burned_nftokens: Option<u32>,
-    regular_key: Option<String>,
-    /// Pays this account's own reserve.
-    sponsor: Option<String>,
-    #[serde(default)]
-    sponsored_owner_count: u32,
-    sponsoring_owner_count: Option<u32>,
-    sponsoring_account_count: Option<u32>,
-    #[serde(rename = "signer_lists", default)]
-    signer_lists: Vec<SignerList>,
     /// rippled sets at most one of the three, on an account no key controls.
     #[serde(rename = "AMMID", alias = "VaultID", alias = "LoanBrokerID")]
     pseudo_account_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct SignerList {
-    signer_quorum: u32,
-    signer_entries: Vec<SignerEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct SignerEntry {
-    signer_entry: Signer,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Signer {
-    account: String,
-    signer_weight: u32,
-}
-
-impl SignerList {
-    fn is_met_by_others(&self, is_own: impl Fn(&str) -> bool) -> bool {
-        let signers = self.signer_entries.iter().map(|entry| &entry.signer_entry);
-        let others = signers.filter(|signer| !is_own(&signer.account));
-        let weight: u64 = others.map(|signer| u64::from(signer.signer_weight)).sum();
-        weight > 0 && weight >= u64::from(self.signer_quorum)
-    }
 }
 
 impl AccountRoot {
@@ -117,26 +83,8 @@ impl AccountRoot {
         self.flags & LSF_DISABLE_MASTER != 0
     }
 
-    /// `is_own` names the accounts whose keys the wallet holds.
-    pub(crate) fn control(&self, is_own: impl Fn(&str) -> bool) -> AddressControl {
-        if self.has_disabled_master_key() {
-            AddressControl::Lost
-        } else if self.regular_key.as_deref().is_some_and(|key| !is_own(key))
-            || self.signer_lists.iter().any(|list| list.is_met_by_others(&is_own))
-        {
-            AddressControl::Shared
-        } else {
-            AddressControl::Sole
-        }
-    }
-
     pub(crate) const fn is_destination_tag_required(&self) -> bool {
         self.flags & LSF_REQUIRE_DEST_TAG != 0
-    }
-
-    /// The ledger delivers XRP to it all the same and leaves this to wallets.
-    pub(crate) const fn is_xrp_unwanted(&self) -> bool {
-        self.flags & LSF_DISALLOW_XRP != 0
     }
 
     pub(crate) const fn is_deposit_auth_required(&self) -> bool {
@@ -166,27 +114,11 @@ impl AccountRoot {
         parse_drops(&self.balance)
     }
 
-    pub(crate) fn sponsor(&self) -> Option<&str> {
-        self.sponsor.as_deref()
-    }
-
-    pub(crate) fn has_sponsored_others(&self) -> bool {
-        self.sponsoring_owner_count.unwrap_or(0) > 0
-            || self.sponsoring_account_count.unwrap_or(0) > 0
-    }
-
-    /// <https://xls.xrpl.org/xls/XLS-0068-sponsored-fees-and-reserves.html>, section 3.4.5. The
-    /// amendment is open for voting, and no account has its fields before it passes.
     pub(crate) fn reserve_drops(&self, ledger: &Ledger) -> Result<u64, XrpError> {
-        let accounts = u64::from(self.sponsor.is_none())
-            + u64::from(self.sponsoring_account_count.unwrap_or(0));
-        let objects = (u64::from(self.owner_count)
-            + u64::from(self.sponsoring_owner_count.unwrap_or(0)))
-        .checked_sub(u64::from(self.sponsored_owner_count));
-        objects
-            .and_then(|objects| ledger.reserve_inc.checked_mul(objects))
-            .zip(ledger.reserve_base.checked_mul(accounts))
-            .and_then(|(for_objects, for_accounts)| for_objects.checked_add(for_accounts))
+        ledger
+            .reserve_inc
+            .checked_mul(u64::from(self.owner_count))
+            .and_then(|increment| ledger.reserve_base.checked_add(increment))
             .ok_or(XrpError::Protocol)
     }
 }
@@ -203,15 +135,7 @@ pub(crate) struct HistoryPage {
 pub(crate) enum TxLookup {
     Validated(Value),
     NotFound,
-    Unvalidated,
-}
-
-/// What the validated ledgers a payment can land in say about it.
-#[derive(Debug)]
-pub(crate) enum Verdict {
-    Applied(Value),
-    NeverApplied,
-    /// No server keeps them any more.
+    /// rippled answers `tx` from its cache first, so an unvalidated copy proves nothing.
     Unknown,
 }
 
@@ -222,12 +146,12 @@ pub(crate) enum Submission {
 }
 
 impl Submission {
-    fn classify(engine_result: &str, kind: SendKind) -> Self {
-        // tec results apply and charge only the fee. A deletion is submitted with `fail_hard`,
-        // under which the server drops it instead.
+    fn classify(engine_result: &str) -> Self {
+        // tec results apply and charge only the fee.
         // tefALREADY means rippled already holds this payment.
-        let is_charged = engine_result.starts_with("tec") && matches!(kind, SendKind::Payment);
-        if matches!(engine_result, "tesSUCCESS" | "terQUEUED" | "tefALREADY") || is_charged {
+        if matches!(engine_result, "tesSUCCESS" | "terQUEUED" | "tefALREADY")
+            || engine_result.starts_with("tec")
+        {
             Self::Accepted
         } else {
             Self::Unresolved
@@ -254,76 +178,6 @@ fn drops_at(result: &Value, pointer: &str) -> Result<u64, XrpError> {
     parse_drops(result.pointer(pointer).and_then(Value::as_str).ok_or(XrpError::Protocol)?)
 }
 
-/// Whether a server's answer says what `method` asks for, so the pool can ask another. The range of
-/// a history is judged apart.
-pub(crate) fn is_readable(method: Method, params: &Value, result: &Value) -> bool {
-    let is_of_account = || result["account"] == params["account"];
-    match method {
-        Method::ServerState => read_ledger(result).is_ok(),
-        Method::AccountInfo => {
-            let is_same = |root: AccountRoot| params["account"] == root.account.as_str();
-            result["error"] == "actNotFound"
-                || (result["validated"] == true
-                    && decode(&result["account_data"]).is_ok_and(is_same))
-        }
-        Method::AccountObjects => {
-            result["validated"] == true && is_of_account() && result["account_objects"].is_array()
-        }
-        Method::AccountTx => is_of_account() && result["transactions"].is_array(),
-        Method::DepositAuthorized => result["deposit_authorized"].is_boolean(),
-        Method::Fee => NetworkFee::read(result).is_ok(),
-        Method::ServerInfo | Method::LedgerEntry | Method::Tx | Method::Submit => true,
-    }
-}
-
-/// Version 1 of the API answers with the signer lists inside `account_data`.
-fn account_params(address: &str, ledger: &Ledger) -> Value {
-    json!({"account": address, "ledger_hash": ledger.hash, "strict": true, "signer_lists": true})
-}
-
-fn read_account(
-    result: &Value,
-    address: &str,
-    ledger: &Ledger,
-) -> Result<Option<AccountRoot>, XrpError> {
-    if result["error"] == "actNotFound" {
-        return Ok(None);
-    }
-    if result["validated"] != true {
-        return Err(XrpError::Protocol);
-    }
-    let account: AccountRoot = decode(&result["account_data"])?;
-    if account.account != address
-        || account.sequence == 0
-        || result["ledger_index"] != u64::from(ledger.seq)
-    {
-        return Err(XrpError::Protocol);
-    }
-    Ok(Some(account))
-}
-
-fn read_ledger(result: &Value) -> Result<Ledger, XrpError> {
-    let ledger: Ledger =
-        decode(result.pointer("/state/validated_ledger").ok_or(XrpError::Protocol)?)?;
-    if ledger.seq == 0
-        || ledger.reserve_base == 0
-        || ledger.reserve_base > MAX_DROPS
-        || ledger.reserve_inc > MAX_DROPS
-        || ledger.hash.len() != 64
-    {
-        return Err(XrpError::Protocol);
-    }
-    Ok(ledger)
-}
-
-impl NetworkFee {
-    fn read(result: &Value) -> Result<Self, XrpError> {
-        let minimum_drops = drops_at(result, "/drops/minimum_fee")?.max(REFERENCE_FEE_DROPS);
-        let normal_drops = drops_at(result, "/drops/open_ledger_fee")?.max(minimum_drops);
-        Ok(Self { normal_drops, minimum_drops })
-    }
-}
-
 impl XrpClient {
     pub(crate) fn new(node: Arc<dyn XrpNode>) -> Self {
         Self {
@@ -339,7 +193,18 @@ impl XrpClient {
     }
 
     pub(crate) async fn ledger(&self) -> Result<Ledger, XrpError> {
-        read_ledger(&self.node.call(Method::ServerState, json!({})).await?)
+        let result = self.node.call(Method::ServerState, json!({})).await?;
+        let ledger: Ledger =
+            decode(result.pointer("/state/validated_ledger").ok_or(XrpError::Protocol)?)?;
+        if ledger.seq == 0
+            || ledger.reserve_base == 0
+            || ledger.reserve_base > MAX_DROPS
+            || ledger.reserve_inc > MAX_DROPS
+            || ledger.hash.len() != 64
+        {
+            return Err(XrpError::Protocol);
+        }
+        Ok(ledger)
     }
 
     /// A ledger older than a landed payment would give the next one the same sequence.
@@ -349,7 +214,7 @@ impl XrpClient {
         let is_current = self.newest_ledger.admit(seq, ledger.close_time, clock.now_secs()?)
             || self.newest_ledger.seq().saturating_sub(seq) <= MAX_LEDGER_LAG;
         if !is_current || ledger.seq < self.reached_ledger.load(Ordering::Relaxed) {
-            return Err(XrpError::Invalid("The XRP node is not up to date. Try again shortly."));
+            return Err(NODE_BEHIND);
         }
         Ok(ledger)
     }
@@ -359,22 +224,28 @@ impl XrpClient {
         address: &str,
         ledger: &Ledger,
     ) -> Result<Option<AccountRoot>, XrpError> {
-        let result = self.node.call(Method::AccountInfo, account_params(address, ledger)).await?;
-        read_account(&result, address, ledger)
-    }
-
-    /// As two servers have it at the same ledger, and `None` where there is only one to ask.
-    pub(crate) async fn account_on_two(
-        &self,
-        address: &str,
-        ledger: &Ledger,
-    ) -> Result<Option<[Option<AccountRoot>; 2]>, XrpError> {
-        let params = account_params(address, ledger);
-        let Some([first, second]) = self.node.call_two(Method::AccountInfo, params).await? else {
+        let params = json!({"account": address, "ledger_hash": ledger.hash, "strict": true});
+        let mut answered = self.node.call(Method::AccountInfo, params.clone()).await;
+        // Clio names the newest ledger of the server behind it, and has it itself a moment later.
+        if answered.as_ref().is_err_and(XrpError::is_missing_ledgers) {
+            sleep(LEDGER_WAIT).await;
+            answered = self.node.call(Method::AccountInfo, params).await;
+        }
+        let result = answered?;
+        if result["error"] == "actNotFound" {
             return Ok(None);
-        };
-        let read = |result: &Value| read_account(result, address, ledger);
-        Ok(Some([read(&first)?, read(&second)?]))
+        }
+        if result["validated"] != true {
+            return Err(XrpError::Protocol);
+        }
+        let account: AccountRoot = decode(&result["account_data"])?;
+        if account.account != address
+            || account.sequence == 0
+            || result["ledger_index"] != u64::from(ledger.seq)
+        {
+            return Err(XrpError::Protocol);
+        }
+        Ok(Some(account))
     }
 
     pub(crate) async fn is_deposit_authorized(
@@ -422,7 +293,10 @@ impl XrpClient {
     }
 
     pub(crate) async fn network_fee(&self) -> Result<NetworkFee, XrpError> {
-        NetworkFee::read(&self.node.call(Method::Fee, json!({})).await?)
+        let result = self.node.call(Method::Fee, json!({})).await?;
+        let minimum_drops = drops_at(&result, "/drops/minimum_fee")?.max(REFERENCE_FEE_DROPS);
+        let normal_drops = drops_at(&result, "/drops/open_ledger_fee")?.max(minimum_drops);
+        Ok(NetworkFee { normal_drops, minimum_drops })
     }
 
     pub(crate) async fn history(
@@ -447,6 +321,10 @@ impl XrpClient {
                     let narrower = (limit / 4).max(MIN_HISTORY_PAGE_LIMIT);
                     self.history_page_limit.store(narrower, Ordering::Relaxed);
                 }
+                Err(error) if error.is_missing_ledgers() => {
+                    let first_ledger = last_ledger.checked_add(1).ok_or(XrpError::Protocol)?;
+                    return Ok(HistoryPage { rows: Vec::new(), marker: None, first_ledger });
+                }
                 answered => {
                     let answered = answered?;
                     let wider = (limit * 2).min(HISTORY_PAGE_LIMIT);
@@ -466,28 +344,26 @@ impl XrpClient {
         Ok(HistoryPage { rows, marker, first_ledger })
     }
 
-    /// Call once the last ledger the payment can land in is validated.
-    pub(crate) async fn verdict(&self, payment: &Payment, hash: &str) -> Result<Verdict, XrpError> {
+    /// `NotFound` proves the payment never applied, and `Unknown` that no server keeps its ledgers.
+    pub(crate) async fn applied_row(
+        &self,
+        payment: &Payment,
+        hash: &str,
+    ) -> Result<TxLookup, XrpError> {
         let mut first_ledger = payment.first_ledger;
         loop {
-            let listed = self.history(&payment.from, first_ledger, payment.last_ledger, None).await;
-            let page = match listed {
-                Err(XrpError::Net(error)) if is_missing_everywhere(&error) => {
-                    return Ok(Verdict::Unknown);
-                }
-                listed => listed?,
-            };
+            let page = self.history(&payment.from, first_ledger, payment.last_ledger, None).await?;
             let reached_ledger = page.rows.last().map(ledger_index).transpose()?;
             for row in page.rows {
                 if transaction_hash(&row)?.eq_ignore_ascii_case(hash) {
-                    return Ok(Verdict::Applied(row));
+                    return Ok(TxLookup::Validated(row));
                 }
             }
             if page.first_ledger > first_ledger {
-                return Ok(Verdict::Unknown);
+                return Ok(TxLookup::Unknown);
             }
             if page.marker.is_none() {
-                return Ok(Verdict::NeverApplied);
+                return Ok(TxLookup::NotFound);
             }
             // Resuming from a marker can skip a row, as `Cursor::mark_read` explains.
             first_ledger = reached_ledger
@@ -508,22 +384,19 @@ impl XrpClient {
         if result["error"] == "txnNotFound" {
             return Ok(TxLookup::NotFound);
         }
-        Ok(TxLookup::Unvalidated)
+        Ok(TxLookup::Unknown)
     }
 
     pub(crate) async fn submit(&self, raw: &RawTx, kind: SendKind) -> Result<Submission, XrpError> {
-        // A failed deletion burns the owner reserve once it is passed on.
-        let should_fail_hard = matches!(kind, SendKind::AccountDelete);
+        // A failed deletion burns the owner reserve once it is passed on, so the server drops it.
+        let should_fail_hard = kind == SendKind::AccountDelete;
         let blob = hex::encode_upper(raw.as_bytes());
         let result = self.node.broadcast(&blob, should_fail_hard).await?;
         let engine_result = result["engine_result"].as_str().ok_or(XrpError::Protocol)?;
-        let submission = Submission::classify(engine_result, kind);
-        if submission == Submission::Unresolved {
-            // Often no failure. A payment sent again has `tefPAST_SEQ` once it applied.
-            let engine_result = printable_code(engine_result);
-            tracing::info!(target: TARGET, engine_result, "the XRP submission is unresolved");
+        if should_fail_hard && engine_result.starts_with("tec") {
+            return Ok(Submission::Unresolved);
         }
-        Ok(submission)
+        Ok(Submission::classify(engine_result))
     }
 }
 
@@ -549,46 +422,6 @@ mod tests {
     }
 
     #[test]
-    fn an_account_is_shared_by_signers_who_need_nobody_else() {
-        const OWN: &str = "rfxdLwsZnoespnTDDb1Xhvbc8EFNdztaoq";
-        const OTHER: &str = "rU893viamSnsfP3zjzM2KPxjqZjXSXK6VF";
-        const THIRD: &str = "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B";
-        for (quorum, signers, expected) in [
-            (1, &[(OTHER, 1)][..], AddressControl::Shared),
-            (2, &[(OTHER, 1), (THIRD, 1)], AddressControl::Shared),
-            (2, &[(OTHER, 1), (OWN, 1)], AddressControl::Sole),
-            (1, &[(OWN, 1)], AddressControl::Sole),
-        ] {
-            let entries: Vec<Value> = signers
-                .iter()
-                .map(|(account, weight)| {
-                    json!({"SignerEntry": {"Account": account, "SignerWeight": weight}})
-                })
-                .collect();
-            let listed = json!({"signer_lists": [{"LedgerEntryType": "SignerList",
-                "SignerQuorum": quorum, "SignerEntries": entries}]});
-            let control = account(&listed).control(|address| address == OWN);
-            assert_eq!(control, expected, "{listed}");
-        }
-        let asked = account_params(OWN, &ledger());
-        assert_eq!(asked["signer_lists"], true, "an account without the question has no list");
-    }
-
-    #[test]
-    fn an_account_is_shared_by_a_regular_key_the_wallet_does_not_hold() {
-        const OTHER: &str = "rU893viamSnsfP3zjzM2KPxjqZjXSXK6VF";
-        for (fields, is_own, expected) in [
-            (json!({}), false, AddressControl::Sole),
-            (json!({"RegularKey":OTHER}), false, AddressControl::Shared),
-            (json!({"RegularKey":OTHER}), true, AddressControl::Sole),
-            (json!({"Flags":LSF_DISABLE_MASTER}), false, AddressControl::Lost),
-            (json!({"RegularKey":OTHER,"Flags":LSF_DISABLE_MASTER}), true, AddressControl::Lost),
-        ] {
-            assert_eq!(account(&fields).control(|_| is_own), expected, "{fields} {is_own}");
-        }
-    }
-
-    #[test]
     fn an_account_is_too_new_to_delete_near_the_nfts_it_minted() {
         let minter = json!({"FirstNFTokenSequence": 89_999_000, "MintedNFTokens": 744});
         assert!(account(&minter).is_too_new_to_delete(&ledger()));
@@ -597,39 +430,20 @@ mod tests {
     }
 
     #[test]
-    fn sponsorships_move_reserves_between_accounts() {
-        // The account of XLS-68's section 3.4.2, whose reserve is four objects and one account.
-        let sponsored = account(&json!({"Balance": "100000000", "OwnerCount": 5,
-            "Sponsor": "rpovzf6QeFY2WWHZqQJJcTNGC7Wtv3ev95", "SponsoredOwnerCount": 2,
-            "SponsoringOwnerCount": 1, "SponsoringAccountCount": 1}));
-        assert_eq!(sponsored.reserve_drops(&ledger()).unwrap(), 1_800_000);
-        let ordinary = account(&json!({"OwnerCount": 5}));
-        assert_eq!(ordinary.reserve_drops(&ledger()).unwrap(), 2_000_000);
-        // No ledger counts more sponsored objects than objects.
-        let impossible = account(&json!({"OwnerCount": 1, "SponsoredOwnerCount": 2}));
-        impossible.reserve_drops(&ledger()).unwrap_err();
-    }
-
-    #[test]
     fn a_submission_applied_queued_or_already_held_is_accepted_and_any_other_is_unresolved() {
         for engine_result in ["tesSUCCESS", "tecHAS_OBLIGATIONS", "terQUEUED", "tefALREADY"] {
             assert_eq!(
-                Submission::classify(engine_result, SendKind::Payment),
+                Submission::classify(engine_result),
                 Submission::Accepted,
                 "{engine_result}"
             );
         }
         for engine_result in ["telINSUF_FEE_P", "terPRE_SEQ", "tefPAST_SEQ"] {
             assert_eq!(
-                Submission::classify(engine_result, SendKind::Payment),
+                Submission::classify(engine_result),
                 Submission::Unresolved,
                 "{engine_result}"
             );
-        }
-        for (engine_result, expected) in
-            [("tesSUCCESS", Submission::Accepted), ("tecHAS_OBLIGATIONS", Submission::Unresolved)]
-        {
-            assert_eq!(Submission::classify(engine_result, SendKind::AccountDelete), expected);
         }
     }
 }

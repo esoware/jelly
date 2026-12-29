@@ -4,7 +4,7 @@ use jelly_core::{
 };
 use jelly_engine::{TxEntry, TxQuery, test_util};
 
-use crate::common::{Harness, PASSWORD, add_synced_address, detected_so_far, harness, secret};
+use crate::common::{Harness, PASSWORD, detected_so_far, harness, run_pass, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -18,8 +18,10 @@ async fn wallet(chains: &[ChainId], count: usize) -> (Harness, Vec<Vec<i64>>) {
         test_util::wait_for_pass(&harness.engine, chain, 0).await;
         let mut added = Vec::new();
         for _ in 0..count {
-            added.push(add_synced_address(&harness, chain).await.id);
+            let address = harness.engine.add_address(chain, None, None).await;
+            added.push(address.expect("the address is added").id);
         }
+        run_pass(&harness, chain).await;
         ids.push(added);
     }
     (harness, ids)

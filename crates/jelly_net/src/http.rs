@@ -16,21 +16,26 @@ use crate::error::NetError;
 use crate::jsonrpc::{
     JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch, json_rpc_refusal,
 };
-use crate::proxy::{DIRECT_CONNECT_TIMEOUT, Purpose, Route};
+use crate::proxy::HttpRoute;
 use crate::public_dns::PublicResolver;
 use crate::retry_after::RetryAfter;
 use crate::tls;
 
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 const USER_AGENT: &str = "jelly";
 
 const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Longer than any attempt of a pool, which is what ends a request with no timeout of its own.
+const DEFAULT_TIMEOUT: Duration = Duration::from_mins(1);
 
 #[derive(Clone)]
 pub struct HttpClient {
     inner: reqwest::Client,
     /// Connects directly, and only to a public address.
     public: reqwest::Client,
-    route: Route,
+    route: HttpRoute,
 }
 
 /// reqwest's own `Debug` prints the proxy host.
@@ -45,10 +50,7 @@ impl HttpClient {
         clippy::disallowed_methods,
         reason = "the one place the workspace builds a reqwest client"
     )]
-    fn builder(
-        route: &Route,
-        user_agent: Option<&'static str>,
-    ) -> Result<reqwest::ClientBuilder, NetError> {
+    fn builder() -> Result<reqwest::ClientBuilder, NetError> {
         let config = tls::ca_validated_client_config()?;
         // Only the configured origin was vetted, so a redirect may not leave it.
         let hop_limit = RedirectPolicy::default();
@@ -59,49 +61,23 @@ impl HttpClient {
                 .is_some_and(|first| first.origin() == attempt.url().origin());
             if is_same_origin { hop_limit.redirect(attempt) } else { attempt.stop() }
         });
-        let builder = reqwest::Client::builder()
+        Ok(reqwest::Client::builder()
             .tls_backend_preconfigured((*config).clone())
-            .connect_timeout(route.connect_timeout())
-            .redirect(redirect);
-        Ok(match user_agent {
-            Some(name) => builder.user_agent(name),
-            None => builder,
-        })
+            .user_agent(USER_AGENT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(redirect))
     }
 
     pub fn new(proxy: Option<&ProxySetting>) -> Result<Self, NetError> {
-        Self::for_purpose(proxy, None)
+        Self::routed(HttpRoute::of(proxy)?)
     }
 
-    /// Behind Tor a request leaves its client unnamed, except to the token indexes, since
-    /// `CoinGecko` refuses one without a name.
-    pub(crate) fn for_purpose(
-        proxy: Option<&ProxySetting>,
-        purpose: Option<Purpose>,
-    ) -> Result<Self, NetError> {
-        let is_unnamed = matches!(proxy, Some(ProxySetting::Tor { .. }))
-            && purpose != Some(Purpose::TokenSearch);
-        Self::build(Route::of(proxy, purpose)?, (!is_unnamed).then_some(USER_AGENT))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn routed(route: Route) -> Result<Self, NetError> {
-        Self::build(route, Some(USER_AGENT))
-    }
-
-    fn build(route: Route, user_agent: Option<&'static str>) -> Result<Self, NetError> {
+    pub(crate) fn routed(route: HttpRoute) -> Result<Self, NetError> {
         let unbuilt = |source| NetError::config("the http client could not be built", source);
-        let inner = route.apply(Self::builder(&route, user_agent)?).build().map_err(unbuilt)?;
-        let public = Route::Direct
-            .apply(Self::builder(&Route::Direct, user_agent)?)
-            .dns_resolver(PublicResolver)
-            .build()
-            .map_err(unbuilt)?;
+        let inner = route.apply(Self::builder()?).build().map_err(unbuilt)?;
+        let public =
+            Self::builder()?.no_proxy().dns_resolver(PublicResolver).build().map_err(unbuilt)?;
         Ok(Self { inner, public, route })
-    }
-
-    pub(crate) const fn route(&self) -> &Route {
-        &self.route
     }
 
     pub async fn send(
@@ -122,18 +98,7 @@ impl HttpClient {
         url: &str,
         request: HttpRequest<'_>,
     ) -> Result<HttpResponse, NetError> {
-        if let Ok(target) = Url::parse(url) {
-            self.route.refuse_lookup(label, &target)?;
-        }
-        // A request's timeout covers connecting, so a proxy adds the time it may take longer.
-        let extra = self.connect_timeout().saturating_sub(DIRECT_CONNECT_TIMEOUT);
-        let timeout = request.timeout.map(|timeout| timeout + extra);
-        let request = HttpRequest { timeout, ..request };
         send_with(&self.inner, label, url, request).await
-    }
-
-    pub fn connect_timeout(&self) -> Duration {
-        self.route.connect_timeout()
     }
 
     /// For a URL from someone with no standing. A proxy looks the host up on its own network, and
@@ -144,10 +109,8 @@ impl HttpClient {
         url: &Url,
         request: HttpRequest<'_>,
     ) -> Result<HttpResponse, NetError> {
-        if self.route.is_direct(url) {
-            return send_with(&self.public, label, url.as_str(), request).await;
-        }
-        self.send_to(label, url.as_str(), request).await
+        let client = if self.route.is_direct(url) { &self.public } else { &self.inner };
+        send_with(client, label, url.as_str(), request).await
     }
 }
 
@@ -167,11 +130,11 @@ async fn send_with(
     for (name, value) in request.headers {
         builder = builder.header(*name, *value);
     }
-    if let Some(timeout) = request.timeout {
-        builder = builder.timeout(timeout);
-    }
-    let response =
-        builder.send().await.map_err(|source| transport_error(label, request.timeout, source))?;
+    let response = builder
+        .timeout(request.timeout)
+        .send()
+        .await
+        .map_err(|source| transport_error(label, request.timeout, source))?;
 
     let status = response.status().as_u16();
     let retry_after = RetryAfter::of(response.headers());
@@ -182,7 +145,7 @@ async fn send_with(
 async fn read_body(
     label: &EndpointLabel,
     mut response: reqwest::Response,
-    timeout: Option<Duration>,
+    timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, NetError> {
     let mut body: Vec<u8> = Vec::new();
@@ -214,7 +177,7 @@ pub struct HttpRequest<'a> {
     method: HttpMethod,
     body: Option<HttpBody<'a>>,
     headers: &'a [(&'a str, &'a str)],
-    timeout: Option<Duration>,
+    timeout: Duration,
     max_bytes: usize,
 }
 
@@ -231,14 +194,13 @@ impl fmt::Debug for HttpRequest<'_> {
     }
 }
 
-/// Only the pool ends a request without a timeout.
 impl<'a> HttpRequest<'a> {
     pub const fn get() -> Self {
         Self {
             method: HttpMethod::Get,
             body: None,
             headers: &[],
-            timeout: None,
+            timeout: DEFAULT_TIMEOUT,
             max_bytes: DEFAULT_MAX_BYTES,
         }
     }
@@ -252,14 +214,14 @@ impl<'a> HttpRequest<'a> {
             method: HttpMethod::Post,
             body: Some(HttpBody { content_type, bytes: body }),
             headers: &[],
-            timeout: None,
+            timeout: DEFAULT_TIMEOUT,
             max_bytes: DEFAULT_MAX_BYTES,
         }
     }
 
     #[must_use]
     pub fn with_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
-        self.timeout = timeout.into();
+        self.timeout = timeout.into().unwrap_or(DEFAULT_TIMEOUT);
         self
     }
 
@@ -298,19 +260,17 @@ impl HttpResponse {
         String::from_utf8(body).map_err(|_| NetError::protocol(&label, "the response is not utf-8"))
     }
 
-    /// The status and body of an answer that can say why the request failed. A status that only turns
-    /// the request away is an error.
-    pub fn into_answer(self) -> Result<(u16, String), NetError> {
-        if matches!(self.status, 429 | 503) {
-            return Err(NetError::refused(self.label, self.status, self.retry_after));
+    /// Also the body of a failed answer, which can say why. A 429 or a 503 only turns the request
+    /// away.
+    pub fn into_answer(mut self) -> Result<String, NetError> {
+        if !matches!(self.status, 429 | 503) {
+            self.status = 200;
         }
-        String::from_utf8(self.body)
-            .map(|body| (self.status, body))
-            .map_err(|_| NetError::protocol(&self.label, "the response is not utf-8"))
+        self.into_body()
     }
 
     /// Some hosts send a JSON-RPC error under an HTTP status of its own, such as Pocket Network's
-    /// 500 for what a node refused. The three statuses left out say more than such a body would.
+    /// 500 for what a node refused. The statuses left out say more than such a body would.
     fn into_rpc_body(self) -> Result<String, NetError> {
         if !matches!(self.status, 200..300 | 413 | 429 | 503)
             && let Some(error) = json_rpc_refusal(&self.label, &self.body)
@@ -370,11 +330,8 @@ impl HttpEndpoint {
         request: &JsonRpcRequest,
         timeout: impl Into<Option<Duration>>,
     ) -> Result<T, NetError> {
-        let body = self
-            .send("", HttpRequest::post_json(request.as_str()).with_timeout(timeout))
-            .await?
-            .into_rpc_body()?;
-        json_rpc_decode(self.label(), &body)
+        let request = HttpRequest::post_json(request.as_str()).with_timeout(timeout);
+        json_rpc_decode(self.label(), &self.send("", request).await?.into_rpc_body()?)
     }
 
     /// A call's own error stays with its element. A rate limit is the endpoint's, so it fails the
@@ -384,10 +341,8 @@ impl HttpEndpoint {
         batch: &JsonRpcBatch,
         timeout: impl Into<Option<Duration>>,
     ) -> Result<Vec<Result<Box<RawValue>, NetError>>, NetError> {
-        let body = self
-            .send("", HttpRequest::post_json(batch.as_str()).with_timeout(timeout))
-            .await?
-            .into_rpc_body()?;
+        let request = HttpRequest::post_json(batch.as_str()).with_timeout(timeout);
+        let body = self.send("", request).await?.into_rpc_body()?;
         let borrowed = json_rpc_decode_batch(self.label(), &body, batch.ids())?;
         Ok(borrowed.into_iter().map(|answer| answer.map(RawValue::to_owned)).collect())
     }
@@ -407,10 +362,6 @@ impl HttpConnector {
 
 #[async_trait]
 impl Connect<HttpEndpoint> for HttpConnector {
-    fn connect_timeout(&self) -> Duration {
-        self.client.connect_timeout()
-    }
-
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<HttpEndpoint>, NetError> {
         Ok(Arc::new(HttpEndpoint::new(self.client.clone(), endpoint.clone())))
     }
@@ -425,17 +376,11 @@ impl Connect<HttpEndpoint> for HttpConnector {
 }
 
 /// A connect timeout is a connect failure before it is a timeout, since nothing was sent.
-fn transport_error(
-    label: &EndpointLabel,
-    timeout: Option<Duration>,
-    source: reqwest::Error,
-) -> NetError {
+fn transport_error(label: &EndpointLabel, timeout: Duration, source: reqwest::Error) -> NetError {
     let kind = if source.is_connect() {
         // reqwest reports a failed TLS handshake as a connect failure.
         tls::failure_kind(&source).unwrap_or(FailureKind::Connect)
-    } else if let Some(timeout) = timeout
-        && source.is_timeout()
-    {
+    } else if source.is_timeout() {
         return NetError::timed_out(label, timeout);
     } else {
         FailureKind::Transport

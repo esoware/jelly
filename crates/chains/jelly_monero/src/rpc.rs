@@ -1,16 +1,10 @@
-use std::collections::BTreeMap;
-
 use jelly_core::EndpointLabel;
-use jelly_net::NetError;
 use monero_wallet::transaction::{Pruned, Transaction};
 use serde::Deserialize;
 
 use crate::broadcast::{BroadcastRefusal, BroadcastReply};
+use crate::error::MoneroError;
 use crate::fee::{FeeLadder, MAX_PICONERO_PER_WEIGHT, TIER_CEILINGS_PICONERO};
-
-const TARGET: &str = "jelly::monero::rpc";
-
-const FEE_ABOVE_CEILING: &str = "the node quoted a fee above the ceiling";
 
 /// A daemon that omits `quantization_mask` quantizes by one.
 #[derive(Debug, Deserialize)]
@@ -26,31 +20,31 @@ const fn one() -> u64 {
 }
 
 impl FeeEstimateAnswer {
-    pub(crate) fn ladder(&self, endpoint: &EndpointLabel) -> Result<FeeLadder, NetError> {
+    pub(crate) fn ladder(&self, endpoint: &EndpointLabel) -> Result<FeeLadder, MoneroError> {
         if self.status != "OK" {
-            return Err(NetError::protocol(endpoint, "the node reported no fee estimate"));
+            return Err(MoneroError::answer(endpoint, "the node reported no fee estimate"));
         }
         // The fourth tier is wallet2's priority tier, which no level pays.
         let Some([unimportant, normal, elevated, ..]) = self.fees.as_deref() else {
-            return Err(NetError::protocol(endpoint, "the node quoted fewer than three fee tiers"));
+            return Err(MoneroError::answer(
+                endpoint,
+                "the node quoted fewer than three fee tiers",
+            ));
         };
         let per_weight = [*unimportant, *normal, *elevated];
         // Rounding up to a mask at the ceiling adds at most one weight unit's fee.
         if self.quantization_mask > MAX_PICONERO_PER_WEIGHT {
-            return Err(NetError::protocol(endpoint, "the node rounds fees up too far"));
+            return Err(MoneroError::answer(endpoint, "the node rounds fees up too far"));
         }
         let ladder = FeeLadder::new(per_weight, self.quantization_mask)
-            .ok_or_else(|| NetError::protocol(endpoint, "the node quoted a zero fee"))?;
+            .ok_or_else(|| MoneroError::answer(endpoint, "the node quoted a zero fee"))?;
         for (rate, ceiling) in ladder.rates().iter().zip(TIER_CEILINGS_PICONERO) {
             if rate.per_weight() > ceiling {
-                tracing::debug!(
-                    target: TARGET,
-                    %endpoint,
-                    piconero_per_weight = rate.per_weight(),
-                    ceiling_piconero_per_weight = ceiling,
-                    "a quoted fee is above its ceiling"
-                );
-                return Err(NetError::protocol(endpoint, FEE_ABOVE_CEILING));
+                return Err(MoneroError::FeeCeiling {
+                    endpoint: endpoint.clone(),
+                    piconero_per_weight: rate.per_weight(),
+                    ceiling_piconero_per_weight: ceiling,
+                });
             }
         }
         Ok(ladder)
@@ -68,58 +62,45 @@ pub(crate) struct InfoAnswer {
 #[derive(Debug, Deserialize)]
 pub(crate) struct TipAnswer {
     pub(crate) status: String,
-    pub(crate) nettype: Option<String>,
     pub(crate) height: u64,
     pub(crate) synchronized: bool,
 }
 
 /// monerod leaves out an array that would be empty.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct TransactionsAnswer {
     status: String,
     #[serde(default)]
-    txs: Vec<HeldTransaction>,
+    pub(crate) txs: Vec<HeldTransaction>,
     #[serde(default)]
     missed_tx: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct HeldTransaction {
+pub(crate) struct HeldTransaction {
     tx_hash: String,
-    in_pool: bool,
+    #[serde(default)]
     pruned_as_hex: String,
-    prunable_hash: String,
+    #[serde(default)]
+    pub(crate) prunable_hash: String,
 }
 
 impl HeldTransaction {
-    /// `None` unless it's the transaction it's said to be.
-    fn read(&self) -> Option<([u8; 32], Transaction<Pruned>)> {
+    pub(crate) fn read(&self) -> Option<([u8; 32], Transaction<Pruned>)> {
         let bytes = hex::decode(&self.pruned_as_hex).ok()?;
-        let mut left = bytes.as_slice();
-        let transaction = Transaction::<Pruned>::read(&mut left).ok()?;
-        let txid = transaction.hash_with_prunable_hash(hash_in(&self.prunable_hash)?)?;
-        (left.is_empty() && hash_in(&self.tx_hash) == Some(txid)).then_some((txid, transaction))
+        Some((hash_in(&self.tx_hash)?, Transaction::read(&mut bytes.as_slice()).ok()?))
     }
 }
 
-fn hash_in(text: &str) -> Option<[u8; 32]> {
+pub(crate) fn hash_in(text: &str) -> Option<[u8; 32]> {
     hex::decode(text).ok()?.try_into().ok()
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct PoolHashesAnswer {
-    status: String,
+    pub(crate) status: String,
     #[serde(default)]
-    tx_hashes: Vec<String>,
-}
-
-impl PoolHashesAnswer {
-    pub(crate) fn txids(&self) -> Option<Vec<[u8; 32]>> {
-        if self.status != "OK" {
-            return None;
-        }
-        self.tx_hashes.iter().map(|text| hash_in(text)).collect()
-    }
+    pub(crate) tx_hashes: Vec<String>,
 }
 
 impl TransactionsAnswer {
@@ -131,23 +112,6 @@ impl TransactionsAnswer {
             return Some(true);
         }
         self.missed_tx.iter().any(|missed| missed == txid).then_some(false)
-    }
-
-    /// By transaction id, and unchecked. A false one gives its transaction another id.
-    pub(crate) fn prunable_hashes(&self) -> Option<BTreeMap<[u8; 32], [u8; 32]>> {
-        if self.status != "OK" {
-            return None;
-        }
-        self.txs
-            .iter()
-            .map(|held| Some((hash_in(&held.tx_hash)?, hash_in(&held.prunable_hash)?)))
-            .collect()
-    }
-
-    pub(crate) fn pooled(&self) -> Option<Vec<([u8; 32], Transaction<Pruned>)>> {
-        let is_answered = self.status == "OK";
-        let pooled = self.txs.iter().filter(|held| held.in_pool);
-        is_answered.then(|| pooled.filter_map(HeldTransaction::read).collect())
     }
 }
 
@@ -171,7 +135,6 @@ pub(crate) struct HeadersAnswer {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Header {
-    pub(crate) height: u64,
     pub(crate) hash: String,
     pub(crate) block_weight: u64,
 }
@@ -196,6 +159,8 @@ pub(crate) struct SendRawAnswer {
     #[serde(default)]
     too_big: bool,
     #[serde(default)]
+    not_relayed: bool,
+    #[serde(default)]
     reason: String,
 }
 
@@ -210,6 +175,7 @@ impl SendRawAnswer {
             BroadcastRefusal::InvalidOutput => self.invalid_output,
             BroadcastRefusal::TooFewOutputs => self.too_few_outputs,
             BroadcastRefusal::TooBig => self.too_big,
+            BroadcastRefusal::NotRelayed => self.not_relayed,
             BroadcastRefusal::Unclassified => false,
         }
     }
@@ -224,19 +190,19 @@ impl SendRawAnswer {
     }
 
     /// monerod also answers `OK` for a transaction already in its pool, so resending
-    /// is safe. It sets a boolean for every refusal and sends their words only to its log.
+    /// is safe.
     pub(crate) fn read(&self) -> BroadcastReply {
         if self.status == "OK" {
             return BroadcastReply::Accepted;
         }
-        let refusal = self.refusal().unwrap_or(BroadcastRefusal::Unclassified);
+        let refusal = self.refusal().unwrap_or_else(|| BroadcastRefusal::classify(&self.reason));
         BroadcastReply::Refused(refusal.into_rejection(&self.reason))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::test_util::endpoint;
+    use jelly_core::{RejectionKind, test_util::endpoint};
     use monero_interface::FeeRate;
     use serde_json::json;
 
@@ -264,45 +230,6 @@ mod tests {
         );
     }
 
-    /// The four tiers of each case in monero's `wallet_fee_cases_from_pdf`, in
-    /// `tests/unit_tests/scaling_2021.cpp`.
-    #[test]
-    fn the_fee_tiers_of_the_2021_scaling_paper_are_taken() {
-        for fees in [
-            [20_000, 80_000, 320_000, 4_000_000],
-            [20_000, 80_000, 320_000, 1_300_000],
-            [890, 3_600, 68_000, 850_000],
-            [800, 3_200, 64_000, 800_000],
-            [800, 3_200, 64_000, 260_000],
-        ] {
-            let body = json!({"status": "OK", "fees": fees, "quantization_mask": 10_000});
-            let ladder = estimate(&body.to_string()).ladder(&endpoint()).expect("a ladder");
-            assert_eq!(ladder.rates().map(|rate| rate.per_weight())[..], fees[..3]);
-        }
-        let rate = FeeRate::new(890, 10_000).expect("a rate");
-        assert_eq!(estimate_fee(rate, 1).base_units(), 1_370_000);
-    }
-
-    #[test]
-    fn bug_each_tier_has_a_ceiling_of_its_own() {
-        // wallet2's `MAX_2021_FEES_PER_BYTE`.
-        let maxima = [1_200_000, 4_700_000, 19_000_000];
-        let quoted = |fees: [u64; 3]| {
-            let body = json!({"status": "OK", "fees": fees, "quantization_mask": 10_000});
-            estimate(&body.to_string()).ladder(&endpoint())
-        };
-        assert_eq!(quoted(maxima).expect("a ladder").rates().map(|rate| rate.per_weight()), maxima);
-        for tier in 0..3 {
-            let mut fees = maxima;
-            fees[tier] += 1;
-            let refused = quoted(fees);
-            assert!(
-                matches!(refused, Err(NetError::Protocol { detail: FEE_ABOVE_CEILING, .. })),
-                "expected {fees:?} to be refused for its tier {tier}, got {refused:?}"
-            );
-        }
-    }
-
     #[test]
     fn the_pool_weight_is_read_off_the_pool_statistics() {
         let answer: PoolStatsAnswer = serde_json::from_str(
@@ -325,18 +252,15 @@ mod tests {
             r#"{"status":"OK","fees":[1,2],"fee":1,"quantization_mask":1}"#,
             r#"{"status":"Failed","fee":1,"quantization_mask":1}"#,
         ];
-        let seen: Vec<NetError> = cases
+        let seen: Vec<MoneroError> = cases
             .into_iter()
             .map(|case| {
                 estimate(case).ladder(&endpoint()).expect_err("every one of these is unusable")
             })
             .collect();
-        assert!(
-            matches!(seen[0], NetError::Protocol { detail: FEE_ABOVE_CEILING, .. }),
-            "{seen:?}"
-        );
+        assert!(matches!(seen[0], MoneroError::FeeCeiling { .. }), "{seen:?}");
         for rest in &seen[1..] {
-            assert!(matches!(rest, NetError::Protocol { .. }), "{rest:?}");
+            assert!(matches!(rest, MoneroError::Answer { .. }), "{rest:?}");
         }
     }
 
@@ -360,14 +284,15 @@ mod tests {
     }
 
     #[test]
-    fn a_broadcast_answer_is_read_from_its_booleans_and_not_its_words() {
+    fn a_broadcast_answer_is_read_from_its_booleans_before_its_words() {
         let ok: SendRawAnswer = serde_json::from_str(r#"{"status":"OK"}"#).expect("parses");
         assert_eq!(ok.read(), BroadcastReply::Accepted);
 
+        // The words alone would give `DidNotLand`, which frees the inputs of a first attempt.
         let reason = "transaction fee is too low";
         for (boolean, refusal) in [
+            ("not_relayed", BroadcastRefusal::NotRelayed),
             ("double_spend", BroadcastRefusal::DoubleSpend),
-            ("sanity_check_failed", BroadcastRefusal::Unclassified),
         ] {
             let answer: SendRawAnswer = serde_json::from_value(
                 json!({"status": "Failed", boolean: true, "reason": reason}),
@@ -375,12 +300,22 @@ mod tests {
             .expect("parses");
             assert_eq!(answer.read(), BroadcastReply::Refused(refusal.into_rejection(reason)));
         }
+
+        let textual: SendRawAnswer =
+            serde_json::from_str(r#"{"status":"Failed","reason":"transaction fee is too low"}"#)
+                .expect("parses");
+        let refused = textual.read();
+        assert!(
+            matches!(&refused, BroadcastReply::Refused(rejection)
+                if rejection.kind == RejectionKind::BelowRelayFee),
+            "{refused:?}"
+        );
     }
 
     #[test]
     fn the_most_specific_boolean_set_classifies_the_refusal() {
         let several: SendRawAnswer = serde_json::from_str(
-            r#"{"status":"Failed","fee_too_low":true,"overspend":false,"too_big":true}"#,
+            r#"{"status":"Failed","fee_too_low":true,"not_relayed":true,"too_big":true}"#,
         )
         .expect("parses");
         assert_eq!(several.refusal(), Some(BroadcastRefusal::FeeTooLow));

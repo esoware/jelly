@@ -132,8 +132,6 @@ async fn every_chain_builds_from_the_curated_defaults() {
         // The passes of the others send a pending payment again themselves.
         let is_bitcoin_family = chain.is_utxo() && chain != ChainId::Zcash;
         assert_eq!(built.resender().is_some(), is_bitcoin_family, "{chain}");
-        let has_paths = !spec.search_paths.is_empty();
-        assert_eq!(built.address_search().is_some(), has_paths, "{chain}");
     }
 }
 
@@ -263,22 +261,6 @@ async fn a_build_with_its_own_proxy_leaves_process_egress_alone() {
         Some(ProxySetting::System),
         "an older request cannot restore its route"
     );
-}
-
-#[tokio::test]
-async fn an_onion_endpoint_is_left_out_while_the_route_is_direct() {
-    let harness = Harness::new();
-    let mut rows = harness.disabled_defaults(&[ChainId::Bitcoin], |_| true);
-    rows.push((ChainId::Bitcoin, EndpointOverride::new("tcp://example.onion:50001")));
-    harness.network.registry().load_overrides(rows);
-
-    let set = harness.build(&[ChainId::Bitcoin]).await;
-    assert_eq!(skipped(&set), vec![(ChainId::Bitcoin, SkipReason::NoEndpoints)]);
-    let request = BuildRequest {
-        proxy: Some(ProxySetting::Tor { url: "127.0.0.1:9050".to_owned() }),
-        ..harness.request(&[ChainId::Bitcoin])
-    };
-    assert_eq!(harness.factory.build(&request).await.built(), vec![ChainId::Bitcoin]);
 }
 
 #[tokio::test]

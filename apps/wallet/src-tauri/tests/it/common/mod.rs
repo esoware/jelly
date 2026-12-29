@@ -2,16 +2,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use jelly_core::{SecretText, SystemClock};
+use jelly_core::SystemClock;
 use jelly_engine::test_util;
 use jelly_lib::{ShellConfig, ShellDeps};
 use jelly_vault::test_util::MemoryKeyStore;
+use secrecy::SecretString;
 use serde_json::Value;
 
 pub(crate) const PASSWORD: &str = "correct horse battery staple";
 
-pub(crate) fn secret(value: &str) -> SecretText {
-    SecretText::new(value.to_owned())
+pub(crate) fn secret(value: &str) -> SecretString {
+    SecretString::from(value.to_owned())
 }
 
 pub(crate) fn manifest_dir() -> PathBuf {

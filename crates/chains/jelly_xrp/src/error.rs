@@ -1,4 +1,4 @@
-use jelly_core::{Amount, ChainError, ClockError, CoreError, FailureKind, KeyError, SendBookError};
+use jelly_core::{Amount, ChainError, ClockError, CoreError, FailureKind, KeyError};
 use jelly_net::NetError;
 
 use crate::config::{MAX_FEE_DROPS, XRP};
@@ -10,18 +10,16 @@ pub enum XrpError {
     Net(#[from] NetError),
     #[error("{0}")]
     Invalid(&'static str),
-    #[error("the XRP payment expired before it was sent")]
-    Expired,
     #[error("the XRP node returned an invalid response")]
     Protocol,
     #[error("Wait for the pending XRP payment to finish before sending again.")]
     Busy,
-    #[error("insufficient XRP for the payment and its fee")]
+    #[error("insufficient XRP after the account reserve")]
     Funds { needed_drops: u64, available_drops: u64 },
     #[error(
-        "XRP accounts must keep a reserve, which is {} for yours. {}",
+        "This XRP account must keep a reserve of {}. You can send at most {}.",
         xrp_text(*reserve_drops),
-        sendable_text(*sendable_drops)
+        xrp_text(*sendable_drops)
     )]
     Reserve { reserve_drops: u64, sendable_drops: u64 },
     #[error(
@@ -36,32 +34,24 @@ pub enum XrpError {
     Key(#[from] KeyError),
     #[error("XRP state storage failed")]
     Storage(#[from] CoreError),
-    #[error(transparent)]
-    Sends(#[from] SendBookError),
     #[error("the system clock is unusable")]
     Clock(#[from] ClockError),
     #[error("internal: {0}")]
     Internal(&'static str),
 }
 
-/// Every server answered, and none keeps the ledgers asked for.
-pub(crate) fn is_missing_everywhere(error: &NetError) -> bool {
-    matches!(error, NetError::AllFailed { attempts, .. }
-        if attempts.iter().all(|attempt| attempt.kind == FailureKind::MissingData))
-}
-
-fn sendable_text(sendable_drops: u64) -> String {
-    if sendable_drops == 0 {
-        String::from("Nothing is left above it to send.")
-    } else {
-        format!("You can send up to {}.", xrp_text(sendable_drops))
-    }
-}
-
 impl XrpError {
-    /// No endpoint can have acted on the request.
-    pub(crate) const fn is_unsent(&self) -> bool {
-        matches!(self, Self::Net(inner) if inner.is_unsent())
+    pub(crate) fn is_missing_ledgers(&self) -> bool {
+        matches!(self, Self::Net(NetError::AllFailed { attempts, .. })
+            if attempts.iter().all(|attempt| attempt.kind == FailureKind::MissingData))
+    }
+
+    /// No server has the payment or may still relay it. rippled can hold one that it refused for
+    /// now, which reads as a rate limit.
+    pub(crate) fn is_unsent(&self) -> bool {
+        matches!(self, Self::Net(error) if error.is_unsent()
+            && !matches!(error, NetError::AllFailed { attempts, .. }
+                if attempts.iter().any(|attempt| attempt.kind == FailureKind::RateLimited)))
     }
 }
 
@@ -69,7 +59,6 @@ impl From<XrpError> for ChainError {
     fn from(error: XrpError) -> Self {
         match error {
             XrpError::Net(source) => source.into(),
-            XrpError::Expired => Self::Expired,
             error @ (XrpError::Invalid(_)
             | XrpError::Busy
             | XrpError::Reserve { .. }
@@ -83,7 +72,6 @@ impl From<XrpError> for ChainError {
             },
             XrpError::Key(source) => Self::internal("XRP signing failed", source),
             XrpError::Storage(source) => source.into(),
-            XrpError::Sends(source) => source.into(),
             XrpError::Clock(source) => Self::internal("XRP clock", source),
             XrpError::Internal(context) => Self::internal_without_source(context),
         }

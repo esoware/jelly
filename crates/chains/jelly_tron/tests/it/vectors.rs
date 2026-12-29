@@ -1,9 +1,9 @@
 use jelly_core::ChainAdapter as _;
-use jelly_tron::{Route, TronConfig, test_util::raw_data_hex};
+use jelly_tron::{Route, TronConfig};
 
 use crate::common::{
-    Answer, FakeNode, Harness, USDT_ASSET, account, base, canonical, detail, fixture, recorded,
-    request, transfer_arguments, watched,
+    Answer, FakeNode, Harness, USDT_ASSET, account, base, canonical, detail, fixture, raw_data_hex,
+    recorded, request, transfer_arguments, watched,
 };
 
 #[tokio::test]

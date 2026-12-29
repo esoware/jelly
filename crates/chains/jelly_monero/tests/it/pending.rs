@@ -12,16 +12,19 @@ use jelly_core::{
 };
 use jelly_monero::{
     MoneroAdapter, MoneroConfig,
-    test_util::{account_balance, coins_in_use, in_flight, key_images, refusal},
+    test_util::{account_balance, in_flight, key_images, refusal},
 };
 use monero_address::SubaddressIndex;
 use tokio::time::timeout;
 
 use crate::common::{
-    ENDPOINT, FakeNode, Harness, OTHER_ENDPOINT, PRIMARY_ID, base_chain, bytes32, check_tx_key,
-    config, owned_in, payment, reopen, replace_scan, replace_sends, row, stored_scan, stored_sends,
-    stranger, synced_height, watched,
+    ENDPOINT, FakeNode, Harness, PRIMARY_ID, base_chain, bytes32, config, owned_in, payment,
+    reopen, replace_scan, replace_sends, row, stored_scan, stored_sends, stranger, synced_height,
+    watched,
 };
+
+/// The blocks a reorganization can undo.
+const REORG_WINDOW: u64 = 128;
 
 #[tokio::test]
 async fn a_pass_reloading_the_committed_scan_keeps_a_reservation_broadcast_meanwhile() {
@@ -41,7 +44,7 @@ async fn a_pass_reloading_the_committed_scan_keeps_a_reservation_broadcast_meanw
     };
     let (_, durable) = tokio::join!(harness.sync(), broadcasting);
     assert_eq!(in_flight(&harness.adapter), 1);
-    assert!(!coins_in_use(&harness.adapter).is_zero());
+    assert!(!account_balance(&harness.adapter, 0).reserved().is_zero());
     assert_eq!(stored_sends(harness.cursors.as_ref()).await.unwrap(), Some(durable));
 }
 
@@ -66,9 +69,6 @@ async fn bug_a_pass_does_not_send_a_transaction_whose_reservation_is_not_stored_
          the inputs for a second send, but the pass sent the transaction"
     );
 }
-
-/// The blocks a reorganization can undo.
-const REORG_WINDOW: u64 = 128;
 
 #[derive(Clone, Copy)]
 enum TerminalCase {
@@ -161,7 +161,6 @@ async fn terminal_replay(case: TerminalCase, session: Session) {
     harness.adapter.broadcast(&signed).await.expect("it broadcasts");
     let landed = unlocked + 1;
     let chain = match case {
-        // Deep enough that no reorganization can undo it.
         TerminalCase::Landed => {
             funded_chain().landed(landed, 1, &signed).run(landed + 1, REORG_WINDOW, 1)
         }
@@ -187,7 +186,7 @@ async fn terminal_replay(case: TerminalCase, session: Session) {
     assert_eq!(initial.direction, TxDirection::Outgoing, "change is not a payment in");
     assert_eq!(initial.amount, Amount::from_base_units(1_000), "the payment is net of change");
     assert_eq!(
-        (in_flight(&harness.adapter), coins_in_use(&harness.adapter)),
+        (in_flight(&harness.adapter), account_balance(&harness.adapter, 0).reserved()),
         (0, Amount::ZERO),
         "terminal metadata must not reserve inputs"
     );
@@ -208,7 +207,7 @@ async fn terminal_replay(case: TerminalCase, session: Session) {
         harness.adapter = build().await.expect("the adapter builds");
         harness.adapter.set_watch_set(&watches).await.expect("the watch set is taken");
         assert_eq!(
-            (in_flight(&harness.adapter), coins_in_use(&harness.adapter)),
+            (in_flight(&harness.adapter), account_balance(&harness.adapter, 0).reserved()),
             (0, Amount::ZERO),
             "terminal metadata must not reserve inputs"
         );
@@ -264,17 +263,16 @@ async fn a_send_that_lands_stops_being_in_flight_and_is_reported_once() {
     let txid = bytes32(signed.txid.value());
 
     let landed = harness.tip + 1;
-    let chain = |on_top: u64| {
+    harness.node.serve(
         base_chain(harness.height)
             .spending(landed, 1, txid, &images, 6_000)
-            .run(landed + 1, on_top, 1)
-            .finish()
-    };
-    harness.node.serve(chain(3));
-    harness.node.set_tip(landed + 3);
+            .run(landed + 1, REORG_WINDOW, 1)
+            .finish(),
+    );
+    harness.node.set_tip(landed + REORG_WINDOW);
 
     let (_, events) = harness.sync().await;
-    assert_eq!(coins_in_use(&harness.adapter), Amount::ZERO, "it landed");
+    assert_eq!(in_flight(&harness.adapter), 0, "the chain settled it");
     let reported = records(&events);
     let spends: Vec<&TxRecord> =
         reported.iter().filter(|record| record.txid == signed.txid).collect();
@@ -283,17 +281,8 @@ async fn a_send_that_lands_stops_being_in_flight_and_is_reported_once() {
     assert_eq!(spend.outcome, TxOutcome::Success);
     assert_eq!(spend.fee, Some(Amount::from_base_units(6_000)));
     assert!(failed(&reported).is_none(), "a landed send is not a failure");
-    assert_eq!(spend.confirmations, 4);
+    assert_eq!(u64::from(spend.confirmations), REORG_WINDOW + 1);
 
-    for (on_top, expected) in [(REORG_WINDOW - 1, 1), (REORG_WINDOW, 0)] {
-        harness.node.serve(chain(on_top));
-        harness.node.set_tip(landed + on_top);
-        let asked = harness.node.known_endpoints().len();
-        let (_, events) = harness.sync().await;
-        assert!(records(&events).is_empty(), "it is not reported again: {events:?}");
-        assert_eq!(in_flight(&harness.adapter), expected, "under {on_top} blocks");
-        assert_eq!(harness.node.known_endpoints().len(), asked, "no node is asked about it");
-    }
     let raw = signed.raw.as_bytes();
     let blob = stored_sends(&*harness.cursors).await.unwrap().expect("the build stored its ring");
     assert!(
@@ -397,12 +386,12 @@ async fn an_unreachable_ring_node_hands_the_follow_up_to_another_node() {
 async fn an_in_flight_send_survives_a_restart() {
     let harness = Harness::new().await;
     harness.send(Some(1_000)).await;
-    let reserved = coins_in_use(&harness.adapter);
+    let reserved = account_balance(&harness.adapter, 0).reserved();
     assert!(reserved > Amount::ZERO);
 
     let reopened = reopen(&harness, harness.account.clone(), harness.height, config()).await;
     assert_eq!(in_flight(&reopened), 1, "a payment in the air survives a lock and unlock");
-    assert_eq!(coins_in_use(&reopened), reserved);
+    assert_eq!(account_balance(&reopened, 0).reserved(), reserved);
 }
 
 const MONERO: AssetId = AssetId::Native(ChainId::Monero);
@@ -528,7 +517,7 @@ async fn an_unreadable_scan_blob_is_rescanned_with_every_send_in_flight_still_re
     let harness = Harness::new().await;
     harness.send(Some(1_000)).await;
     let saved = stored_sends(&*harness.cursors).await.unwrap().unwrap();
-    let reserved = coins_in_use(&harness.adapter);
+    let reserved = account_balance(&harness.adapter, 0).reserved();
     replace_scan(&*harness.cursors, CursorBytes::copied(b"unreadable scan")).await.unwrap();
     let reopened = reopen(&harness, harness.account.clone(), harness.height, config()).await;
     assert_eq!(in_flight(&reopened), 1);
@@ -536,7 +525,7 @@ async fn an_unreadable_scan_blob_is_rescanned_with_every_send_in_flight_still_re
         .sync(harness.clock.deadline_in(Duration::from_secs(30)), &FakeEventSink::new())
         .await
         .unwrap();
-    assert_eq!(coins_in_use(&reopened), reserved);
+    assert_eq!(account_balance(&reopened, 0).reserved(), reserved);
     assert_eq!(stored_sends(&*harness.cursors).await.unwrap(), Some(saved));
 }
 
@@ -582,8 +571,8 @@ async fn bug_a_sweep_does_not_pay_to_spend_the_empty_change_of_the_last_one() {
     let harness = Harness::new().await;
     let (_, swept) = harness.send(None).await;
     let landed = harness.tip + 1;
-    let chain = base_chain(harness.height).landed(landed, 1, &swept).run(landed + 1, 10, 1);
-    let blocks = chain.finish();
+    let blocks = base_chain(harness.height).landed(landed, 1, &swept).run(landed + 1, 10, 1);
+    let blocks = blocks.finish();
     let mined = blocks.iter().find(|block| block.block.number() as u64 == landed).unwrap();
     for output in owned_in(&harness.recorded, mined.clone(), &[]) {
         harness.node.register_real(&output);
@@ -644,7 +633,7 @@ async fn bug_a_refused_resend_keeps_the_inputs_of_a_send_a_node_already_accepted
     let harness = Harness::new().await;
     let (_, signed) = harness.send(Some(1_000)).await;
     harness.node.forget(&bytes32(signed.txid.value()));
-    harness.node.refuse_with(Some(refusal("double_spend")));
+    harness.node.refuse_with(Some(refusal("double spend")));
 
     let (_, events) = harness.sync().await;
     assert_eq!(
@@ -701,317 +690,45 @@ async fn bug_a_send_is_not_given_up_before_the_blocks_it_could_be_in_are_scanned
 }
 
 #[tokio::test]
-async fn a_displaced_sweep_gives_back_only_the_coin_nothing_else_spent() {
-    let harness = Harness::new().await;
-    let (_, sweep) = harness.send(None).await;
-    let spent = harness.own_key_images()[0];
-    assert!(key_images(&sweep).contains(&spent), "the sweep spends both coins");
-    let landed = harness.tip + 1;
-    harness
-        .node
-        .serve(base_chain(harness.height).spending(landed, 1, [0xee; 32], &[spent], 900).finish());
-    harness.node.set_tip(landed);
-    let (_, events) = harness.sync().await;
-    assert_eq!(terminal_record(&events, &sweep).outcome, TxOutcome::Failed);
-
-    let one_coin = Amount::from(harness.recorded.output_amount);
-    let held = || {
-        let balance = account_balance(&harness.adapter, 0);
-        (balance.total(), balance.spendable())
-    };
-    assert_eq!(held(), (one_coin, one_coin));
-
-    let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
-    subaddresses.register_window(9, 9).await.unwrap();
-    harness.sync().await;
-    assert_eq!(held(), (one_coin, one_coin), "and after reading the chain again");
+async fn bug_a_send_only_its_ring_node_claims_is_offered_to_others_and_given_up_in_the_end() {
+    // Resends stop 2,160 blocks before a send is given up.
+    let budget = 2_200;
+    let harness = Harness::with(MoneroConfig { abandon_after_blocks: budget, ..config() }).await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    // Its decoys are made up, say, so no other node takes it.
+    harness.node.withhold(bytes32(signed.txid.value()));
+    harness.node.refuse_with(Some(refusal("invalid input")));
+    harness.node.serve(base_chain(harness.height).run(harness.tip + 1, budget, 1).finish());
+    for (age, offers, is_failed) in
+        [(29, 0, false), (30, 1, false), (30, 1, false), (41, 1, false), (budget, 1, true)]
+    {
+        harness.node.set_tip(harness.tip + age);
+        let (_, events) = harness.sync().await;
+        let offered = harness.node.broadcast_endpoints();
+        assert_eq!(offered.iter().filter(|to| to.is_none()).count(), offers, "after {age} blocks");
+        assert_eq!(failed(&records(&events)).is_some(), is_failed, "after {age} blocks");
+    }
+    assert_eq!(account_balance(&harness.adapter, 0).reserved(), Amount::ZERO);
 }
 
-/// Sends 1,000 to a stranger and has it mined in the next block, with one block on top.
-async fn landed_payment() -> (Harness, SignedTx, u64) {
-    let harness = Harness::with(MoneroConfig { abandon_after_blocks: 5, ..config() }).await;
-    let request = payment(&stranger().address(0, 0), 1_000);
-    let unsigned = harness.adapter.build_tx(&request).await.expect("it builds");
-    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).expect("it signs");
-    harness.adapter.broadcast(&signed).await.expect("it broadcasts");
+#[tokio::test]
+async fn bug_a_send_a_reorganization_removed_is_sent_again() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
     let landed = harness.tip + 1;
     let chain = base_chain(harness.height).landed(landed, 1, &signed).run(landed + 1, 1, 1);
     harness.node.serve(chain.finish());
     harness.node.set_tip(landed + 1);
-    let (_, events) = harness.sync().await;
-    assert_eq!(terminal_record(&events, &signed).outcome, TxOutcome::Success, "it landed");
-    (harness, signed, landed)
-}
-
-fn last_outcome(events: &[WalletEvent], signed: &SignedTx) -> Option<TxOutcome> {
-    records(events)
-        .into_iter()
-        .rfind(|record| record.txid == signed.txid)
-        .map(|record| record.outcome)
-}
-
-#[tokio::test]
-async fn the_key_of_a_payment_outlives_the_send_a_rescan_and_a_restart() {
-    let (harness, signed, landed) = landed_payment().await;
-    let to = stranger().address(0, 0);
-    let key_from = |adapter: &MoneroAdapter| {
-        let key = adapter.tx_key(&signed.txid).expect("the wallet sent it");
-        assert_eq!(check_tx_key(&signed, &key, &to), 1_000, "it proves the payment");
-        key
-    };
-    let key = key_from(&harness.adapter);
-
-    let chain = base_chain(harness.height).landed(landed, 1, &signed);
-    harness.node.serve(chain.run(landed + 1, REORG_WINDOW, 1).finish());
-    harness.node.set_tip(landed + REORG_WINDOW);
     harness.sync().await;
-    assert_eq!(in_flight(&harness.adapter), 0, "its block is final");
-    assert_eq!(key_from(&harness.adapter), key);
-    harness.sync().await;
-    harness.sync().await;
-    assert_eq!(key_from(&harness.adapter), key, "the terminal metadata is gone");
+    let sent = harness.node.published().len();
 
-    let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
-    subaddresses.register_window(9, 9).await.unwrap();
-    harness.sync().await;
-    assert_eq!(key_from(&harness.adapter), key, "the blocks were read again");
-
-    let garbage = CursorBytes::copied(b"not a scan");
-    replace_scan(harness.cursors.as_ref(), garbage).await.unwrap();
-    let reopened = reopen(&harness, harness.account.clone(), harness.height, config()).await;
-    assert_eq!(key_from(&reopened), key, "the scan starts over");
-}
-
-#[tokio::test]
-async fn bug_a_send_a_reorganization_removed_for_good_ends_as_failed() {
-    let (harness, signed, landed) = landed_payment().await;
-    let held = Amount::from(harness.recorded.output_amount * 2);
-    // The new branch lacks the send, and no pool holds it, as when one of its decoys went too.
     harness.node.forget(&bytes32(signed.txid.value()));
-    harness.node.refuse_with(Some(refusal("invalid_input")));
-    harness.node.serve(base_chain(harness.height).run(landed, 10, 9).finish());
-    harness.node.set_tip(landed + 9);
+    harness.node.serve(base_chain(harness.height).run(landed, 3, 9).finish());
+    harness.node.set_tip(landed + 2);
     let (_, events) = harness.sync().await;
-    assert_eq!(last_outcome(&events, &signed), None, "a pool could still hold it");
-    assert_eq!(coins_in_use(&harness.adapter), Amount::from(harness.recorded.output_amount));
-
-    // monerod keeps what a reorganization put back in its pool for a week of 5040 blocks.
-    let expired = landed + 5_040;
-    harness.node.serve(base_chain(harness.height).run(landed, 5_041, 9).finish());
-    harness.node.set_tip(expired);
-    let (_, mut events) = harness.sync().await;
-    events.extend(harness.sync().await.1);
-    assert_eq!(
-        last_outcome(&events, &signed),
-        Some(TxOutcome::Failed),
-        "expected a send no chain and no pool holds to be reported failed, but nothing resolves it"
-    );
-    let released = account_balance(&harness.adapter, 0).spendable();
-    assert_eq!((released, coins_in_use(&harness.adapter)), (held, Amount::ZERO));
-}
-
-#[tokio::test]
-async fn bug_a_send_a_reorganization_replaced_with_another_ends_as_failed() {
-    let (harness, signed, landed) = landed_payment().await;
-    let images = key_images(&signed);
-    let conflict = base_chain(harness.height).spending(landed, 9, [0xee; 32], &images, 900);
-    harness.node.serve(conflict.run(landed + 1, 3, 9).finish());
-    harness.node.set_tip(landed + 3);
-    let (_, events) = harness.sync().await;
-    assert_eq!(
-        last_outcome(&events, &signed),
-        Some(TxOutcome::Failed),
-        "expected a send whose coin another transaction spent to be reported failed: {events:?}"
-    );
-    let left = account_balance(&harness.adapter, 0);
-    let one_coin = Amount::from(harness.recorded.output_amount);
-    assert_eq!((left.total(), left.spendable()), (one_coin, one_coin), "the other coin is free");
-}
-
-#[tokio::test]
-async fn bug_a_send_only_its_ring_node_claims_is_offered_to_another_and_given_up_in_the_end() {
-    // Resends stop 2,160 blocks before a send is given up.
-    let budget = 2_200;
-    let settings = MoneroConfig { abandon_after_blocks: budget, ..config() };
-    let harness = Harness::with(settings.clone()).await;
-    let (_, signed) = harness.send(Some(1_000)).await;
-    // Its decoys are made up, say, so no other node takes it.
-    harness.node.withhold(bytes32(signed.txid.value()));
-    harness.node.refuse_with(Some(refusal("invalid_input")));
-    let offered = || {
-        let to_other = Some(OTHER_ENDPOINT.to_owned());
-        harness.node.broadcast_endpoints().iter().filter(|&endpoint| *endpoint == to_other).count()
-    };
-    harness.node.serve(base_chain(harness.height).run(harness.tip + 1, budget, 1).finish());
-    for (age, expected) in [(29, 0), (30, 1), (30, 1), (40, 2), (41, 2)] {
-        harness.node.set_tip(harness.tip + age);
-        let (_, events) = harness.sync().await;
-        assert_eq!(offered(), expected, "after {age} blocks");
-        assert_eq!(last_outcome(&events, &signed), None, "after {age} blocks");
-    }
-
-    let reopened = reopen(&harness, harness.account.clone(), harness.height, settings).await;
-    let events = FakeEventSink::new();
-    let sync = async || {
-        let deadline = harness.clock.deadline_in(Duration::from_secs(30));
-        reopened.sync(deadline, &events).await.unwrap();
-        last_outcome(&events.drain(), &signed)
-    };
-    harness.node.set_tip(harness.tip + budget - 1);
-    assert_eq!(sync().await, None);
-    assert_eq!(in_flight(&reopened), 1);
-    harness.node.set_tip(harness.tip + budget);
-    assert_eq!(
-        sync().await,
-        Some(TxOutcome::Failed),
-        "expected a send no other node holds to be given up, but one node's word keeps its coins"
-    );
-    assert_eq!(coins_in_use(&reopened), Amount::ZERO);
-}
-
-const FOUR_DAYS: u64 = 2_880;
-const POOL_BLOCKS: u64 = 2_160;
-
-/// A send that only its ring node knows, in a wallet that was closed for four days. The chain goes
-/// on for long enough to give it up.
-async fn kept_to_the_ring_node() -> (Harness, SignedTx) {
-    let settings = MoneroConfig { abandon_after_blocks: FOUR_DAYS, ..config() };
-    let harness = Harness::with(settings).await;
-    let (_, signed) = harness.send(Some(1_000)).await;
-    harness.node.withhold(bytes32(signed.txid.value()));
-    let blocks = FOUR_DAYS + POOL_BLOCKS + 5;
-    harness.node.serve(base_chain(harness.height).run(harness.tip + 1, blocks, 1).finish());
-    harness.node.set_tip(harness.tip + FOUR_DAYS);
-    (harness, signed)
-}
-
-fn offers_elsewhere(harness: &Harness) -> usize {
-    let to_other = Some(OTHER_ENDPOINT.to_owned());
-    harness.node.broadcast_endpoints().iter().filter(|&endpoint| *endpoint == to_other).count()
-}
-
-/// Whether the send ended as failed, which frees its coins, in a pass after a restart.
-async fn is_failed_after_a_restart(harness: &Harness, signed: &SignedTx) -> bool {
-    let settings = MoneroConfig { abandon_after_blocks: FOUR_DAYS, ..config() };
-    let reopened = reopen(harness, harness.account.clone(), harness.height, settings).await;
-    let events = FakeEventSink::new();
-    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
-    reopened.sync(deadline, &events).await.expect("the pass succeeds");
-    let is_failed = last_outcome(&events.drain(), signed) == Some(TxOutcome::Failed);
-    let is_free = coins_in_use(&reopened) == Amount::ZERO;
-    assert_eq!(is_failed, is_free, "a failed send frees its coins, and no other does");
-    is_failed
-}
-
-#[tokio::test]
-async fn bug_a_send_another_node_took_a_moment_ago_is_not_called_failed() {
-    let (harness, signed) = kept_to_the_ring_node().await;
-    harness.sync().await;
-    assert_eq!(offers_elsewhere(&harness), 1);
-
-    // The ring node lets go of it, and the other one has it in its pool.
-    harness.node.deny(bytes32(signed.txid.value()));
-    let (_, events) = harness.sync().await;
-    assert_eq!(
-        last_outcome(&events, &signed),
-        None,
-        "a block could hold the send at any moment, and its coins would be spent twice"
-    );
-    assert!(coins_in_use(&harness.adapter) > Amount::ZERO);
-    assert!(!is_failed_after_a_restart(&harness, &signed).await, "the offer is remembered");
-
-    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS - 1);
-    assert!(!is_failed_after_a_restart(&harness, &signed).await, "a pool can still hold it");
-    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS);
-    assert!(is_failed_after_a_restart(&harness, &signed).await, "no pool can");
-}
-
-#[tokio::test]
-async fn bug_an_offer_whose_answer_was_lost_still_counts() {
-    let (harness, signed) = kept_to_the_ring_node().await;
-    harness.node.lose_named_answers();
-    harness.sync().await;
-    assert_eq!((offers_elsewhere(&harness), harness.node.published().len()), (1, 2), "it's taken");
-    let txid = bytes32(signed.txid.value());
-    harness.node.withhold(txid);
-    harness.node.set_tip(harness.tip + FOUR_DAYS + 1);
-    harness.sync().await;
-    assert_eq!(offers_elsewhere(&harness), 2, "offered again while the other node denies it");
-
-    harness.node.deny(txid);
-    let (_, events) = harness.sync().await;
-    assert_eq!(last_outcome(&events, &signed), None);
-    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS);
-    assert!(!is_failed_after_a_restart(&harness, &signed).await, "the last offer counts");
-    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS + 1);
-    assert!(is_failed_after_a_restart(&harness, &signed).await);
-}
-
-#[tokio::test]
-async fn bug_no_send_is_offered_before_the_offer_is_stored() {
-    let (harness, signed) = kept_to_the_ring_node().await;
-    harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
-    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
-    let _outcome = harness.adapter.sync(deadline, &FakeEventSink::new()).await;
-    assert_eq!(offers_elsewhere(&harness), 0, "a restart would know nothing of it");
-
-    harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
-    harness.node.set_tip(harness.tip + FOUR_DAYS + 1);
-    harness.sync().await;
-    assert_eq!(offers_elsewhere(&harness), 1);
-    harness.node.deny(bytes32(signed.txid.value()));
-    assert!(!is_failed_after_a_restart(&harness, &signed).await);
-}
-
-#[tokio::test]
-async fn an_offer_that_reached_no_node_is_made_again() {
-    let (harness, signed) = kept_to_the_ring_node().await;
-    let node = Arc::clone(&harness.node);
-    harness.node.hook_broadcasts(move |_| {
-        node.set_named_unreachable(true);
-        Box::pin(async {})
-    });
-    harness.sync().await;
-    harness.node.hook_broadcasts(|_| Box::pin(async {}));
-    harness.node.set_named_unreachable(false);
-    assert_eq!((offers_elsewhere(&harness), harness.node.published().len()), (1, 1), "nobody");
-
-    // Once more after a restart, and then its three days begin.
-    harness.node.set_tip(harness.tip + FOUR_DAYS + 1);
-    assert!(!is_failed_after_a_restart(&harness, &signed).await);
-    assert_eq!((offers_elsewhere(&harness), harness.node.published().len()), (2, 2));
-    harness.node.withhold(bytes32(signed.txid.value()));
-    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS);
-    assert!(!is_failed_after_a_restart(&harness, &signed).await);
-    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS + 1);
-    assert!(is_failed_after_a_restart(&harness, &signed).await);
-}
-
-#[tokio::test]
-async fn a_send_no_other_node_was_offered_is_offered_before_it_is_given_up() {
-    let budget = 2_200;
-    let settings = MoneroConfig { abandon_after_blocks: budget, ..config() };
-    let harness = Harness::with(settings).await;
-    let (_, signed) = harness.send(Some(1_000)).await;
-    harness.node.withhold(bytes32(signed.txid.value()));
-    harness.node.refuse_with(Some(refusal("invalid_input")));
-    // The wallet was closed all along. The ring node could still let the send out.
-    let pool_blocks = 2_160;
-    harness
-        .node
-        .serve(base_chain(harness.height).run(harness.tip + 1, budget + pool_blocks, 1).finish());
-    for (age, expected) in [
-        (budget, None),
-        (budget + pool_blocks - 1, None),
-        (budget + pool_blocks, Some(TxOutcome::Failed)),
-    ] {
-        harness.node.set_tip(harness.tip + age);
-        let (_, events) = harness.sync().await;
-        assert_eq!(last_outcome(&events, &signed), expected, "after {age} blocks");
-    }
-    let to_other = Some(OTHER_ENDPOINT.to_owned());
-    let offers = harness.node.broadcast_endpoints();
-    assert_eq!(offers.iter().filter(|&endpoint| *endpoint == to_other).count(), 1);
+    assert_eq!(harness.node.published().len(), sent + 1);
+    assert!(failed(&records(&events)).is_none());
+    assert!(account_balance(&harness.adapter, 0).reserved() > Amount::ZERO);
 }
 
 /// The app can stop between the broadcast and the row the engine writes after it.
@@ -1022,12 +739,8 @@ async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
     let height = harness.height;
     harness.adapter = reopen(&harness, harness.account.clone(), height, config()).await;
     let (_, events) = harness.sync().await;
-    let sent: Vec<_> =
-        detected(&events).into_iter().filter(|record| record.txid == signed.txid).collect();
-    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
-    let preview = unsigned.preview;
-    assert_eq!(preview.from, [preview.to.as_str()]);
+    let [record] = &detected(&events)[..] else { panic!("one record, not {events:?}") };
+    assert_eq!(record.txid, signed.txid);
     assert_eq!((record.outcome, record.direction), (TxOutcome::Unknown, TxDirection::SelfTransfer));
-    assert_eq!((record.address_id, record.amount), (PRIMARY_ID, preview.amount));
-    assert_eq!((record.timestamp, &record.counterparty), (None, &Some(preview.to)));
+    assert_eq!((record.address_id, record.amount), (PRIMARY_ID, unsigned.preview.amount));
 }

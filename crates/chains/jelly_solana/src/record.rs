@@ -76,31 +76,16 @@ pub(crate) fn of_transaction(
     records
 }
 
-/// The token accounts of `address` a transaction names, with their mints. Its token balances leave the
-/// owner out of a very old one, where the instruction that opened the account still names it.
-pub(crate) fn owned_token_accounts<'a>(
+/// The token accounts a transaction opened for `owner`, with their mints.
+pub(crate) fn opened_token_accounts<'a>(
     tx: &'a TransactionRow,
-    address: &'a str,
+    owner: &'a str,
 ) -> impl Iterator<Item = (&'a str, &'a str)> {
-    let keys = &tx.transaction.message.account_keys;
-    let metadata = tx.meta.as_ref().filter(|metadata| metadata.err.is_none());
-    let held = metadata
-        .into_iter()
-        .flat_map(|metadata| {
-            metadata.pre_token_balances.iter().chain(&metadata.post_token_balances)
-        })
-        .filter(move |held| held.owner.as_deref() == Some(address))
-        .filter_map(|held| {
-            Some((keys.get(held.account_index)?.pubkey.as_str(), held.mint.as_str()))
-        });
-    let opened = metadata
-        .into_iter()
-        .flat_map(|_| token_bodies(tx))
+    token_bodies(tx)
         .filter(|body| body.kind.starts_with("initializeAccount"))
         .filter_map(|body| body.info.as_ref())
-        .filter(move |info| info.owner.as_deref() == Some(address))
-        .filter_map(|info| Some((info.account.as_deref()?, info.mint.as_deref()?)));
-    held.chain(opened)
+        .filter(move |info| info.owner.as_deref() == Some(owner))
+        .filter_map(|info| Some((info.account.as_deref()?, info.mint.as_deref()?)))
 }
 
 impl Seen<'_> {
@@ -208,31 +193,23 @@ impl Seen<'_> {
             })
             .filter_map(move |opened| {
                 let account = keys.get(opened.account_index)?.pubkey.as_str();
-                let kept = u64::try_from(lamport_delta(metadata, opened.account_index));
-                Some((account, self.paid_into(account, kept.unwrap_or(0))))
+                let paid_in = |is_own: bool| {
+                    all_instructions(self.tx)
+                        .filter_map(system_info)
+                        .filter(|info| {
+                            info.new_account.as_deref().or(info.destination.as_deref())
+                                == Some(account)
+                        })
+                        .filter(|info| (info.source.as_deref() == Some(self.address)) == is_own)
+                        .filter_map(|info| info.lamports)
+                        .map(i128::from)
+                        .sum::<i128>()
+                };
+                // Somebody else may have opened an account again after its owner closed it.
+                let kept = lamport_delta(metadata, opened.account_index) - paid_in(false);
+                let paid = u64::try_from(paid_in(true).min(kept)).unwrap_or(0);
+                Some((account, paid))
             })
-    }
-
-    /// How many of the lamports a new account kept came from the address. An account closed and
-    /// opened again keeps only what was paid in last.
-    fn paid_into(&self, account: &str, kept_lamports: u64) -> u64 {
-        let fundings: Vec<(&str, u64)> = in_order(self.tx)
-            .filter_map(system_info)
-            .filter(|info| {
-                info.new_account.as_deref().or(info.destination.as_deref()) == Some(account)
-            })
-            .filter_map(|info| Some((info.source.as_deref()?, info.lamports?)))
-            .collect();
-        let mut left = kept_lamports;
-        let mut paid = 0;
-        for &(source, lamports) in fundings.iter().rev() {
-            let counted = lamports.min(left);
-            left -= counted;
-            if source == self.address {
-                paid += counted;
-            }
-        }
-        paid
     }
 
     fn record(&self, parts: Parts) -> TxRecordBuilder {
@@ -268,7 +245,11 @@ struct Parts {
 
 fn memo(tx: &TransactionRow) -> String {
     let instructions = tx.transaction.message.instructions.iter();
-    instructions.filter_map(ParsedInstruction::memo).collect::<Vec<_>>().join(" ")
+    instructions
+        .filter(|instruction| instruction.program.as_deref() == Some("spl-memo"))
+        .filter_map(|instruction| Some(instruction.parsed.as_ref()?.kind.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn native_delta(metadata: &TransactionMeta, index: usize, is_fee_payer: bool) -> i128 {
@@ -355,21 +336,11 @@ fn all_instructions(tx: &TransactionRow) -> impl Iterator<Item = &ParsedInstruct
     tx.transaction.message.instructions.iter().chain(inner)
 }
 
-/// Each instruction before the calls it made, as they ran.
-fn in_order(tx: &TransactionRow) -> impl Iterator<Item = &ParsedInstruction> {
-    let groups =
-        tx.meta.as_ref().map_or(&[][..], |metadata| metadata.inner_instructions.as_slice());
-    tx.transaction.message.instructions.iter().enumerate().flat_map(move |(index, outer)| {
-        let calls = groups.iter().filter(move |group| group.index == index);
-        iter::once(outer).chain(calls.flat_map(|group| &group.instructions))
-    })
-}
-
 fn system_info(instruction: &ParsedInstruction) -> Option<&ParsedInfo> {
     if instruction.program.as_deref() != Some("system") {
         return None;
     }
-    instruction.body()?.info.as_ref()
+    instruction.parsed.as_ref()?.info.as_ref()
 }
 
 /// What the token programs ran, the instructions inside a batch included.
@@ -378,10 +349,9 @@ fn token_bodies(tx: &TransactionRow) -> impl Iterator<Item = &ParsedBody> {
         .filter(|instruction| {
             matches!(instruction.program.as_deref(), Some("spl-token" | "spl-token-2022"))
         })
-        .filter_map(ParsedInstruction::body)
+        .filter_map(|instruction| instruction.parsed.as_ref())
         .flat_map(|body| {
-            let batched = body.info.iter().flat_map(|info| &info.instructions);
-            iter::once(body).chain(batched)
+            iter::once(body).chain(body.info.iter().flat_map(|info| &info.instructions))
         })
 }
 
@@ -420,15 +390,12 @@ fn native_self_transfer(tx: &TransactionRow, address: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use jelly_core::TokenId;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
     use crate::fixtures::{listed_tokens, tracked};
     use crate::pending::Tracked;
-    use crate::rpc::Parsed;
-    use crate::rpc::{
-        InnerInstructions, ParsedMessage, ParsedTransaction, TransactionFailure, UiTokenAmount,
-    };
+    use crate::rpc::{ParsedMessage, ParsedTransaction, TransactionFailure, UiTokenAmount};
 
     fn keys(list: &[&str]) -> Vec<ParsedAccountKey> {
         list.iter().map(|key| ParsedAccountKey { pubkey: (*key).to_owned() }).collect()
@@ -557,29 +524,32 @@ mod tests {
     fn system(kind: &str, info: ParsedInfo) -> ParsedInstruction {
         ParsedInstruction {
             program: Some(String::from("system")),
-            parsed: Some(Parsed::Body(Box::new(ParsedBody {
-                kind: kind.to_owned(),
-                info: Some(info),
-            }))),
+            parsed: Some(ParsedBody { kind: kind.to_owned(), info: Some(info) }),
         }
     }
 
-    fn info(fields: Value) -> ParsedInfo {
-        serde_json::from_value(fields).expect("parsed fields as a node answers them")
-    }
-
     fn create_account(created: &str, lamports: u64) -> ParsedInstruction {
-        create_account_from("me", created, lamports)
-    }
-
-    fn create_account_from(payer: &str, created: &str, lamports: u64) -> ParsedInstruction {
-        let fields = json!({ "source": payer, "newAccount": created, "lamports": lamports });
-        system("createAccount", info(fields))
+        system(
+            "createAccount",
+            ParsedInfo {
+                source: Some(String::from("me")),
+                lamports: Some(lamports),
+                new_account: Some(created.to_owned()),
+                ..ParsedInfo::default()
+            },
+        )
     }
 
     fn transfer(destination: &str, lamports: u64) -> ParsedInstruction {
-        let fields = json!({ "source": "me", "destination": destination, "lamports": lamports });
-        system("transfer", info(fields))
+        system(
+            "transfer",
+            ParsedInfo {
+                source: Some(String::from("me")),
+                destination: Some(destination.to_owned()),
+                lamports: Some(lamports),
+                ..ParsedInfo::default()
+            },
+        )
     }
 
     /// "me" pays the fee and sends 10 USDC from "mine" to "peer"'s new account "opened".
@@ -603,27 +573,15 @@ mod tests {
         )
     }
 
-    /// As `agave/transaction-status/src/parse_system.rs` parses it.
-    fn create_account_allow_prefund(payer: Option<(&str, u64)>) -> ParsedInstruction {
-        let mut fields = json!({
-            "newAccount": "opened",
-            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-            "space": 165,
-        });
-        if let Some((source, lamports)) = payer {
-            fields["source"] = json!(source);
-            fields["lamports"] = json!(lamports);
-        }
-        system("createAccountAllowPrefund", info(fields))
-    }
-
     #[test]
     fn the_rent_of_the_account_a_token_send_opened_is_its_own_and_no_sol_movement() {
+        let mut prefunding = create_account("opened", 1_999);
+        prefunding.parsed.as_mut().expect("a body").kind =
+            String::from("createAccountAllowPrefund");
         for (funding, lamports_before, rent_lamports) in [
             (create_account("opened", 2_000), 0, 2_000),
             (transfer("opened", 1_999), 1, 1_999),
-            (create_account_allow_prefund(Some(("me", 2_000))), 0, 2_000),
-            (create_account_allow_prefund(Some(("me", 1_999))), 1, 1_999),
+            (prefunding, 1, 1_999),
         ] {
             let tx = usdc_send(
                 vec![funding],
@@ -639,45 +597,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_account_opened_without_a_payer_costs_the_sender_no_rent() {
-        let tx = usdc_send(
-            vec![create_account_allow_prefund(None)],
-            vec![100_000, 2_000, 2_000, 0],
-            vec![95_000, 2_000, 2_000, 0],
-        );
-        let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
-        assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0].asset, AssetId::Token(TokenId::UsdcSpl.into()));
-        assert_eq!(records[0].rent, Some(Amount::ZERO));
-    }
-
     /// The rent "me" paid came back when "me" closed the account. "other" opened it again, and "me"
     /// sent "other" as much.
     #[test]
     fn bug_sol_sent_to_whoever_reopened_an_account_is_a_payment() {
-        let associated = || ParsedInstruction { program: None, parsed: None };
-        let mut tx = usdc_send(
-            vec![associated(), associated(), associated(), transfer("other", 2_000)],
+        let mut reopening = create_account("opened", 2_000);
+        let info = reopening.parsed.as_mut().and_then(|body| body.info.as_mut());
+        info.expect("parsed fields").source = Some(String::from("other"));
+        let tx = usdc_send(
+            vec![create_account("opened", 2_000), reopening, transfer("other", 2_000)],
             vec![100_000, 2_000, 0, 50_000],
             vec![93_000, 2_000, 2_000, 50_000],
         );
-        let opening = |index, payer| InnerInstructions {
-            index,
-            instructions: vec![create_account_from(payer, "opened", 2_000)],
-        };
-        tx.meta.as_mut().expect("metadata").inner_instructions =
-            vec![opening(0, "me"), opening(2, "other")];
         let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
-        assert_eq!(records.len(), 2, "{records:?}");
-        assert_eq!(
-            records[0].rent,
-            Some(Amount::ZERO),
-            "the account keeps the lamports of another"
-        );
         let sol = records.iter().find(|record| record.asset == NATIVE).expect("a SOL record");
         assert_eq!((sol.direction, sol.amount.base_units()), (TxDirection::Outgoing, 2_000));
         assert_eq!(sol.counterparty.as_deref(), Some("other"));
+    }
+
+    /// As `agave/transaction-status/src/parse_token.rs` parses it.
+    #[test]
+    fn bug_a_transfer_inside_a_token_batch_reads_like_any_other() {
+        let transfer = json!({ "type": "transferChecked", "info": {
+            "source": "mine",
+            "destination": "opened",
+            "tokenAmount": { "amount": "10", "decimals": 6 },
+        } });
+        let batch = json!({
+            "program": "spl-token",
+            "parsed": { "type": "batch", "info": { "instructions": [transfer] } },
+        });
+        let batch = serde_json::from_value(batch).expect("an instruction as a node answers it");
+        let left = vec![95_000, 2_000, 2_000, 0];
+        let tx = usdc_send(vec![batch], vec![100_000, 2_000, 2_000, 0], left);
+        let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].detection, TxDetection::Full);
     }
 
     /// "opened" was prefunded with a lamport, and "other" gets 1,000 lamports that only the
@@ -839,48 +794,6 @@ mod tests {
                 "{asset:?}: two records for one transaction leave two rows or a flipping amount"
             );
         }
-    }
-
-    /// As `agave/transaction-status/src/parse_token.rs` parses a transfer and a burn in one batch.
-    fn batch(destination: &str) -> ParsedInstruction {
-        let transfer = json!({ "type": "transferChecked", "info": {
-            "authority": "me",
-            "source": "mine",
-            "destination": destination,
-            "mint": TokenId::UsdcSpl.contract(),
-            "tokenAmount": { "amount": "10", "decimals": 6 },
-        } });
-        let burn = json!({ "type": "burn", "info": {
-            "account": "mine",
-            "authority": "me",
-            "amount": "5",
-            "mint": "an untracked mint",
-        } });
-        let instruction = json!({
-            "program": "spl-token",
-            "parsed": { "type": "batch", "info": { "instructions": [transfer, burn] } },
-        });
-        serde_json::from_value(instruction).expect("an instruction as a node answers it")
-    }
-
-    #[test]
-    fn bug_a_transfer_inside_a_token_batch_reads_like_any_other() {
-        let balances = vec![100_000, 2_000, 2_000, 0];
-        let left = vec![95_000, 2_000, 2_000, 0];
-        let paid = usdc_send(vec![batch("opened")], balances.clone(), left.clone());
-        let records = of_transaction(&paid, "sig", "me", 7, &listed_tokens(), 100);
-        assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0].detection, TxDetection::Full);
-
-        let mut kept = usdc_send(vec![batch("mine")], balances, left);
-        let metadata = kept.meta.as_mut().expect("metadata");
-        metadata.post_token_balances = metadata.pre_token_balances.clone();
-        let records = of_transaction(&kept, "sig", "me", 7, &listed_tokens(), 100);
-        assert_eq!(records.len(), 1, "{records:?}");
-        let record = &records[0];
-        assert_eq!(record.asset, AssetId::Token(TokenId::UsdcSpl.into()));
-        assert_eq!(record.direction, TxDirection::SelfTransfer);
-        assert_eq!(record.amount, Amount::from_base_units(10));
     }
 
     #[test]

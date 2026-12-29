@@ -1,8 +1,9 @@
-use jelly_core::{FeeQuote, FeeSelection, PendingTxId, SecretText, TxId, TxRequest};
+use jelly_core::{FeeQuote, FeeSelection, PendingTxId, TxId, TxRequest};
 use jelly_engine::{PendingChange, PreparedTx, TxPage, TxQuery};
-use tauri::{AppHandle, State};
+use secrecy::SecretString;
+use tauri::State;
 
-use crate::command::{open_in_browser, save_file, with_engine};
+use crate::command::{open_in_browser, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -37,8 +38,9 @@ pub(crate) async fn prepare_tx(
 pub(crate) async fn submit_tx(
     state: State<'_, AppState>,
     pending_id: PendingTxId,
-    password: SecretText,
+    password: String,
 ) -> Result<TxId, IpcError> {
+    let password = SecretString::from(password);
     with_engine(&state, async move |engine| engine.submit_tx(pending_id, password).await).await
 }
 
@@ -92,31 +94,6 @@ pub(crate) async fn list_txs(
 #[specta::specta]
 pub(crate) async fn resend_tx(state: State<'_, AppState>, txid: TxId) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| engine.resend_tx(&txid).await).await
-}
-
-/// An empty note takes the stored one away.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn set_tx_note(
-    state: State<'_, AppState>,
-    txid: TxId,
-    note: Option<String>,
-) -> Result<(), IpcError> {
-    with_engine(&state, async move |engine| engine.set_tx_note(txid, note.as_deref()).await).await
-}
-
-/// Writes every mined transaction to a CSV file in the downloads folder, shows the file in the
-/// file manager, and returns its name.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn save_history_file(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<String, IpcError> {
-    save_file(&app, &state, async move |engine, directory| {
-        engine.save_history_file(directory).await
-    })
-    .await
 }
 
 #[tauri::command]

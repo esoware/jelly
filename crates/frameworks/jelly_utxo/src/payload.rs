@@ -81,10 +81,6 @@ impl UtxoPayload {
     }
 
     fn over(tx: Transaction, inputs: Vec<SpentOutput>, intent: Intent) -> Result<Self, UtxoError> {
-        let outpoints = tx.input.iter().map(|txin| txin.previous_output);
-        if !outpoints.eq(inputs.iter().map(|input| input.outpoint)) {
-            return Err(UtxoError::payload("it spends other coins than it was planned with"));
-        }
         let spent = sum(inputs.iter().map(|input| input.value));
         let paid = sum(tx.output.iter().map(value_of));
         let fee = spent
@@ -155,17 +151,15 @@ mod tests {
         assert_eq!(built.payload.intent().sources, [scene.ours.address()]);
         assert_eq!(built.payload.intent().to, scene.theirs.address());
         assert_eq!(built.payload.fee(), units(141));
-        assert_eq!(built.payload.predicted_weight(), Weight::from_wu(561));
+        assert_eq!(built.payload.predicted_weight(), Weight::from_wu(562));
     }
 
     #[test]
-    fn a_payload_that_spends_more_than_it_holds_or_other_coins_is_refused() {
+    fn a_payload_that_spends_more_than_it_holds_is_refused() {
         let scene = bitcoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let inflated =
             built.payload.altered(|tx| tx.output[0].value = bitcoin::Amount::from_sat(1_000_000));
         assert!(matches!(inflated, Err(UtxoError::Payload { .. })), "{inflated:?}");
-        let misplaced = built.payload.altered(|tx| tx.input[0].previous_output.vout += 1);
-        assert!(matches!(misplaced, Err(UtxoError::Payload { .. })), "{misplaced:?}");
     }
 }

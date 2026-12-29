@@ -5,7 +5,7 @@ wire_enum! {
         GetGenesisHash => "getGenesisHash",
         GetFirstAvailableBlock => "getFirstAvailableBlock",
         GetEpochInfo => "getEpochInfo",
-        GetBlockHeight => "getBlockHeight",
+        GetBalance => "getBalance",
         GetAccountInfo => "getAccountInfo",
         GetLatestBlockhash => "getLatestBlockhash",
         GetMinimumBalanceForRentExemption => "getMinimumBalanceForRentExemption",

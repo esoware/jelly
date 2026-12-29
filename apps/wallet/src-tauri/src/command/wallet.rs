@@ -1,5 +1,6 @@
 use jelly_core::{ChainId, PhraseLength, SecretText, WalletColor};
-use jelly_engine::{AccountInput, AccountPreview, LockState, PassphraseInput, WalletRecord};
+use jelly_engine::{LockState, PassphraseInput, WalletRecord};
+use secrecy::SecretString;
 use serde::Serialize;
 use specta::Type;
 use tauri::State;
@@ -35,14 +36,14 @@ pub(crate) async fn create_seed_wallet(
     state: State<'_, AppState>,
     name: String,
     color: WalletColor,
-    password: SecretText,
+    password: String,
     words: PhraseLength,
     passphrase: PassphraseInput,
-    account: Option<AccountInput>,
 ) -> Result<CreatedWallet, IpcError> {
+    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine
-            .create_seed_wallet(&name, color, password, words, passphrase, account)
+            .create_seed_wallet(&name, color, password, words, passphrase)
             .await
             .map(CreatedWallet::from)
     })
@@ -56,46 +57,18 @@ pub(crate) async fn import_seed_wallet(
     state: State<'_, AppState>,
     name: String,
     color: WalletColor,
-    password: SecretText,
-    phrase: SecretText,
+    password: String,
+    phrase: String,
     passphrase: PassphraseInput,
-    account: Option<AccountInput>,
 ) -> Result<Option<ChainId>, IpcError> {
+    let password = SecretString::from(password);
+    let phrase = SecretText::new(phrase);
     with_engine(&state, async move |engine| {
         let second_reading = engine.second_reading(phrase.clone()).await?;
-        engine.import_seed_wallet(&name, color, password, phrase, passphrase, account).await?;
+        engine.import_seed_wallet(&name, color, password, phrase, passphrase).await?;
         Ok(second_reading)
     })
     .await
-}
-
-/// The user has confirmed that the new wallet's phrase is written down.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn finish_backup(state: State<'_, AppState>) -> Result<(), IpcError> {
-    with_engine(&state, async move |engine| engine.finish_backup().await).await
-}
-
-/// Opens an account from the words of the chain's own wallets, and saves nothing.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn preview_account(
-    state: State<'_, AppState>,
-    chain: ChainId,
-    words: SecretText,
-    passphrase: Option<SecretText>,
-) -> Result<AccountPreview, IpcError> {
-    with_engine(&state, async move |engine| engine.preview_account(chain, words, passphrase).await)
-        .await
-}
-
-/// The chains whose account the seed phrase doesn't restore.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn list_imported_accounts(
-    state: State<'_, AppState>,
-) -> Result<Vec<ChainId>, IpcError> {
-    with_engine(&state, async move |engine| engine.list_imported_accounts().await).await
 }
 
 /// Locks any wallet already open first, since the engine holds one session.
@@ -104,9 +77,11 @@ pub(crate) async fn list_imported_accounts(
 pub(crate) async fn unlock_wallet(
     state: State<'_, AppState>,
     wallet_id: i64,
-    password: SecretText,
-    passphrase: Option<SecretText>,
+    password: String,
+    passphrase: Option<String>,
 ) -> Result<(), IpcError> {
+    let password = SecretString::from(password);
+    let passphrase = passphrase.map(SecretText::new);
     with_engine(&state, async move |engine| {
         engine.unlock_wallet(wallet_id, password, passphrase).await
     })
@@ -127,9 +102,11 @@ pub(crate) async fn lock_wallet(state: State<'_, AppState>) -> Result<(), IpcErr
 #[specta::specta]
 pub(crate) async fn change_password(
     state: State<'_, AppState>,
-    current_password: SecretText,
-    new_password: SecretText,
+    current_password: String,
+    new_password: String,
 ) -> Result<(), IpcError> {
+    let current_password = SecretString::from(current_password);
+    let new_password = SecretString::from(new_password);
     with_engine(&state, async move |engine| {
         engine.change_password(current_password, new_password).await
     })
@@ -160,8 +137,7 @@ pub(crate) async fn delete_wallet(
         .await
 }
 
-/// Only for a wallet whose vault file is missing or unreadable. Deletes no file and no key.
-/// `confirmation` is the wallet's own name.
+/// Only for a wallet whose vault file is missing or unreadable. `confirmation` is its own name.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn forget_wallet(
@@ -212,8 +188,6 @@ mod tests {
                 restore_heights: BTreeMap::new(),
                 poll_secs: BTreeMap::new(),
                 enabled_chains: Vec::new(),
-                is_backed_up: false,
-                standalone_key_count: 0,
             },
             phrase: Zeroizing::new(String::from(MARKER_PHRASE)),
         }

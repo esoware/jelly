@@ -1,15 +1,12 @@
 use std::fmt::Debug;
-use std::fs;
 
 use jelly_core::{ChainId, CoreError};
-use serde_json::{Value, json};
 
 use crate::common::{PASSWORD, harness, secret};
 
 const CHECKSUMMED: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
 const BAD_CHECKSUM: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeD";
 const BITCOIN: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
-const XRP: &str = "rPEPPER7kfTD9w2To4CQk6UCfuHM9c6GDY";
 const NOT_BITCOIN: &str = "This address belongs to Ethereum or another chain with the same format. Enter an address for Bitcoin.";
 
 fn is_invalid(outcome: &Result<impl Debug, CoreError>, wanted: &str) -> bool {
@@ -129,52 +126,32 @@ async fn a_locked_wallet_has_no_book_to_read_or_write() {
     assert!(matches!(removed, Err(CoreError::Locked)), "{removed:?}");
 }
 
-/// Exchanges credit a TON deposit by its comment.
+/// Exchanges credit a deposit by its comment or tag.
 #[tokio::test]
-async fn bug_a_contact_never_silently_loses_the_comment_its_payment_request_carries() {
-    const ACCOUNT: &str = "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx";
+async fn bug_a_contact_keeps_the_comment_or_tag_its_owner_needs() {
+    const REQUEST: &str =
+        "ton://transfer/UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx?text=deposit-4711";
+    const XRP: &str = "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B";
     let harness = harness().await;
     harness.seed_wallet("book").await;
     let engine = &harness.engine;
-
-    let request = format!("ton://transfer/{ACCOUNT}?text=deposit-4711");
-    let saved = engine.add_contact(ChainId::Ton, &request, None, "Exchange", None).await.unwrap();
-    assert_eq!(
-        (saved.address.as_str(), saved.reference.as_deref()),
-        (ACCOUNT, Some("deposit-4711"))
-    );
-
-    let typed = Some(" deposit-4712 ");
-    let other = engine.add_contact(ChainId::Ton, ACCOUNT, typed, "Other", None).await.unwrap();
-    assert_eq!(other.reference.as_deref(), Some("deposit-4712"), "one address, two deposits");
-    let again = engine.add_contact(ChainId::Ton, &request, None, "Again", None).await;
-    assert!(matches!(again, Err(CoreError::AlreadyExists { .. })), "{again:?}");
-
-    let clash = engine.update_contact(other.id, &request, typed, "Other", None).await;
-    let wanted =
-        "The address already includes another destination tag or comment. Clear one of them.";
-    assert!(is_invalid(&clash, wanted), "{clash:?}");
-    let cleared = engine.update_contact(other.id, ACCOUNT, Some(" "), "Other", None).await.unwrap();
-    assert_eq!(cleared.reference, None);
-}
-
-#[tokio::test]
-async fn a_reference_is_kept_only_where_a_payment_can_carry_it() {
-    let harness = harness().await;
-    harness.seed_wallet("book").await;
-    let engine = &harness.engine;
-    let refused = engine.add_contact(ChainId::Bitcoin, BITCOIN, Some("7"), "Shop", None).await;
-    let wanted = "This chain has no destination tag or comment.";
-    assert!(is_invalid(&refused, wanted), "{refused:?}");
-    for tag in ["seven", "-1", "+1", "4294967296"] {
-        let refused = engine.add_contact(ChainId::Xrp, XRP, Some(tag), "Shop", None).await;
-        let wanted = "Enter a whole number from 0 to 4294967295.";
-        assert!(is_invalid(&refused, wanted), "{tag}: {refused:?}");
+    let linked = engine.add_contact(ChainId::Ton, REQUEST, None, "Exchange", None).await.unwrap();
+    assert_eq!(linked.reference.as_deref(), Some("deposit-4711"));
+    for (tag, name) in [("12", "Alice"), ("34", "Bob")] {
+        engine.add_contact(ChainId::Xrp, XRP, Some(tag), name, None).await.unwrap();
     }
-    let long = "a".repeat(1_025);
-    let ton = "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx";
-    let refused = engine.add_contact(ChainId::Ton, ton, Some(&long), "Shop", None).await;
-    assert!(is_invalid(&refused, "Use a comment of at most 1024 bytes."), "{refused:?}");
+    let edited =
+        engine.update_contact(linked.id, REQUEST, Some("other"), "Exchange", None).await.unwrap();
+    assert_eq!(edited.reference.as_deref(), Some("other"));
+
+    let listed = engine.list_contacts().await.unwrap();
+    let tagged: Vec<(&str, Option<&str>)> = listed
+        .iter()
+        .filter(|contact| contact.address == XRP)
+        .map(|contact| (contact.name.as_str(), contact.reference.as_deref()))
+        .collect();
+    assert!(tagged.contains(&("Alice", Some("12"))), "{tagged:?}");
+    assert!(tagged.contains(&("Bob", Some("34"))), "{tagged:?}");
 }
 
 #[tokio::test]
@@ -187,68 +164,4 @@ async fn a_request_that_only_suggests_an_amount_is_saved_as_its_address() {
     let saved =
         harness.engine.add_contact(ChainId::Ton, &request, None, "Friend", None).await.unwrap();
     assert_eq!(saved.address, ADDRESS);
-}
-
-#[tokio::test]
-async fn an_xrp_contact_keeps_its_tag_in_every_form() {
-    let harness = harness().await;
-    harness.seed_wallet("book").await;
-    let engine = &harness.engine;
-    let link = format!("xrpl:{XRP}?dt=123&amount=5");
-    for (address, reference, tag) in
-        [(link.as_str(), None, Some("123")), (XRP, Some("0"), Some("0")), (XRP, None, None)]
-    {
-        let saved = engine.add_contact(ChainId::Xrp, address, reference, "Shop", None).await;
-        let saved = saved.unwrap();
-        assert_eq!((saved.address.as_str(), saved.reference.as_deref()), (XRP, tag));
-    }
-    let listed = engine.list_contacts().await.unwrap();
-    assert_eq!(listed.len(), 3);
-    let edited = listed.iter().find(|contact| contact.reference.as_deref() == Some("123"));
-    let edited = engine.update_contact(edited.unwrap().id, XRP, Some("124"), "Shop", None).await;
-    assert_eq!(edited.unwrap().reference.as_deref(), Some("124"));
-}
-
-#[tokio::test]
-async fn contacts_and_labels_are_written_to_a_file_that_replaces_no_other() {
-    let harness = harness().await;
-    harness.seed_wallet("book").await;
-    let engine = &harness.engine;
-    engine.add_contact(ChainId::Ethereum, CHECKSUMMED, None, "Alice", Some("Rent")).await.unwrap();
-    engine.add_contact(ChainId::Bitcoin, BITCOIN, None, "Bob", None).await.unwrap();
-    engine.add_contact(ChainId::Xrp, XRP, Some("7"), "Shop", None).await.unwrap();
-    let label = Some("Savings".to_owned());
-    let labeled = engine.add_address(ChainId::Bitcoin, None, label).await.unwrap();
-    engine.add_address(ChainId::Ethereum, None, None).await.unwrap();
-
-    let folder = tempfile::tempdir().unwrap();
-    let missing = folder.path().join("Downloads");
-    let first = engine.save_contacts_file(missing.clone()).await.unwrap();
-    let wanted = json!({
-        "contacts": [
-            { "chain": "bitcoin", "address": BITCOIN, "reference": null, "name": "Bob", "note": null },
-            { "chain": "ethereum", "address": CHECKSUMMED, "reference": null, "name": "Alice", "note": "Rent" },
-            { "chain": "xrp", "address": XRP, "reference": "7", "name": "Shop", "note": null },
-        ],
-        "labels": [{ "chain": "bitcoin", "address": labeled.address, "label": "Savings" }],
-    });
-    let read = |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(read(&first), wanted);
-
-    fs::write(&first, b"mine").unwrap();
-    let second = engine.save_contacts_file(missing).await.unwrap();
-    assert_ne!(first, second);
-    assert_eq!(fs::read(&first).unwrap(), b"mine");
-    assert_eq!(read(&second), wanted);
-}
-
-#[tokio::test]
-async fn a_locked_wallet_saves_no_contacts_file() {
-    let harness = harness().await;
-    harness.seed_wallet("book").await;
-    harness.engine.lock_wallet().await;
-    let folder = tempfile::tempdir().unwrap();
-    let outcome = harness.engine.save_contacts_file(folder.path().to_path_buf()).await;
-    assert!(matches!(outcome, Err(CoreError::Locked)), "{outcome:?}");
-    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
 }

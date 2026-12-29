@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::error::Error as _;
 use std::fmt;
-use std::mem::take;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +16,7 @@ use crate::endpoint::{Endpoint, EndpointOrigin};
 use crate::error::{NetError, within};
 use crate::health::HealthClass;
 use crate::pacer::Refusal;
+use crate::proxy::PROXIED_CONNECT_TIMEOUT;
 use crate::runtime::NetRuntime;
 
 const TARGET: &str = "jelly::net::pool";
@@ -25,9 +25,6 @@ const TARGET: &str = "jelly::net::pool";
 const SETTLE_WAIT: Duration = Duration::from_secs(2);
 
 const ATTEMPT_FLOOR: Duration = Duration::from_millis(250);
-
-/// A server chooses its error text.
-const MAX_REASON_CHARS: usize = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -140,42 +137,6 @@ enum Failed {
     Request(NetError),
 }
 
-impl Failed {
-    /// Nothing answered, which is also how it looks when this computer is offline.
-    fn is_unreached(&self) -> bool {
-        let (Self::Rotate(error) | Self::Dial(error) | Self::Request(error)) = self;
-        let is_silent_dial = matches!(self, Self::Dial(NetError::Timeout { .. }));
-        is_silent_dial
-            || error.kind() == FailureKind::Connect
-            || matches!(error, NetError::Config { .. })
-    }
-}
-
-struct Failure<'a> {
-    endpoint: &'a Endpoint,
-    started_millis: u64,
-    error: NetError,
-}
-
-/// Whether the same request can fare better a moment later. A timeout has already used up the
-/// user's patience.
-const fn can_pass(kind: FailureKind) -> bool {
-    match kind {
-        FailureKind::Connect
-        | FailureKind::Transport
-        | FailureKind::RateLimited
-        | FailureKind::Unavailable
-        | FailureKind::Server => true,
-        FailureKind::Tls
-        | FailureKind::KeyChanged
-        | FailureKind::CertificateDates
-        | FailureKind::Timeout
-        | FailureKind::Protocol
-        | FailureKind::MissingData
-        | FailureKind::Client => false,
-    }
-}
-
 pub struct Pool<C> {
     runtime: Arc<NetRuntime>,
     chain: ChainId,
@@ -224,10 +185,10 @@ impl<C: Send + Sync + 'static> Pool<C> {
         &self.endpoints
     }
 
-    /// The intervals of the pool's endpoints are for a caller without a key.
+    /// The intervals of shipped endpoints are for a caller without a key.
     pub fn lift_min_intervals(&self) {
         for endpoint in &self.endpoints {
-            self.runtime.pacer().lift_min_interval(endpoint.url());
+            self.runtime.pacer().set_min_interval(endpoint.url(), None);
         }
     }
 
@@ -345,8 +306,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
         // With nowhere else to go, a read asks its one endpoint a second time.
         let is_lone_read = rotation == Rotation::Failover && queue.len() == 1;
         let mut can_ask_again = is_lone_read;
-        let mut has_reached_one = false;
-        let mut unreached: Vec<Failure<'_>> = Vec::new();
         let mut ready_in: Option<Duration>;
 
         loop {
@@ -386,13 +345,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 let started_millis = self.clock().elapsed_millis();
                 let result = self.attempt(endpoint, turn, &f).await;
                 drop(permit);
-                let is_unreached = matches!(&result, Err(failed) if failed.is_unreached());
-                if !is_unreached {
-                    has_reached_one = true;
-                    for failure in take(&mut unreached) {
-                        self.charge(&failure);
-                    }
-                }
                 let (outcome, error) = match result {
                     Ok(value) => {
                         self.credit(endpoint, started_millis);
@@ -421,19 +373,21 @@ impl<C: Send + Sync + 'static> Pool<C> {
                         if is_lone_read {
                             attempts.clear();
                         }
-                        attempts.push(self.give_up_on(endpoint, operation, &error));
-                        if can_ask_again && can_pass(error.kind()) {
+                        attempts.push(self.penalize(endpoint, operation, &error));
+                        // A timeout has already used up the user's patience.
+                        let can_pass = matches!(
+                            error.kind(),
+                            FailureKind::Connect
+                                | FailureKind::Transport
+                                | FailureKind::RateLimited
+                                | FailureKind::Unavailable
+                                | FailureKind::Server
+                        );
+                        if can_ask_again && can_pass {
                             can_ask_again = false;
                             sleep_left = sleep_left.min(SETTLE_WAIT);
                             ready_in = Some(Duration::ZERO);
                             paced.push_back(endpoint);
-                        }
-                        let failure = Failure { endpoint, started_millis, error };
-                        if is_unreached && !has_reached_one {
-                            self.runtime.pacer().rest(endpoint.url());
-                            unreached.push(failure);
-                        } else {
-                            self.charge(&failure);
                         }
                     }
                     Outcome::Skip => attempts.push(EndpointAttempt::new(
@@ -523,7 +477,8 @@ impl<C: Send + Sync + 'static> Pool<C> {
     }
 
     async fn dial(&self, endpoint: &Endpoint, turn: Deadline) -> Result<Arc<C>, Failed> {
-        let budget = turn.remaining(self.clock()).min(self.connector.connect_timeout());
+        // A dialer with a direct route gives up earlier by itself.
+        let budget = turn.remaining(self.clock()).min(PROXIED_CONNECT_TIMEOUT);
         within(endpoint.label(), budget, self.connector.connect(endpoint))
             .await
             .map_err(Failed::Dial)
@@ -558,7 +513,9 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     "endpoint identity confirmed"
                 );
                 // The check was a request too, and the permit is for one.
-                sleep(self.runtime.pacer().take_turn(endpoint.url())).await;
+                if let Some(interval) = self.runtime.pacer().min_interval(endpoint.url()) {
+                    sleep(interval).await;
+                }
                 Ok(())
             }
             Identity::Unchecked => Ok(()),
@@ -567,11 +524,11 @@ impl<C: Send + Sync + 'static> Pool<C> {
 
     fn credit(&self, endpoint: &Endpoint, started_millis: u64) {
         let latency_millis = self.clock().elapsed_millis() - started_millis;
-        self.runtime.pacer().record_success(endpoint.url(), started_millis);
+        self.runtime.pacer().record_success(endpoint.url());
         self.runtime.health().record_success(endpoint, Duration::from_millis(latency_millis));
     }
 
-    fn give_up_on(
+    fn penalize(
         &self,
         endpoint: &Endpoint,
         operation: &'static str,
@@ -588,28 +545,19 @@ impl<C: Send + Sync + 'static> Pool<C> {
         if error.kind().is_unreachable() {
             self.drop_connection(endpoint);
         }
-        EndpointAttempt::new(endpoint.label().clone(), error.kind(), reason(error))
-    }
-
-    fn charge(&self, failure: &Failure<'_>) {
-        let Failure { endpoint, started_millis, error } = failure;
-        let is_counted = self.runtime.pacer().record_failure(
-            endpoint.url(),
-            *started_millis,
-            error.retry_after(),
-        );
+        let is_counted = self.runtime.pacer().record_failure(endpoint.url(), error.retry_after());
         // A rate limit says how often to ask, not whether the endpoint is any good.
         if is_counted && error.kind() != FailureKind::RateLimited {
             self.runtime.health().record_failure(endpoint, error);
         }
+        EndpointAttempt::new(endpoint.label().clone(), error.kind(), reason(error))
     }
 
-    /// An untried endpoint counts as healthy, so a proven fallback can't starve an unasked
-    /// preferred one.
+    /// An untried endpoint counts as healthy, so a proven fallback can't starve an unasked preferred
+    /// one.
     ///
-    /// A read counts a pin as healthy too and leaves it to its cooldown, so no other endpoint takes
-    /// its place for longer than that. A broadcast goes by its health, since a pin that hangs would
-    /// take the one attempt and leave its outcome unknown.
+    /// So does a pin, for a read, and only its cooldown sends the read elsewhere. A broadcast goes by
+    /// health, since a pin that hangs would leave its outcome unknown.
     fn ordered(
         &self,
         standing: impl Fn(&Endpoint) -> Standing,
@@ -625,9 +573,9 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     return None;
                 }
                 let (class, latency_tier) = self.runtime.health().rank(self.chain, endpoint.url());
-                let is_trusted_pin =
+                let is_pinned_read =
                     rotation == Rotation::Failover && endpoint.origin() == EndpointOrigin::Pinned;
-                let class = if is_trusted_pin { HealthClass::Healthy } else { class };
+                let class = if is_pinned_read { HealthClass::Healthy } else { class };
                 let settled =
                     if class == HealthClass::Unknown { HealthClass::Healthy } else { class };
                 Some(((settled, place, class, endpoint.origin(), latency_tier, index), endpoint))
@@ -680,9 +628,6 @@ fn reason(error: &NetError) -> String {
             text.push_str(&message);
         }
         cause = source.source();
-    }
-    if let Some((end, _)) = text.char_indices().nth(MAX_REASON_CHARS) {
-        text.truncate(end);
     }
     text
 }

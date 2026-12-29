@@ -1,7 +1,6 @@
 //! A script matches a `Route` and an optional needle in the request. The longest needle wins,
 //! and queued answers go out in order, then the last one repeats.
 
-use jelly_core::test_util::JsonChange;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
@@ -18,6 +17,7 @@ use jelly_core::{
     },
 };
 use jelly_net::NetError;
+pub(crate) use jelly_tron::test_util::raw_data_hex;
 use jelly_tron::{
     Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
     test_util::{OWNER, RECIPIENT, TRX_OWNER, account_resource},
@@ -144,10 +144,6 @@ pub(crate) enum Answer {
     Body(String),
     Status(u16),
     Transport,
-    /// No endpoint is up.
-    Unreachable,
-    /// The bytes left, and no answer came back.
-    Lost,
 }
 
 impl Answer {
@@ -166,13 +162,6 @@ impl Answer {
                 FailureKind::Connect,
                 io::Error::other("refused"),
             ))),
-            Self::Unreachable => {
-                Err(TronError::Net(NetError::NoEndpoints { chain: ChainId::Tron }))
-            }
-            Self::Lost => Err(TronError::Net(NetError::Timeout {
-                endpoint: endpoint(),
-                elapsed_millis: 15_000,
-            })),
         }
     }
 }
@@ -196,7 +185,6 @@ struct Script {
 struct State {
     scripts: Vec<Script>,
     calls: Vec<Call>,
-    change: Option<JsonChange>,
 }
 
 #[derive(Debug, Default)]
@@ -239,10 +227,6 @@ impl FakeNode {
         }
         drop(state);
         Arc::clone(self)
-    }
-
-    pub(crate) fn change_answer(&self, change: JsonChange) {
-        self.state.lock().change = Some(change);
     }
 
     pub(crate) fn calls(&self) -> Vec<Call> {
@@ -289,14 +273,7 @@ impl FakeNode {
         } else {
             script.queue.front().cloned()
         };
-        let answer = answer.expect("every script holds an answer");
-        if let Answer::Body(text) = &answer
-            && state.change.is_some()
-        {
-            let answer = serde_json::from_str(text).expect("a scripted answer is json");
-            return Answer::Body(JsonChange::answer(&mut state.change, answer).to_string());
-        }
-        answer
+        answer.expect("every script holds an answer")
     }
 }
 
@@ -343,7 +320,7 @@ impl Harness {
         config: TronConfig,
         cursors: Arc<MemoryCursorStore>,
     ) -> Self {
-        let clock = Arc::new(clock_at_head());
+        let clock = Arc::new(FakeClock::default());
         let adapter = TronAdapter::new(
             Arc::<FakeNode>::clone(fake),
             Arc::<MemoryCursorStore>::clone(&cursors),
@@ -443,25 +420,13 @@ pub(crate) async fn pass(harness: &Harness, sink: &FakeEventSink) -> ChainSyncPr
     harness.adapter.sync(harness.deadline(), sink).await.expect("the pass completes")
 }
 
-/// The time of the block `now_block.json` holds.
-pub(crate) const HEAD_MILLIS: i64 = 1_786_585_806_000;
-
-pub(crate) const fn clock_at_head() -> FakeClock {
-    FakeClock::new(HEAD_MILLIS.unsigned_abs())
-}
-
-/// Moves the clock on with the head [`head_after`] answers.
-pub(crate) fn set_clock_after(clock: &FakeClock, secs: i64) {
-    clock.set_unix_millis((HEAD_MILLIS + secs * 1_000).unsigned_abs());
-}
-
 /// The tip `now_block.json` holds, some seconds on.
 pub(crate) fn head_json(secs: i64) -> String {
     format!(
         r#"{{"blockID":"000000000515a651af7c721ebc0c55d84f973b989508d8f40ba10affa980fd3e",
             "block_header":{{"raw_data":{{"number":{},"timestamp":{}}}}}}}"#,
         85_304_913 + secs / 3,
-        HEAD_MILLIS + secs * 1_000
+        1_786_585_806_000 + secs * 1_000
     )
 }
 
@@ -481,7 +446,7 @@ pub(crate) fn returned(hex: &str) -> Answer {
 /// A recorded page as the last one of its list.
 pub(crate) fn last_page(recorded: &str) -> Answer {
     let mut page: Value = serde_json::from_str(recorded).expect("a recorded page");
-    page["meta"].as_object_mut().expect("its meta").remove("fingerprint").expect("a fingerprint");
+    page["meta"] = Value::Object(serde_json::Map::new());
     Answer::Body(page.to_string())
 }
 
@@ -502,7 +467,7 @@ pub(crate) fn block_kept(events: &[WalletEvent], txid: &str) -> Option<u64> {
         if let WalletEvent::TxDetected(record) = event
             && record.txid.value() == txid
         {
-            kept = record.height.value().or(kept);
+            kept = record.height.or(kept);
         } else if let WalletEvent::TxDropped(dropped) = event
             && dropped.value() == txid
         {

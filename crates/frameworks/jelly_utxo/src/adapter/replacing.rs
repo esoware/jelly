@@ -1,50 +1,31 @@
-use std::sync::Arc;
+use std::collections::BTreeSet;
 
-use bitcoin::{Script, Weight};
-use jelly_core::{Amount, FeeRate, TxDirection};
+use bitcoin::{Script, Txid};
+use jelly_core::{Amount, FeeRate};
 
 use crate::adapter::market::FeeContext;
-use crate::adapter::watched::{
-    Watched, check_signed, first_unwatched, sources_led_by, sources_of, spenders,
-};
+use crate::adapter::watched::{Watched, sources_led_by, sources_of, spenders};
 use crate::build::BuiltTx;
-use crate::cancel::{CancelRequest, build_cancel, cancel_weight};
 use crate::error::UtxoError;
 use crate::fee::check_relay_floor;
 use crate::original::Original;
 use crate::params::UtxoParams;
-use crate::pass::Decoded;
-use crate::replacement::{Layout, ReplacementRequest, build_replacement, min_replacement_rate};
+use crate::replacement::{ReplacementRequest, build_replacement, min_replacement_rate};
 use crate::sent::SentTx;
 use crate::unsettled::Eviction;
-use crate::utxo::{Utxo, value_of};
-use crate::verify::Commitment;
+use crate::utxo::Utxo;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Purpose {
-    SpeedUp,
-    Cancel,
-}
+/// How many times the chain's incremental relay fee a fee level adds to what it replaces. Nodes from
+/// before Bitcoin Core 29.1 want that much, and Dogecoin Core's wallet adds it.
+const LEVEL_STEPS: u64 = 10;
 
-#[derive(Debug, Clone)]
-enum Plan {
-    /// Misidentifying the change only shifts which output pays the higher fee.
-    SpeedUp {
-        layout: Layout,
-        recipient_address: String,
-    },
-    Cancel,
-}
-
-/// Never redirects funds, because `resolve` refuses an original the wallet didn't sign.
 #[derive(Debug, Clone)]
 pub(super) struct Replacing {
     original: Original,
-    /// Change goes to the first, and so does everything on a cancel.
     sources: Vec<Watched>,
-    plan: Plan,
-    /// The output of the original that paid somebody, if any did.
-    recipient: usize,
+    /// `None` cancels the original.
+    recipient: Option<usize>,
+    to: String,
     eviction: Eviction,
 }
 
@@ -54,7 +35,7 @@ impl Replacing {
         watched: &[Watched],
         original: Original,
         eviction: Eviction,
-        purpose: Purpose,
+        is_cancel: bool,
     ) -> Result<Self, UtxoError> {
         let txid = original.txid();
         let pays = |entry: &Watched, script: &Script| entry.script.script_pubkey() == script;
@@ -66,92 +47,67 @@ impl Replacing {
         if owned.count() < original.tx().input.len() {
             return Err(UtxoError::SharedFunding { txid });
         }
-        check_signed(watched, &original, Commitment::Whole)?;
+        if !original.is_signed() {
+            return Err(UtxoError::UnsignedOriginal { txid });
+        }
         let outputs = &original.tx().output;
-        let paid = first_unwatched(watched, &original);
-        if purpose == Purpose::Cancel && paid.is_none() {
+        let paid_by = |owners: &[Watched]| {
+            outputs
+                .iter()
+                .position(|txout| !owners.iter().any(|entry| pays(entry, &txout.script_pubkey)))
+        };
+        let stranger = paid_by(watched);
+        if is_cancel && stranger.is_none() {
             return Err(UtxoError::NothingToCancel { txid });
         }
-        let recipient_index = paid
-            .or_else(|| {
-                outputs.iter().position(|txout| {
-                    !spenders.iter().any(|entry| pays(entry, &txout.script_pubkey))
-                })
-            })
-            .unwrap_or(0);
-        let recipient =
-            &outputs.get(recipient_index).ok_or(UtxoError::RecipientNotFound)?.script_pubkey;
-        let change = outputs
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|&(index, _)| index != recipient_index)
-            .find_map(|(index, txout)| {
-                let owner = watched.iter().find(|entry| pays(entry, &txout.script_pubkey))?;
-                Some((index, owner))
-            });
-        let plan = match purpose {
-            Purpose::SpeedUp => {
-                if outputs.len() > 1 + usize::from(change.is_some()) {
-                    return Err(UtxoError::UnknownOutput { txid });
-                }
-                let change = change.map(|(index, _)| index);
-                let layout = Layout { recipient: recipient_index, change };
-                let recipient_address =
-                    params.address_of(recipient).ok_or(UtxoError::UnnameableRecipient { txid })?;
-                Plan::SpeedUp { layout, recipient_address }
-            }
-            Purpose::Cancel => Plan::Cancel,
+        let recipient = stranger.or_else(|| paid_by(&spenders)).unwrap_or(0);
+        let paid = &outputs.get(recipient).ok_or(UtxoError::RecipientNotFound)?.script_pubkey;
+        let change =
+            outputs.iter().enumerate().rev().filter(|&(index, _)| index != recipient).find_map(
+                |(_, txout)| watched.iter().find(|entry| pays(entry, &txout.script_pubkey)),
+            );
+        let sources = sources_led_by(change, spenders);
+        let to = if is_cancel {
+            sources[0].address.clone()
+        } else if outputs.len() > 1 + usize::from(change.is_some()) {
+            return Err(UtxoError::UnknownOutput { txid });
+        } else {
+            params.address_of(paid).ok_or(UtxoError::UnnameableRecipient { txid })?
         };
-        let sources = sources_led_by(change.map(|(_, owner)| owner), spenders);
-        Ok(Self { original, sources, plan, recipient: recipient_index, eviction })
+        let recipient = (!is_cancel).then_some(recipient);
+        Ok(Self { original, sources, recipient, to, eviction })
     }
 
-    /// Assumes a sped-up payment weighs the same as the original.
-    fn weight(&self) -> Weight {
-        match self.plan {
-            Plan::SpeedUp { .. } => self.original.weight(),
-            Plan::Cancel => cancel_weight(self.original.inputs(), &self.sources[0].script),
-        }
-    }
-
-    pub(super) fn min_rate(&self, fee_context: &FeeContext) -> Result<FeeRate, UtxoError> {
-        min_replacement_rate(
+    /// The least a fee level pays. A custom rate can be as low as the node takes.
+    pub(super) fn min_level_rate(
+        &self,
+        params: &UtxoParams,
+        fee_context: &FeeContext,
+    ) -> Result<FeeRate, UtxoError> {
+        let least = min_replacement_rate(
             fee_context.incremental_relay_fee,
             &self.original,
-            self.weight(),
             self.eviction.descendant_fee,
-        )
+        )?;
+        let step = params.incremental_relay_fee.sat_per_kwu() * LEVEL_STEPS;
+        Ok(least.max(FeeRate::from_sat_per_kwu(self.original.rate().sat_per_kwu() + step)))
     }
 
     pub(super) fn sources(&self) -> &[Watched] {
         &self.sources
     }
 
-    /// The direction has to match what a pass records for the same send.
     pub(super) fn sent(&self, params: &UtxoParams) -> SentTx {
-        let tx = self.original.tx();
-        let paid = &tx.output[self.recipient];
-        let is_transfer = self
-            .sources
-            .iter()
-            .any(|source| source.script.script_pubkey() == paid.script_pubkey.as_script());
         SentTx {
             chain: params.chain,
             address_id: self.sources[0].address_id,
-            decoded: Arc::new(Decoded::new(tx.clone(), self.original.prevouts())),
-            direction: if is_transfer { TxDirection::SelfTransfer } else { TxDirection::Outgoing },
-            to: params.address_of(&paid.script_pubkey),
-            amount: value_of(paid),
+            tx: self.original.tx().clone(),
+            prevouts: self.original.prevouts().to_vec(),
         }
     }
 
-    pub(super) const fn original(&self) -> &Original {
-        &self.original
-    }
-
-    pub(super) const fn eviction(&self) -> &Eviction {
-        &self.eviction
+    pub(super) const fn evicted(&self) -> &BTreeSet<Txid> {
+        &self.eviction.txids
     }
 
     /// The minimum leaves out what the descendants paid, which the planner adds to the fee.
@@ -162,44 +118,22 @@ impl Replacing {
         extras: &[Utxo],
         tip_height: u32,
         rate: FeeRate,
-        lift: Amount,
     ) -> Result<BuiltTx, UtxoError> {
         if rate > self.original.rate() {
             let incremental = fee_context.incremental_relay_fee;
-            let minimum =
-                min_replacement_rate(incremental, &self.original, self.weight(), Amount::ZERO)?;
+            let minimum = min_replacement_rate(incremental, &self.original, Amount::ZERO)?;
             check_relay_floor(params, rate, minimum.max(fee_context.relay_floor))?;
         }
-        let sources = sources_of(&self.sources);
-        let descendant_fee = self.eviction.descendant_fee;
-        let incremental_relay_fee = fee_context.incremental_relay_fee;
-        match self.plan {
-            Plan::SpeedUp { layout, ref recipient_address } => {
-                let request = ReplacementRequest {
-                    fee_rate: rate,
-                    sources,
-                    to: recipient_address,
-                    layout,
-                    extras,
-                    tip_height,
-                    descendant_fee,
-                    incremental_relay_fee,
-                    lift,
-                };
-                build_replacement(params, &self.original, &request)
-            }
-            Plan::Cancel => {
-                let request = CancelRequest {
-                    fee_rate: rate,
-                    sources,
-                    extras,
-                    tip_height,
-                    descendant_fee,
-                    incremental_relay_fee,
-                    lift,
-                };
-                build_cancel(params, &self.original, &request)
-            }
-        }
+        let request = ReplacementRequest {
+            fee_rate: rate,
+            sources: sources_of(&self.sources),
+            to: &self.to,
+            recipient: self.recipient,
+            extras,
+            tip_height,
+            descendant_fee: self.eviction.descendant_fee,
+            incremental_relay_fee: fee_context.incremental_relay_fee,
+        };
+        build_replacement(params, &self.original, &request)
     }
 }

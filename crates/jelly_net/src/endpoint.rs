@@ -1,9 +1,8 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
-use std::time::Duration;
 
-use jelly_core::{ChainId, EndpointLabel, SpkiPin, Transport, wire_enum};
+use jelly_core::{ChainId, EndpointLabel, Transport, wire_enum};
 use url::{Host, ParseError, Url};
 
 use crate::error::NetError;
@@ -21,9 +20,6 @@ wire_enum! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaintextPolicy {
     LoopbackOnly,
-    /// For a Tor route, which encrypts everything on its way to an onion service. It hands any
-    /// other name to an exit, `.i2p` included.
-    LoopbackOrOnion,
     Allowed,
 }
 
@@ -70,8 +66,6 @@ pub struct Endpoint {
     is_plaintext: bool,
     label: EndpointLabel,
     port: u16,
-    shipped_pin: Option<SpkiPin>,
-    min_interval: Option<Duration>,
 }
 
 impl Endpoint {
@@ -95,8 +89,6 @@ impl Endpoint {
             is_plaintext: parts.is_plaintext,
             label: EndpointLabel::new(parts.scheme, &parts.host, parts.named_port),
             port: parts.port,
-            shipped_pin: None,
-            min_interval: None,
         })
     }
 
@@ -106,31 +98,10 @@ impl Endpoint {
         self
     }
 
-    /// The key an Electrum server had when this version of Jelly was made.
-    #[must_use]
-    pub const fn with_shipped_pin(mut self, pin: Option<SpkiPin>) -> Self {
-        self.shipped_pin = pin;
-        self
-    }
-
-    /// How far apart its requests go out, one at a time.
-    #[must_use]
-    pub const fn with_min_interval(mut self, min_interval: Option<Duration>) -> Self {
-        self.min_interval = min_interval;
-        self
-    }
-
     #[must_use]
     pub const fn with_origin(mut self, origin: EndpointOrigin) -> Self {
         self.origin = origin;
         self
-    }
-
-    /// Sends its requests to `stand_in` and keeps its label.
-    #[cfg(feature = "test-util")]
-    #[must_use]
-    pub fn served_by(self, stand_in: &Self) -> Self {
-        Self { url: stand_in.url.clone(), is_plaintext: stand_in.is_plaintext, ..self }
     }
 
     pub const fn chain(&self) -> ChainId {
@@ -153,20 +124,12 @@ impl Endpoint {
         self.note.as_deref()
     }
 
-    pub(crate) const fn min_interval(&self) -> Option<Duration> {
-        self.min_interval
-    }
-
     pub const fn is_plaintext(&self) -> bool {
         self.is_plaintext
     }
 
     pub const fn label(&self) -> &EndpointLabel {
         &self.label
-    }
-
-    pub(crate) const fn shipped_pin(&self) -> Option<SpkiPin> {
-        self.shipped_pin
     }
 
     /// What a pin is stored under, along with the chain.
@@ -246,12 +209,7 @@ fn canonical_parts(
     let raw_host = parsed.host_str().ok_or(UrlRejection::MissingHost)?;
     let named_host = dns_host(raw_host).map_err(|_| UrlRejection::Unparsable)?;
     let host = named_host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    let can_be_plaintext = match plaintext {
-        PlaintextPolicy::LoopbackOnly => is_loopback(&host),
-        PlaintextPolicy::LoopbackOrOnion => is_loopback(&host) || is_in_zone(&host, "onion"),
-        PlaintextPolicy::Allowed => true,
-    };
-    if is_plaintext && !can_be_plaintext {
+    if is_plaintext && plaintext == PlaintextPolicy::LoopbackOnly && !is_loopback(&host) {
         return Err(UrlRejection::PlaintextNotAllowed);
     }
 
@@ -326,19 +284,7 @@ fn normalized_port(parsed: &Url, scheme: &str) -> Option<u16> {
 }
 
 pub(crate) fn is_loopback(host: &str) -> bool {
-    let host = host.strip_suffix('.').unwrap_or(host);
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
-}
-
-/// A name only Tor or I2P resolves.
-pub(crate) fn is_hidden_service(host: &str) -> bool {
-    is_in_zone(host, "onion") || is_in_zone(host, "i2p")
-}
-
-fn is_in_zone(host: &str, zone: &str) -> bool {
-    let host = host.strip_suffix('.').unwrap_or(host);
-    host.rsplit_once('.')
-        .is_some_and(|(name, last)| !name.is_empty() && last.eq_ignore_ascii_case(zone))
 }
 
 #[cfg(test)]
@@ -424,74 +370,13 @@ mod tests {
     fn an_electrum_address_names_a_port_and_is_plaintext_only_as_tcp() {
         let no_port = electrum("ssl://example.com").expect_err("no port");
         assert_eq!(no_port, UrlRejection::MissingPort);
-        let no_port = electrum("tcp://127.0.0.1").expect_err("no port");
-        assert_eq!(no_port, UrlRejection::MissingPort);
 
-        assert_eq!(electrum("tcp://127.0.0.1:50001").expect("loopback"), "tcp://127.0.0.1:50001");
         let lan = "tcp://192.168.1.10:50001";
         assert_eq!(electrum(lan).expect_err("plaintext"), UrlRejection::PlaintextNotAllowed);
-        let allowed = canonicalize(lan, Transport::ElectrumSsl, PlaintextPolicy::Allowed);
-        assert_eq!(allowed.expect("insecure was allowed"), lan);
-
-        for (url, transport) in [
-            ("http://127.0.0.1:50002", Transport::ElectrumSsl),
-            ("ws://127.0.0.1:50002", Transport::ElectrumSsl),
-            ("tcp://127.0.0.1:8545", Transport::HttpJsonrpc),
-        ] {
-            let refused = canonicalize(url, transport, PlaintextPolicy::Allowed).expect_err(url);
-            assert_eq!(refused, UrlRejection::UnsupportedScheme, "{url}");
-        }
-    }
-
-    #[test]
-    fn only_a_real_onion_host_counts_as_one() {
-        let is_hidden = |url: &str, transport| {
-            Endpoint::parse_with(ChainId::Bitcoin, transport, url, PlaintextPolicy::Allowed)
-                .is_ok_and(|endpoint| is_hidden_service(endpoint.label().host()))
-        };
-        for (url, transport) in [
-            ("https://example.onion", Transport::HttpJsonrpc),
-            ("http://example.i2p", Transport::MoneroRpc),
-            ("https://example.onion:443", Transport::HttpJsonrpc),
-            ("tcp://sub.EXAMPLE.Onion:50001", Transport::ElectrumSsl),
-            ("ssl://example.onion.:50002", Transport::ElectrumSsl),
-        ] {
-            assert!(is_hidden(url, transport), "{url}");
-        }
-        for (url, transport) in [
-            ("https://example.org/foo.onion:443", Transport::HttpJsonrpc),
-            ("https://example.org?host=a.onion", Transport::HttpJsonrpc),
-            ("https://user.onion@example.org", Transport::HttpJsonrpc),
-            ("https://example.onion.org", Transport::HttpJsonrpc),
-            ("https://onion", Transport::HttpJsonrpc),
-            ("https://[fe80::1%25foo.onion]", Transport::HttpJsonrpc),
-            ("ssl://example.org%00.onion:50002", Transport::ElectrumSsl),
-            ("ssl://example.org%20.onion:50002", Transport::ElectrumSsl),
-            ("https://example.org\0.onion", Transport::HttpJsonrpc),
-            ("https://example.org .onion", Transport::HttpJsonrpc),
-        ] {
-            assert!(!is_hidden(url, transport), "{url}");
-        }
-    }
-
-    #[test]
-    fn plaintext_to_an_onion_host_is_encrypted_only_by_tor() {
-        let onion = "http://example.onion:18081";
-        let parse = |policy| canonicalize(onion, Transport::MoneroRpc, policy);
-        assert_eq!(parse(PlaintextPolicy::LoopbackOnly), Err(UrlRejection::PlaintextNotAllowed));
-        assert_eq!(parse(PlaintextPolicy::LoopbackOrOnion), Ok(onion.to_owned()));
-        let i2p = "http://example.i2p:18081";
-        assert_eq!(
-            canonicalize(i2p, Transport::MoneroRpc, PlaintextPolicy::LoopbackOrOnion),
-            Err(UrlRejection::PlaintextNotAllowed)
-        );
-        let endpoint = Endpoint::parse_with(
-            ChainId::Monero,
-            Transport::MoneroRpc,
-            onion,
-            PlaintextPolicy::LoopbackOrOnion,
-        );
-        assert!(endpoint.expect("an onion host").is_plaintext(), "the dialer must not start tls");
+        let allowed = |url| canonicalize(url, Transport::ElectrumSsl, PlaintextPolicy::Allowed);
+        assert_eq!(allowed(lan).expect("plaintext was allowed"), lan);
+        let http = allowed("http://127.0.0.1:50002").expect_err("not an electrum scheme");
+        assert_eq!(http, UrlRejection::UnsupportedScheme);
     }
 
     #[test]

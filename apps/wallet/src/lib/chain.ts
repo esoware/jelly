@@ -169,7 +169,7 @@ export function assetChain(asset: AssetId): ChainId {
     return customToken(asset)?.chain ?? assetMeta(asset).chain
 }
 
-export function canAssetCarryData(asset: AssetId): boolean {
+export function canCarryData(asset: AssetId): boolean {
     return asset.kind === "native" && chainMeta(asset.value).canCarryData
 }
 
@@ -235,13 +235,8 @@ export const SCRIPT_LABELS: Record<ScriptKind, string> = {
     p2pkh: "Legacy",
     ton_v5r1: "V5R1",
     ton_v4r2: "V4R2",
-    ton_telegram: "Telegram",
     ton_v3r2: "V3R2",
-    ton_v3r1: "V3R1",
 }
-
-export const MONERO_SEED_NOTE =
-    "The seed phrase does not restore your Monero account. Back up its own seed too."
 
 export function describeKeySource(source: KeySource): string {
     switch (source.kind) {
@@ -257,24 +252,9 @@ export function describeKeySource(source: KeySource): string {
     }
 }
 
-const SCRIPT_PURPOSES: Partial<Record<ScriptKind, string>> = {
-    p2tr: "86'",
-    p2wpkh: "84'",
-    p2sh_p2wpkh: "49'",
-    p2pkh: "44'",
-}
-
-const PATH_PURPOSE = /^m\/\d+'/u
-
-function numberedPath(row: AddressRecord): string {
-    const path = chainMeta(row.chain).defaultPath.replace("{index}", String(row.derivationIndex))
-    const purpose = row.scriptKind === null ? undefined : SCRIPT_PURPOSES[row.scriptKind]
-    return purpose === undefined ? path : path.replace(PATH_PURPOSE, `m/${purpose}`)
-}
-
-export function unlabeledName(row: AddressRecord): string {
-    if (row.source.kind !== "derived" || row.source.path !== numberedPath(row)) {
-        return describeKeySource(row.source)
+export function addressName(row: AddressRecord): string {
+    if (row.label !== null || row.source.kind !== "derived") {
+        return row.label ?? describeKeySource(row.source)
     }
     const type =
         row.scriptKind === null || !hasScriptChoice(row.chain)
@@ -285,19 +265,6 @@ export function unlabeledName(row: AddressRecord): string {
 
 export function isStandaloneKey(source: KeySource): boolean {
     return source.kind === "imported"
-}
-
-export function accountMembers(
-    rows: readonly AddressRecord[],
-    row: AddressRecord,
-): readonly AddressRecord[] {
-    const { source } = row
-    if (source.kind !== "subaddress") {
-        return [row]
-    }
-    return rows.filter(
-        ({ source: other }) => other.kind === "subaddress" && other.major === source.major,
-    )
 }
 
 export function keyHolders(

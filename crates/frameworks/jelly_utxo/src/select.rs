@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::slice::from_ref;
 
 use bitcoin::{Script, Weight};
-use jelly_core::{Amount, FeeRate, SendAmount};
+use jelly_core::{Amount, ChainId, FeeRate, SendAmount};
 
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
@@ -12,14 +12,15 @@ use crate::{fee, weight};
 
 const MAX_BNB_ROUNDS: usize = 100_000;
 
-const ONE_UNIT: Amount = Amount::from_base_units(1);
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SelectionRequest<'a> {
     pub(crate) amount: SendAmount,
     pub(crate) fee_rate: FeeRate,
     pub(crate) long_term_fee_rate: FeeRate,
     pub(crate) recipient_script_pubkey: &'a Script,
+    /// [`from_candidates`] takes the largest coin's, since Jelly has no change keychain and any
+    /// other address would show up as the payer's.
+    pub(crate) change_script: &'a SpendableScript,
     pub(crate) tip_height: u32,
 }
 
@@ -38,12 +39,12 @@ pub(crate) struct Selection {
 /// Coins in the balance that a send can't spend. Each counts under one reason.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HeldCoins {
-    pub unconfirmed: Amount,
-    pub maturing: Amount,
+    pub(crate) unconfirmed: Amount,
+    pub(crate) maturing: Amount,
     /// Until the last of `maturing` can be spent.
-    pub blocks_left: u32,
-    pub with_tokens: Amount,
-    pub below_fee: Amount,
+    pub(crate) blocks_left: u32,
+    pub(crate) with_tokens: Amount,
+    pub(crate) below_fee: Amount,
 }
 
 impl HeldCoins {
@@ -51,11 +52,25 @@ impl HeldCoins {
         sum([self.unconfirmed, self.maturing, self.with_tokens, self.below_fee])
     }
 
-    pub(crate) fn wait(&self) -> String {
-        match self.blocks_left {
-            1 => "1 more block".to_owned(),
-            blocks => format!("{blocks} more blocks"),
-        }
+    /// Copy, one sentence or two for each reason.
+    pub(crate) fn notes(&self, chain: ChainId) -> Vec<String> {
+        let blocks = if self.blocks_left == 1 { "block" } else { "blocks" };
+        [
+            (
+                self.unconfirmed,
+                "from payments that are not confirmed yet. Send it once they confirm".to_owned(),
+            ),
+            (
+                self.maturing,
+                format!("that the network locks for {} more {blocks}", self.blocks_left),
+            ),
+            (self.with_tokens, "on coins that also hold tokens".to_owned()),
+            (self.below_fee, "in coins worth less than the fee to spend them".to_owned()),
+        ]
+        .into_iter()
+        .filter(|(amount, _)| !amount.is_zero())
+        .map(|(amount, why)| format!("This leaves out {} {why}.", chain.format_amount(amount)))
+        .collect()
     }
 }
 
@@ -64,14 +79,6 @@ pub(crate) struct LeftOut {
     pub(crate) held: HeldCoins,
     pub(crate) overflow_count: usize,
     pub(crate) overflow: Amount,
-}
-
-/// Change goes back to the largest coin, which every selection with change spends. Any other
-/// address of the wallet would show up as the payer's.
-#[derive(Debug, Clone, Copy)]
-struct ChangeTerms<'a> {
-    script: &'a SpendableScript,
-    floor: Amount,
 }
 
 impl Selection {
@@ -125,16 +132,17 @@ pub(crate) fn select_coins(
             chain: params.chain,
         });
     }
-    let (spendable, held) = hold_back(params, request, coins);
+    let (coins, held) = hold_back(params, request, coins);
+    let coins = coins.as_slice();
     let selected = match request.amount {
         SendAmount::Max => {
-            let candidates = ordered_candidates(&spendable, request.fee_rate, Eligible::Trusted);
+            let candidates = ordered_candidates(coins, request.fee_rate, Eligible::Trusted);
             drain(params, request, &candidates, held)
         }
         SendAmount::Exact { value: target } => {
-            let confirmed = ordered_candidates(&spendable, request.fee_rate, Eligible::Confirmed);
+            let confirmed = ordered_candidates(coins, request.fee_rate, Eligible::Confirmed);
             from_candidates(params, request, target, &confirmed).or_else(|first| {
-                let all = ordered_candidates(&spendable, request.fee_rate, Eligible::Trusted);
+                let all = ordered_candidates(coins, request.fee_rate, Eligible::Trusted);
                 if all.len() == confirmed.len() {
                     Err(first)
                 } else {
@@ -143,19 +151,15 @@ pub(crate) fn select_coins(
             })
         }
     };
-    let Err(UtxoError::InsufficientFunds { needed, available }) = selected else {
-        return selected;
-    };
-    let waiting = HeldCoins { with_tokens: Amount::ZERO, below_fee: Amount::ZERO, ..held };
-    let reason = [waiting, held]
-        .into_iter()
-        .find(|held| sum([available, held.total()]) >= needed)
-        .or_else(|| available.is_zero().then_some(held))
-        .filter(|held| !held.total().is_zero());
-    Err(reason.map_or(UtxoError::InsufficientFunds { needed, available }, |held| UtxoError::Held {
-        held,
-        chain: params.chain,
-    }))
+    match selected {
+        Err(UtxoError::InsufficientFunds { needed, available })
+            if !held.total().is_zero()
+                && (available.is_zero() || sum([available, held.total()]) >= needed) =>
+        {
+            Err(UtxoError::Held { held, chain: params.chain })
+        }
+        other => other,
+    }
 }
 
 fn hold_back(
@@ -167,10 +171,10 @@ fn hold_back(
     let mut spendable = Vec::with_capacity(coins.len());
     for coin in coins {
         let blocks_left = coin.blocks_to_maturity(params, request.tip_height);
+        held.blocks_left = held.blocks_left.max(blocks_left);
         let reason = if coin.has_tokens() {
             &mut held.with_tokens
         } else if blocks_left > 0 {
-            held.blocks_left = held.blocks_left.max(blocks_left);
             &mut held.maturing
         } else if !coin.is_trusted() {
             &mut held.unconfirmed
@@ -191,16 +195,22 @@ fn from_candidates(
     target: Amount,
     candidates: &[Utxo],
 ) -> Result<Selection, UtxoError> {
-    let Some(largest) = candidates.first() else {
-        return Err(insufficient(request, target, candidates));
-    };
-    let change = ChangeTerms {
-        script: largest.script(),
-        floor: fee::change_floor(params, request.long_term_fee_rate, largest.script()),
-    };
-    let fewest = fewest(request, target, candidates, change)?;
-    let cheaper = changeless(request, target, candidates, cost_milli(request, &fewest), change);
-    Ok(cheaper.unwrap_or(fewest))
+    let change_script = candidates.first().map_or(request.change_script, Utxo::script);
+    let request = &SelectionRequest { change_script, ..*request };
+    let change_floor = fee::change_floor(params, request.long_term_fee_rate, request.change_script);
+    let (count, priced) = fewest(request, target, candidates, change_floor)?;
+    let inputs = candidates[..count].to_vec();
+    let most_milli = waste(request, &inputs, &priced);
+    let cheaper = changeless(request, target, candidates, most_milli, change_floor);
+    Ok(cheaper.unwrap_or_else(|| Selection {
+        inputs,
+        recipient_value: target,
+        change: priced.change,
+        donated: priced.donated,
+        fee: priced.fee,
+        weight: priced.weight,
+        left_out: LeftOut::default(),
+    }))
 }
 
 /// The candidates are sorted by effective value, so no smaller set pays.
@@ -211,27 +221,22 @@ fn fewest(
     request: &SelectionRequest<'_>,
     target: Amount,
     candidates: &[Utxo],
-    change: ChangeTerms<'_>,
-) -> Result<Selection, UtxoError> {
+    change_floor: Amount,
+) -> Result<(usize, Priced), UtxoError> {
     let mut input_wu = 0;
-    let mut effective_milli = 0;
     let mut too_few = 0;
     for (count, coin) in (1..).zip(candidates) {
         input_wu += coin.input_weight().to_wu();
         if input_wu > weight::MAX_STANDARD_WEIGHT.to_wu() {
             break;
         }
-        effective_milli += coin.effective_milli(request.fee_rate);
-        // The fee is never less than what the inputs cost, so until then `price` can't succeed.
-        if effective_milli >= milli(target)
-            && let Some(priced) = price(request, target, &candidates[..count], change)
-        {
-            weight::check_standard_weight(priced.weight, count)?;
-            return Ok(priced.spending(candidates[..count].to_vec(), target));
+        if let Some(found) = price(request, target, &candidates[..count], change_floor) {
+            weight::check_standard_weight(found.weight, count)?;
+            return Ok((count, found));
         }
         too_few = count;
     }
-    if price(request, target, candidates, change).is_none() {
+    if price(request, target, candidates, change_floor).is_none() {
         return Err(insufficient(request, target, candidates));
     }
     // Every candidate adds more than its input costs, so apart from rounding a longer
@@ -239,7 +244,7 @@ fn fewest(
     let mut count = candidates.len();
     while count - too_few > 1 {
         let middle = too_few.midpoint(count);
-        if price(request, target, &candidates[..middle], change).is_some() {
+        if price(request, target, &candidates[..middle], change_floor).is_some() {
             count = middle;
         } else {
             too_few = middle;
@@ -248,27 +253,12 @@ fn fewest(
     Err(UtxoError::TooManyInputs { inputs: count })
 }
 
-/// What a selection costs now, and to spend its change later.
-///
-/// Core credits each input at the long-term rate. An input counts in full here, or a low rate
-/// would spend coins the payment doesn't need, for a saving that may never come.
-fn cost_milli(request: &SelectionRequest<'_>, selection: &Selection) -> i128 {
-    let input_wu: u64 = selection.inputs.iter().map(|coin| coin.input_weight().to_wu()).sum();
-    let change_term = if selection.change.is_some() {
-        let script = selection.inputs[0].script();
-        fee::cost_of_change(request.fee_rate, request.long_term_fee_rate, script)
-    } else {
-        selection.donated
-    };
-    i128::from(input_wu) * i128::from(request.fee_rate.sat_per_kwu()) + milli(change_term)
-}
-
 fn changeless(
     request: &SelectionRequest<'_>,
     target: Amount,
     candidates: &[Utxo],
-    cost_to_beat_milli: i128,
-    change: ChangeTerms<'_>,
+    most_milli: i128,
+    change_floor: Amount,
 ) -> Option<Selection> {
     let first = candidates.first()?;
     let rate_per_kwu = i128::from(request.fee_rate.sat_per_kwu());
@@ -276,11 +266,15 @@ fn changeless(
     // mixed legacy and segwit inputs, odd P2TR counts, and 253+ inputs, which is fine
     // since `price` re-checks every set the search keeps.
     let overhead_wu = plain_weight(request, from_ref(first)).to_wu() - first.input_weight().to_wu();
-    let target_milli = milli(target) + rate_per_kwu * i128::from(overhead_wu);
+    let charged_overhead_wu =
+        Weight::from_wu(overhead_wu).to_vbytes_ceil() * Weight::WITNESS_SCALE_FACTOR;
+
+    let target_milli = milli(target) + rate_per_kwu * i128::from(charged_overhead_wu);
     // `price` makes change only from what's left after the change output's own fee,
     // so the window extends past the change floor by that fee.
-    let change_output_wu = i128::from(weight::output_weight(change.script.script_pubkey()).to_wu());
-    let limit_milli = milli(change.floor) + rate_per_kwu * change_output_wu;
+    let change_output_wu =
+        i128::from(weight::output_weight(request.change_script.script_pubkey()).to_wu());
+    let limit_milli = milli(change_floor) + rate_per_kwu * change_output_wu;
 
     let coins: Vec<Modeled> = candidates
         .iter()
@@ -295,19 +289,25 @@ fn changeless(
         .collect();
     let bounds = Bounds {
         target_milli,
-        rounding_milli: rate_per_kwu * i128::from(Weight::WITNESS_SCALE_FACTOR) + milli(ONE_UNIT),
         limit_milli,
         max_input_wu: weight::MAX_STANDARD_WEIGHT.to_wu() - overhead_wu,
-        cost_to_beat_milli,
+        most_milli,
     };
     search(&coins, &bounds, |picked| {
         let inputs: Vec<Utxo> = picked.iter().map(|&index| candidates[index].clone()).collect();
-        let priced = price(request, target, &inputs, change)?;
+        let priced = price(request, target, &inputs, change_floor)?;
         if priced.change.is_some() || priced.weight > weight::MAX_STANDARD_WEIGHT {
             return None;
         }
-        let selection = priced.spending(inputs, target);
-        Some((cost_milli(request, &selection), selection))
+        Some(Selection {
+            inputs,
+            recipient_value: target,
+            change: None,
+            donated: priced.donated,
+            fee: priced.fee,
+            weight: priced.weight,
+            left_out: LeftOut::default(),
+        })
     })
 }
 
@@ -320,28 +320,26 @@ struct Modeled {
 
 #[derive(Debug)]
 struct Bounds {
-    /// Before rounding, so no set that pays falls short of it.
     target_milli: i128,
-    /// A set can fall short of its rounded fee by less than this past the target.
-    rounding_milli: i128,
     limit_milli: i128,
     max_input_wu: u64,
-    cost_to_beat_milli: i128,
+    /// What a selection has to stay under to be worth it.
+    most_milli: i128,
 }
 
 /// After Bitcoin Core's `SelectCoinsBnB`. The model only sums effective values, so
-/// `settle` checks each set against [`price`] and gives what it really costs.
+/// `settle` checks each set against [`price`].
 fn search(
     coins: &[Modeled],
     bounds: &Bounds,
-    mut settle: impl FnMut(&[usize]) -> Option<(i128, Selection)>,
+    mut settle: impl FnMut(&[usize]) -> Option<Selection>,
 ) -> Option<Selection> {
     let mut available_milli: i128 = coins.iter().map(|coin| coin.effective_milli).sum();
     let mut selected: Vec<usize> = Vec::new();
     let mut value_milli = 0;
     let mut input_wu = 0;
     let mut fee_milli = 0;
-    let mut least_milli = bounds.cost_to_beat_milli;
+    let mut least_milli = bounds.most_milli;
     let mut best = None;
     let mut index = 0;
     for _ in 0..MAX_BNB_ROUNDS {
@@ -353,16 +351,14 @@ fn search(
         {
             true
         } else if excess_milli >= 0 {
-            let settled =
-                if fee_milli + excess_milli < least_milli { settle(&selected) } else { None };
-            let is_short = settled.is_none() && excess_milli < bounds.rounding_milli;
-            if let Some((cost_milli, settled)) = settled
-                && cost_milli < least_milli
+            let waste_milli = fee_milli + excess_milli;
+            if waste_milli < least_milli
+                && let Some(settled) = settle(&selected)
             {
-                least_milli = cost_milli;
+                least_milli = waste_milli;
                 best = Some(settled);
             }
-            !is_short
+            true
         } else {
             false
         };
@@ -400,6 +396,20 @@ fn insufficient(request: &SelectionRequest<'_>, target: Amount, candidates: &[Ut
     UtxoError::InsufficientFunds { needed: sum([target, fee]), available: Utxo::total(candidates) }
 }
 
+/// Core credits each input at the long-term rate. An input counts in full here, or a low rate would
+/// spend coins the payment doesn't need, for a saving that may never come.
+fn waste(request: &SelectionRequest<'_>, inputs: &[Utxo], priced: &Priced) -> i128 {
+    let input_wu: i128 = inputs.iter().map(|coin| i128::from(coin.input_weight().to_wu())).sum();
+    let fee_milli = input_wu * i128::from(request.fee_rate.sat_per_kwu());
+
+    let change_term = if priced.change.is_some() {
+        fee::cost_of_change(request.fee_rate, request.long_term_fee_rate, request.change_script)
+    } else {
+        priced.donated
+    };
+    fee_milli + milli(change_term)
+}
+
 struct Priced {
     change: Option<Amount>,
     donated: Amount,
@@ -407,39 +417,25 @@ struct Priced {
     weight: Weight,
 }
 
-impl Priced {
-    fn spending(self, inputs: Vec<Utxo>, target: Amount) -> Selection {
-        Selection {
-            inputs,
-            recipient_value: target,
-            change: self.change,
-            donated: self.donated,
-            fee: self.fee,
-            weight: self.weight,
-            left_out: LeftOut::default(),
-        }
-    }
-}
-
 fn price(
     request: &SelectionRequest<'_>,
     target: Amount,
     inputs: &[Utxo],
-    change: ChangeTerms<'_>,
+    change_floor: Amount,
 ) -> Option<Priced> {
     let total = Utxo::total(inputs);
 
     let with_change = weight::predict_weight(
         inputs.iter().map(Utxo::kind),
-        [request.recipient_script_pubkey, change.script.script_pubkey()],
+        [request.recipient_script_pubkey, request.change_script.script_pubkey()],
     );
     let fee_with_change = fee::fee_for(request.fee_rate, with_change);
-    if let Some(value) =
+    if let Some(change) =
         total.checked_sub(target).and_then(|left| left.checked_sub(fee_with_change))
-        && value >= change.floor
+        && change >= change_floor
     {
         return Some(Priced {
-            change: Some(value),
+            change: Some(change),
             donated: Amount::ZERO,
             fee: fee_with_change,
             weight: with_change,
@@ -458,11 +454,9 @@ fn drain(
     params: &UtxoParams,
     request: &SelectionRequest<'_>,
     candidates: &[Utxo],
-    mut held: HeldCoins,
+    held: HeldCoins,
 ) -> Result<Selection, UtxoError> {
-    let (fitting, overflow) = candidates.split_at(fitting(request, candidates));
-    let (spent, costly) = fitting.split_at(worthwhile(request, fitting));
-    held.below_fee = sum([held.below_fee, Utxo::total(costly)]);
+    let (spent, overflow) = candidates.split_at(fitting(request, candidates));
     let total = Utxo::total(spent);
     let weight = plain_weight(request, spent);
     let fee = fee::fee_for(request.fee_rate, weight);
@@ -501,27 +495,6 @@ fn fitting(request: &SelectionRequest<'_>, candidates: &[Utxo]) -> usize {
         }
     }
     fitting
-}
-
-/// A node rounds the weight up to a whole virtual byte, so the last coins can cost more than they
-/// add between them.
-fn worthwhile(request: &SelectionRequest<'_>, candidates: &[Utxo]) -> usize {
-    let left_after_fee = |count: usize| {
-        let spent = &candidates[..count];
-        Utxo::total(spent).checked_sub(fee::fee_for(request.fee_rate, plain_weight(request, spent)))
-    };
-    let one_vbyte_milli =
-        i128::from(request.fee_rate.sat_per_kwu()) * i128::from(Weight::WITNESS_SCALE_FACTOR);
-    let mut best = (left_after_fee(candidates.len()), candidates.len());
-    let mut tail_milli = 0;
-    for count in (1..candidates.len()).rev() {
-        tail_milli += candidates[count].effective_milli(request.fee_rate);
-        if tail_milli >= one_vbyte_milli {
-            break;
-        }
-        best = best.max((left_after_fee(count), count));
-    }
-    best.1
 }
 
 fn plain_weight(request: &SelectionRequest<'_>, inputs: &[Utxo]) -> Weight {
@@ -587,10 +560,9 @@ mod tests {
     #[test]
     fn a_coin_with_no_positive_effective_value_is_not_a_candidate() {
         let scene = bitcoin_scene();
-        // A P2WPKH input costs 677.5 at ten per virtual byte.
-        let coins = scene.coins(&[300, 677, 678]);
-        assert_eq!(ordered_candidates(&coins, TEN_PER_VB, Eligible::Trusted), coins[2..]);
-        assert_eq!(ordered_candidates(&coins, ONE_PER_VB, Eligible::Trusted).len(), 3);
+        let coins = vec![confirmed(&scene.ours, 1, 500)];
+        assert!(ordered_candidates(&coins, TEN_PER_VB, Eligible::Trusted).is_empty());
+        assert_eq!(ordered_candidates(&coins, ONE_PER_VB, Eligible::Trusted).len(), 1);
     }
 
     #[test]
@@ -732,14 +704,15 @@ mod tests {
     }
 
     #[test]
-    fn bug_a_set_that_pays_to_the_last_unit_is_found() {
+    fn a_high_rate_spends_one_large_coin_rather_than_many_small_ones() {
         let scene = bitcoin_scene();
-        let coins = scene.coins(&[13_000, 8_000, 13_000]);
-        let mut request = scene.selection(15_479, FeeRate::from_sat_per_kwu(7_777));
+        let mut coins = scene.coins(&[200_000]);
+        coins.extend((20..28).map(|seed| confirmed(&scene.ours, seed, 30_000)));
+        let mut request = scene.selection(100_000, FIFTY_PER_VB);
         request.long_term_fee_rate = ONE_PER_VB;
         let selection = scene.select(&request, &coins).unwrap();
-        assert_eq!(selection.change, None, "{} in fees", selection.fee);
-        assert_eq!(selection.input_total(), units(21_000));
+        assert_eq!(selection.inputs.len(), 1);
+        assert_eq!(selection.inputs[0].value(), units(200_000));
     }
 
     #[test]
@@ -756,24 +729,12 @@ mod tests {
     }
 
     #[test]
-    fn a_high_rate_spends_one_large_coin_rather_than_many_small_ones() {
-        let scene = bitcoin_scene();
-        let mut coins = scene.coins(&[200_000]);
-        coins.extend((20..28).map(|seed| confirmed(&scene.ours, seed, 30_000)));
-        let mut request = scene.selection(100_000, FIFTY_PER_VB);
-        request.long_term_fee_rate = ONE_PER_VB;
-        let selection = scene.select(&request, &coins).unwrap();
-        assert_eq!(selection.inputs.len(), 1);
-        assert_eq!(selection.inputs[0].value(), units(200_000));
-    }
-
-    #[test]
     fn a_payment_that_needs_a_mempool_coin_leaves_the_others_alone() {
         let scene = bitcoin_scene();
         let mut coins = scene.coins(&[10_000, 10_000, 10_000]);
         coins.push(unconfirmed(&scene.ours, 10, 1_000_000));
-        coins.extend((20..60u8).map(|seed| unconfirmed(&scene.ours, seed, 10_000)));
-        let mut request = scene.selection(100_000, ONE_PER_VB);
+        coins.push(unconfirmed(&scene.ours, 11, 20_000));
+        let mut request = scene.selection(50_000, ONE_PER_VB);
         request.long_term_fee_rate = TEN_PER_VB;
 
         let selection = scene.select(&request, &coins).unwrap();
@@ -840,17 +801,6 @@ mod tests {
     }
 
     #[test]
-    fn bug_a_send_max_leaves_a_coin_that_costs_more_than_it_adds() {
-        let scene = scene(&BITCOIN, ScriptKind::P2tr);
-        let request = scene.send_max(TEN_PER_VB);
-        let selection = scene.select(&request, &scene.coins(&[101_110, 576])).unwrap();
-        assert_eq!(selection.recipient_value, units(100_000));
-        assert_eq!(selection.left_out.held.below_fee, units(576));
-        let both = scene.select(&request, &scene.coins(&[101_110, 676])).unwrap();
-        assert_eq!(both.inputs.len(), 2);
-    }
-
-    #[test]
     fn a_send_max_over_more_coins_than_one_transaction_can_spend_moves_the_most_it_can() {
         let scene = bitcoin_scene();
         let coins = scene.many_coins(1_600, |vout| 10_000 + u64::from(vout));
@@ -863,11 +813,10 @@ mod tests {
         let one_more = predict_weight(vec![UtxoScript::P2wpkh; spent + 1], [recipient]);
         assert!(selection.weight <= weight::MAX_STANDARD_WEIGHT, "{:?}", selection.weight);
         assert!(one_more > weight::MAX_STANDARD_WEIGHT, "{spent} coins left room for another");
+        assert!(selection.inputs.iter().all(|coin| coin.value() >= units(10_000 + 131)));
         let left_out = selection.left_out;
         assert_eq!(left_out.overflow_count, 1_600 - spent);
-        let smallest = 0..(1_600 - spent) as u64;
-        assert!(selection.inputs.iter().all(|coin| coin.value() >= units(10_000 + smallest.end)));
-        let expected: u64 = smallest.map(|vout| 10_000 + vout).sum();
+        let expected: u64 = (0..(1_600 - spent) as u64).map(|vout| 10_000 + vout).sum();
         assert_eq!(left_out.overflow, units(expected));
         assert_eq!(left_out.held, HeldCoins::default());
     }
@@ -995,7 +944,7 @@ mod tests {
                         let floor = change_floor(
                             &scene.params,
                             request.long_term_fee_rate,
-                            scene.ours.script(),
+                            request.change_script,
                         );
                         prop_assert!(change >= floor);
                     }

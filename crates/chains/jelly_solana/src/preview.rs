@@ -1,5 +1,4 @@
 use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
-use solana_message::VersionedMessage;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM;
 
 use crate::config::CHAIN;
@@ -53,11 +52,6 @@ fn details(plan: &Plan, payload: &SolanaPayload) -> Result<Vec<TxDetail>, Solana
         TxDetail::new("Fee payer", plan.route.payer.to_string()),
         TxDetail::new("Recipient", plan.route.recipient.to_string()),
         TxDetail::new("Amount", amount_text(plan.route.leg.asset(), plan.amount)),
-    ];
-    if let Some(memo) = &plan.route.memo {
-        details.push(TxDetail::new("Comment", memo));
-    }
-    details.extend([
         TxDetail::new("Recent blockhash", plan.blockhash.to_string()),
         TxDetail::new("Valid until block height", plan.expiry_height.to_string()),
         TxDetail::new("Base fee", lamports_text(LAMPORTS_PER_SIGNATURE)),
@@ -69,7 +63,7 @@ fn details(plan: &Plan, payload: &SolanaPayload) -> Result<Vec<TxDetail>, Solana
         ),
         TxDetail::new("Priority fee", lamports_text(plan.priority_fee()?)),
         TxDetail::new("Fee", lamports_text(plan.fee()?)),
-    ]);
+    ];
     if let Some(rent) = plan.token_account_rent {
         details.push(TxDetail::new("Token account rent", lamports_text(rent.lamports())));
     }
@@ -101,14 +95,9 @@ fn token_details(plan: &Plan) -> Vec<TxDetail> {
 }
 
 fn message_details(payload: &SolanaPayload) -> Vec<TxDetail> {
-    let message = payload.message();
-    let version = match message {
-        VersionedMessage::Legacy(_) => "legacy",
-        VersionedMessage::V0(_) => "v0",
-        VersionedMessage::V1(_) => "v1",
-    };
+    let message = &payload.message;
     let mut details = vec![
-        TxDetail::new("Message version", version),
+        TxDetail::new("Message version", "legacy"),
         TxDetail::new("Account keys", message.static_account_keys().len().to_string()),
     ];
     details.extend(program::decode_message(message).into_iter().map(|decoded| {
@@ -119,7 +108,7 @@ fn message_details(payload: &SolanaPayload) -> Vec<TxDetail> {
     }));
     details.push(TxDetail::new(
         "Serialized size",
-        format!("{} bytes", sign::signed_size(payload.message_bytes().len())),
+        format!("{} bytes", sign::signed_size(payload.message_bytes.len())),
     ));
     details
 }
@@ -158,12 +147,6 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
         warnings.push(TxWarning::new(
             TxWarningKind::Estimated,
             "The quoted priority fee exceeds Jelly's limit. This estimate uses the limit.",
-        ));
-    }
-    if plan.has_permanent_delegate {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            "The issuer of this token can move or burn it in any account, including yours.",
         ));
     }
     warnings.extend(recipient_warnings(plan));
@@ -206,7 +189,7 @@ fn rent_warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
         ));
     }
     if let Some(shortfall) = plan.rent_shortfall(remainder) {
-        warnings.push(TxWarning::new(TxWarningKind::RentExemption, shortfall.to_string()));
+        warnings.push(TxWarning::new(TxWarningKind::RentExemption, shortfall));
     }
     warnings
 }

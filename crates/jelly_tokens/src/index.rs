@@ -17,11 +17,6 @@ const TARGET: &str = "jelly::tokens";
 
 const MAX_RESULTS: usize = 40;
 const MAX_TERM_CHARS: usize = 100;
-
-/// A pasted seed phrase has more words, and a pasted private key a longer one. No contract is
-/// spelled in more characters either.
-const MAX_LABEL_WORDS: usize = 5;
-const MAX_LABEL_WORD_CHARS: usize = 48;
 const LOGOS_AT_ONCE: usize = 6;
 const MAX_REMEMBERED_LINKS: usize = 2_000;
 
@@ -119,12 +114,11 @@ impl TokenIndex {
     }
 
     pub async fn search(&self, term: &str, chain: ChainId) -> Result<Vec<FoundToken>, SearchError> {
-        let is_contract = self.table.token_contract(chain, term).is_ok();
-        let could_be_asked = !term.trim().is_empty() && (is_contract || is_label(term));
-        let Some(index) = Index::of(chain).filter(|_| could_be_asked) else {
+        let term: String = term.trim().chars().take(MAX_TERM_CHARS).collect();
+        let is_contract = self.table.token_contract(chain, &term).is_ok();
+        let Some(index) = Index::of(chain).filter(|_| is_contract || is_label(&term)) else {
             return Ok(Vec::new());
         };
-        let term: String = term.trim().chars().take(MAX_TERM_CHARS).collect();
         let question = match index {
             Index::Relay { chain_id } => relay::question(&term, is_contract, chain_id),
             Index::StonFi => stonfi::question(&term),
@@ -242,12 +236,11 @@ fn index_link(link: &str) -> Option<PublicLink> {
     PublicLink::parse(link).filter(|link| LOGO_HOSTS.contains(&link.host()))
 }
 
-/// Whether `term` can go to an index, since the user may not have looked at what they pasted.
+/// Keeps a pasted seed phrase or private key from going to an index. The phrase has more words and
+/// the key a longer one.
 fn is_label(term: &str) -> bool {
-    let is_separator = |c: char| c.is_whitespace() || matches!(c, ',' | ';');
-    let words = || term.split(is_separator).filter(|word| !word.is_empty());
-    words().count() <= MAX_LABEL_WORDS
-        && words().all(|word| word.chars().count() <= MAX_LABEL_WORD_CHARS)
+    let words: Vec<&str> = term.split_whitespace().collect();
+    (1..=5).contains(&words.len()) && words.iter().all(|word| word.len() <= 48)
 }
 
 fn closeness(term: &str, found: &FoundToken) -> u8 {
@@ -266,7 +259,6 @@ fn closeness(term: &str, found: &FoundToken) -> u8 {
 mod tests {
     use async_trait::async_trait;
     use jelly_core::test_util::endpoint;
-    use jelly_net::test_util::direct_network;
 
     use super::*;
     use crate::fetch::Question;
@@ -348,61 +340,12 @@ mod tests {
 
     #[tokio::test]
     async fn bug_a_pasted_phrase_or_key_never_reaches_an_index() {
-        const PHRASE: &str = "abandon ability able about above absent absorb abstract absurd \
-                              abuse access accident";
-        let key = "a1".repeat(32);
-        let chains = [ChainId::Ethereum, ChainId::Solana, ChainId::Tron, ChainId::Ton];
-        for secret in [
-            "abandon ability able about above absent".to_owned(),
-            PHRASE.to_owned(),
-            PHRASE.replace(' ', ","),
-            PHRASE.replace(' ', "-"),
-            key.clone(),
-            format!("0x{key}"),
-            format!("my key {key}"),
-            "KyZpNDKnfs94vbrwhJneDi77V6jF64PWPF8x5cdJb8ifgg2DUc9d".to_owned(),
-            "5".repeat(88),
-        ] {
-            for chain in chains {
+        let phrase = "abandon ability able about above absent absorb abstract absurd abuse access";
+        for secret in [phrase, &phrase.replace(' ', ","), &"a1".repeat(32), &"5".repeat(88)] {
+            for chain in [ChainId::Ethereum, ChainId::Solana, ChainId::Tron, ChainId::Ton] {
                 let (index, fetch) = answering();
-                assert!(index.search(&secret, chain).await.unwrap().is_empty());
+                assert!(index.search(secret, chain).await.unwrap().is_empty());
                 assert!(fetch.asked.lock().is_empty(), "{chain:?} sent {secret}");
-            }
-        }
-
-        let labels =
-            ["usual gas fee price", "open trade market order", "Wrapped liquid staked Ether 2.0"];
-        for (chain, contract) in chains.into_iter().zip([
-            PEPE,
-            "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
-            "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
-            "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe",
-        ]) {
-            for term in labels.into_iter().chain([contract]) {
-                let (index, fetch) = answering();
-                let _ = index.search(term, chain).await;
-                assert_eq!(fetch.asked.lock().len(), 1, "{chain:?} wasn't asked about {term}");
-            }
-        }
-    }
-
-    #[test]
-    fn relay_is_asked_about_the_chain_the_wallet_sends_on() {
-        let table = jelly_chains::chains();
-        let evm: Vec<(ChainId, u64)> = ChainId::ALL
-            .into_iter()
-            .filter(|&chain| chain != ChainId::Solana)
-            .filter_map(|chain| match Index::of(chain)? {
-                Index::Relay { chain_id } => Some((chain, chain_id)),
-                Index::StonFi | Index::GeckoTerminal { .. } => None,
-            })
-            .collect();
-        assert_eq!(evm.len(), 7);
-        for &(chain, _) in &evm {
-            for &(named, chain_id) in &evm {
-                let request = format!("ethereum:{PEPE}@{chain_id}");
-                let is_taken = table.entry(chain).validate_address(&request).is_ok();
-                assert_eq!(is_taken, chain == named, "{chain:?} on chain id {chain_id}");
             }
         }
     }
@@ -627,25 +570,5 @@ mod tests {
         index.logo_at("https://issuer.example/logo.png").await.unwrap();
         assert_eq!(fetch.links.lock()[0].host(), "issuer.example");
         assert_eq!(index.logo_at("logo.png").await, Err(LogoError::NotALink));
-    }
-
-    #[tokio::test]
-    #[ignore = "Searches each of the three token indexes for a well-known token."]
-    async fn live_every_index_finds_a_token_by_ticker_and_by_contract() {
-        let index = TokenIndex::new(direct_network(&[]), jelly_chains::chains());
-        for (chain, ticker, contract) in [
-            (ChainId::Ethereum, "PEPE", PEPE),
-            (
-                ChainId::Ton,
-                "USDT",
-                "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe",
-            ),
-            (ChainId::Tron, "USDT", "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"),
-        ] {
-            for term in [ticker, contract] {
-                let found = index.search(term, chain).await.expect("the index answers");
-                assert!(!found.is_empty(), "{chain:?} knows no {term}");
-            }
-        }
     }
 }

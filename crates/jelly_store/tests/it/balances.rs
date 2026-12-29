@@ -5,19 +5,16 @@ use jelly_store::{AssetBalance, Store, StoreError, SyncBatch};
 
 use crate::common;
 
-async fn write(
-    store: &Store,
-    balances: Vec<BalanceUpdate>,
-) -> Result<Vec<BalanceUpdate>, StoreError> {
-    Ok(store.apply_sync_batch(SyncBatch { balances, ..SyncBatch::default() }).await?.balances)
+async fn write(store: &Store, balances: Vec<BalanceUpdate>) -> Result<(), StoreError> {
+    store.apply_sync_batch(SyncBatch { balances, ..SyncBatch::default() }).await.map(drop)
+}
+
+const fn total(amount: Amount) -> AssetBalance {
+    AssetBalance { amount, held: BTreeMap::new() }
 }
 
 const fn update(address_id: i64, asset: AssetId, amount: u128) -> BalanceUpdate {
     BalanceUpdate::new(address_id, asset, Amount::from_base_units(amount))
-}
-
-const fn whole(amount: Amount) -> AssetBalance {
-    AssetBalance { amount, held: BTreeMap::new() }
 }
 
 #[tokio::test]
@@ -53,60 +50,22 @@ async fn writing_the_same_pair_twice_replaces_the_amount() {
 }
 
 #[tokio::test]
-async fn a_write_answers_with_the_balances_it_changed() {
-    let harness = common::harness().await;
-    let wallet = common::wallet(&harness.store, "changes").await;
-    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xone").await;
-    let native = update(address.id, AssetId::Native(ChainId::Ethereum), 5);
-    let token = update(address.id, AssetId::Token(TokenId::UsdtErc20.into()), 9);
-    let grown = update(address.id, token.asset, 10);
-    let staked =
-        |amount| native.clone().holding(HeldReason::Staked, Amount::from_base_units(amount));
-    let both = staked(2).holding(HeldReason::Reserve, Amount::from_base_units(1));
-
-    for (stated, changed) in [
-        (vec![&native, &token], vec![&native, &token]),
-        (vec![&native, &token], Vec::new()),
-        (vec![&native, &grown], vec![&grown]),
-        (vec![&both], vec![&both]),
-        (vec![&both], Vec::new()),
-        (vec![&staked(3)], vec![&staked(3)]),
-        (vec![&native], vec![&native]),
-        (vec![&native], Vec::new()),
-    ] {
-        let stated = stated.into_iter().cloned().collect();
-        let written = write(&harness.store, stated).await.unwrap();
-        assert_eq!(written.iter().collect::<Vec<_>>(), changed);
-        let rows = harness.store.list_balances(wallet.id).await.unwrap();
-        assert!(changed.iter().all(|update| rows.contains(update)), "{rows:?}");
-    }
-}
-
-#[tokio::test]
-async fn what_is_held_adds_up_by_reason_and_goes_with_its_address() {
+async fn a_balance_keeps_what_is_held_and_says_when_it_changed() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "held").await;
-    let first = common::address(&harness.store, wallet.id, ChainId::BitcoinCash, "qone").await;
-    let second = common::address(&harness.store, wallet.id, ChainId::BitcoinCash, "qtwo").await;
-    let asset = AssetId::Native(ChainId::BitcoinCash);
-    let units = Amount::from_base_units;
-    let [one, two] = [first.id, second.id].map(|id| {
-        update(id, asset, 100)
-            .holding(HeldReason::Confirming, units(u128::from(id.cast_unsigned())))
-            .holding(HeldReason::WithTokens, units(50))
-    });
-    write(&harness.store, vec![one, two.clone()]).await.unwrap();
-    let totals = async |without| {
-        harness.store.balance_totals(wallet.id, without).await.unwrap().remove(&asset).unwrap()
-    };
-    let together = totals(Vec::new()).await;
-    assert_eq!(together.amount, units(200));
-    let confirming = units(u128::from((first.id + second.id).cast_unsigned()));
-    let held = [(HeldReason::Confirming, confirming), (HeldReason::WithTokens, units(100))];
-    assert_eq!(together.held, held.into());
-    assert_eq!(totals(vec![first.id]).await, AssetBalance { amount: units(100), held: two.held });
-    harness.store.delete_address(first.id).await.unwrap();
-    assert_eq!(totals(Vec::new()).await.amount, units(100));
+    let address = common::address(&harness.store, wallet.id, ChainId::Monero, "4one").await;
+    let coin = AssetId::Native(ChainId::Monero);
+    let five = Amount::from_base_units(5);
+    let free = update(address.id, coin, 9);
+    let held = free.clone().holding(HeldReason::Confirming, five);
+    for (stated, is_news) in [(&free, true), (&free, false), (&held, true), (&held, false)] {
+        let batch = SyncBatch { balances: vec![stated.clone()], ..SyncBatch::default() };
+        let writes = harness.store.apply_sync_batch(batch).await.unwrap();
+        assert_eq!(writes.balances.len(), usize::from(is_news), "{stated:?}");
+        assert_eq!(harness.store.list_balances(wallet.id).await.unwrap()[0], *stated);
+    }
+    let totals = harness.store.balance_totals(wallet.id).await.unwrap();
+    assert_eq!(totals[&coin].held, BTreeMap::from([(HeldReason::Confirming, five)]));
 }
 
 #[tokio::test]
@@ -138,12 +97,12 @@ async fn totals_add_across_addresses_and_stay_per_asset() {
     .await
     .unwrap();
 
-    let totals = harness.store.balance_totals(wallet.id, Vec::new()).await.unwrap();
+    let totals = harness.store.balance_totals(wallet.id).await.unwrap();
     assert_eq!(
         totals,
         BTreeMap::from([
-            (native, whole(Amount::from_base_units(u128::from(u64::MAX) + 1))),
-            (token, whole(Amount::from_base_units(9))),
+            (native, total(Amount::from_base_units(u128::from(u64::MAX) + 1))),
+            (token, total(Amount::from_base_units(9))),
         ])
     );
 }
@@ -160,8 +119,7 @@ async fn a_total_that_cannot_be_represented_is_refused() {
         .await
         .unwrap();
 
-    let error =
-        harness.store.balance_totals(wallet.id, Vec::new()).await.expect_err("the total overflows");
+    let error = harness.store.balance_totals(wallet.id).await.expect_err("the total overflows");
     assert!(
         matches!(error, StoreError::Overflow { entity: "balance", column: "amount" }),
         "{error:?}"
@@ -191,7 +149,9 @@ async fn an_added_token_that_claims_an_absurd_balance_leaves_the_other_totals_al
     .await
     .unwrap();
     assert_eq!(
-        harness.store.balance_totals(wallet.id, Vec::new()).await.unwrap(),
-        BTreeMap::from([(native, whole(Amount::from_base_units(5))), (absurd, whole(Amount::MAX))])
+        harness.store.balance_totals(wallet.id).await.unwrap(),
+        BTreeMap::from(
+            [(native, total(Amount::from_base_units(5))), (absurd, total(Amount::MAX)),]
+        )
     );
 }

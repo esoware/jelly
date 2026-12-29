@@ -1,24 +1,11 @@
-[
-    {
-        "_source": "No published vector. Reproduced by xrpl.js at the default path over the standard test phrase, abandon eleven times then about, whose BIP-39 seed with no passphrase is the seed below.",
-        "seed": "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4",
-        "derived": [
-            {
-                "path": "m/44'/144'/0'/0/0",
-                "secret": "90802a50aa84efb6cdb225f17c27616ea94048c179142fecf03f4712a07ea7a4",
-                "address": "rHsMGQEkVNJmpGWs8XUBoTBiAAbwxZN5v3"
-            }
-        ]
-    },
-    {
-        "_source": "xrpl.js packages/xrpl/test/wallet/index.test.ts, fromMnemonic: the key of the phrase assault rare scout seed design extend noble drink talk control guitar quote, whose BIP-39 seed with no passphrase is the seed below. The address is computed from the public key it lists.",
-        "seed": "84eaeec01dc9ad1442cc68025afc3fb81387dd9cae88f67b3eb3da8a1f4e34433c04fee6a56c7e3d5b153c9273ae5c043dd6db97ba561b45a3dd3aec23273123",
-        "derived": [
-            {
-                "path": "m/44'/144'/0'/0/0",
-                "secret": "13fc461ca5799f1357c8130af703cba7e9c28e072c6ca8f7def8601cde98f394",
-                "address": "rJUr92pXcNtH6PtFfbRhHCo469XmPrbTJU"
-            }
-        ]
-    }
-]
+{
+    "_source": "No published vector. Reproduced by xrpl.js at the default path over the standard test phrase, abandon eleven times then about, whose BIP-39 seed with no passphrase is the seed below.",
+    "seed": "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4",
+    "derived": [
+        {
+            "path": "m/44'/144'/0'/0/0",
+            "secret": "90802a50aa84efb6cdb225f17c27616ea94048c179142fecf03f4712a07ea7a4",
+            "address": "rHsMGQEkVNJmpGWs8XUBoTBiAAbwxZN5v3"
+        }
+    ]
+}

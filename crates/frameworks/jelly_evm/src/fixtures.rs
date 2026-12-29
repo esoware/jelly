@@ -4,7 +4,7 @@ use jelly_core::{Amount, AssetId, ChainId};
 use crate::fee::FeePair;
 use crate::ledger::{Ledger, Tracked};
 use crate::params::EvmParams;
-use crate::payload::{self, EvmPayload, Intent, Shape};
+use crate::payload::Intent;
 use crate::sign::Envelope;
 use crate::token::TokenTable;
 use crate::watched::Watched;
@@ -25,7 +25,7 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
     let jelly_evm::EvmParams {
         chain,
         chain_id,
-        custom_fee,
+        tokens,
         token_standard,
         weth9,
         block_millis,
@@ -33,11 +33,9 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
         fee_history_blocks,
         min_priority_fee_wei,
         max_priority_fee_wei,
-        new_slot_gas,
         max_tx_gas,
         confirmations_target,
         reads_balances_at_tip,
-        max_rescan_blocks,
         log_window_blocks,
         backfill_floor,
         has_native_transfer_logs,
@@ -47,7 +45,7 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
     EvmParams {
         chain,
         chain_id,
-        custom_fee,
+        tokens,
         token_standard,
         weth9,
         block_millis,
@@ -55,11 +53,9 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
         fee_history_blocks,
         min_priority_fee_wei,
         max_priority_fee_wei,
-        new_slot_gas,
         max_tx_gas,
         confirmations_target,
         reads_balances_at_tip,
-        max_rescan_blocks,
         log_window_blocks,
         backfill_floor,
         has_native_transfer_logs,
@@ -91,13 +87,8 @@ pub(crate) fn payment(from: Address, to: Address) -> Intent {
     Intent { from, asset: NATIVE, to, amount, is_send_max: false }
 }
 
-pub(crate) fn payload(intent: Intent, nonce: u64, fee: FeePair) -> EvmPayload {
-    let shape = Shape::of(None, intent.to, intent.amount.base_units(), None);
-    EvmPayload::new(payload::transaction(&ETHEREUM, nonce, 21_000, fee, &shape), intent)
-}
-
 pub(crate) fn held(from: Address, nonce: u64, cap: u128) -> Tracked {
-    Tracked::held(payload(payment(from, address(9)), nonce, pair(cap)))
+    Tracked::held(payment(from, address(9)), nonce, pair(cap))
 }
 
 pub(crate) fn envelope(seed: u8) -> Envelope {
@@ -110,7 +101,7 @@ pub(crate) fn txid_of(seed: u8) -> B256 {
 }
 
 pub(crate) fn signed(from: Address, nonce: u64, cap: u128, seed: u8) -> Tracked {
-    Tracked::signed(payload(payment(from, address(9)), nonce, pair(cap)), None, envelope(seed))
+    Tracked::signed(payment(from, address(9)), nonce, pair(cap), None, None, envelope(seed))
 }
 
 pub(crate) fn sent_ledger(seed: u8) -> Ledger {

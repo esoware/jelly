@@ -22,14 +22,13 @@ struct ListedTx {
     height: i32,
 }
 
-/// A history as the server lists it. The status the protocol announces for it covers that order,
-/// and tells a height of 0 from -1.
+/// A history as the server lists it.
 #[derive(Debug, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct Listing(Vec<ListedTx>);
 
 impl Listing {
-    /// `None` for an address nothing ever paid.
+    /// What the protocol announces for it. `None` for an address nothing ever paid.
     pub(crate) fn status(&self) -> Option<String> {
         if self.0.is_empty() {
             return None;
@@ -42,25 +41,17 @@ impl Listing {
     }
 
     /// `ElectrumX` can list a transaction that was just mined in its block and still in the
-    /// mempool. `None` for any other repeat, which no chain state explains.
-    pub(crate) fn into_history(self) -> Option<Vec<HistoryEntry>> {
+    /// mempool.
+    pub(crate) fn into_history(self) -> Vec<HistoryEntry> {
         let mut entries: Vec<HistoryEntry> = self
             .0
-            .into_iter()
-            .map(|listed| HistoryEntry {
-                txid: listed.tx_hash,
-                height: mined_height(listed.height),
-            })
+            .iter()
+            .map(|tx| HistoryEntry { txid: tx.tx_hash, height: mined_height(tx.height) })
             .collect();
-        let (mut mined, mut waiting) = (HashSet::new(), HashSet::new());
-        for entry in &entries {
-            let seen = if entry.height.is_some() { &mut mined } else { &mut waiting };
-            if !seen.insert(entry.txid) {
-                return None;
-            }
-        }
+        let mined: HashSet<Txid> =
+            entries.iter().filter(|entry| entry.height.is_some()).map(|entry| entry.txid).collect();
         entries.retain(|entry| entry.height.is_some() || !mined.contains(&entry.txid));
-        Some(entries)
+        entries
     }
 }
 

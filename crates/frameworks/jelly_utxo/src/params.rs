@@ -1,7 +1,6 @@
 use bitcoin::hashes::Hash as _;
 use bitcoin::{
-    BlockHash, CompactTarget, CompressedPublicKey, Script, ScriptBuf, Sequence, Transaction, Txid,
-    WitnessVersion,
+    BlockHash, CompressedPublicKey, Script, ScriptBuf, Sequence, Transaction, Txid, WitnessVersion,
 };
 use jelly_core::{
     AddressError, Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream, ScriptKind, TxId,
@@ -19,24 +18,17 @@ pub struct UtxoParams {
     pub codec: &'static dyn AddressCodec,
     pub script_kinds: &'static [ScriptKind],
     pub fee_rate_unit: &'static str,
-    /// Display byte order, as block explorers show it.
+    /// Display byte order, as `server.features` and block explorers show it.
     pub genesis: [u8; 32],
     /// A block after the last split from a chain with the same genesis, whose Electrum
     /// servers are otherwise indistinguishable.
     pub checkpoint: Option<KnownBlock>,
     /// Headers carry the parent chain's proof of work after their 80 bytes.
     pub is_merge_mined: bool,
-    /// What a block has to show before a payment in it counts as confirmed. `None` where checking a
-    /// header's work takes more than its 80 bytes and SHA-256, as Litecoin's scrypt and Dogecoin's
-    /// parent chain do. There, one server's word is enough to call a payment confirmed.
-    pub block_proof: Option<BlockProof>,
     pub scan_stream: ScanStream,
     pub dust: DustRule,
     pub min_relay_fee: FeeRate,
     pub incremental_relay_fee: FeeRate,
-    /// The most a server is believed when nothing vouches for the floors it states, as Electrum's
-    /// `FEERATE_MAX_RELAY` bounds them.
-    pub max_stated_floor: FeeRate,
     /// Core's `MAX_MONEY`.
     pub max_money: Amount,
     /// Core's `-mintxfee`. No fee level goes below it.
@@ -56,8 +48,6 @@ pub struct UtxoParams {
     pub has_cash_tokens: bool,
     /// An SLP message in output 0 assigns tokens to later outputs.
     pub has_slp_tokens: bool,
-    /// Core's `strMessageMagic`.
-    pub message_magic: &'static str,
     /// Core's `nPowTargetSpacing`. Too high a figure takes a server that is behind for a current
     /// one, so a chain about to shorten it uses the shorter.
     pub block_interval_seconds: u32,
@@ -78,26 +68,8 @@ pub struct KnownBlock {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlockProof {
-    /// The last block under `root`.
-    pub height: u32,
-    /// The merkle root over the hashes of all blocks up to `height`, in display byte order. The
-    /// protocol's `cp_height` asks a server for a branch to it.
-    pub root: [u8; 32],
-    /// The easiest target of any block after `height`, in the compact form of a header. It has to
-    /// leave room for all the work the chain could lose while a build is in use, since a block
-    /// that is easier fails every server.
-    pub max_target: u32,
-    /// Whether a transaction can be 64 bytes long, as an inner node of a block's tree is.
-    pub has_short_txs: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BumpMethod {
-    Replace {
-        /// The least a fee level adds to the rate of what it replaces.
-        level_step: FeeRate,
-    },
+    Replace,
     ChildPaysForParent,
 }
 
@@ -144,20 +116,8 @@ impl UtxoParams {
         }
     }
 
-    pub(crate) const fn can_replace(&self) -> bool {
-        matches!(self.bump_method, Some(BumpMethod::Replace { .. }))
-    }
-
-    /// Electron Cash signs with Schnorr, which `secp256k1` can't check, and a send that fails would
-    /// vanish.
-    pub(crate) const fn can_check_signatures(&self) -> bool {
-        !self.has_fork_id
-    }
-
     /// Whether `tx` is the block's MWEB integrating transaction, whose outputs after the first are
     /// peg-outs. Litecoin's consensus wants a witness version 8 program in the first.
-    ///
-    /// The MWEB serialization flag says so too, but the txid doesn't cover it.
     pub(crate) fn is_hogex(&self, tx: &Transaction) -> bool {
         self.pegout_maturity > 0
             && tx.output.first().is_some_and(|txout| {
@@ -181,12 +141,6 @@ impl UtxoParams {
                 .checkpoint
                 .map(|block| Checkpoint { height: block.height, hash: display_hash(block.hash) }),
             is_merge_mined: self.is_merge_mined,
-            block_proof: self.block_proof.map(|proof| jelly_electrum::BlockProof {
-                height: proof.height,
-                root: display_hash(proof.root).to_raw_hash(),
-                max_target: CompactTarget::from_consensus(proof.max_target),
-                has_short_txs: proof.has_short_txs,
-            }),
         }
     }
 
@@ -252,17 +206,12 @@ impl UtxoParams {
         }
     }
 
-    pub(crate) fn relay_floor(&self, stated: Option<FeeRate>, limit: FeeRate) -> FeeRate {
-        stated.map_or(self.min_relay_fee, |rate| rate.min(limit).max(self.min_relay_fee))
+    pub(crate) fn relay_floor(&self, observed: Option<FeeRate>) -> FeeRate {
+        observed.map_or(self.min_relay_fee, |rate| rate.max(self.min_relay_fee))
     }
 
-    pub(crate) fn incremental_relay_floor(
-        &self,
-        stated: Option<FeeRate>,
-        limit: FeeRate,
-    ) -> FeeRate {
-        let compiled = self.incremental_relay_fee;
-        stated.map_or(compiled, |rate| rate.min(limit).max(compiled))
+    pub(crate) fn incremental_relay_floor(&self, observed: Option<FeeRate>) -> FeeRate {
+        observed.map_or(self.incremental_relay_fee, |rate| rate.max(self.incremental_relay_fee))
     }
 
     pub fn format_rate(&self, rate: FeeRate) -> String {
@@ -290,44 +239,30 @@ fn display_hash(display: [u8; 32]) -> BlockHash {
 
 #[cfg(test)]
 mod tests {
-    use crate::fixtures::{BITCOIN, BITCOIN_CASH, DOGECOIN, LITECOIN};
+    use crate::fixtures::{BITCOIN, DOGECOIN, LITECOIN};
     use crate::test_util::kwu;
 
     #[test]
     fn the_relay_floor_never_drops_below_the_chains_own_minimum() {
-        let limit = BITCOIN.max_stated_floor;
-        assert_eq!(BITCOIN.relay_floor(None, limit), BITCOIN.min_relay_fee);
-        assert_eq!(BITCOIN.relay_floor(Some(kwu(1)), limit), BITCOIN.min_relay_fee);
-        assert_eq!(BITCOIN.relay_floor(Some(kwu(9_000)), limit), kwu(9_000));
-        assert_eq!(BITCOIN.relay_floor(Some(kwu(9_000)), kwu(1)), BITCOIN.min_relay_fee);
-    }
-
-    #[test]
-    fn a_stated_floor_counts_only_up_to_the_limit() {
-        for table in [&BITCOIN, &LITECOIN, &BITCOIN_CASH, &DOGECOIN] {
-            let limit = table.max_stated_floor;
-            assert!(limit > table.min_tx_fee, "{}", table.chain);
-            assert_eq!(table.relay_floor(Some(kwu(u64::MAX)), limit), limit);
-            assert_eq!(table.incremental_relay_floor(Some(kwu(u64::MAX)), limit), limit);
-        }
+        assert_eq!(BITCOIN.relay_floor(None), BITCOIN.min_relay_fee);
+        assert_eq!(BITCOIN.relay_floor(Some(kwu(1))), BITCOIN.min_relay_fee);
+        assert_eq!(BITCOIN.relay_floor(Some(kwu(9_000))), kwu(9_000));
     }
 
     #[test]
     fn a_reported_incremental_fee_below_the_compiled_floor_never_lowers_it() {
-        let floor = BITCOIN.incremental_relay_floor(Some(kwu(1)), BITCOIN.max_stated_floor);
-        assert_eq!(floor, BITCOIN.incremental_relay_fee);
+        assert_eq!(BITCOIN.incremental_relay_floor(Some(kwu(1))), BITCOIN.incremental_relay_fee);
     }
 
     #[test]
     fn a_reported_incremental_fee_above_the_compiled_floor_raises_it() {
         for table in [&BITCOIN, &LITECOIN] {
-            let limit = table.max_stated_floor;
             assert_eq!(
-                table.incremental_relay_floor(None, limit),
+                table.incremental_relay_floor(None),
                 table.incremental_relay_fee,
                 "no report leaves the compiled floor alone"
             );
-            assert_eq!(table.incremental_relay_floor(Some(kwu(1_000)), limit), kwu(1_000));
+            assert_eq!(table.incremental_relay_floor(Some(kwu(1_000))), kwu(1_000));
         }
     }
 

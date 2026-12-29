@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,9 +14,7 @@ use crate::cursor::Cursor;
 use crate::error::ZcashError;
 use crate::payload::Payment;
 use crate::sign;
-use crate::watched::Watched;
 
-const TARGET: &str = "jelly::zcash::state";
 const MISMATCH: ZcashError =
     ZcashError::Internal("a stored Zcash send does not match its transaction");
 const NOT_SIGNED: ZcashError = ZcashError::Internal("a Zcash send is not signed");
@@ -67,7 +65,6 @@ impl Sends {
             if !payment.sources.iter().any(|source| source.address_id == address_id) {
                 return Err(ZcashError::Internal("a stored Zcash send belongs to another address"));
             }
-            payment.validate_stored().map_err(|_| MISMATCH)?;
             let raw = hex::decode(raw_hex).map_err(|_| MISMATCH)?;
             let tx = sign::decode(&raw).map_err(|_| MISMATCH)?;
             if !sign::matches_payment(&tx, &payment) || tx.txid().to_string() != txid {
@@ -86,19 +83,11 @@ pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, Vec<HeldSend<Payment>>>>,
-    /// The mining rewards the cursor of each address names. A send reads them here, since a read of
-    /// the cursor itself would tell the store that the running pass starts over from it.
-    rewards: RwLock<BTreeMap<i64, BTreeSet<String>>>,
 }
 
 impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
-        Self {
-            cursors,
-            is_blocked: AtomicBool::new(false),
-            pending: RwLock::default(),
-            rewards: RwLock::default(),
-        }
+        Self { cursors, is_blocked: AtomicBool::new(false), pending: RwLock::new(BTreeMap::new()) }
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), ZcashError> {
@@ -108,60 +97,47 @@ impl States {
         Ok(())
     }
 
-    pub(crate) async fn load(&self, address_ids: &[i64]) -> Result<(), ZcashError> {
-        let scopes: Vec<CursorScope> =
-            address_ids.iter().copied().map(CursorScope::Address).collect();
-        let rows = self.cursors.load_reservations(&scopes, &[ReservationSlot::ZcashSends]).await?;
+    /// `admitted` are the addresses new to the watch set.
+    pub(crate) async fn load(
+        &self,
+        address_ids: &[i64],
+        admitted: &[i64],
+    ) -> Result<(), ZcashError> {
+        self.ensure_readable()?;
+        let rows = if admitted.is_empty() {
+            Vec::new()
+        } else {
+            let scopes: Vec<_> = admitted.iter().copied().map(CursorScope::Address).collect();
+            self.cursors.load_reservations(&scopes, &[ReservationSlot::ZcashSends]).await?
+        };
         let restored =
             restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
         let mut pending = self.pending.write();
+        pending.retain(|address_id, _| address_ids.contains(address_id));
         for (address_id, stored) in restored {
-            pending.entry(address_id).or_insert(stored);
+            pending.entry(address_id).or_default().extend(stored);
         }
         Ok(())
     }
 
-    pub(crate) fn retain(&self, address_ids: &[i64]) {
-        self.pending.write().retain(|address_id, _| address_ids.contains(address_id));
-    }
-
-    pub(crate) async fn cursors(
-        &self,
-        watched: &[Watched],
-    ) -> Result<BTreeMap<i64, Cursor>, ZcashError> {
-        let scopes: Vec<CursorScope> =
-            watched.iter().map(|entry| CursorScope::Address(entry.address_id)).collect();
-        let stored = self.cursors.load_scans(&scopes, &[ScanStream::ZcashTransactions]).await?;
-        let mut cursors = BTreeMap::new();
-        for row in stored {
-            let Some(address_id) = row.scope.address_id() else { continue };
-            let cursor = row.cursor.with_bytes(Cursor::decode).unwrap_or_else(|error| {
-                tracing::warn!(target: TARGET, address_id, %error, "this address is read again");
-                Cursor::default()
-            });
-            self.rewards.write().insert(address_id, cursor.rewards());
-            cursors.insert(address_id, cursor);
-        }
-        Ok(cursors)
+    /// An unreadable history is read again from its start.
+    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, ZcashError> {
+        let stored = self
+            .cursors
+            .load_scan(CursorScope::Address(address_id), ScanStream::ZcashTransactions)
+            .await?;
+        let cursor = stored.and_then(|stored| stored.with_bytes(Cursor::decode).ok());
+        Ok(cursor.unwrap_or_default())
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), ZcashError> {
         let scope = CursorScope::Address(address_id);
         self.cursors.advance(scope, ScanStream::ZcashTransactions, cursor.encode()).await?;
-        self.rewards.write().insert(address_id, cursor.rewards());
         Ok(())
-    }
-
-    pub(crate) fn is_reward(&self, address_id: i64, txid: &str) -> bool {
-        self.rewards.read().get(&address_id).is_some_and(|rewards| rewards.contains(txid))
     }
 
     pub(crate) fn held(&self, address_id: i64) -> Vec<HeldSend<Payment>> {
         self.pending.read().get(&address_id).cloned().unwrap_or_default()
-    }
-
-    pub(crate) fn is_held(&self, address_id: i64) -> bool {
-        self.pending.read().get(&address_id).is_some_and(|sends| !sends.is_empty())
     }
 
     pub(crate) fn is_reserved(&self, txid: &str, index: u32) -> bool {
@@ -171,12 +147,10 @@ impl States {
     }
 
     pub(crate) fn sent_to(&self, address_id: i64, txid: &str) -> Option<String> {
-        self.pending
-            .read()
-            .get(&address_id)?
-            .iter()
+        self.held(address_id)
+            .into_iter()
             .find(|send| send.signed().is_some_and(|signed| signed.txid.value() == txid))
-            .map(|send| send.payment.to.clone())
+            .map(|send| send.payment.to)
     }
 
     pub(crate) fn is_own_send(&self, txid: &str) -> bool {
@@ -285,10 +259,9 @@ impl States {
         }
     }
 
-    /// Releases `finished` under `address_id` only. Other sources keep their copies.
-    ///
-    /// Stores before releasing, because a refused write can mean that the last row of a payment was
-    /// lost, and only a payment still held is reported again.
+    /// Releases `finished` under `address_id` only. Other sources keep their copies. Stores before
+    /// releasing, because a refused write can mean that the last row of a payment was lost, and
+    /// only a payment still held is reported again.
     pub(crate) async fn settle(
         &self,
         address_id: i64,

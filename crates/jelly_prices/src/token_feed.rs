@@ -5,7 +5,7 @@ use jelly_core::{Clock, CustomToken};
 use tokio::sync::watch;
 use tokio::time::sleep;
 
-use crate::feed::{PassReport, PriceFeed};
+use crate::feed::{PassOutcome, PassReport, PriceFeed};
 use crate::fetch::Fetch;
 use crate::llama::TokenQuoteRequest;
 use crate::schedule::Schedule;
@@ -62,30 +62,39 @@ impl TokenPoller {
     }
 
     async fn poll_once(&self, requests: &[TokenQuoteRequest]) -> PassReport {
+        let failed = PassReport { outcome: PassOutcome::Failed, ..PassReport::default() };
+        let mut report = PassReport { outcome: PassOutcome::Answered, ..PassReport::default() };
+        let mut missing = 0;
         let now_unix_secs = match self.clock.now_secs() {
             Ok(now_unix_secs) => now_unix_secs,
             Err(error) => {
                 tracing::warn!(target: TARGET, %error, "the token price pass didn't run");
-                return PassReport::FAILED;
+                return failed;
             }
         };
-        let (mut quoted, mut missing) = (0, 0);
         for request in requests {
-            let answer = self.fetch.fetch(request.request()).await;
+            let answer = self.fetch.fetch_tokens(request).await;
             match answer.and_then(|body| request.decode(&body)) {
                 Ok(prices) => {
-                    quoted += prices.len();
+                    report.quoted += prices.len();
                     missing += request.len() - prices.len();
                     self.feed.publish_tokens(&prices, now_unix_secs);
                 }
                 Err(error) => {
+                    let retry_after = error.retry_after(now_unix_secs);
                     tracing::warn!(target: TARGET, %error, "a token price request failed");
-                    return PassReport::failed(&error, now_unix_secs);
+                    let is_unreachable = error.is_unreachable();
+                    return PassReport { retry_after, is_unreachable, ..failed };
                 }
             }
         }
-        tracing::debug!(target: TARGET, quoted, missing, "a token price pass finished");
-        PassReport::default()
+        tracing::debug!(
+            target: TARGET,
+            quoted = report.quoted,
+            missing,
+            "a token price pass finished"
+        );
+        report
     }
 }
 
@@ -100,11 +109,11 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::book::DISCARD_AFTER;
+    use crate::candle::CandleRequest;
     use crate::error::PriceError;
-    use crate::fetch::{PriceRequest, Provider};
     use crate::fixtures::{rate_limited, settle};
     use crate::prices::Prices;
+    use crate::quote::QuoteRequest;
 
     fn token(byte: u8) -> CustomToken {
         CustomToken::new(ChainId::Ethereum, &format!("0x{byte:040x}"), 18).unwrap()
@@ -114,7 +123,6 @@ mod tests {
     struct TokenFetch {
         asked: Mutex<Vec<String>>,
         is_failing: Mutex<bool>,
-        is_naming_nothing: Mutex<bool>,
         retry_after: Mutex<Option<Duration>>,
         /// How long ago the provider last saw the tokens trade.
         price_age_secs: Mutex<i64>,
@@ -130,13 +138,15 @@ mod tests {
 
     #[async_trait]
     impl Fetch for TokenFetch {
-        async fn fetch(&self, request: &PriceRequest) -> Result<String, PriceError> {
-            if request.provider() == Provider::Kraken {
-                return Err(self
-                    .kraken_retry_after
-                    .lock()
-                    .map_or(PriceError::Refused, rate_limited));
-            }
+        async fn fetch_quotes(&self, _request: &QuoteRequest) -> Result<String, PriceError> {
+            Err(self.kraken_retry_after.lock().map_or(PriceError::Refused, rate_limited))
+        }
+
+        async fn fetch_candles(&self, _request: &CandleRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
+        }
+
+        async fn fetch_tokens(&self, request: &TokenQuoteRequest) -> Result<String, PriceError> {
             self.asked.lock().push(request.url().to_owned());
             let held_answer = self.held_answer.lock().take();
             if let Some(held_answer) = held_answer {
@@ -148,9 +158,6 @@ mod tests {
             let asked = *self.retry_after.lock();
             if let Some(wait) = asked {
                 return Err(rate_limited(wait));
-            }
-            if *self.is_naming_nothing.lock() {
-                return Ok(r#"{"coins":{}}"#.to_owned());
             }
             let timestamp = now_unix_secs() - *self.price_age_secs.lock();
             let keys = request.url().rsplit_once('/').unwrap().1;
@@ -264,29 +271,6 @@ mod tests {
         advance(Duration::from_mins(15)).await;
         settle().await;
         assert!(fetch.asked() > 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_token_left_out_of_an_answer_keeps_its_dated_price_for_a_day() {
-        let clock = Arc::new(FakeClock::default());
-        let (prices, tokens, fetch) = started_at(true, Arc::clone(&clock));
-        tokens.send_replace([token(1)].into());
-        settle().await;
-        let pass = async |elapsed: Duration| {
-            clock.advance(elapsed);
-            advance(elapsed).await;
-            settle().await;
-        };
-
-        *fetch.is_naming_nothing.lock() = true;
-        pass(Duration::from_mins(16)).await;
-        assert_eq!(fetch.asked(), 2);
-        let snapshot = prices.snapshot();
-        let record = snapshot.get(AssetId::Token(token(1).into())).expect("the last price stands");
-        assert_eq!(record.as_of_unix_secs, now_unix_secs(), "it is as old as it was");
-
-        pass(DISCARD_AFTER).await;
-        assert!(prices.snapshot().is_empty(), "a price older than a day is dropped");
     }
 
     #[tokio::test(start_paused = true)]

@@ -4,11 +4,9 @@ use crate::token::clean_label;
 use crate::txid::TxId;
 use crate::wire_enum;
 
-const MAX_REFERENCE_CHARS: usize = 1024;
-
 /// A comment or destination tag as history keeps it.
 pub fn clean_reference(text: &str) -> String {
-    clean_label(text, MAX_REFERENCE_CHARS).unwrap_or_default()
+    clean_label(text, 1024).unwrap_or_default()
 }
 
 pub fn confirmations(height: Option<u64>, tip: u64) -> u32 {
@@ -59,40 +57,6 @@ wire_enum! {
     }
 }
 
-/// How much of a transaction a record was read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TxSource {
-    /// What one list or lookup says, which can leave out what another says.
-    Partial,
-    /// A payment that no mempool or block shows, such as one just sent. It can name the whole
-    /// amount and an estimated fee under one address, so it changes nothing that was read already.
-    Broadcast,
-    /// What a token call asked for, which the transfers it logged can differ from. A stored row
-    /// keeps its amount, direction, and counterparty unless the call reverted.
-    Call,
-    /// The whole transaction, so a missing fee is one this row doesn't carry, not one still
-    /// unknown.
-    Whole,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TxHeight {
-    Unknown,
-    /// Only about when it was mined, since the provider names no block. A stored row keeps the
-    /// height it has.
-    StandIn(u64),
-    Block(u64),
-}
-
-impl TxHeight {
-    pub const fn value(self) -> Option<u64> {
-        match self {
-            Self::Unknown => None,
-            Self::StandIn(height) | Self::Block(height) => Some(height),
-        }
-    }
-}
-
 /// The pending transaction whose place another one was sent to take. Only one of the two can
 /// confirm.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -112,8 +76,13 @@ pub struct TxRecord {
     pub outcome: TxOutcome,
     pub amount: Amount,
     pub fee: Option<Amount>,
-    /// Never persisted.
-    pub source: TxSource,
+    /// Read from the whole transaction, so a missing fee is one this row doesn't carry, not one
+    /// still unknown. Never persisted.
+    pub is_whole: bool,
+    /// Read from what a token call asked for, which the transfers it logged can differ from. A
+    /// stored row keeps its amount, direction, and counterparty unless the call reverted. Never
+    /// persisted.
+    pub is_from_call: bool,
     /// Native-asset deposit for a token account the transfer opened. Held there, not spent.
     pub rent: Option<Amount>,
     pub counterparty: Option<String>,
@@ -125,15 +94,15 @@ pub struct TxRecord {
     /// A balance-delta placeholder of the same address and asset that this transaction accounts
     /// for. Never persisted. Writing the record deletes it.
     pub replaces: Option<TxId>,
-    pub height: TxHeight,
+    pub height: Option<u64>,
+    /// The height is only the tip when this was read, since the provider names no block. A stored
+    /// row keeps the height it has. Never persisted.
+    pub has_stand_in_height: bool,
     pub replaced: Option<ReplacedTx>,
-    /// The comment or destination tag it carries, empty when it was read and carries none. A
-    /// stranger can write anything here.
+    /// The comment or destination tag it carries, empty when it was read and carries none.
     pub reference: Option<String>,
-    /// `None` too when nobody read the call.
     pub call: Option<TxCall>,
-    /// Unix seconds of the block, of the first sighting while unmined, or of the pass that saw an
-    /// unexplained change of a balance.
+    /// Unix seconds of the block, or of the first sighting while unmined.
     pub timestamp: Option<i64>,
     /// Never persisted. Derived at read time from the tip.
     pub confirmations: u32,
@@ -157,13 +126,15 @@ impl TxRecord {
                 outcome: TxOutcome::Success,
                 amount,
                 fee: None,
-                source: TxSource::Partial,
+                is_whole: false,
+                is_from_call: false,
                 rent: None,
                 counterparty: None,
                 pays_for: None,
                 can_be_speed_up: true,
                 replaces: None,
-                height: TxHeight::Unknown,
+                height: None,
+                has_stand_in_height: false,
                 replaced: None,
                 reference: None,
                 call: None,
@@ -172,6 +143,16 @@ impl TxRecord {
                 detection: TxDetection::Full,
             },
         }
+    }
+
+    /// A send that no mempool or block shows. It can name the whole amount and an estimated fee
+    /// under one address, so it changes nothing that was read already.
+    pub fn is_only_broadcast(&self) -> bool {
+        self.detection == TxDetection::Full
+            && self.outcome == TxOutcome::Unknown
+            && self.height.is_none()
+            && !self.is_whole
+            && !self.is_from_call
     }
 }
 
@@ -187,8 +168,13 @@ impl TxRecordBuilder {
         self
     }
 
-    pub const fn source(mut self, source: TxSource) -> Self {
-        self.record.source = source;
+    pub const fn whole(mut self) -> Self {
+        self.record.is_whole = true;
+        self
+    }
+
+    pub const fn read_from_call(mut self) -> Self {
+        self.record.is_from_call = true;
         self
     }
 
@@ -213,16 +199,14 @@ impl TxRecordBuilder {
     }
 
     pub fn confirmed_at(mut self, height: u64, unix_secs: Option<i64>, tip: u64) -> Self {
-        self.record.height = TxHeight::Block(height);
+        self.record.height = Some(height);
         self.record.timestamp = unix_secs;
         self.record.confirmations = confirmations(Some(height), tip);
         self
     }
 
-    /// For a provider that doesn't name the block.
-    pub fn confirmed_near(mut self, height: u64, unix_secs: Option<i64>, tip: u64) -> Self {
-        self = self.confirmed_at(height, unix_secs, tip);
-        self.record.height = TxHeight::StandIn(height);
+    pub const fn stand_in_height(mut self) -> Self {
+        self.record.has_stand_in_height = true;
         self
     }
 
@@ -236,7 +220,6 @@ impl TxRecordBuilder {
         self
     }
 
-    /// An empty `text` says that it carries none.
     pub fn reference(mut self, text: &str) -> Self {
         self.record.reference = Some(clean_reference(text));
         self

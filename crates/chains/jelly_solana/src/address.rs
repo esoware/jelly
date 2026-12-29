@@ -1,4 +1,4 @@
-use jelly_core::{Address, AddressError, Amount, payment_uri};
+use jelly_core::{Address, AddressError, PaymentRequest, payment_uri};
 use solana_pubkey::Pubkey;
 use url::form_urlencoded;
 
@@ -14,42 +14,20 @@ pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
     Ok(Address::assume_canonical(CHAIN, value.trim()))
 }
 
-/// What a bare address or a Solana Pay link asks to pay.
-#[derive(Debug)]
-pub(crate) struct Payment {
-    pub(crate) recipient: Pubkey,
-    pub(crate) amount: Option<Amount>,
-    pub(crate) memo: Option<String>,
-}
-
-impl Payment {
-    pub(crate) fn parse(value: &str) -> Result<Self, AddressError> {
-        let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-            return Ok(Self { recipient: address_bytes(value)?.into(), amount: None, memo: None });
-        };
-        uri.check(CHAIN)?;
-        // A link to a server that builds the transaction, percent-encoded when it has a query.
-        let target = uri.target.to_ascii_lowercase();
-        if target.starts_with("https:") || target.starts_with("https%3a") {
-            return Err(AddressError::UnsupportedRequest { chain: CHAIN });
-        }
-        let mut memo = None;
-        for (name, value) in form_urlencoded::parse(uri.query.as_bytes()) {
-            match name.as_ref() {
-                // Bytes that aren't UTF-8 arrive as the replacement character.
-                "memo" if memo.is_none() && !value.contains(char::REPLACEMENT_CHARACTER) => {
-                    memo = Some(value.into_owned());
-                }
-                "memo" | "reference" | "spl-token" => {
-                    return Err(AddressError::UnsupportedRequest { chain: CHAIN });
-                }
-                _ => {}
-            }
-        }
-        let recipient = address_bytes(uri.target)?.into();
-        let amount = uri.coins("amount", CHAIN)?;
-        Ok(Self { recipient, amount, memo: memo.filter(|memo| !memo.is_empty()) })
+/// Reads a bare address or a Solana Pay link.
+pub(crate) fn payment_request(value: &str) -> Result<PaymentRequest, AddressError> {
+    let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
+        return Ok(PaymentRequest::to(validate(value)?.into_value()));
+    };
+    uri.check(CHAIN)?;
+    if ["reference", "spl-token"].iter().any(|name| uri.param(name).is_some()) {
+        return Err(AddressError::UnsupportedRequest { chain: CHAIN });
     }
+    let address = validate(uri.target)?.into_value();
+    let memo = form_urlencoded::parse(uri.query.as_bytes()).find(|(name, _)| name == "memo");
+    let comment = memo.map(|(_, memo)| memo.into_owned()).filter(|memo| !memo.is_empty());
+    let request = PaymentRequest::to(address).of_coin(uri.coins("amount", CHAIN)?);
+    Ok(PaymentRequest { comment, ..request })
 }
 
 /// Program-derived addresses are off the curve by design, so this doesn't check the curve. The

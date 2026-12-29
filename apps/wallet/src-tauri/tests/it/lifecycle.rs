@@ -8,7 +8,6 @@ use std::time::Duration;
 use jelly_core::{ChainId, ErrorCode, PhraseLength, ProxySetting, WalletColor};
 use jelly_engine::{AppSettings, PassphraseInput, StartupError};
 use jelly_lib::{AppState, Services, ShellDeps, StartupStatus};
-use jelly_net::test_util::read_head;
 use jelly_vault::test_util::FailingKeyStore;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -220,7 +219,6 @@ async fn shutting_down_takes_the_engine_and_checkpoints_the_database() {
             secret(PASSWORD),
             PhraseLength::Twelve,
             PassphraseInput::None,
-            None,
         )
         .await
         .unwrap();
@@ -396,38 +394,12 @@ async fn shutting_down_twice_is_harmless() {
 async fn bug_nothing_goes_out_before_the_first_wallet_is_open() {
     let directory = tempfile::tempdir().unwrap();
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let settings = format!(
-        r#"{{"isPriceFeedEnabled":true,"proxy":{{"kind":"http","url":"http://{}"}}}}"#,
-        proxy.local_addr().unwrap()
-    );
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let settings =
+        format!(r#"{{"isPriceFeedEnabled":true,"proxy":{{"kind":"http","url":"{url}"}}}}"#);
     fs::write(directory.path().join("settings.json"), settings).unwrap();
     let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let early = timeout(Duration::from_millis(500), proxy.accept()).await;
     assert!(early.is_err(), "a request left before the user could choose a proxy");
-
-    let engine = services.engine().unwrap();
-    engine
-        .create_seed_wallet(
-            "first",
-            WalletColor::default(),
-            secret(PASSWORD),
-            PhraseLength::Twelve,
-            PassphraseInput::None,
-            None,
-        )
-        .await
-        .unwrap();
-    let asks_for_prices = async {
-        loop {
-            let (mut stream, _) = proxy.accept().await.unwrap();
-            let head = read_head(&mut stream).await.unwrap_or_default();
-            if head.starts_with("CONNECT api.kraken.com:443 ") {
-                return;
-            }
-        }
-    };
-    let asked = timeout(Duration::from_secs(10), asks_for_prices).await;
-    assert!(asked.is_ok(), "an open wallet has prices");
-    drop(engine);
     services.shutdown().await;
 }

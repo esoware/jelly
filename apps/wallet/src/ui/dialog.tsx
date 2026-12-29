@@ -55,22 +55,12 @@ const DialogOpenContext = createContext(false)
 
 const DialogLockContext = createContext<RefObject<boolean> | null>(null)
 
-type DialogProps = Omit<
-    ComponentProps<typeof BaseDialog.Root>,
-    "open" | "disablePointerDismissal"
-> & {
+type DialogProps = Omit<ComponentProps<typeof BaseDialog.Root>, "open"> & {
     open: boolean
     isLocked?: boolean | undefined
-    canCloseOnOutsideClick?: boolean | undefined
 }
 
-export function Dialog({
-    open,
-    isLocked,
-    canCloseOnOutsideClick = true,
-    onOpenChange,
-    ...props
-}: DialogProps) {
+export function Dialog({ open, isLocked, onOpenChange, ...props }: DialogProps) {
     const [canOpen, setCanOpen] = useState(!open)
     const isTransitionLockedRef = useRef(false)
     useEffect(() => {
@@ -87,7 +77,6 @@ export function Dialog({
             <DialogLockContext value={isTransitionLockedRef}>
                 <BaseDialog.Root
                     open={isOpen}
-                    disablePointerDismissal={!canCloseOnOutsideClick}
                     onOpenChange={(next, details) => {
                         if (!next && (isLocked === true || isTransitionLockedRef.current)) {
                             details.cancel()
@@ -335,11 +324,6 @@ export function DialogDescription({ render, children }: DialogDescriptionProps) 
     )
 }
 
-interface FormFailure {
-    title: string
-    message: string
-}
-
 interface FormDialogProps {
     open: boolean
     onOpenChange: (open: boolean) => void
@@ -350,9 +334,9 @@ interface FormDialogProps {
     submitLabel: string
     isSubmitDisabled?: boolean | undefined
     isDestructive?: boolean | undefined
-    canCloseOnOutsideClick?: boolean | undefined
+    disablePointerDismissal?: boolean | undefined
     isBusy: boolean
-    failure?: FormFailure | null | undefined
+    error?: string | null | undefined
     onSubmit: () => void
     children: ReactNode
 }
@@ -367,16 +351,16 @@ export function FormDialog({
     submitLabel,
     isSubmitDisabled,
     isDestructive = false,
-    canCloseOnOutsideClick = true,
+    disablePointerDismissal = isDestructive,
     isBusy,
-    failure,
+    error,
     onSubmit,
     children,
 }: FormDialogProps) {
     return (
         <Dialog
             open={open}
-            canCloseOnOutsideClick={canCloseOnOutsideClick && !isDestructive}
+            disablePointerDismissal={disablePointerDismissal}
             isLocked={isBusy}
             onOpenChange={onOpenChange}
             onOpenChangeComplete={onOpenChangeComplete}
@@ -397,9 +381,9 @@ export function FormDialog({
                     </DialogHeader>
                     <DialogBody>
                         {children}
-                        {failure === undefined || failure === null ? null : (
-                            <Callout tone="danger" heading={failure.title}>
-                                {failure.message}
+                        {error === undefined || error === null ? null : (
+                            <Callout tone="danger" heading="Could not complete the request">
+                                {error}
                             </Callout>
                         )}
                     </DialogBody>

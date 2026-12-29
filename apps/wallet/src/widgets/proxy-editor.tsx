@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
-import type { ProxySetting, SystemRoute } from "@/ipc/bindings.gen.ts"
+import type { ProxySetting } from "@/ipc/bindings.gen.ts"
 import { appQueries } from "@/query/app.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
@@ -12,54 +12,28 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 
 type ProxyRoute = "direct" | ProxySetting["kind"]
 
-const ROUTES: readonly ProxyRoute[] = ["direct", "system", "tor", "socks5h", "http"]
+const ROUTES: readonly ProxyRoute[] = ["direct", "system", "socks5h", "http"]
 
 const ROUTE_LABELS: Record<ProxyRoute, string> = {
     direct: "Direct",
     system: "System proxy",
-    tor: "Tor",
     socks5h: "SOCKS5",
     http: "HTTP proxy",
 }
 
-const BROWSER_NOTE = "Explorer links open in your browser, which uses its own connection."
-
 const ROUTE_HINTS: Record<ProxyRoute, string> = {
     direct: "Connect without a proxy.",
     system: "Use your system's proxy settings.",
-    tor: `Each network, the prices, and the token search get a separate Tor circuit. Tor Browser listens on 127.0.0.1:9150. ${BROWSER_NOTE}`,
-    socks5h: `The proxy resolves hostnames. ${BROWSER_NOTE}`,
-    http: `Use an HTTP CONNECT proxy, including for Electrum. ${BROWSER_NOTE}`,
+    socks5h:
+        "The proxy resolves hostnames. For a local Tor proxy, try 127.0.0.1:9050. Your browser opens explorer links without it.",
+    http: "Use an HTTP CONNECT proxy, including for Electrum. Your browser opens explorer links without it.",
 }
 
 const ROUTE_PLACEHOLDERS: Record<ProxyRoute, string> = {
     direct: "",
     system: "",
-    tor: "127.0.0.1:9050",
     socks5h: "socks5h://127.0.0.1:9050",
     http: "http://127.0.0.1:8080",
-}
-
-function describeSystemRoute({ tls, plaintext }: SystemRoute): string | null {
-    if (tls === "unreadable" || plaintext === "unreadable") {
-        return "Your system uses a proxy script or an address Jelly cannot read, so nothing connects. Enter the proxy here instead."
-    }
-    if (tls === "direct" && plaintext === "direct") {
-        return "Your system names no proxy that Jelly can read, so it connects directly."
-    }
-    if (tls === "direct") {
-        return "Your system names a proxy for unencrypted connections only. Everything else connects directly."
-    }
-    if (plaintext === "direct") {
-        return "Your system names a proxy for encrypted connections only. Unencrypted ones connect directly."
-    }
-    return null
-}
-
-function SystemRouteNote() {
-    const route = useQuery(appQueries.systemRoute())
-    const note = route.data === undefined ? null : describeSystemRoute(route.data)
-    return note === null ? null : <p className="text-caption text-warn">{note}</p>
 }
 
 interface ProxyDraft {
@@ -85,9 +59,6 @@ function settingOf(draft: ProxyDraft): ProxySetting | null {
         case "system": {
             return { kind: "system" }
         }
-        case "tor": {
-            return { kind: "tor", url: draft.url.trim() }
-        }
         case "socks5h": {
             return { kind: "socks5h", url: draft.url.trim() }
         }
@@ -98,7 +69,21 @@ function settingOf(draft: ProxyDraft): ProxySetting | null {
 }
 
 function hasUrl(route: ProxyRoute): boolean {
-    return route === "tor" || route === "socks5h" || route === "http"
+    return route === "socks5h" || route === "http"
+}
+
+function SystemRouteNote() {
+    const routes = Object.values(useQuery(appQueries.systemRoute()).data ?? {})
+    if (routes.every((route) => route === "proxy")) {
+        return null
+    }
+    return (
+        <Callout tone="warn" heading="No usable system proxy">
+            {routes.includes("unreadable")
+                ? "Jelly cannot read the proxy your system names, so nothing connects. Enter it here instead."
+                : "Your system names no proxy for some or all connections, so those are direct."}
+        </Callout>
+    )
 }
 
 interface ProxyEditorProps {
@@ -118,6 +103,7 @@ export function ProxyEditor({ proxy, onSave, isPending }: ProxyEditorProps) {
             className="space-y-3"
             onSubmit={(e) => {
                 e.preventDefault()
+                e.stopPropagation()
                 onSave(settingOf(draft))
             }}
         >

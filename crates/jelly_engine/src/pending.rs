@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -9,7 +10,7 @@ use jelly_store::AddressRow;
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use crate::party::{KnownParty, Payee};
+use crate::contact::KnownParty;
 use crate::session::Moment;
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
@@ -18,15 +19,11 @@ use crate::session::Moment;
 pub struct PreparedTx {
     pub id: PendingTxId,
     pub preview: TxPreview,
-    /// Whose address the preview's `to` is. Beside the preview, because a contact that is renamed
-    /// changes nothing about the payment.
+    /// Whose address the preview's `to` is.
     pub payee: Option<KnownParty>,
-    /// The wallet's whole history is known, and nothing in it went to this address.
-    pub is_first_payment: bool,
 }
 
-/// The user approves the preview by the ID handed out with it, which names this entry and no
-/// other.
+/// The preview is the only copy of the chain, asset, and amounts, because the user approved it.
 ///
 /// `unsigned` stays exactly as the adapter built it, because a signer may rebuild the
 /// preview from the payload and refuse one that differs. The engine's own warnings join
@@ -38,12 +35,11 @@ pub(crate) struct PendingTx {
     pub(crate) record_address_id: i64,
     pub(crate) unsigned: UnsignedTx,
     engine_warnings: Vec<TxWarning>,
-    payee: Payee,
     /// Holds the outpoint locks or nonce slot, so the transaction is spendable only while
     /// this adapter is the published one. Weak, so it never keeps a retired adapter alive.
     pub(crate) adapter: Weak<dyn ChainAdapter>,
     built_at: Moment,
-    /// Once it's over, the reservation is released at the next prepare or submit, not by a timer.
+    /// Once it's over, the next prepare or submit releases the reservations, not a timer.
     review: Duration,
 }
 
@@ -52,7 +48,6 @@ impl PendingTx {
         signers: Vec<AddressRow>,
         unsigned: UnsignedTx,
         engine_warnings: Vec<TxWarning>,
-        payee: Payee,
         adapter: &Arc<dyn ChainAdapter>,
         built_at: Moment,
         review: Duration,
@@ -63,7 +58,6 @@ impl PendingTx {
             record_address_id,
             unsigned,
             engine_warnings,
-            payee,
             adapter: Arc::downgrade(adapter),
             built_at,
             review,
@@ -85,8 +79,7 @@ impl PendingTx {
     pub(crate) fn view(&self, id: PendingTxId) -> PreparedTx {
         let mut preview = self.unsigned.preview.clone();
         preview.warnings.extend(self.engine_warnings.iter().cloned());
-        let Payee { party, is_first_payment } = self.payee.clone();
-        PreparedTx { id, preview, payee: party, is_first_payment }
+        PreparedTx { id, preview, payee: None }
     }
 
     fn is_expired(&self, now: Moment) -> bool {
@@ -94,45 +87,31 @@ impl PendingTx {
     }
 }
 
-#[derive(Debug)]
-struct Held {
-    id: PendingTxId,
-    /// `None` proves expiry or a rebuild kept this ID from being sent.
-    tx: Option<PendingTx>,
-}
-
-/// The one transaction under review. Its token is removed at the point of no return and never put
-/// back, so the same preview can't reach the network twice.
-///
-/// A consumed, discarded, or superseded ID is absent and never authorizes an automatic retry.
+/// A token is removed at the point of no return and never put back, so the same preview
+/// can't reach the network twice.
 #[derive(Debug, Default)]
 pub(crate) struct PendingTxs {
-    held: Mutex<Option<Held>>,
+    /// `None` proves expiry or a rebuild kept this ID from being sent. A consumed or
+    /// discarded ID is absent and never authorizes an automatic retry.
+    entries: Mutex<HashMap<PendingTxId, Option<PendingTx>>>,
 }
 
 impl PendingTxs {
-    /// The caller releases what [`PendingTxs::supersede`] hands out first.
-    pub(crate) fn hold(&self, id: PendingTxId, tx: PendingTx) {
-        *self.held.lock() = Some(Held { id, tx: Some(tx) });
-    }
-
-    /// Hands out a review the interface abandoned, as when its page crashed, for release.
-    pub(crate) fn supersede(&self) -> Option<PendingTx> {
-        self.held.lock().take()?.tx
+    pub(crate) fn insert(&self, id: PendingTxId, tx: PendingTx) {
+        self.entries.lock().insert(id, Some(tx));
     }
 
     pub(crate) fn get(&self, id: PendingTxId) -> Result<PendingTx, CoreError> {
-        let held = self.held.lock();
-        let held = held.as_ref().filter(|held| held.id == id);
-        held.ok_or(CoreError::UnknownPendingTx(id))?.tx.clone().ok_or(CoreError::RebuildRequired)
+        self.entries
+            .lock()
+            .get(&id)
+            .cloned()
+            .ok_or(CoreError::UnknownPendingTx(id))?
+            .ok_or(CoreError::RebuildRequired)
     }
 
     pub(crate) fn take(&self, id: PendingTxId) -> Result<PendingTx, CoreError> {
-        self.held
-            .lock()
-            .take_if(|held| held.id == id)
-            .and_then(|held| held.tx)
-            .ok_or(CoreError::UnknownPendingTx(id))
+        self.entries.lock().remove(&id).flatten().ok_or(CoreError::UnknownPendingTx(id))
     }
 
     /// Checks expiry and the adapter under the same lock as the spend. A refused entry
@@ -143,39 +122,53 @@ impl PendingTxs {
         now: Moment,
         adapter: &Arc<dyn ChainAdapter>,
     ) -> Result<PendingTx, CoreError> {
-        let mut held = self.held.lock();
-        let tx = held
-            .as_ref()
-            .filter(|held| held.id == id)
+        let mut entries = self.entries.lock();
+        let tx = entries
+            .get(&id)
             .ok_or(CoreError::UnknownPendingTx(id))?
-            .tx
             .as_ref()
             .ok_or(CoreError::RebuildRequired)?;
         if tx.is_expired(now) || !tx.is_held_by(adapter) {
             return Err(CoreError::RebuildRequired);
         }
-        Ok(held.take().and_then(|held| held.tx).expect("read above under the same lock"))
+        Ok(entries.remove(&id).flatten().expect("read above under the same lock"))
     }
 
-    pub(crate) fn stale(&self, now: Moment, adapters: &AdapterSet) -> Option<PendingTx> {
-        let mut held = self.held.lock();
-        held.as_mut()?.tx.take_if(|tx| {
-            tx.is_expired(now)
-                || !adapters.adapter(tx.chain()).is_some_and(|adapter| tx.is_held_by(adapter))
-        })
+    pub(crate) fn stale(&self, now: Moment, adapters: &AdapterSet) -> Vec<PendingTx> {
+        self.entries
+            .lock()
+            .values_mut()
+            .filter_map(|entry| {
+                let tx = entry.as_ref()?;
+                if tx.is_expired(now)
+                    || !adapters.adapter(tx.chain()).is_some_and(|adapter| tx.is_held_by(adapter))
+                {
+                    entry.take()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// The interface reviews one transaction at a time, so these are what a crashed page left.
+    pub(crate) fn abandoned(&self) -> Vec<PendingTx> {
+        self.entries.lock().drain().filter_map(|(_, tx)| tx).collect()
     }
 
     /// On lock the adapters holding the reservations drop with the session, so nothing
     /// needs releasing.
     pub(crate) fn clear(&self) {
-        *self.held.lock() = None;
+        self.entries.lock().clear();
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn view(&self) -> Option<PreparedTx> {
-        let held = self.held.lock();
-        let held = held.as_ref()?;
-        Some(held.tx.as_ref()?.view(held.id))
+    pub(crate) fn views(&self) -> Vec<PreparedTx> {
+        self.entries
+            .lock()
+            .iter()
+            .filter_map(|(&id, tx)| tx.as_ref().map(|tx| tx.view(id)))
+            .collect()
     }
 }
 
@@ -186,8 +179,8 @@ mod tests {
     use async_trait::async_trait;
     use jelly_core::{
         ChainError, ChainOutcome, ChainSyncProgress, Deadline, DerivationPath, EventSink, FeeQuote,
-        KeyMaterial, KeySource, SignedTx, TxPayload, TxRequest, TxWarningKind, WatchedAddress,
-        test_util::FakeClock,
+        KeyMaterial, KeySource, SignedTx, TxId, TxPayload, TxRequest, TxWarningKind,
+        WatchedAddress, test_util::FakeClock,
     };
 
     use super::*;
@@ -207,12 +200,7 @@ mod tests {
             _deadline: Deadline,
             _events: &dyn EventSink,
         ) -> Result<ChainSyncProgress, ChainError> {
-            Ok(ChainSyncProgress {
-                chain: ChainId::Bitcoin,
-                tip_height: None,
-                blocks_left: None,
-                is_history_complete: true,
-            })
+            Ok(ChainSyncProgress::at_tip(ChainId::Bitcoin, 1, true))
         }
 
         async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -227,7 +215,7 @@ mod tests {
             Err(ChainError::unsupported("the stand-in signs nothing"))
         }
 
-        async fn broadcast(&self, _tx: &SignedTx) -> Result<(), ChainError> {
+        async fn broadcast(&self, _tx: &SignedTx) -> Result<TxId, ChainError> {
             Err(ChainError::unsupported("the stand-in broadcasts nothing"))
         }
     }
@@ -253,67 +241,32 @@ mod tests {
     }
 
     fn built(adapter: &Arc<dyn ChainAdapter>, built_millis: u64) -> PendingTx {
-        PendingTx::new(
-            vec![row()],
-            unsigned(),
-            Vec::new(),
-            Payee::default(),
-            adapter,
-            at(built_millis),
-            REVIEW,
-        )
+        PendingTx::new(vec![row()], unsigned(), Vec::new(), adapter, at(built_millis), REVIEW)
     }
 
     #[test]
     fn the_engines_warnings_are_approved_but_never_handed_to_the_signer() {
         let warning = TxWarning::new(TxWarningKind::HighFee, "The fee is high.");
         let warnings = vec![warning.clone()];
-        let held = PendingTx::new(
-            vec![row()],
-            unsigned(),
-            warnings,
-            Payee::default(),
-            &adapter(),
-            at(0),
-            REVIEW,
-        );
-        assert_eq!(held.unsigned.preview, unsigned().preview);
+        let held = PendingTx::new(vec![row()], unsigned(), warnings, &adapter(), at(0), REVIEW);
+        assert_eq!(held.unsigned.preview, preview());
 
         let view = held.view(PendingTxId::from_bytes([1u8; PendingTxId::LEN]));
         assert_eq!(view.preview.warnings, [warning]);
     }
 
     #[test]
-    fn expiry_releases_only_what_has_run_out() {
+    fn expiry_removes_only_what_has_run_out() {
         let pending = PendingTxs::default();
         let adapter = adapter();
-        let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
-        pending.hold(id, built(&adapter, 5_000));
-
-        assert!(pending.stale(at(16_999), &published(&adapter)).is_none());
-        assert!(pending.view().is_some());
-        assert!(pending.stale(at(17_000), &published(&adapter)).is_some());
-        assert!(pending.view().is_none());
-        assert!(matches!(pending.get(id), Err(CoreError::RebuildRequired)));
-    }
-
-    #[test]
-    fn a_superseded_token_is_released_once_and_never_known_again() {
-        let pending = PendingTxs::default();
-        let adapter = adapter();
-        let [first, second] =
-            [1u8, 2].map(|byte| PendingTxId::from_bytes([byte; PendingTxId::LEN]));
-        assert!(pending.supersede().is_none());
-        pending.hold(first, built(&adapter, 0));
-        assert!(pending.supersede().is_some());
-        pending.hold(second, built(&adapter, 0));
-
-        assert!(matches!(pending.get(first), Err(CoreError::UnknownPendingTx(_))));
-        assert!(matches!(pending.take(first), Err(CoreError::UnknownPendingTx(_))));
-        let spent = pending.take_spendable(first, at(0), &adapter);
-        assert!(matches!(spent, Err(CoreError::UnknownPendingTx(_))));
-        pending.take_spendable(second, at(0), &adapter).unwrap();
-        assert!(pending.supersede().is_none());
+        for (index, created) in (0u8..).zip([0, 5_000, 11_999]) {
+            pending.insert(
+                PendingTxId::from_bytes([index; PendingTxId::LEN]),
+                built(&adapter, created),
+            );
+        }
+        assert_eq!(pending.stale(at(17_000), &published(&adapter)).len(), 2);
+        assert_eq!(pending.views().len(), 1);
     }
 
     #[test]
@@ -321,18 +274,19 @@ mod tests {
         let pending = PendingTxs::default();
         let adapter = adapter();
         let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
-        pending.hold(id, built(&adapter, 0));
+        pending.insert(id, built(&adapter, 0));
 
         assert!(matches!(
             pending.take_spendable(id, at(12_000), &adapter),
             Err(CoreError::RebuildRequired)
         ));
-        assert!(
-            pending.stale(at(12_000), &published(&adapter)).is_some(),
+        assert_eq!(
+            pending.stale(at(12_000), &published(&adapter)).len(),
+            1,
             "it is still there to release"
         );
 
-        pending.hold(id, built(&adapter, 0));
+        pending.insert(id, built(&adapter, 0));
         let last_moment = at(11_999);
         pending.take_spendable(id, last_moment, &adapter).unwrap();
         assert!(matches!(
@@ -346,15 +300,15 @@ mod tests {
         let pending = PendingTxs::default();
         let (retired, rebuilt) = (adapter(), adapter());
         let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
-        pending.hold(id, built(&retired, 0));
+        pending.insert(id, built(&retired, 0));
 
         assert!(matches!(
             pending.take_spendable(id, at(0), &rebuilt),
             Err(CoreError::RebuildRequired)
         ));
-        assert!(pending.stale(at(0), &published(&retired)).is_none());
-        assert!(pending.stale(at(0), &published(&rebuilt)).is_some());
-        assert!(pending.view().is_none());
+        assert!(pending.stale(at(0), &published(&retired)).is_empty());
+        assert_eq!(pending.stale(at(0), &published(&rebuilt)).len(), 1);
+        assert!(pending.views().is_empty());
     }
 
     fn row() -> AddressRow {
@@ -367,7 +321,6 @@ mod tests {
             script_kind: None,
             derivation_index: Some(0),
             label: None,
-            has_unchecked_scripts: false,
         }
     }
 }

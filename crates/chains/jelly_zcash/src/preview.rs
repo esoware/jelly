@@ -1,9 +1,8 @@
 use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
-use crate::address::unified_receiver;
 use crate::config::CHAIN;
 use crate::fee::conventional_fee;
-use crate::payload::{HeldCoins, LeftOut, Payment};
+use crate::payload::Payment;
 
 pub(crate) fn zec(zat: u64) -> String {
     CHAIN.format_amount(Amount::from(zat))
@@ -11,13 +10,11 @@ pub(crate) fn zec(zat: u64) -> String {
 
 pub(crate) fn of(payment: &Payment) -> TxPreview {
     let mut warnings = Vec::new();
-    if let Some(receiver) = unified_receiver(&payment.to) {
+    if payment.to.starts_with("u1") {
         warnings.push(TxWarning::new(
             TxWarningKind::Note,
-            format!(
-                "Jelly pays the transparent receiver of this unified address, {receiver}. The \
-                 addresses and amount are public."
-            ),
+            "This pays the transparent receiver of the unified address, so the addresses and \
+             amount are public.",
         ));
     }
     if payment.dropped_change_zat > 0 {
@@ -26,62 +23,12 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
             "Change below the minimum output amount is added to the network fee.",
         ));
     }
-    let LeftOut { held, overflow_count, overflow_zat } = payment.left_out;
-    let HeldCoins { unconfirmed, rewards, in_pubkey_outputs } = held;
-    if !unconfirmed.is_zero() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            format!(
-                "This leaves out {} from payments that are not confirmed yet. Send it once they \
-                 confirm.",
-                CHAIN.format_amount(unconfirmed)
-            ),
-        ));
-    }
-    if !rewards.is_zero() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            format!(
-                "This leaves out {} of mining rewards, which Jelly cannot send. To move them, \
-                 restore this wallet in one that can shield coins.",
-                CHAIN.format_amount(rewards)
-            ),
-        ));
-    }
-    if !in_pubkey_outputs.is_zero() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            format!(
-                "This leaves out {} in pay-to-pubkey outputs, an old type that Jelly cannot spend.",
-                CHAIN.format_amount(in_pubkey_outputs)
-            ),
-        ));
-    }
-    let overflow = zec(overflow_zat);
-    match overflow_count {
-        0 => {}
-        1 => warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            format!(
-                "One transaction can't spend every coin, so this leaves out 1 coin holding \
-                 {overflow}. Send the maximum again to move it."
-            ),
-        )),
-        count => warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            format!(
-                "One transaction can't spend every coin, so this leaves out {count} coins holding \
-                 {overflow}. Send the maximum again to move them."
-            ),
-        )),
-    }
+    warnings.extend(payment.left_out.iter().map(|text| TxWarning::new(TxWarningKind::Note, text)));
+    let conventional_zat = conventional_fee(payment.target_height, payment.inputs.len());
     let details = vec![
         TxDetail::new("Payment type", "Transparent, with public addresses and amount"),
         TxDetail::new("Inputs", payment.inputs.len().to_string()),
-        TxDetail::new(
-            "ZIP 317 fee",
-            zec(conventional_fee(payment.target_height, payment.inputs.len())),
-        ),
+        TxDetail::new("ZIP 317 fee", zec(conventional_zat)),
         TxDetail::new("Expires after block", payment.expiry_height.to_string()),
         TxDetail::new("Change", zec(payment.change_zat)),
     ];

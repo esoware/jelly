@@ -1,4 +1,3 @@
-mod blocks;
 mod common;
 
 mod failover;

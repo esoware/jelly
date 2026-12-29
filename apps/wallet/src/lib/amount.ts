@@ -6,9 +6,6 @@ export const ZERO_AMOUNT = 0n
 
 export const U128_MAX = (1n << 128n) - 1n
 
-const PASTED_EDGES =
-    /^[\s\u2800\p{Cf}\p{Default_Ignorable_Code_Point}]+|[\s\u2800\p{Cf}\p{Default_Ignorable_Code_Point}]+$/gu
-
 const EXPONENT_SHAPE = /^[\d._]+e[+-]?\d+$/iu
 
 const DECIMAL_SHAPE = /^(?<whole>[0-9_]*)(?:\.(?<fraction>[0-9]*))?$/u
@@ -35,7 +32,7 @@ function tooManyDecimals(decimals: number): string {
 }
 
 export function toBaseUnits(input: string, decimals: number): Parsed<Amount> {
-    const text = input.replaceAll(PASTED_EDGES, "")
+    const text = input.replaceAll(/\p{Cf}/gu, "").trim()
     if (text === "") {
         return invalid("Enter an amount.")
     }

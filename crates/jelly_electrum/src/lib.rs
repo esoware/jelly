@@ -7,7 +7,6 @@ mod fee;
 mod frame;
 mod header;
 mod history;
-mod merkle;
 mod method;
 mod reject;
 mod rpc_socket;
@@ -18,7 +17,7 @@ mod tx;
 mod unspent;
 mod version;
 
-pub use crate::chain::{BlockProof, Checkpoint, ElectrumChain, OldBlocks};
+pub use crate::chain::{Checkpoint, ElectrumChain};
 pub use crate::client::ElectrumClient;
 pub use crate::connector::ElectrumConnector;
 pub use crate::error::{ElectrumError, classify, classify_broadcast};

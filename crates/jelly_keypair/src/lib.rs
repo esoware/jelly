@@ -1,7 +1,6 @@
 //! Knows no chain. Errors carry positions and counts, never input fragments.
 
 mod bip32;
-mod descriptor;
 mod ed25519;
 #[cfg(test)]
 mod fixtures;

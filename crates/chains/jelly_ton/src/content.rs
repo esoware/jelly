@@ -11,9 +11,6 @@ use crate::dict;
 /// The standard's own default.
 const DEFAULT_DECIMALS: &str = "9";
 
-/// TEP-177's address for the proofs a holder claims an airdrop with.
-const CLAIMS: &str = "custom_payload_api_uri";
-
 const ON_CHAIN: u8 = 0;
 const OFF_CHAIN: u8 = 1;
 
@@ -23,7 +20,6 @@ pub(crate) struct Content {
     pub(crate) symbol: Option<String>,
     decimals: Option<String>,
     pub(crate) uri: Option<String>,
-    pub(crate) is_mintless: bool,
 }
 
 impl Content {
@@ -44,7 +40,6 @@ impl Content {
                     // One that can't be read stays, so the default never stands in for it.
                     decimals: field("decimals")?,
                     uri: field("uri")?,
-                    is_mintless: label(CLAIMS)?.is_some(),
                 })
             }
             OFF_CHAIN => {
@@ -75,7 +70,6 @@ impl Content {
         self.name = self.name.take().or_else(|| field("name"));
         self.symbol = self.symbol.take().or_else(|| field("symbol"));
         self.decimals = self.decimals.take().or_else(|| field("decimals"));
-        self.is_mintless |= field(CLAIMS).is_some_and(|address| !address.is_empty());
     }
 
     pub(crate) fn decimals(&self) -> Option<u8> {
@@ -95,27 +89,4 @@ pub(crate) fn is_metadata(document: &Value) -> bool {
 fn read_text(value: &Cell) -> String {
     let bytes = val_reader_snake_formatted_string(&mut value.parser()).unwrap_or_default();
     String::from_utf8(bytes).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use jelly_core::test_util::assert_reads_any;
-
-    use super::*;
-    use crate::boc;
-    use crate::fixtures::changed_cells;
-
-    #[test]
-    fn a_changed_content_is_read_or_refused_but_never_panics() {
-        let contents = [
-            include_str!("../tests/fixtures/hydra_content.txt"),
-            include_str!("../tests/fixtures/not_content.txt"),
-        ]
-        .map(|boc| boc::root(&STANDARD.decode(boc).unwrap()).unwrap());
-        assert!(contents.iter().all(|cell| Content::read(cell).is_some()), "each reads unchanged");
-        assert_reads_any(2_048, changed_cells(contents.to_vec()), |cell| {
-            let _ = Content::read(&cell).and_then(|content| content.decimals());
-        });
-    }
 }

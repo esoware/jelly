@@ -5,7 +5,6 @@ use serde::{Serialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
 use crate::error::PriceError;
-use crate::fetch::{PriceRequest, Provider};
 use crate::kraken::{self, Listed, Pair, RatePair};
 use crate::price::Price;
 use crate::ticker::Ticker;
@@ -75,16 +74,16 @@ impl Candle {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CandleRequest {
+pub struct CandleRequest {
     market: Market,
     interval: CandleInterval,
-    request: PriceRequest,
+    url: String,
     pair: Pair,
 }
 
 impl CandleRequest {
     /// Kraken answers with up to 720 candles of about a hundred bytes each.
-    const MAX_BYTES: usize = 262_144;
+    pub(crate) const MAX_BYTES: usize = 262_144;
 
     pub(crate) fn asset(ticker: Ticker, interval: CandleInterval) -> Self {
         Self::new(Market::Asset(ticker), interval, Pair::asset(ticker))
@@ -95,10 +94,13 @@ impl CandleRequest {
     }
 
     fn new(market: Market, interval: CandleInterval, pair: Pair) -> Self {
-        let path =
-            format!("/0/public/OHLC?pair={}&interval={}", pair.canonical, interval.secs() / 60);
-        let request = PriceRequest::new(Provider::Kraken, &path, Self::MAX_BYTES);
-        Self { market, interval, request, pair }
+        let url = format!(
+            "https://{}/0/public/OHLC?pair={}&interval={}",
+            kraken::HOST,
+            pair.canonical,
+            interval.secs() / 60
+        );
+        Self { market, interval, url, pair }
     }
 
     pub(crate) const fn market(&self) -> Market {
@@ -109,8 +111,8 @@ impl CandleRequest {
         self.interval
     }
 
-    pub(crate) const fn request(&self) -> &PriceRequest {
-        &self.request
+    pub(crate) fn url(&self) -> &str {
+        &self.url
     }
 
     pub(crate) fn decode(&self, body: &str, now_unix_secs: i64) -> Result<Vec<Candle>, PriceError> {
@@ -192,12 +194,9 @@ mod tests {
         ] {
             let request = CandleRequest::asset(Ticker::of(Coin::Btc), interval);
             assert!(
-                request
-                    .request()
-                    .url()
-                    .starts_with("https://api.kraken.com/0/public/OHLC?pair=XXBTZUSD")
+                request.url().starts_with("https://api.kraken.com/0/public/OHLC?pair=XXBTZUSD")
             );
-            assert!(request.request().url().ends_with(parameter), "{}", request.request().url());
+            assert!(request.url().ends_with(parameter), "{}", request.url());
         }
     }
 

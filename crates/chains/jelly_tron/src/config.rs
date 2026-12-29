@@ -13,7 +13,6 @@ pub struct TronConfig {
     /// Longer than `createtransaction`'s 60 seconds, which is tight for reading a preview, and
     /// short so an abandoned transaction can't land long after.
     pub expiration: Duration,
-    /// Per list and address, so that one long history can't take a whole pass.
     pub history_pages: u32,
 }
 

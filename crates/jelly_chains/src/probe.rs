@@ -4,10 +4,6 @@ use jelly_net::{Endpoint, Network, ProbeReport, probe_reachable};
 /// A REST service only gets a reachability check because its pool never checks which
 /// network it serves.
 pub async fn probe(network: &Network, endpoint: &Endpoint) -> ProbeReport {
-    let network = &match network.for_chain(endpoint.chain()) {
-        Ok(network) => network,
-        Err(error) => return ProbeReport::from_failure(endpoint.label(), &error),
-    };
     if matches!(endpoint.transport(), Transport::FeeApi | Transport::HistoryApi) {
         return probe_reachable(&network.http(), network.clock().as_ref(), endpoint).await;
     }

@@ -3,9 +3,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, Clock as _, CursorScope, CursorStore as _, Deadline,
-    ReservationSlot, SignedTx, TxDirection, TxOutcome,
-    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
+    Amount, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope, CursorStore as _,
+    Deadline, ReservationSlot, SignedTx, TxDirection, TxOutcome,
+    test_util::{
+        ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, detected, records,
+    },
 };
 use jelly_tron::{
     Route, TronAdapter,
@@ -13,12 +15,12 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, USDT_ASSET, block_kept, body_of, clock_at_head, head_after,
-    history_page, key_material, ready, request, sender, set_clock_after, transfer_row, watched,
+    Answer, FakeNode, Harness, TRX, block_kept, head_after, key_material, ready, request, sender,
+    watched,
 };
 
 /// Past the expiration of every build in these tests.
-pub(crate) const PAST_EXPIRY_SECS: i64 = 14_193;
+const PAST_EXPIRY_SECS: i64 = 14_193;
 
 async fn sent(harness: &Harness) -> SignedTx {
     let unsigned =
@@ -35,7 +37,7 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
     let adapter = TronAdapter::new(
         sender(),
         Arc::<ControlledCursorStore>::clone(&cursors),
-        Arc::new(clock_at_head()),
+        Arc::new(FakeClock::default()),
         &[],
     );
     let watched = [watched(1, OWNER)];
@@ -80,7 +82,7 @@ async fn a_landed_send_is_reported_with_the_fee_the_network_charged() {
         Some(Amount::from_base_units(265_000)),
         "the charged fee, not the estimate"
     );
-    assert_eq!(record.height.value(), Some(85_304_890));
+    assert_eq!(record.height, Some(85_304_890));
     assert_eq!(record.timestamp, Some(1_786_585_800), "milliseconds become seconds");
     assert_eq!(
         harness.adapter.in_flight(),
@@ -126,95 +128,6 @@ async fn a_landed_failure_moves_nothing_and_still_records_what_it_burned() {
     assert_eq!(record.fee, Some(Amount::from_base_units(345_000)));
 }
 
-/// The first answer to each question is one endpoint's, and the next one is another's.
-#[tokio::test]
-async fn bug_a_send_fails_only_once_a_second_endpoint_says_so() {
-    const REVERTED: &str =
-        r#"{"id":"aa","blockNumber":85304800,"fee":345000,"receipt":{"result":"REVERT"}}"#;
-    const LANDED: &str = r#"{"id":"aa","blockNumber":85304800,"receipt":{"net_usage":265}}"#;
-    for (second, outcomes, in_flight) in [
-        ("{}", &[][..], 1),
-        (REVERTED, &[TxOutcome::Failed], 0),
-        (LANDED, &[TxOutcome::Success], 0),
-    ] {
-        let fake = sender()
-            .on(Route::TransactionInfoById, Answer::body(REVERTED))
-            .on(Route::TransactionInfoById, Answer::body(second));
-        let harness = ready(&fake).await;
-        let signed = sent(&harness).await;
-        let owner = hex::encode(body_of(OWNER));
-        let listed = transfer_row(signed.txid.value(), 1_786_585_800_000, &owner, &owner, 1)
-            .replace("SUCCESS", "REVERT");
-        fake.always(Route::NativeHistory, history_page(&[&listed], None));
-
-        let sink = FakeEventSink::new();
-        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
-        let mut reported: Vec<TxOutcome> =
-            records(&sink.drain()).iter().map(|record| record.outcome).collect();
-        reported.dedup();
-        assert_eq!(reported.first(), outcomes.first(), "{second}: {reported:?}");
-        assert_eq!(harness.adapter.in_flight(), in_flight, "{second}");
-    }
-}
-
-#[tokio::test]
-async fn bug_a_send_only_one_endpoint_knows_to_have_failed_ends_an_hour_after_its_window() {
-    const REVERTED: &str =
-        r#"{"id":"aa","blockNumber":85304800,"fee":345000,"receipt":{"result":"REVERT"}}"#;
-    const LANDED: &str = r#"{"id":"aa","blockNumber":85304800,"receipt":{"net_usage":265}}"#;
-    const HOUR_AFTER_EXPIRY: i64 = 600 + 3_600;
-    for (secs, second, outcome) in [
-        (HOUR_AFTER_EXPIRY - 1, Answer::body("{}"), None),
-        (HOUR_AFTER_EXPIRY - 1, Answer::Transport, None),
-        (HOUR_AFTER_EXPIRY, Answer::body("{}"), Some(TxOutcome::Failed)),
-        (HOUR_AFTER_EXPIRY, Answer::Transport, Some(TxOutcome::Failed)),
-        (HOUR_AFTER_EXPIRY, Answer::body(LANDED), Some(TxOutcome::Success)),
-    ] {
-        let fake = sender()
-            .on(Route::TransactionInfoById, Answer::body(REVERTED))
-            .on(Route::TransactionInfoById, second.clone());
-        let harness = ready(&fake).await;
-        sent(&harness).await;
-        fake.always(Route::NowBlock, head_after(secs));
-        set_clock_after(&harness.clock, secs);
-        let sink = FakeEventSink::new();
-        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
-        let reported = records(&sink.drain()).first().map(|record| record.outcome);
-        assert_eq!(reported, outcome, "{second:?} after {secs} seconds");
-        assert_eq!(harness.adapter.in_flight(), usize::from(outcome.is_none()));
-    }
-}
-
-/// java-tron names both results of every contract call, and only a gateway in between can drop one.
-/// It has no name for a code newer than itself, and gives its number.
-#[tokio::test]
-async fn bug_a_token_send_succeeded_only_if_its_receipt_says_so() {
-    for (asset, results, outcome) in [
-        (USDT_ASSET, r#""result":"FAILED","receipt":{}"#, TxOutcome::Failed),
-        (USDT_ASSET, r#""result":"FAILED","receipt":{"result":"DEFAULT"}"#, TxOutcome::Failed),
-        (USDT_ASSET, r#""receipt":{"result":17}"#, TxOutcome::Failed),
-        (USDT_ASSET, r#""receipt":{}"#, TxOutcome::Unknown),
-        (USDT_ASSET, r#""receipt":{"result":"DEFAULT"}"#, TxOutcome::Unknown),
-        (USDT_ASSET, r#""receipt":{"result":"SUCCESS"}"#, TxOutcome::Success),
-        (TRX, r#""result":"FAILED","receipt":{}"#, TxOutcome::Failed),
-        (TRX, r#""receipt":{}"#, TxOutcome::Success),
-    ] {
-        let receipt = format!(r#"{{"id":"aa","blockNumber":85304800,"fee":345000,{results}}}"#);
-        let fake = sender().on(Route::TransactionInfoById, Answer::body(&receipt));
-        let harness = ready(&fake).await;
-        let unsigned = harness.adapter.build_tx(&request(asset, RECIPIENT, 1)).await.unwrap();
-        let signed = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
-        harness.adapter.broadcast(&signed).await.unwrap();
-
-        let sink = FakeEventSink::new();
-        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
-        let [record] = records(&sink.drain()).try_into().expect("the send, once");
-        let moved = Amount::from_base_units(u128::from(outcome != TxOutcome::Failed));
-        assert_eq!((record.outcome, record.amount), (outcome, moved), "{asset:?}: {results}");
-        assert_eq!(harness.adapter.in_flight(), 0, "a settled block is the end of it");
-    }
-}
-
 #[tokio::test]
 async fn a_send_with_no_receipt_inside_its_window_is_resent_not_rebuilt() {
     let fake = sender().on(Route::TransactionInfoById, Answer::body("{}"));
@@ -258,13 +171,9 @@ async fn a_send_whose_window_has_closed_and_that_no_node_holds_is_reported_dead(
         .on(Route::NowBlock, head_after(PAST_EXPIRY_SECS));
     let harness = ready(&fake).await;
     let signed = sent(&harness).await;
+    harness.clock.set_unix_millis(0);
 
     let sink = FakeEventSink::new();
-    harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
-    assert_eq!(records(&sink.drain()), [], "an endpoint can make up the head's time");
-    assert_eq!(harness.adapter.in_flight(), 1);
-
-    set_clock_after(&harness.clock, 2 * PAST_EXPIRY_SECS);
     harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
     let reported = records(&sink.drain());
     let record = reported.first().expect("a dead send is reported");
@@ -272,7 +181,7 @@ async fn a_send_whose_window_has_closed_and_that_no_node_holds_is_reported_dead(
     assert_eq!(record.outcome, TxOutcome::Failed);
     assert_eq!(record.amount, Amount::from_base_units(1_000_000), "what was attempted");
     assert_eq!(record.fee, Some(Amount::ZERO), "nothing was charged, because nothing ran");
-    assert_eq!(record.height.value(), None);
+    assert_eq!(record.height, None);
     assert_eq!(
         record.timestamp,
         Some(1_786_599_999),
@@ -318,7 +227,7 @@ async fn a_send_survives_a_restart_because_it_was_written_before_the_bytes_left(
     let restarted = TronAdapter::new(
         Arc::<FakeNode>::clone(&fake),
         Arc::<MemoryCursorStore>::clone(&harness.cursors),
-        Arc::new(clock_at_head()),
+        Arc::new(FakeClock::default()),
         &[],
     );
     restarted.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
@@ -326,7 +235,10 @@ async fn a_send_survives_a_restart_because_it_was_written_before_the_bytes_left(
 
     let sink = FakeEventSink::new();
     restarted.sync(harness.deadline(), &sink).await.unwrap();
-    let reported = records(&sink.drain());
+    let events = sink.drain();
+    let listed = detected(&events);
+    assert!(listed[0].is_only_broadcast(), "in case the broadcast never recorded it");
+    let reported = records(&events);
     assert_eq!(reported.first().map(|record| record.txid.clone()), Some(signed.txid.clone()));
 }
 
@@ -372,7 +284,7 @@ async fn a_pass_whose_deadline_has_passed_leaves_the_send_alone() {
 
 async fn unwritable(fake: &Arc<FakeNode>) -> (TronAdapter, Arc<MemoryCursorStore>, Arc<FakeClock>) {
     let store = Arc::new(MemoryCursorStore::default());
-    let clock = Arc::new(clock_at_head());
+    let clock = Arc::new(FakeClock::default());
     let adapter = TronAdapter::new(
         Arc::<FakeNode>::clone(fake),
         Arc::<MemoryCursorStore>::clone(&store),
@@ -381,6 +293,29 @@ async fn unwritable(fake: &Arc<FakeNode>) -> (TronAdapter, Arc<MemoryCursorStore
     );
     adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
     (adapter, store, clock)
+}
+
+#[tokio::test]
+async fn a_send_whose_record_could_not_be_written_never_goes_out() {
+    let fake = sender()
+        .on(Route::TransactionInfoById, Answer::body("{}"))
+        .on(Route::TransactionById, Answer::body("{}"));
+    let (adapter, store, clock) = unwritable(&fake).await;
+    let unsigned = adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+
+    store.reservation_refusal().store(true, Ordering::SeqCst);
+    let error = adapter.broadcast(&signed).await.expect_err("an unrecorded send never leaves");
+    assert!(!matches!(error, ChainError::Rejected(_)), "{error:?}");
+    assert_eq!(fake.count(Route::BroadcastHex), 0, "the failed write stopped the send");
+
+    let sink = FakeEventSink::new();
+    adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
+    assert_eq!(
+        fake.count(Route::BroadcastHex),
+        0,
+        "the broadcast reported failure, so no later pass may put these bytes on the network"
+    );
 }
 
 #[tokio::test]
@@ -409,6 +344,49 @@ async fn a_send_whose_record_could_not_be_written_leaves_no_record_when_its_wind
         "nothing is asked about a transaction no endpoint was ever given"
     );
     assert_eq!(adapter.in_flight(), 0, "its window has closed, so nothing is left to follow");
+}
+
+#[tokio::test]
+async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
+    let fake = sender();
+    let original = ready(&fake).await;
+    let signed = sent(&original).await;
+    for bytes in [
+        b"not json".as_slice(),
+        br#"{"version":99,"pending":[]}"#,
+        br#"{"version":1,"pending":[{}]}"#,
+    ] {
+        let cursors = Arc::new(MemoryCursorStore::new());
+        cursors
+            .reserve(
+                CursorScope::Address(1),
+                ReservationSlot::TronSends,
+                CursorBytes::copied(bytes),
+            )
+            .await
+            .unwrap();
+        let restarted = TronAdapter::new(
+            Arc::<FakeNode>::clone(&fake),
+            Arc::<MemoryCursorStore>::clone(&cursors),
+            Arc::<FakeClock>::clone(&original.clock),
+            &[],
+        );
+        fake.forget_calls();
+        assert!(restarted.set_watch_set(&[watched(1, OWNER)]).await.is_err());
+        assert!(restarted.set_watch_set(&[watched(1, OWNER)]).await.is_err());
+        restarted.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap_err();
+        restarted.broadcast(&signed).await.unwrap_err();
+        restarted.sync(original.deadline(), &FakeEventSink::new()).await.unwrap_err();
+        assert_eq!(cursors.reserve_count(), 1);
+        assert!(
+            cursors
+                .load_reservation(CursorScope::Address(1), ReservationSlot::TronSends)
+                .await
+                .unwrap()
+                .unwrap()
+                .with_bytes(|stored| stored == bytes)
+        );
+    }
 }
 
 /// java-tron solidifies a block once 19 of the 27 super representatives build on it, and two calls

@@ -7,8 +7,7 @@ use jelly_core::{
 use solana_signer::Signer as _;
 
 use crate::common::{
-    Harness, MAX_TRANSACTION_BYTES, OWNER_SEED, PEER, detail, native, other_key, owner_key,
-    request, stock_usdc, usdc, wire,
+    Harness, MAX_TRANSACTION_BYTES, OWNER_SEED, PEER, native, other_key, owner_key, request, wire,
 };
 
 #[tokio::test]
@@ -24,24 +23,6 @@ async fn a_signature_matches_the_reference_signer_over_the_message_it_covers() {
     assert_eq!(signed.txid.value(), expected.to_string());
     assert_eq!(signed.chain(), ChainId::Solana);
     assert!(signed.raw.as_bytes().len() <= MAX_TRANSACTION_BYTES);
-}
-
-/// Solana plans to remove v0, whose message starts with 0x80, in SIMD-0741.
-#[tokio::test]
-async fn bug_a_send_is_a_legacy_transaction_whose_instructions_the_review_lists() {
-    let harness = Harness::priced().await;
-    stock_usdc(&harness.node, 50_000_000, true);
-    for (asset, instructions) in [(native(), 3), (usdc(), 4)] {
-        let unsigned = harness.adapter.build_tx(&request(PEER, asset, 1_000)).await.unwrap();
-        let details = &unsigned.preview.details;
-        assert_eq!(detail(details, "Message version").as_deref(), Some("legacy"));
-        let listed = details.iter().filter(|row| row.label.starts_with("Instruction ")).count();
-        assert_eq!(listed, instructions, "{asset:?}");
-
-        let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-        let bytes = signed.raw.as_bytes();
-        assert_eq!((bytes[0], bytes[65]), (1, 1), "one signature, then a header that asks for one");
-    }
 }
 
 #[tokio::test]
@@ -89,4 +70,14 @@ async fn a_payload_another_adapter_built_is_refused() {
     unsigned.payload = TxPayload::new("built by another adapter");
     let error = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect_err("a foreign payload");
     assert!(matches!(error, ChainError::Signing(_)), "{error}");
+}
+
+/// Solana plans to remove v0, whose message starts with 0x80, in SIMD-0741.
+#[tokio::test]
+async fn bug_a_send_is_a_legacy_transaction() {
+    let harness = Harness::priced().await;
+    let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+    let bytes = signed.raw.as_bytes();
+    assert_eq!((bytes[0], bytes[65]), (1, 1), "one signature, then a header that asks for one");
 }

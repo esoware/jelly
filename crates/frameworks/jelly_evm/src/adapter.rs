@@ -1,24 +1,21 @@
 mod draft;
 mod replacing;
-mod search;
 
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
 use jelly_core::{
-    AddressSearch, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken,
-    Deadline, EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx,
-    TokenFacts, TokenReader, TxCancel, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
+    EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx, TokenFacts,
+    TokenReader, TxCancel, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient, WsSubscription};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
-use tokio::time::timeout;
+use tokio::sync::Mutex as AsyncMutex;
 
 use self::draft::Draft;
 use crate::client::EvmClient;
@@ -49,15 +46,8 @@ pub struct EvmAdapter {
     /// Held for a whole build, so the next build sees this build's nonce in the ledger.
     building: AsyncMutex<()>,
     /// Keeps a slow write of an older sent set from overwriting a newer one.
-    writing: AsyncMutex<sent_set::Stored>,
-    /// Notified when a payment goes out.
-    sent: Notify,
-    early_wakes_left: AtomicU8,
+    writing: AsyncMutex<()>,
     is_blocked: AtomicBool,
-    /// No endpoint had a recent block in the last pass.
-    has_old_tip: AtomicBool,
-    /// The last pass left history it can read at once.
-    is_behind: AtomicBool,
     is_hurried: AtomicBool,
 }
 
@@ -129,27 +119,15 @@ impl EvmAdapter {
             return Ok(());
         }
         let cursors = self.cursors.as_ref();
-        let scans = sync::load_cursors(cursors, &missing)
+        // Read only to prove they still decode.
+        sync::load_cursors(cursors, &missing)
             .await
             .inspect_err(|error| self.block_if_unreadable(error))?;
-        let restored = sent_set::load(cursors, self.params.chain, watched, &missing, &scans)
+        let restored = sent_set::load(cursors, self.params.chain, watched, &missing)
             .await
             .inspect_err(|error| self.block_if_unreadable(error))?;
         self.ledger.lock().restore(restored);
         Ok(())
-    }
-
-    /// Resolves at once after a broadcast, and then a few times while the payment waits for a block.
-    async fn wait_payment(&self) {
-        let is_waiting = self.early_wakes_left.load(Ordering::Acquire) > 0
-            && self.ledger.lock().is_waiting_for_a_block();
-        if !is_waiting {
-            self.sent.notified().await;
-            return;
-        }
-        if timeout(EARLY_WAKE, self.sent.notified()).await.is_err() {
-            self.early_wakes_left.fetch_sub(1, Ordering::AcqRel);
-        }
     }
 
     async fn reserve(&self, txid: B256) -> Result<(), EvmError> {
@@ -162,29 +140,6 @@ impl EvmAdapter {
         self.ensure_readable()?;
         let watched = self.watch_set();
         sent_set::store(self.cursors.as_ref(), &self.ledger, &self.writing, &watched, owner).await
-    }
-}
-
-/// How soon a pass looks for a payment that is in no block yet, and how often after each broadcast.
-const EARLY_WAKE: Duration = Duration::from_secs(2);
-const EARLY_WAKES: u8 = 5;
-
-/// Ends the first attempt of a send also when the broadcast is dropped halfway.
-struct FirstAttempt<'a> {
-    ledger: &'a Mutex<Ledger>,
-    txid: B256,
-}
-
-impl<'a> FirstAttempt<'a> {
-    fn begin(ledger: &'a Mutex<Ledger>, txid: B256) -> Option<Self> {
-        let is_first = ledger.lock().begin_attempt(txid);
-        is_first.then(|| Self { ledger, txid })
-    }
-}
-
-impl Drop for FirstAttempt<'_> {
-    fn drop(&mut self) {
-        self.ledger.lock().end_first_attempt(self.txid);
     }
 }
 
@@ -236,7 +191,7 @@ impl EvmAdapterBuilder {
         EvmAdapter {
             params,
             config: self.config,
-            client: EvmClient::new(self.node, params),
+            client: EvmClient::new(self.node, params.chain),
             tokens: TokenTable::new(params, &self.tokens),
             history: self.history,
             pushes: self.pushes,
@@ -246,12 +201,8 @@ impl EvmAdapterBuilder {
             ledger: Mutex::new(Ledger::new()),
             pass: AsyncMutex::new(carried),
             building: AsyncMutex::new(()),
-            writing: AsyncMutex::default(),
-            sent: Notify::new(),
-            early_wakes_left: AtomicU8::new(0),
+            writing: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
-            has_old_tip: AtomicBool::new(false),
-            is_behind: AtomicBool::new(false),
             is_hurried: AtomicBool::new(false),
         }
     }
@@ -297,8 +248,6 @@ impl ChainAdapter for EvmAdapter {
             deadline,
         };
         let progress = sync::run(&inputs, &watched, &mut carried).await;
-        self.has_old_tip.store(carried.has_old_tip, Ordering::Release);
-        self.is_behind.store(carried.is_behind, Ordering::Release);
         Ok(progress.inspect_err(|error| self.block_if_unreadable(error))?)
     }
 
@@ -307,21 +256,15 @@ impl ChainAdapter for EvmAdapter {
     }
 
     async fn wait_activity(&self) {
-        if self.is_behind.load(Ordering::Acquire) {
+        let Some(pushes) = self.pushes.as_ref() else {
+            pending::<()>().await;
             return;
-        }
-        let new_head = async {
-            let Some(pushes) = self.pushes.as_ref() else { return pending().await };
-            pushes
-                .wait_push("evm watch", self.params.watch_floor, || {
-                    vec![WsSubscription::new("eth_subscribe", serde_json::json!(["newHeads"]))]
-                })
-                .await;
         };
-        tokio::select! {
-            () = self.wait_payment() => {}
-            () = new_head => {}
-        }
+        pushes
+            .wait_push("evm watch", self.params.watch_floor, || {
+                vec![WsSubscription::new("eth_subscribe", serde_json::json!(["newHeads"]))]
+            })
+            .await;
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -346,9 +289,13 @@ impl ChainAdapter for EvmAdapter {
             raw: RawTx::from_bytes(envelope.raw.to_vec()),
             txid: TxId::new(self.params.chain, envelope.txid.to_string()),
         };
+        let (intent, fee, calldata) = (payload.intent(), payload.fee()?, payload.calldata());
         let signed_unix_secs = self.clock.now_secs().ok();
         self.ledger.lock().record_signed(Tracked::signed(
-            payload.clone(),
+            intent,
+            payload.tx().nonce,
+            fee,
+            calldata,
             signed_unix_secs,
             envelope,
         ));
@@ -357,12 +304,11 @@ impl ChainAdapter for EvmAdapter {
 
     /// One attempt against one endpoint. It saves the sent set before the bytes go out,
     /// so after a crash a pass can still ask about the transaction and resend it.
-    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         if tx.chain() != self.params.chain {
             return Err(EvmError::ForeignChain { chain: tx.chain() }.into());
         }
         let txid = txid_of(&tx.txid)?;
-        let _first_attempt = FirstAttempt::begin(&self.ledger, txid);
         if let Err(stopped) = self.reserve(txid).await {
             // An earlier attempt may have reached a node.
             return Err(if self.ledger.lock().was_sent(txid) {
@@ -372,44 +318,31 @@ impl ChainAdapter for EvmAdapter {
             });
         }
 
-        let delivered = send::deliver(&self.client, tx, txid).await;
-        let is_absent = match &delivered {
-            Ok(()) => false,
-            Err(EvmError::Rejected(rejection)) => rejection.retry.proves_absent(),
-            Err(error) => error.is_unsent(),
-        };
-        let has_refused = is_absent || matches!(delivered, Err(EvmError::Rejected(_)));
-        if !has_refused && Duration::from_millis(self.params.block_millis) <= EARLY_WAKE {
-            self.early_wakes_left.store(EARLY_WAKES, Ordering::Release);
-            self.sent.notify_one();
-        }
-        match delivered {
-            Ok(()) => Ok(()),
-            Err(error) => {
+        match send::deliver(&self.client, tx, txid).await {
+            Ok(()) => Ok(tx.txid.clone()),
+            Err(refused) => {
+                let is_absent = matches!(&refused, EvmError::Net(error) if error.is_unsent())
+                    || matches!(&refused, EvmError::Rejected(rejection) if rejection.retry.proves_absent());
                 let released = {
                     let mut ledger = self.ledger.lock();
                     let entry = ledger.entry(txid).cloned();
                     entry.filter(|_| is_absent && ledger.release_only_attempt(txid))
                 };
                 let Some(released) = released else {
-                    return Err(ChainError::unresolved(error));
+                    return Err(ChainError::unresolved(refused));
                 };
-                if let Err(error) = self.store_sent_set(released.intent().from).await {
+                if let Err(error) = self.store_sent_set(released.from).await {
                     // The stored set still holds it, so a pass after a restart would send it.
                     let entries = vec![released];
                     self.ledger.lock().restore(Restored { entries, ..Restored::default() });
                     return Err(ChainError::unresolved(error));
                 }
-                Err(error.into())
+                Err(refused.into())
             }
         }
     }
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {
-        Some(self)
-    }
-
-    fn address_search(&self) -> Option<&dyn AddressSearch> {
         Some(self)
     }
 

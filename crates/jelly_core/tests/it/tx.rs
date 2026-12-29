@@ -52,13 +52,13 @@ mod builder {
         )
         .confirmed_at(TIP, Some(1_700_000_000), TIP)
         .build();
-        assert_eq!(record.height.value(), Some(TIP));
+        assert_eq!(record.height, Some(TIP));
         assert_eq!(record.timestamp, Some(1_700_000_000));
         assert_eq!(record.confirmations, 1);
     }
 }
 
-mod opaque {
+mod opaque_bytes {
     use super::{RawTx, TxPayload};
 
     #[test]

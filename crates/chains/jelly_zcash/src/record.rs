@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxSource};
+use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord};
 use serde::{Deserialize, Serialize};
 use zcash_primitives::transaction::coinbase::is_coinbase;
 use zcash_protocol::value::{BalanceError, Zatoshis};
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
-use crate::address::{self, is_pay_to_pubkey, script};
+use crate::address::{address_of, is_pay_to_pubkey, script};
 use crate::client::TxInfo;
 use crate::config::CHAIN;
 use crate::entry::SPEC;
@@ -29,19 +29,9 @@ pub(crate) struct Record {
     /// The last block that can hold the transaction. `None` when it never expires, or was read
     /// before this was kept.
     expiry_height: Option<u32>,
-    /// `None` when it was read before this was kept.
-    #[serde(default)]
-    pub(crate) is_reward: Option<bool>,
 }
 
 impl Record {
-    /// A reward comes in with no sender, so any other record can't be one.
-    pub(crate) fn rule_out_reward(&mut self) {
-        if self.direction != TxDirection::Incoming || self.counterparty.is_some() {
-            self.is_reward = Some(false);
-        }
-    }
-
     pub(crate) fn from_payment(payment: &Payment, txid: &str) -> Self {
         let recipient = script(&payment.to);
         let is_self = payment.sources.iter().any(|source| script(&source.address) == recipient);
@@ -58,19 +48,7 @@ impl Record {
             height: None,
             timestamp: None,
             expiry_height: Some(payment.expiry_height),
-            is_reward: Some(false),
         }
-    }
-
-    /// Names the counterparty as `spelling` does when both are the same account. A script says
-    /// nothing of the TEX address that was paid.
-    pub(crate) fn spelled(mut self, spelling: Option<String>) -> Self {
-        if let (Some(named), Some(spelling)) = (&mut self.counterparty, spelling)
-            && address::script_pubkey(named) == address::script_pubkey(&spelling)
-        {
-            *named = spelling;
-        }
-        self
     }
 
     pub(crate) fn is_settled(&self, tip_height: u32) -> bool {
@@ -106,12 +84,10 @@ impl Record {
             self.direction,
             Amount::from(self.amount_zat),
         )
-        .outcome(outcome)
-        .source(match outcome {
-            TxOutcome::Success => TxSource::Whole,
-            TxOutcome::Unknown => TxSource::Broadcast,
-            TxOutcome::Failed | TxOutcome::Replaced => TxSource::Partial,
-        });
+        .outcome(outcome);
+        if outcome == TxOutcome::Success {
+            builder = builder.whole();
+        }
         if let Some(fee_zat) = self.fee_zat {
             builder = builder.fee(Amount::from(fee_zat));
         }
@@ -166,7 +142,7 @@ pub(crate) fn summarize(
                 is_spender = true;
                 ours_in_zat = add(ours_in_zat, value_zat)?;
             } else if sender.is_none() {
-                sender = address::address_of(&output.script_pubkey().0.0);
+                sender = address_of(&output.script_pubkey().0.0);
             }
             match owner {
                 Some(owner) => {
@@ -188,7 +164,7 @@ pub(crate) fn summarize(
             is_receiver = true;
             ours_out_zat = add(ours_out_zat, value_zat)?;
         } else {
-            let named = address::address_of(&output.script_pubkey().0.0);
+            let named = address_of(&output.script_pubkey().0.0);
             if recipient.is_none() {
                 recipient.clone_from(&named);
             }
@@ -229,7 +205,6 @@ pub(crate) fn summarize(
         height: info.height,
         timestamp: info.block_unix_secs,
         expiry_height: Some(u32::from(info.tx.expiry_height())).filter(|height| *height > 0),
-        is_reward: Some(is_coinbase(&info.tx)),
     })
 }
 
@@ -251,7 +226,7 @@ mod tests {
     use super::*;
     use crate::fixtures::key_address;
 
-    const HEIGHT: u32 = 3_700_000;
+    const HEIGHT: u32 = 3_514_158;
 
     fn output(address: &str, value_zat: u64) -> TxOut<Zatoshis> {
         TxOut::new(Zatoshis::from_u64(value_zat).unwrap(), script(address))
@@ -272,7 +247,7 @@ mod tests {
             TxVersion::V5,
             BranchId::for_height(&MAIN_NETWORK, BlockHeight::from_u32(HEIGHT)),
             0,
-            BlockHeight::from_u32(HEIGHT + 120),
+            BlockHeight::from_u32(HEIGHT + 40),
             Some(Bundle::from_legacy_parts(vin, outputs, bundle::Authorized)),
             None,
             None,
@@ -342,7 +317,7 @@ mod tests {
         let tx = TransactionData::<Authorized>::from_parts_v7(
             BranchId::Nu8,
             0,
-            BlockHeight::from_u32(HEIGHT + 120),
+            BlockHeight::from_u32(3_700_000),
             ZatBalance::const_from_i64(62_000),
             |point| previous.get(point).map(TxOut::value),
             Zatoshis::const_from_u64(60_000),

@@ -1,19 +1,26 @@
-use std::collections::BTreeSet;
-
-use bitcoin::{OutPoint, Transaction, Txid, Weight};
+use bitcoin::hashes::Hash as _;
+use bitcoin::script::Instruction;
+use bitcoin::secp256k1::{Message, XOnlyPublicKey};
+use bitcoin::sighash::{EcdsaSighashType, Prevouts, SighashCache, TapSighashType};
+use bitcoin::{
+    CompressedPublicKey, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid, Weight, ecdsa,
+    taproot,
+};
 use jelly_core::{Amount, FeeRate};
+use jelly_keypair::verification_context;
 
 use crate::error::UtxoError;
 use crate::fee;
 use crate::prevout::PrevoutMap;
-use crate::script::SpendableScript;
+use crate::script::{SpendableScript, UtxoScript};
 use crate::utxo::{Origin, Utxo, sum, value_of};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Original {
     txid: Txid,
     tx: Transaction,
-    prevouts: PrevoutMap,
+    /// In input order.
+    prevouts: Vec<TxOut>,
     /// Leaves out any input whose script Jelly can't spend.
     inputs: Vec<Utxo>,
     fee: Amount,
@@ -22,31 +29,84 @@ pub(crate) struct Original {
 }
 
 impl Original {
-    /// Doesn't check that anyone signed `tx`, which a server can make up.
-    ///
-    /// Inputs get no height and `Origin::Ordinary`, since a replacement keeps them all and
-    /// BIP-125 rule 2 only constrains the ones it adds.
-    pub(crate) fn new(tx: Transaction, prevouts: PrevoutMap) -> Result<Self, UtxoError> {
-        let txid = tx.compute_txid();
-        // No node takes one that names a coin twice, and its value would count twice here.
-        let spent: BTreeSet<OutPoint> = tx.input.iter().map(|txin| txin.previous_output).collect();
-        if spent.len() < tx.input.len() {
-            return Err(UtxoError::OriginalOverspends { txid });
-        }
+    /// Inputs get no height, since BIP-125 rule 2 only constrains inputs a replacement
+    /// adds, and `Origin::Ordinary`, since the mempool already accepted `tx` spending them.
+    pub(crate) fn new(tx: Transaction, funding: &[Transaction]) -> Result<Self, UtxoError> {
+        let known = PrevoutMap::index(funding);
+        let prevout = |(index, txin): (usize, &TxIn)| {
+            known.get(txin.previous_output).cloned().ok_or(UtxoError::MissingPrevout { index })
+        };
+        let prevouts = tx.input.iter().enumerate().map(prevout).collect::<Result<_, _>>()?;
+        Self::over(tx, prevouts)
+    }
+
+    /// `prevouts` in input order.
+    pub(crate) fn over(tx: Transaction, prevouts: Vec<TxOut>) -> Result<Self, UtxoError> {
         let mut inputs = Vec::with_capacity(tx.input.len());
-        for (index, txin) in tx.input.iter().enumerate() {
-            let txout =
-                prevouts.get(txin.previous_output).ok_or(UtxoError::MissingPrevout { index })?;
+        for (txin, txout) in tx.input.iter().zip(&prevouts) {
             if let Ok(script) = SpendableScript::new(txout.script_pubkey.clone()) {
                 let outpoint = txin.previous_output;
                 inputs.push(Utxo::new(outpoint, value_of(txout), script, None, Origin::Ordinary));
             }
         }
 
-        let fee = prevouts.fee_of(&tx).ok_or(UtxoError::OriginalOverspends { txid })?;
+        let txid = tx.compute_txid();
+        let fee = sum(prevouts.iter().map(value_of))
+            .checked_sub(sum(tx.output.iter().map(value_of)))
+            .ok_or(UtxoError::OriginalOverspends { txid })?;
         let weight = tx.weight();
-        let rate = fee::rate_for(fee, weight);
-        Ok(Self { txid, tx, prevouts, inputs, fee, weight, rate })
+        Ok(Self { txid, tx, prevouts, inputs, fee, weight, rate: fee::rate_for(fee, weight) })
+    }
+
+    /// Whether the key behind every input signed for all of it. A server can make up a transaction
+    /// that spends the wallet's coins and pays somebody else.
+    pub(crate) fn is_signed(&self) -> bool {
+        let mut cache = SighashCache::new(&self.tx);
+        (0..self.tx.input.len()).all(|index| self.check_input(&mut cache, index).is_some())
+    }
+
+    fn check_input(&self, cache: &mut SighashCache<&Transaction>, index: usize) -> Option<()> {
+        let (txin, prevout) = (&self.tx.input[index], &self.prevouts[index]);
+        let script = &prevout.script_pubkey;
+        let kind = SpendableScript::new(script.clone()).ok()?.kind();
+        if kind == UtxoScript::P2tr {
+            let taproot::Signature { signature, sighash_type } =
+                taproot::Signature::from_slice(txin.witness.nth(0)?).ok()?;
+            if !matches!(sighash_type, TapSighashType::Default | TapSighashType::All) {
+                return None;
+            }
+            let prevouts = Prevouts::All(&self.prevouts);
+            let digest =
+                cache.taproot_key_spend_signature_hash(index, &prevouts, sighash_type).ok()?;
+            let message = Message::from_digest(digest.to_byte_array());
+            let key = XOnlyPublicKey::from_slice(&script.as_bytes()[2..]).ok()?;
+            return verification_context().verify_schnorr(&signature, &message, &key).ok();
+        }
+        let parts: Vec<&[u8]> = if kind == UtxoScript::P2pkh {
+            let pushes = txin.script_sig.instructions().filter_map(|part| match part {
+                Ok(Instruction::PushBytes(push)) => Some(push.as_bytes()),
+                Ok(Instruction::Op(_)) | Err(_) => None,
+            });
+            pushes.collect()
+        } else {
+            txin.witness.iter().collect()
+        };
+        let [signature, key] = *parts.as_slice() else { return None };
+        let signature = ecdsa::Signature::from_slice(signature).ok()?;
+        let key = CompressedPublicKey::from_slice(key).ok()?;
+        // Anyone can sign with a key of their own.
+        if signature.sighash_type != EcdsaSighashType::All || kind.script_pubkey(&key) != *script {
+            return None;
+        }
+        let digest = if kind == UtxoScript::P2pkh {
+            let sighash_type = EcdsaSighashType::All.to_u32();
+            cache.legacy_signature_hash(index, script, sighash_type).ok()?.to_byte_array()
+        } else {
+            let program = ScriptBuf::new_p2wpkh(&key.wpubkey_hash());
+            let (value, sighash_type) = (prevout.value, EcdsaSighashType::All);
+            cache.p2wpkh_signature_hash(index, &program, value, sighash_type).ok()?.to_byte_array()
+        };
+        key.verify(verification_context(), &Message::from_digest(digest), &signature).ok()
     }
 
     pub(crate) const fn txid(&self) -> Txid {
@@ -57,7 +117,7 @@ impl Original {
         &self.tx
     }
 
-    pub(crate) const fn prevouts(&self) -> &PrevoutMap {
+    pub(crate) fn prevouts(&self) -> &[TxOut] {
         &self.prevouts
     }
 
@@ -94,7 +154,7 @@ impl Original {
 mod tests {
     use super::*;
     use crate::fixtures::{ONE_PER_VB, bitcoin_scene, sent_original};
-    use crate::test_util::{tx_paying, tx_spending_each, units};
+    use crate::test_util::units;
 
     const FUNDED_SAT: u64 = 500_000;
     const PAID_SAT: u64 = 100_000;
@@ -115,23 +175,8 @@ mod tests {
         let scene = bitcoin_scene();
         let original = sent_original(&scene, Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
         assert!(matches!(
-            Original::new(original.tx().clone(), PrevoutMap::default()),
+            Original::new(original.tx().clone(), &[]),
             Err(UtxoError::MissingPrevout { index: 0 })
         ));
-    }
-
-    #[test]
-    fn bug_an_original_that_names_a_coin_twice_never_counts_it_twice() {
-        let scene = bitcoin_scene();
-        let funding = tx_paying(&[(scene.ours.script_pubkey(), FUNDED_SAT)]);
-        let coin = OutPoint { txid: funding.compute_txid(), vout: 0 };
-        let outputs = [(scene.theirs.script_pubkey(), PAID_SAT)];
-        let spent = PrevoutMap::index([&funding]);
-        let original = Original::new(tx_spending_each(&[coin, coin], &outputs), spent);
-        assert!(
-            matches!(original, Err(UtxoError::OriginalOverspends { .. })),
-            "no node takes it, and it claims to pay {:?}",
-            original.map(|original| original.fee())
-        );
     }
 }

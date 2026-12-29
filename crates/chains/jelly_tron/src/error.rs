@@ -1,6 +1,5 @@
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError, Rejection,
-    SendBookError,
 };
 use jelly_net::NetError;
 
@@ -26,8 +25,6 @@ pub enum TronError {
     /// Not `#[from]`, so no other [`CoreError`] gets reported as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),
-    #[error(transparent)]
-    Sends(#[from] SendBookError),
     #[error("the pass ran out of time before it could look a transaction up")]
     OutOfTime,
 
@@ -58,12 +55,6 @@ pub enum TronError {
          computer's clock, or try another endpoint."
     )]
     HeadTooOld,
-    #[error(
-        "The newest TRON block your endpoints report is ahead of this computer's clock. Check the \
-         clock, or try another endpoint."
-    )]
-    HeadTooNew,
-    /// The contract ran the transfer and reverted it.
     #[error(
         "The network expects this transfer to fail, so Jelly will not send it. The token may be \
          paused or may block one of the addresses."
@@ -100,60 +91,8 @@ pub enum TronError {
 }
 
 impl TronError {
-    /// No endpoint can have acted on the request.
-    pub(crate) const fn is_unsent(&self) -> bool {
-        matches!(self, Self::Net(inner) if inner.is_unsent())
-    }
-
     pub(crate) fn invalid_address(field: &'static str, detail: impl Into<String>) -> Self {
         Self::InvalidAddress { field, detail: detail.into() }
-    }
-
-    /// Nothing came back at all. A refusal is an answer here, even one for asking too often.
-    pub(crate) fn is_unreachable(&self) -> bool {
-        let Self::Net(error) = self else { return false };
-        if let NetError::AllFailed { attempts, .. } = error {
-            return attempts.iter().all(|attempt| attempt.kind.is_unreachable());
-        }
-        error.kind().is_unreachable()
-    }
-
-    /// An endpoint answered, so it can still answer something else.
-    pub(crate) fn has_answer(&self) -> bool {
-        match self {
-            Self::Net(error) => error.has_answer(),
-            Self::Rejected(_)
-            | Self::Answer { .. }
-            | Self::Shape { .. }
-            | Self::Fault { .. }
-            | Self::CallFailed { .. }
-            | Self::WouldFail
-            | Self::Rescaled => true,
-            Self::Cursor(_)
-            | Self::Sends(_)
-            | Self::OutOfTime
-            | Self::ForeignChain { .. }
-            | Self::ForeignAsset { .. }
-            | Self::ForeignFeeSelection
-            | Self::NotWatched { .. }
-            | Self::NotOneSource
-            | Self::OwnerNotWatched
-            | Self::InvalidAddress { .. }
-            | Self::TrxToSelf
-            | Self::KeyCannotSignAlone
-            | Self::HeadTooOld
-            | Self::HeadTooNew
-            | Self::AmountZero
-            | Self::AmountTooLarge
-            | Self::InsufficientFunds { .. }
-            | Self::Overflow { .. }
-            | Self::Payload
-            | Self::Protobuf(_)
-            | Self::Foreign { .. }
-            | Self::PreviewMismatch
-            | Self::KeyNotOwner
-            | Self::Signing(_) => false,
-        }
     }
 }
 
@@ -163,7 +102,6 @@ impl From<TronError> for ChainError {
             TronError::Net(inner) => inner.into(),
             TronError::Rejected(rejection) => Self::Rejected(rejection),
             TronError::Cursor(source) => source.into(),
-            TronError::Sends(source) => source.into(),
             TronError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }
@@ -185,7 +123,6 @@ impl From<TronError> for ChainError {
             | TronError::TrxToSelf
             | TronError::KeyCannotSignAlone
             | TronError::HeadTooOld
-            | TronError::HeadTooNew
             | TronError::WouldFail
             | TronError::Rescaled
             | TronError::AmountZero
@@ -227,10 +164,6 @@ mod tests {
             ChainError::Unsupported(_)
         ));
         assert!(matches!(ChainError::from(TronError::KeyNotOwner), ChainError::Signing(_)));
-        assert!(matches!(
-            ChainError::from(TronError::from(SendBookError::NotHeld)),
-            ChainError::Expired
-        ));
         assert!(matches!(
             ChainError::from(TronError::invalid_address("recipient", "wrong length")),
             ChainError::InvalidAddress(_)

@@ -8,7 +8,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::endpoint::Endpoint;
 use crate::error::{NetError, within};
-use crate::proxy::{self, Purpose, Route};
+use crate::proxy;
 use crate::tls::{self, PinnedTls};
 
 pub trait Socket: AsyncRead + AsyncWrite + Send + Unpin + fmt::Debug + 'static {}
@@ -25,7 +25,6 @@ enum Trust {
 pub struct Dialer {
     trust: Trust,
     proxy: Option<ProxySetting>,
-    purpose: Option<Purpose>,
     connect_timeout: Duration,
 }
 
@@ -46,20 +45,15 @@ impl Dialer {
         connect_timeout: Duration,
     ) -> Result<Self, NetError> {
         let trust = Trust::Pinned(Arc::new(PinnedTls::new(pins, chain)?));
-        Ok(Self { trust, proxy, purpose: Some(Purpose::Chain(chain)), connect_timeout })
+        Ok(Self { trust, proxy, connect_timeout })
     }
 
     pub(crate) fn ca_validated(
         proxy: Option<ProxySetting>,
-        purpose: Option<Purpose>,
         connect_timeout: Duration,
     ) -> Result<Self, NetError> {
         let trust = Trust::CaValidated(TlsConnector::from(tls::ca_validated_client_config()?));
-        Ok(Self { trust, proxy, purpose, connect_timeout })
-    }
-
-    pub const fn connect_timeout(&self) -> Duration {
-        self.connect_timeout
+        Ok(Self { trust, proxy, connect_timeout })
     }
 
     pub async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Socket>, NetError> {
@@ -68,15 +62,14 @@ impl Dialer {
 
     async fn open(&self, endpoint: &Endpoint) -> Result<Box<dyn Socket>, NetError> {
         let label = endpoint.label();
-        let (host, _) = endpoint.host_port();
-        let tunnel =
-            proxy::route_socket(&Route::of(self.proxy.as_ref(), self.purpose)?, endpoint).await?;
+        let (host, port) = endpoint.host_port();
+        let tunnel = proxy::route_socket(self.proxy.as_ref(), endpoint).await?;
         if endpoint.is_plaintext() {
             return Ok(tunnel);
         }
         Ok(Box::new(match &self.trust {
             Trust::CaValidated(connector) => tls::handshake(connector, label, host, tunnel).await?,
-            Trust::Pinned(pinned) => pinned.handshake(endpoint, tunnel).await?,
+            Trust::Pinned(pinned) => pinned.handshake(label, host, port, tunnel).await?,
         }))
     }
 }
@@ -101,7 +94,7 @@ mod tests {
                 url: "socks5h://private-user:private-password@proxy.example".to_owned(),
             },
         ] {
-            let dialer = Dialer::ca_validated(Some(proxy), None, Duration::from_secs(5))
+            let dialer = Dialer::ca_validated(Some(proxy), Duration::from_secs(5))
                 .expect("a ca validated dialer");
             let rendered = format!("{dialer:?}");
             assert!(!rendered.contains("private-user"), "{rendered}");
@@ -140,7 +133,7 @@ mod tests {
             waiting.push(stream);
         }
 
-        let dialer = Dialer::ca_validated(None, None, Duration::from_secs(1)).expect("a dialer");
+        let dialer = Dialer::ca_validated(None, Duration::from_secs(1)).expect("a dialer");
         let url = format!("ws://localhost:{port}");
         let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, &url)
             .expect("a loopback websocket endpoint");

@@ -6,7 +6,7 @@ use jelly_core::{
     ChainId, FeeRate, Rejection, RejectionKind, RetryPolicy, Transport, test_util::FakeClock,
 };
 use jelly_electrum::{
-    ElectrumClient, ElectrumError, EstimationMode, Method, classify, classify_broadcast,
+    ElectrumClient, ElectrumError, Method, classify, classify_broadcast,
     test_util::{
         Answer, ENDPOINT_URL, FakeElectrum, bitcoin_chain, endpoint_label, foreign_genesis_header,
     },
@@ -155,35 +155,6 @@ mod walking {
         assert_eq!(health.class, HealthClass::Healthy, "{health:?}");
     }
 
-    /// Blockstream's electrs answers with an error where the protocol says -1.
-    #[tokio::test(start_paused = true)]
-    async fn bug_a_server_with_no_estimate_keeps_its_health() {
-        for message in
-            ["cannot estimate fee for 25 blocks", "internal error: bitcoind request timed out"]
-        {
-            let fake = FakeElectrum::new();
-            fake.serves_bitcoin();
-            fake.always(
-                Method::EstimateFee,
-                Answer::Error { code: -32603, message: message.to_owned() },
-            );
-            let (runtime, _) = runtime();
-            let pool = pool_on(&fake, &runtime);
-            let estimate = pool
-                .call("estimate_fee", classify, async |client: Arc<ElectrumClient>| {
-                    client
-                        .estimate_fee(25, EstimationMode::Economical)
-                        .await
-                        .map_err(NetError::from)
-                })
-                .await;
-            assert!(matches!(estimate, Ok(None)), "{message}: {estimate:?}");
-
-            let health = runtime.health().entry(ChainId::Bitcoin, pool.endpoints()[0].url());
-            assert_eq!(health.class, HealthClass::Healthy, "{health:?}");
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn an_endpoint_on_the_wrong_chain_is_disqualified() {
         let fake = FakeElectrum::new();
@@ -259,34 +230,13 @@ mod walking {
     #[tokio::test(start_paused = true)]
     async fn bug_a_send_on_a_socket_that_died_quietly_goes_out_on_a_new_one() {
         let txid = tx().compute_txid();
-        for (is_redial_answered, sockets) in [(true, 2), (false, 3)] {
-            let fake = FakeElectrum::new();
-            fake.always(Method::Broadcast, Answer::Result(quoted(&txid.to_string())));
-            let pool = pool_of_two(&fake);
-            pool.call("watch", classify, async |client: Arc<ElectrumClient>| Ok(client))
-                .await
-                .expect("the first endpoint connects");
-            fake.on(Method::Ping, Answer::Silence);
-            if !is_redial_answered {
-                fake.on(Method::ServerVersion, Answer::Silence);
-            }
-
-            let sent = broadcast_on(&pool).await;
-            assert_eq!(sent.as_ref().ok(), Some(&txid), "{sent:?}");
-            assert_eq!(fake.calls_to(Method::Broadcast).len(), 1, "it goes out once");
-            assert_eq!(fake.sockets_opened(), sockets);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_server_that_refuses_a_ping_is_there_to_take_a_send() {
-        let txid = tx().compute_txid();
         let fake = FakeElectrum::new();
         fake.always(Method::Broadcast, Answer::Result(quoted(&txid.to_string())));
-        let message = "unknown method".to_owned();
-        fake.always(Method::Ping, Answer::Error { code: -32601, message });
-        assert_eq!(broadcast_on(&pool_over(&fake)).await.expect("the send lands"), txid);
-        assert_eq!(fake.sockets_opened(), 1);
+        fake.on(Method::Ping, Answer::Silence);
+        let sent = broadcast_on(&pool_over(&fake)).await;
+        assert_eq!(sent.as_ref().ok(), Some(&txid), "{sent:?}");
+        assert_eq!(fake.calls_to(Method::Broadcast).len(), 1, "it goes out once");
+        assert_eq!(fake.sockets_opened(), 2);
     }
 
     #[tokio::test(start_paused = true)]

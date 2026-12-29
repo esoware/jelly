@@ -11,7 +11,7 @@ const BACKGROUND_WRITES: usize = 100;
 const IDLE: LockState = LockState::Locked { reason: LockReason::Idle };
 const REQUESTED: LockState = LockState::Locked { reason: LockReason::Requested };
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn background_writes_do_not_hold_the_session_open() {
     let harness = harness().await;
     let created = harness.seed_wallet("busy").await;
@@ -45,7 +45,7 @@ async fn background_writes_do_not_hold_the_session_open() {
     assert_eq!(rows.len(), BACKGROUND_WRITES);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn the_timeout_can_be_retuned_including_from_off() {
     let harness = harness().await;
     harness.seed_wallet("tunable").await;
@@ -63,7 +63,7 @@ async fn the_timeout_can_be_retuned_including_from_off() {
     assert_eq!(harness.engine.lock_state_now(), IDLE);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn user_activity_restarts_the_countdown() {
     let harness = harness().await;
     harness.seed_wallet("touched").await;
@@ -80,7 +80,7 @@ async fn user_activity_restarts_the_countdown() {
     assert_eq!(harness.engine.lock_state_now(), IDLE);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn an_expired_session_is_refused_by_the_next_operation() {
     let harness = harness().await;
     harness.seed_wallet("expiring").await;
@@ -92,7 +92,7 @@ async fn an_expired_session_is_refused_by_the_next_operation() {
     assert_eq!(harness.engine.lock_state_now(), IDLE);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn an_explicit_lock_is_not_reported_as_a_timeout() {
     let harness = harness().await;
     harness.seed_wallet("explicit").await;
@@ -104,7 +104,7 @@ async fn an_explicit_lock_is_not_reported_as_a_timeout() {
     assert_eq!(harness.engine.lock_state_now(), REQUESTED);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn refreshing_after_a_background_event_does_not_hold_the_session_open() {
     let harness = harness().await;
     harness.seed_wallet("refreshing").await;
@@ -129,7 +129,7 @@ async fn refreshing_after_a_background_event_does_not_hold_the_session_open() {
     assert_eq!(harness.engine.lock_state_now(), IDLE);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn the_lock_state_channel_reports_every_transition() {
     let harness = harness().await;
     let mut states = harness.engine.lock_state();
@@ -149,7 +149,7 @@ async fn the_lock_state_channel_reports_every_transition() {
     assert_eq!(states.borrow_and_update().clone(), IDLE);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn bug_a_night_of_suspend_counts_toward_the_auto_lock() {
     let harness = harness().await;
     harness.seed_wallet("asleep").await;

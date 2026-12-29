@@ -54,7 +54,6 @@ pub enum AddressError {
     OtherChain { found: ChainId, is_shared: bool, chain: ChainId },
     #[error("Jelly does not read names. Enter the address itself.")]
     Name,
-    /// Reads as a form of address that Jelly doesn't pay. The copy says which and what to ask for.
     #[error("{message}")]
     Refused { message: &'static str },
     #[error("Jelly cannot add tokens on {}.", chain.display_name())]

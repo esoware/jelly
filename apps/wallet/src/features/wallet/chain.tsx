@@ -1,4 +1,4 @@
-import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQuery } from "@tanstack/react-query"
 import { useParams } from "@tanstack/react-router"
 import { useState } from "react"
 
@@ -10,6 +10,7 @@ import {
     HeroPanel,
     HeroPanelFigures,
     HeroPanelTop,
+    StaleMark,
     useSetShownAsset,
 } from "@/features/wallet/layout.tsx"
 import { CHART_RANGES } from "@/features/wallet/price-scale.ts"
@@ -19,7 +20,7 @@ import { ReceiveDialog } from "@/features/wallet/receive.tsx"
 import { SendDialog } from "@/features/wallet/send.tsx"
 import { TokenMenu } from "@/features/wallet/token-menu.tsx"
 import type { AssetId } from "@/ipc/bindings.gen.ts"
-import { formatAmount, isZeroAmount } from "@/lib/amount.ts"
+import { formatAmount } from "@/lib/amount.ts"
 import {
     assetDecimals,
     assetName,
@@ -29,17 +30,14 @@ import {
     customToken,
     shownAsset,
 } from "@/lib/chain.ts"
-import { describeStaleChain } from "@/lib/failure.ts"
-import { HELD_COPY, positionOf } from "@/lib/portfolio.ts"
+import { HELD_LABELS, positionOf } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
-import { chainQueries } from "@/query/chain.ts"
-import { useBalanceCoverage, useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
+import { useHasUnreadBalances, useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { useVisibleAssets } from "@/query/token.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
-import { TooltipText } from "@/ui/tooltip.tsx"
 import { CryptoAmount, FiatAmount } from "@/widgets/amounts.tsx"
 import { AssetMenu } from "@/widgets/asset-menu.tsx"
 import { AssetLogo, ChainLogo, assetColors } from "@/widgets/logos.tsx"
@@ -66,11 +64,10 @@ function BalancePanel({
     onReceive,
 }: BalancePanelProps) {
     const { chain } = holdings
-    const coverage = useBalanceCoverage([chain])
-    const stale = useQuery(chainQueries.stale()).data?.find((entry) => entry.chain === chain)
     const position = positionOf(holdings, asset)
-    const amount = coverage === "none" && isZeroAmount(position.amount) ? null : position.amount
+    const amount = holdings.isUnread ? null : position.amount
     const text = formatAmount(amount, assetDecimals(asset))
+    const hasUnread = useHasUnreadBalances(chain)
 
     return (
         <HeroPanel style={accentStyle(assetColors(asset).color)} className="transition-colors">
@@ -107,6 +104,7 @@ function BalancePanel({
                 <p className="flex min-w-0 items-baseline gap-2">
                     <HeroFigure isLong={text.length > LONG_FIGURE_CHARS}>{text}</HeroFigure>
                     <span className="text-body text-fg-muted">{assetSymbol(asset)}</span>
+                    <StaleMark chain={chain} />
                 </p>
                 <FiatAmount
                     amount={amount}
@@ -114,28 +112,14 @@ function BalancePanel({
                     className="text-body not-data-[stale=true]:text-fg-muted"
                 />
                 {position.held.map((entry) => (
-                    <TooltipText
-                        key={entry.reason}
-                        content={HELD_COPY[entry.reason].explanation}
-                        render={<span className="self-start text-caption text-fg-muted" />}
-                    >
+                    <span key={entry.reason} className="text-caption text-fg-muted">
                         <CryptoAmount amount={entry.amount} asset={asset} />
-                        {` ${HELD_COPY[entry.reason].label}`}
-                    </TooltipText>
+                        {` ${HELD_LABELS[entry.reason]}`}
+                    </span>
                 ))}
-                {stale === undefined ? null : (
-                    <TooltipText
-                        content={describeStaleChain(stale)}
-                        render={<span className="self-start text-caption text-warn" />}
-                    >
-                        Not up to date
-                    </TooltipText>
-                )}
-                {coverage === "none" || coverage === "some" ? (
+                {hasUnread ? (
                     <span className="text-caption text-fg-faint">
-                        {amount === null
-                            ? "The balance has not loaded yet."
-                            : "Some balances have not loaded yet."}
+                        Some balances have not loaded yet.
                     </span>
                 ) : null}
             </HeroPanelFigures>

@@ -6,22 +6,13 @@ use jelly_core::{
 
 use crate::client::EvmClient;
 use crate::error::EvmError;
-use crate::fee::{FeeMarket, FeePair, GasDoubt, GasLimit};
-use crate::ledger::Position;
+use crate::fee::{FeeMarket, FeePair, GasLimit};
 use crate::params::EvmParams;
 use crate::payload::{self, EvmPayload, Intent, Shape};
-use crate::rpc::OperatorFee;
 use crate::token::{TokenHolding, TokenTable};
 use crate::{preview, units};
 
 const TARGET: &str = "jelly::evm::send";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Purpose {
-    Send,
-    SpeedUp,
-    Cancel,
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Plan {
@@ -34,21 +25,19 @@ pub(crate) struct Plan {
     pub(crate) should_send_max: bool,
     pub(crate) reduced_from: Option<Amount>,
     pub(crate) nonce: u64,
-    /// The one a build without a nonce of its own takes.
-    pub(crate) next_nonce: u64,
-    pub(crate) position: Position,
+    pub(crate) is_nonce_pinned: bool,
+    /// The nonce of an earlier send that a replacement can't confirm before.
+    pub(crate) waits_for: Option<u64>,
     pub(crate) market: Option<FeeMarket>,
     pub(crate) fee: FeePair,
     pub(crate) gas: GasLimit,
-    pub(crate) gas_doubt: Option<GasDoubt>,
+    pub(crate) gas_warning: Option<String>,
     pub(crate) calldata: Option<Bytes>,
     pub(crate) native_balance_wei: u128,
-    pub(crate) has_old_tip: bool,
     /// The floor to clear when this build reuses a nonce slot.
     pub(crate) replaces: Option<FeePair>,
-    pub(crate) purpose: Purpose,
+    pub(crate) is_cancel: bool,
     pub(crate) data_fee_wei: u128,
-    pub(crate) operator_fee: OperatorFee,
 }
 
 impl Plan {
@@ -63,7 +52,7 @@ impl Plan {
     }
 
     pub(crate) fn worst_case_fee_wei(&self) -> Result<u128, EvmError> {
-        reserved_wei(self.fee, self.gas.limit(), self.data_fee_wei, self.operator_fee)
+        reserved_wei(self.fee, self.gas.limit(), self.data_fee_wei)
     }
 
     pub(crate) fn expected_fee_wei(&self) -> Result<u128, EvmError> {
@@ -75,11 +64,8 @@ impl Plan {
             Some(market) => pair.expected_cost_wei(self.gas.expected(), market.base_fee_per_gas()),
             None => pair.max_cost_wei(self.gas.limit()),
         }?;
-        self.operator_fee
-            .wei(self.gas.expected())
-            .and_then(|operator_wei| {
-                gas_wei.checked_add(operator_wei)?.checked_add(self.data_fee_wei)
-            })
+        gas_wei
+            .checked_add(self.data_fee_wei)
             .ok_or(EvmError::FeeOverflow { field: "expected fee" })
     }
 
@@ -105,11 +91,8 @@ impl Plan {
                     None => pair,
                 };
                 let fee_wei = self.expected_fee_wei_at(pair)?;
-                levels.push(LevelFee {
-                    level,
-                    fee: Amount::from_base_units(fee_wei),
-                    target_blocks: None,
-                });
+                let fee = Amount::from_base_units(fee_wei);
+                levels.push(LevelFee { level, fee, target_blocks: None });
             }
         }
         Ok(FeeQuote {
@@ -128,12 +111,11 @@ pub(crate) fn send_max_amount(
     fee: FeePair,
     gas_limit: u64,
     data_fee_wei: u128,
-    operator_fee: OperatorFee,
 ) -> Result<Amount, EvmError> {
     if let Some(holding) = token {
         return Ok(Amount::from_base_units(holding.balance));
     }
-    let reserved = reserved_wei(fee, gas_limit, data_fee_wei, operator_fee)?;
+    let reserved = reserved_wei(fee, gas_limit, data_fee_wei)?;
     native_balance_wei
         .checked_sub(reserved)
         .map(Amount::from_base_units)
@@ -143,26 +125,16 @@ pub(crate) fn send_max_amount(
 /// L1 prices can rise between the oracle read and inclusion.
 const DATA_FEE_HEADROOM_PCT: u64 = 200;
 
-/// An OP Stack node refuses a transaction whose sender can't pay the gas, the data fee, and the
-/// operator fee together.
-fn reserved_wei(
-    fee: FeePair,
-    gas_limit: u64,
-    data_fee_wei: u128,
-    operator_fee: OperatorFee,
-) -> Result<u128, EvmError> {
+/// An OP Stack node refuses a transaction whose sender can't pay the gas and the data
+/// fee together.
+fn reserved_wei(fee: FeePair, gas_limit: u64, data_fee_wei: u128) -> Result<u128, EvmError> {
     let data_wei = units::scale_pct("L1 data fee", data_fee_wei, DATA_FEE_HEADROOM_PCT)?;
-    let gas_wei = fee.max_cost_wei(gas_limit)?;
-    operator_fee
-        .wei(gas_limit)
-        .and_then(|operator_wei| gas_wei.checked_add(data_wei)?.checked_add(operator_wei))
+    fee.max_cost_wei(gas_limit)?
+        .checked_add(data_wei)
         .ok_or(EvmError::FeeOverflow { field: "max total fee" })
 }
 
-pub(crate) fn build(
-    plan: &Plan,
-    tokens: &TokenTable,
-) -> Result<(UnsignedTx, EvmPayload), EvmError> {
+pub(crate) fn build(plan: &Plan, tokens: &TokenTable) -> Result<UnsignedTx, EvmError> {
     let worst_case_fee_wei = plan.worst_case_fee_wei()?;
     check_funding(plan)?;
 
@@ -171,7 +143,7 @@ pub(crate) fn build(
     let tx = payload::transaction(plan.params, plan.nonce, plan.gas.limit(), plan.fee, &shape);
     let built = EvmPayload::new(tx, plan.intent());
     let preview = preview::of(plan, &built, tokens, worst_case_fee_wei)?;
-    Ok((UnsignedTx { preview, payload: TxPayload::new(built.clone()), replaces: None }, built))
+    Ok(UnsignedTx { preview, payload: TxPayload::new(built), replaces: None })
 }
 
 fn check_funding(plan: &Plan) -> Result<(), EvmError> {
@@ -212,7 +184,7 @@ pub(crate) fn payload_of<'a>(
     if chain != params.chain {
         return Err(EvmError::ForeignChain { chain });
     }
-    let payload = EvmPayload::of(tx)?;
+    let payload: &EvmPayload = tx.payload.read().ok_or(EvmError::Payload)?;
     let chain_id = payload.tx().chain_id;
     if chain_id != params.chain_id {
         return Err(EvmError::ForeignChainId { chain_id });
@@ -236,13 +208,12 @@ pub(crate) async fn deliver(client: &EvmClient, tx: &SignedTx, txid: B256) -> Re
         Err(EvmError::Rejected(rejection)) if rejection.retry == RetryPolicy::AlreadyLanded => {
             Ok(())
         }
-        Err(EvmError::Rejected(rejection)) if rejection.kind == RejectionKind::NonceTooLow => {
-            // A miss says nothing, because the node asked can trail the one that has it.
-            if client.is_mined(txid).await.unwrap_or(false) {
-                Ok(())
-            } else {
-                Err(EvmError::Rejected(rejection))
-            }
+        // A gateway can deliver a payment and pass on the refusal of its own second copy.
+        Err(EvmError::Rejected(rejection))
+            if rejection.kind == RejectionKind::NonceTooLow
+                && client.receipts(&[txid]).await.is_ok_and(|found| found[0].is_some()) =>
+        {
+            Ok(())
         }
         Err(other) => Err(other),
     }
@@ -270,19 +241,17 @@ mod tests {
             should_send_max: false,
             reduced_from: None,
             nonce: 7,
-            next_nonce: 7,
-            position: Position::default(),
+            is_nonce_pinned: false,
+            waits_for: None,
             market,
             fee,
             gas: GasLimit::new(21_000, GasSource::UserOverride, &ETHEREUM).expect("a limit"),
-            gas_doubt: None,
+            gas_warning: None,
             calldata: None,
             native_balance_wei: 5 * GWEI,
-            has_old_tip: false,
             replaces: None,
-            purpose: Purpose::Send,
+            is_cancel: false,
             data_fee_wei: 0,
-            operator_fee: OperatorFee::default(),
         }
     }
 

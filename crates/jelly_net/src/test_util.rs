@@ -27,7 +27,7 @@ use crate::pacer::PacerPolicy;
 use crate::pool::Pool;
 use crate::registry::ChainEntries;
 use crate::runtime::NetRuntime;
-use crate::ws::{Sockets, WsClient};
+use crate::ws::{WsClient, WsSockets};
 
 const PIPE_CAPACITY_BYTES: usize = 65_536;
 
@@ -76,19 +76,14 @@ pub struct WsCall {
     pub params: String,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum End {
-    HangUp,
-    Stall,
-}
-
 #[derive(Debug)]
 struct State {
     label: EndpointLabel,
     queued: Mutex<HashMap<String, VecDeque<WsAnswer>>>,
     fallbacks: Mutex<HashMap<String, WsAnswer>>,
     pushes: broadcast::Sender<String>,
-    ends: broadcast::Sender<End>,
+    /// True keeps the sockets open without reading them.
+    hangups: broadcast::Sender<bool>,
     calls: Mutex<Vec<WsCall>>,
     sockets_opened: AtomicU64,
     /// The tasks hold the state weakly, so dropping the last handle aborts them.
@@ -109,14 +104,14 @@ impl Default for FakeWs {
 impl FakeWs {
     pub fn new() -> Self {
         let (pushes, _) = broadcast::channel(64);
-        let (ends, _) = broadcast::channel(4);
+        let (hangups, _) = broadcast::channel(4);
         Self {
             state: Arc::new(State {
                 label: EndpointLabel::from_url(URL),
                 queued: Mutex::new(HashMap::new()),
                 fallbacks: Mutex::new(HashMap::new()),
                 pushes,
-                ends,
+                hangups,
                 calls: Mutex::new(Vec::new()),
                 sockets_opened: AtomicU64::new(0),
                 servers: Mutex::new(JoinSet::new()),
@@ -137,17 +132,16 @@ impl FakeWs {
         let _ = self.state.pushes.send(line);
     }
 
-    pub fn hang_up_sockets(&self) {
-        let _ = self.state.ends.send(End::HangUp);
-    }
-
-    /// Keeps the sockets open without reading them.
-    pub fn stall_sockets(&self) {
-        let _ = self.state.ends.send(End::Stall);
-    }
-
     pub fn push_text(&self, text: &str) {
         let _ = self.state.pushes.send(text.to_owned());
+    }
+
+    pub fn hang_up_sockets(&self) {
+        let _ = self.state.hangups.send(false);
+    }
+
+    pub fn stall_sockets(&self) {
+        let _ = self.state.hangups.send(true);
     }
 
     pub fn calls(&self) -> Vec<WsCall> {
@@ -239,8 +233,8 @@ enum WsReply {
 }
 
 async fn serve(state: Weak<State>, stream: DuplexStream) {
-    let Some((mut pushes, mut ends)) =
-        state.upgrade().map(|state| (state.pushes.subscribe(), state.ends.subscribe()))
+    let Some((mut pushes, mut hangups)) =
+        state.upgrade().map(|state| (state.pushes.subscribe(), state.hangups.subscribe()))
     else {
         return;
     };
@@ -249,9 +243,9 @@ async fn serve(state: Weak<State>, stream: DuplexStream) {
     };
     loop {
         tokio::select! {
-            end = ends.recv() => match end {
-                Ok(End::Stall) => pending().await,
-                Ok(End::HangUp) | Err(_) => return,
+            is_stall = hangups.recv() => match is_stall {
+                Ok(true) => pending().await,
+                Ok(false) | Err(_) => return,
             },
             next = socket.next() => {
                 let Some(Ok(message)) = next else { return };
@@ -295,7 +289,7 @@ struct FakeWsSockets {
 }
 
 #[async_trait]
-impl Sockets for FakeWsSockets {
+impl WsSockets for FakeWsSockets {
     fn label(&self) -> &EndpointLabel {
         &self.fake.state.label
     }
@@ -406,14 +400,12 @@ impl LoopbackHttp {
                 let (status, body) = reply(&request);
                 let body: Vec<u8> = body.into();
                 kept.lock().push(request);
-                let mut answer = format!(
+                let head = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
                      connection: close\r\n\r\n",
                     body.len()
-                )
-                .into_bytes();
-                answer.extend_from_slice(&body);
-                if stream.write_all(&answer).await.is_ok() {
+                );
+                if stream.write_all(&[head.as_bytes(), body.as_slice()].concat()).await.is_ok() {
                     let _ = stream.shutdown().await;
                 }
             }

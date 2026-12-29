@@ -18,12 +18,13 @@ use crate::config::CHAIN;
 /// The longest is a unified address, about 210 characters with every receiver defined so far.
 const MAX_ADDRESS_LENGTH: usize = 1_024;
 
+/// Keeps the kind of address the user entered, which the review has to show.
 pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
-    Ok(Address::assume_canonical(CHAIN, parse(value)?.spelling()))
+    Ok(Address::assume_canonical(CHAIN, parse(value)?.1.encode()))
 }
 
 pub(crate) fn script_pubkey(value: &str) -> Option<Vec<u8>> {
-    Some(parse(value).ok()?.payee().script().to_bytes())
+    Some(parse(value).ok()?.0.script().to_bytes())
 }
 
 pub(crate) fn address_of(script_pubkey: &[u8]) -> Option<String> {
@@ -31,42 +32,19 @@ pub(crate) fn address_of(script_pubkey: &[u8]) -> Option<String> {
     TransparentAddress::from_script_pubkey(&script).map(encode)
 }
 
-/// Each kind keeps its spelling, or the review would name an address the user never entered.
-enum Destination {
-    Transparent(TransparentAddress),
-    /// ZIP 320's key hash, payable only from transparent inputs, which are all this adapter spends.
-    Tex([u8; 20]),
-    /// ZIP 316 has a sender use the most preferred receiver it supports, and Jelly supports only
-    /// transparent ones.
-    Unified(TransparentAddress, unified::Address),
-}
-
-impl Destination {
-    const fn payee(&self) -> TransparentAddress {
-        match *self {
-            Self::Transparent(address) | Self::Unified(address, _) => address,
-            Self::Tex(hash) => TransparentAddress::PublicKeyHash(hash),
-        }
-    }
-
-    fn spelling(self) -> String {
-        match self {
-            Self::Transparent(address) => encode(address),
-            Self::Tex(hash) => ZcashAddress::from_tex(NetworkType::Main, hash).encode(),
-            Self::Unified(_, address) => {
-                ZcashAddress::from_unified(NetworkType::Main, address).encode()
-            }
-        }
-    }
-}
+/// A ZIP 320 TEX address is a key hash payable only from transparent inputs, which are all
+/// this adapter spends, so it pays as that key hash.
+struct Destination(TransparentAddress);
 
 impl TryFromAddress for Destination {
-    type Error = AddressError;
+    type Error = ();
 
     fn try_from_unified(
         _net: NetworkType,
         data: unified::Address,
     ) -> Result<Self, ConversionError<Self::Error>> {
+        // Metadata sets terms, such as an expiry, that this adapter can't keep.
+        let has_terms = !data.metadata_items().is_empty();
         let receiver = data.items().into_iter().find_map(|receiver| match receiver {
             Receiver::P2pkh(hash) => Some(TransparentAddress::PublicKeyHash(hash)),
             Receiver::P2sh(hash) => Some(TransparentAddress::ScriptHash(hash)),
@@ -75,32 +53,28 @@ impl TryFromAddress for Destination {
             | Receiver::PqP2sh(_)
             | Receiver::Unknown { .. } => None,
         });
-        // Metadata sets terms, such as an expiry, that this adapter can't keep.
-        receiver
-            .filter(|_| data.metadata_items().is_empty())
-            .map(|receiver| Self::Unified(receiver, data))
-            .ok_or(ConversionError::User(AddressError::Shielded))
+        receiver.filter(|_| !has_terms).map(Self).ok_or(ConversionError::User(()))
     }
 
     fn try_from_transparent_p2pkh(
         _net: NetworkType,
         data: [u8; 20],
     ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self::Transparent(TransparentAddress::PublicKeyHash(data)))
+        Ok(Self(TransparentAddress::PublicKeyHash(data)))
     }
 
     fn try_from_transparent_p2sh(
         _net: NetworkType,
         data: [u8; 20],
     ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self::Transparent(TransparentAddress::ScriptHash(data)))
+        Ok(Self(TransparentAddress::ScriptHash(data)))
     }
 
     fn try_from_tex(
         _net: NetworkType,
         data: [u8; 20],
     ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self::Tex(data))
+        Ok(Self(TransparentAddress::PublicKeyHash(data)))
     }
 }
 
@@ -112,20 +86,12 @@ pub(crate) fn pubkey_address(pubkey: &[u8]) -> Result<String, KeyError> {
 }
 
 pub(crate) fn script(address: &str) -> Script {
-    let destination = parse(address).expect("a validated Zcash address parses");
-    Script(Code(destination.payee().script().to_bytes()))
-}
-
-/// The transparent address a unified one is paid at, or `None` for any other address.
-pub(crate) fn unified_receiver(address: &str) -> Option<String> {
-    match parse(address) {
-        Ok(Destination::Unified(receiver, _)) => Some(encode(receiver)),
-        Ok(Destination::Transparent(_) | Destination::Tex(_)) | Err(_) => None,
-    }
+    let (transparent, _) = parse(address).expect("a validated Zcash address parses");
+    Script(Code(transparent.script().to_bytes()))
 }
 
 pub(crate) fn is_key_address(address: &str) -> bool {
-    matches!(parse(address), Ok(Destination::Transparent(TransparentAddress::PublicKeyHash(_))))
+    matches!(parse(address), Ok((TransparentAddress::PublicKeyHash(_), _)))
 }
 
 /// Blockbook lists a bare pay-to-pubkey output under its key's address, beside the
@@ -150,7 +116,7 @@ fn encode(transparent: TransparentAddress) -> String {
     .encode()
 }
 
-fn parse(value: &str) -> Result<Destination, AddressError> {
+fn parse(value: &str) -> Result<(TransparentAddress, ZcashAddress), AddressError> {
     let value = value.trim();
     if value.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
@@ -163,11 +129,14 @@ fn parse(value: &str) -> Result<Destination, AddressError> {
         ParseError::InvalidEncoding => AddressError::WrongLength { chain: CHAIN },
         ParseError::NotZcash | ParseError::Unified(_) => AddressError::Invalid { chain: CHAIN },
     })?;
-    parsed.convert_if_network::<Destination>(NetworkType::Main).map_err(|error| match error {
-        ConversionError::IncorrectNetwork { .. } => AddressError::WrongNetwork { chain: CHAIN },
-        ConversionError::Unsupported(_) => AddressError::Shielded,
-        ConversionError::User(error) => error,
-    })
+    parsed
+        .clone()
+        .convert_if_network::<Destination>(NetworkType::Main)
+        .map(|destination| (destination.0, parsed))
+        .map_err(|error| match error {
+            ConversionError::IncorrectNetwork { .. } => AddressError::WrongNetwork { chain: CHAIN },
+            ConversionError::Unsupported(_) | ConversionError::User(()) => AddressError::Shielded,
+        })
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
+use bitcoin::secp256k1::{Scalar, SecretKey};
+use bs58::Alphabet;
 use jelly_core::{
     Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
-    KeyError, KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SearchPath, SecretText, Transport,
+    KeyError, KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport,
 };
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, encode_secret_hex, is_secret_hex,
@@ -9,14 +11,13 @@ use zeroize::Zeroizing;
 
 use crate::address::{self, pubkey_address};
 use crate::config::CHAIN;
-use crate::secret::{self, Format};
+use crate::sign::sha512_half;
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: CHAIN,
     slip44: 144,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/144'/0'/0/{index}",
-    search_paths: &[SearchPath::new("m/44'/144'/0'/0/{index}", None)],
     script_kinds: &[],
     default_script: None,
     settled_confirmations: 1,
@@ -30,14 +31,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "xrpl",
-    address_family: CHAIN,
-    address_prefixes: &["r"],
     explorer_tx_url: Some("https://livenet.xrpl.org/transactions/{txid}"),
     explorer_address_url: Some("https://livenet.xrpl.org/accounts/{address}"),
     transports: &[Transport::HttpJsonrpc],
     can_bump_fee: false,
     can_cancel: false,
-    can_sign_messages: false,
     can_reread_history: true,
     can_delete_account: true,
     has_destination_tags: true,
@@ -50,6 +48,44 @@ pub const SPEC: ChainSpec = ChainSpec {
 };
 
 pub const ENTRY: &dyn ChainEntry = &XrpEntry;
+
+/// `ripple-keypairs` writes `00` before a secp256k1 key.
+fn bare_hex(input: &str) -> &str {
+    let input = input.trim();
+    input.strip_prefix("00").filter(|key| key.len() == 64).unwrap_or(input)
+}
+
+fn is_family_seed(input: &str) -> bool {
+    let input = input.trim();
+    input.starts_with('s')
+        && (27..=31).contains(&input.len())
+        && input.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// The first account as `ripple-keypairs` derives it, the root key plus one from its public key. Its
+/// counters stay 0, since a hash that is no key has odds of 2^-127.
+fn family_seed_key(input: &str) -> Result<Zeroizing<[u8; 32]>, KeyError> {
+    let bytes = bs58::decode(input.trim())
+        .with_alphabet(Alphabet::RIPPLE)
+        .with_check(None)
+        .into_vec()
+        .map(Zeroizing::new)
+        .map_err(|_| KeyError::SecretChecksum)?;
+    let seed = match bytes.as_slice() {
+        [0x21, seed @ ..] if seed.len() == 16 => seed,
+        [0x01, 0xe1, 0x4b, ..] => return Err(KeyError::Ed25519Unsupported { chain: CHAIN }),
+        _ => return Err(KeyError::UnknownFormat),
+    };
+    let root = Zeroizing::new(sha512_half(seed, &[0; 4]));
+    let root_pubkey = Secp256k1Key::from_secret_bytes(&root)?.public_compressed();
+    let mut key = Scalar::from_be_bytes(sha512_half(&root_pubkey, &[0; 8]))
+        .ok()
+        .and_then(|account| SecretKey::from_slice(root.as_slice()).ok()?.add_tweak(&account).ok())
+        .ok_or(KeyError::Derivation)?;
+    let secret = Zeroizing::new(key.secret_bytes());
+    key.non_secure_erase();
+    Ok(secret)
+}
 
 #[derive(Debug)]
 struct XrpEntry;
@@ -64,7 +100,8 @@ impl ChainEntry for XrpEntry {
     }
 
     fn reads_scheme(&self, scheme: &str) -> bool {
-        address::is_scheme(scheme)
+        // Wallets wrote `ripple:` before `xrpl:`.
+        [SPEC.uri_scheme, "ripple"].iter().any(|own| scheme.eq_ignore_ascii_case(own))
     }
 
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
@@ -77,7 +114,7 @@ impl ChainEntry for XrpEntry {
     }
 
     fn tagged_address(&self, address: &str, tag: u32) -> Option<String> {
-        address::classic_account(address).map(|account| address::x_address(&account, tag))
+        address::validate(&format!("{address}?dt={tag}")).ok().map(Address::into_value)
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
@@ -85,10 +122,10 @@ impl ChainEntry for XrpEntry {
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
-        if is_secret_hex(input) {
+        if is_secret_hex(bare_hex(input)) {
             return Some(HEX_KEY_FORMAT);
         }
-        Format::of(input).map(Format::name)
+        is_family_seed(input).then_some("XRP family seed")
     }
 
     fn import_key(
@@ -96,11 +133,13 @@ impl ChainEntry for XrpEntry {
         input: &str,
         _password: Option<&SecretText>,
     ) -> Result<ImportedKey, KeyError> {
-        let key = match decode_secret_hex(input) {
-            Some(secret) => Secp256k1Key::from_secret_bytes(&secret)?,
-            None => secret::decode(input)?,
+        let secret = if is_family_seed(input) {
+            family_seed_key(input)?
+        } else {
+            decode_secret_hex(bare_hex(input)).ok_or(KeyError::UnknownFormat)?
         };
-        Ok(ImportedKey { material: key.key_material(), named_script: None })
+        let material = Secp256k1Key::from_secret_bytes(&secret)?.key_material();
+        Ok(ImportedKey { material, named_script: None })
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {

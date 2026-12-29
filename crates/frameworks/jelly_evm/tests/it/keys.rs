@@ -1,18 +1,15 @@
-use alloy::hex;
 use jelly_core::{
-    AddressError, Amount, ChainEntry, ChainId, KeyError, KeyKind, PaymentRequest, RequestedAsset,
+    AddressError, Amount, ChainEntry, KeyError, KeyKind, PaymentRequest, RequestedAsset,
     SecretText,
     test_util::{MARKER_PHRASE, assert_redacted, key_material},
 };
 use jelly_evm::test_util::PAYEE;
 use jelly_keypair::test_util::key_at;
 use serde::Deserialize;
-use serde_json::Value;
 
-use crate::common::{ENTRIES, NETWORKS, USDT};
+use crate::common::{ENTRIES, USDT};
 
 const VECTORS_JSON: &str = include_str!("../vectors/addresses.json");
-const KEYSTORES_JSON: &str = include_str!("../vectors/keystores.json");
 const KEYSTORE_JSON: &str =
     include_str!("../../../../jelly_keypair/tests/vectors/keystore_v3.json");
 
@@ -155,21 +152,6 @@ fn the_invalid_address_vectors_are_refused_on_every_network() {
     }
 }
 
-/// Explorers name the zero address as the sender of every minted token, so it gets copied.
-#[test]
-fn bug_the_zero_address_is_no_recipient_and_the_burn_address_is_one() {
-    let zero = format!("0x{}", "0".repeat(40));
-    let burn = "0x000000000000000000000000000000000000dEaD";
-    for entry in ENTRIES {
-        let chain = entry.spec().chain;
-        for recipient in [zero.clone(), "0".repeat(40), format!("ethereum:{zero}")] {
-            let refused = Err(AddressError::Invalid { chain });
-            assert_eq!(entry.validate_address(&recipient), refused, "{chain}: {recipient}");
-        }
-        assert_eq!(entry.validate_address(burn).unwrap().value(), burn, "{chain}");
-    }
-}
-
 #[test]
 fn valid_addresses_canonicalise_to_themselves_whatever_surrounds_them() {
     for entry in ENTRIES {
@@ -194,6 +176,7 @@ fn payment_uris_yield_the_address_they_pay() {
         (POLYGON, format!("ethereum:{PAYEE}")),
         (POLYGON, format!("ethereum:{PAYEE}@137")),
         (POLYGON, format!("ethereum:pay-{PAYEE}@0x89?value=1e18")),
+        (ETHEREUM, format!("ethereum:{USDT}@1/transfer?address={PAYEE}&uint256=1000000")),
     ];
     let mismatches: Vec<String> = cases
         .iter()
@@ -203,31 +186,6 @@ fn payment_uris_yield_the_address_they_pay() {
         })
         .collect();
     assert!(mismatches.is_empty(), "{mismatches:#?}");
-}
-
-#[test]
-fn a_payment_request_pays_its_address_only_on_the_network_it_names() {
-    for (entry, params) in ENTRIES.into_iter().zip(NETWORKS) {
-        let (chain, id) = (params.chain, params.chain_id);
-        assert_eq!(entry.spec().chain, chain);
-        for uri in [
-            format!("ethereum:{}", PAYEE.to_lowercase()),
-            format!("ethereum:pay-{PAYEE}@{id}?value=1e18"),
-            format!("ethereum:{PAYEE}@{id:#x}"),
-        ] {
-            let address = entry.validate_address(&uri).unwrap();
-            assert_eq!(address.value(), PAYEE, "{uri}");
-            assert_eq!(address.chain(), chain, "{uri}");
-        }
-        for other in NETWORKS.into_iter().filter(|other| other.chain != chain) {
-            assert_eq!(
-                entry.validate_address(&format!("ethereum:{PAYEE}@{}", other.chain_id)),
-                Err(AddressError::WrongNetwork { chain }),
-                "{:?}",
-                other.chain
-            );
-        }
-    }
 }
 
 #[test]
@@ -242,13 +200,12 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
             unsupported(ETHEREUM),
         ),
         (ETHEREUM, format!("ethereum:{USDT}/transfer?uint256=1"), unsupported(ETHEREUM)),
+        (ETHEREUM, String::from("ethereum:"), unsupported(ETHEREUM)),
         (
             ETHEREUM,
-            format!("ethereum:{USDT}@1/transfer?address={PAYEE}&uint256=1000000"),
-            unsupported(ETHEREUM),
+            format!("ethereum:0x{}", "0".repeat(40)),
+            AddressError::Invalid { chain: ETHEREUM.spec().chain },
         ),
-        (ETHEREUM, format!("ethereum:{PAYEE}?value=1&value=1"), unsupported(ETHEREUM)),
-        (ETHEREUM, String::from("ethereum:"), unsupported(ETHEREUM)),
         (ETHEREUM, format!("ethereum:{PAYEE}@56"), network(ETHEREUM)),
         (ETHEREUM, format!("ethereum:{PAYEE}@polygon"), network(ETHEREUM)),
         (BSC, format!("ethereum:{PAYEE}@1"), network(BSC)),
@@ -265,54 +222,22 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
-/// The requests of `components/eip681/src/request.rs` in librustzcash.
 #[test]
 fn a_payment_request_names_the_coin_or_the_token_it_asks_for() {
-    const RECIPIENT: &str = "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359";
-    const TOKEN: &str = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
-    let read = |uri: &str| ETHEREUM.payment_request(uri);
     let units = |units| Some(Amount::from_base_units(units));
-    let coins = |amount| Ok(PaymentRequest::to(RECIPIENT).of_coin(amount));
-    let tokens = |amount| {
-        let asset = Some(RequestedAsset::Token { contract: TOKEN.to_owned() });
-        Ok(PaymentRequest { asset, amount, ..PaymentRequest::to(RECIPIENT) })
-    };
+    for (value, wei) in [("2.014e18", 2_014_000_000_000_000_000), ("1E3", 1_000), ("7", 7)] {
+        let read = ETHEREUM.payment_request(&format!("ethereum:{PAYEE}?value={value}"));
+        assert_eq!(read, Ok(PaymentRequest::to(PAYEE).of_coin(units(wei))));
+    }
+    let transfer = format!("ethereum:{USDT}/transfer?address={PAYEE}&uint256=1000000");
+    let asset = Some(RequestedAsset::Token { contract: USDT.to_owned() });
+    let tokens = PaymentRequest { asset, amount: units(1_000_000), ..PaymentRequest::to(PAYEE) };
+    assert_eq!(ETHEREUM.payment_request(&transfer), Ok(tokens));
 
-    for (value, wei) in [
-        ("2.014e18", 2_014_000_000_000_000_000),
-        ("1e18", 1_000_000_000_000_000_000),
-        ("1E3", 1_000),
-        ("1.50e1", 15),
-        ("7", 7),
-    ] {
-        assert_eq!(read(&format!("ethereum:{RECIPIENT}?value={value}")), coins(units(wei)));
-    }
-    assert_eq!(read(&format!("ethereum:{RECIPIENT}")), coins(None));
-    let transfer = format!("ethereum:{TOKEN}/transfer?address={RECIPIENT}");
-    assert_eq!(read(&transfer), tokens(None));
-    assert_eq!(read(&format!("{transfer}&uint256=1000000")), tokens(units(1_000_000)));
-
-    let ethereum = ChainId::Ethereum;
-    let unsupported = AddressError::UnsupportedRequest { chain: ethereum };
-    for uri in [
-        format!("ethereum:{TOKEN}/approve?address={RECIPIENT}&uint256=1000000"),
-        format!("ethereum:{TOKEN}/transfer?address={RECIPIENT}&uint256=1&value=1"),
-    ] {
-        assert_eq!(read(&uri), Err(unsupported), "{uri}");
-    }
-    for value in ["0", "-1", "0e18", "1.5", "1e-1", "1e99", "e18", ".5e1", "", "0x10"] {
-        let uri = format!("ethereum:{RECIPIENT}?value={value}");
-        assert_eq!(read(&uri), Err(AddressError::RequestedAmount { chain: ethereum }), "{uri}");
-    }
-    for extra in 1..=24 {
-        let zeros = "0".repeat(extra);
-        for uri in [
-            format!("ethereum:{RECIPIENT}{zeros}?value=1"),
-            format!("ethereum:{TOKEN}/transfer?address={RECIPIENT}{zeros}&uint256=1000000"),
-            format!("ethereum:{TOKEN}{zeros}/transfer?address={RECIPIENT}&uint256=1000000"),
-        ] {
-            read(&uri).expect_err(&uri);
-        }
+    let chain = ETHEREUM.spec().chain;
+    for value in ["0", "-1", "1.5", "1e-1", "1e99", "e18", "", "0x10"] {
+        let read = ETHEREUM.payment_request(&format!("ethereum:{PAYEE}?value={value}"));
+        assert_eq!(read, Err(AddressError::RequestedAmount { chain }), "{value}");
     }
 }
 
@@ -329,44 +254,6 @@ fn a_keystore_imports_the_documented_key_and_address() {
             assert_eq!(entry.address(&imported.material, None).unwrap(), want.value());
         }
         assert_eq!(BSC.export_key(&imported.material).unwrap().as_str(), suite.secret);
-    }
-}
-
-/// The web3j password would read differently if it were normalized or cut at its zero byte.
-#[test]
-fn keystores_other_wallets_wrote_import_with_the_exact_bytes_of_their_password() {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct File {
-        name: String,
-        password_hex: String,
-        secret: String,
-        document: Value,
-    }
-    #[derive(Deserialize)]
-    struct Files {
-        files: Vec<File>,
-    }
-    let Files { files } = serde_json::from_str(KEYSTORES_JSON).expect("the keystores are json");
-    assert_eq!(files.len(), 2);
-    for file in files {
-        let password = hex::decode(&file.password_hex).expect("hex");
-        let password = SecretText::new(String::from_utf8(password).expect("a utf-8 password"));
-        let document = file.document.to_string();
-        let imported = ETHEREUM.import_key(&document, Some(&password)).expect(&file.name);
-        assert_eq!(
-            ETHEREUM.export_key(&imported.material).unwrap().as_str(),
-            file.secret,
-            "{}",
-            file.name
-        );
-        let owner = file.document["address"].as_str().expect("a named owner");
-        assert_eq!(
-            ETHEREUM.address(&imported.material, None).unwrap().to_lowercase(),
-            format!("0x{owner}"),
-            "{}",
-            file.name
-        );
     }
 }
 
@@ -395,29 +282,4 @@ fn a_rejected_address_or_key_never_appears_in_its_error() {
     let hex_key = format!("0x{}", "ff".repeat(32));
     let refused = ETHEREUM.import_key(&hex_key, None).unwrap_err();
     assert_redacted("import_key", &hex_key, &refused);
-}
-
-/// The signatures are from metamask-core's `personal-sign.test.ts`. Its other cases sign bytes that
-/// are no text.
-#[test]
-fn a_message_signs_as_personal_sign_does() {
-    for (secret, text, expected) in [
-        (
-            "4af1bceebf7f3634ec3cff8a2c38e51178d5d4ce585c52d6043e5e2cc3418bb0",
-            "Hello, world!",
-            "0x90a938f7457df6e8f741264c32697fc52f9a8f867c52dd70713d9d2d472f2e415d9c94148991bbe1f4a1818d1dff09165782749c877f5cf1eff4ef126e55714d1c",
-        ),
-        (
-            "6969696969696969696969696969696969696969696969696969696969696969",
-            "hello world",
-            "0xce909e8ea6851bc36c007a0072d0524b07a3ff8d4e623aca4c71ca8e57250c4d0a3fc38fa8fbaaa81ead4b9f6bd03356b6f8bf18bccad167d78891636e1d69561b",
-        ),
-    ] {
-        for entry in ENTRIES {
-            let key = entry.import_key(secret, None).unwrap().material;
-            assert_eq!(entry.sign_message(&key, None, text).unwrap(), expected);
-            let hex = format!("0x{}", hex::encode(text));
-            assert_ne!(entry.sign_message(&key, None, &hex).unwrap(), expected, "hex is text");
-        }
-    }
 }

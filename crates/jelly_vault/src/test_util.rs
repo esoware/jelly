@@ -1,15 +1,15 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use jelly_core::SecretText;
 use parking_lot::Mutex;
+use secrecy::SecretString;
 
 use crate::error::VaultError;
 use crate::kdf::VaultPassword;
 use crate::keychain::{MASTER_KEY_LEN, MasterKey, MasterKeyStore};
 
 pub fn password(value: &str) -> VaultPassword {
-    VaultPassword::new(SecretText::new(value.to_owned()))
+    VaultPassword::new(SecretString::from(value))
 }
 
 #[derive(Default)]

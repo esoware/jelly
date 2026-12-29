@@ -8,8 +8,8 @@ wire_enum! {
     }
 }
 
-/// Drops the list numbers, bullets, and quotes around the words. No word in any list has a character
-/// that isn't a letter.
+/// Drops the list numbers, bullets, and quotes around the words. Every character in a word list is a
+/// letter.
 pub fn phrase_words(phrase: &str) -> impl Iterator<Item = &str> + Clone {
     phrase
         .split(|c: char| c.is_whitespace() || c == ',' || c == ';')

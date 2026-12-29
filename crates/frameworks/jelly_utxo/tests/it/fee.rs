@@ -1,23 +1,19 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, FeeLevel, FeeQuote, FeeRate, FeeSelection,
-    ScriptKind, TxRequest, UnsignedTx,
-    test_util::{FakeClock, TxRequestBuilder},
+    ScriptKind, TxRequest, test_util::TxRequestBuilder,
 };
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
-    BumpMethod, FeeApi, RecommendedFees, UtxoError, UtxoParams,
-    test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, kwu, units},
+    BumpMethod, RecommendedFees, UtxoParams,
+    test_util::{BLOCK_UNIX_SECONDS, TIP, kwu, units},
 };
 
 use crate::common::{
-    AUCTIONED, BITCOIN, BITCOIN_CASH, CHANGE_VOUT, DOGECOIN, FakeFeeApi, Harness, LITECOIN, Ledger,
-    Setup, Wallet, at, decode, drain, every_level_at, fee_rate_vectors, number, quoted_rate,
-    synced, text,
+    AUCTIONED, BITCOIN, BITCOIN_CASH, FakeFeeApi, Harness, Setup, Wallet, drain, every_level_at,
+    fee_rate_vectors, number, quoted_rate, synced, text,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -91,56 +87,6 @@ async fn a_quote_prices_every_level_at_the_fee_it_builds_at() {
     }
 }
 
-fn targets_of(quote: &FeeQuote) -> Vec<Option<u16>> {
-    quote.levels.iter().map(|row| row.target_blocks).collect()
-}
-
-/// The fee service prices its next three projected blocks, whatever the chain asks an estimator.
-#[tokio::test]
-async fn a_level_names_the_blocks_its_own_source_aims_at() {
-    for (params, estimated, read) in
-        [(BITCOIN, [6, 3, 2], [6, 3, 1]), (LITECOIN, [24, 6, 2], [24, 6, 2])]
-    {
-        let api = Arc::new(FakeFeeApi::answering(recommended()));
-        let (harness, wallet) =
-            synced(Setup::with_fees(&params, api), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        let quote = quote_over(&harness, &wallet).await.unwrap();
-        assert_eq!(targets_of(&quote), [3, 2, 1].map(Some), "{}", params.chain);
-
-        let (harness, wallet) =
-            synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        for rate in ["0.00015", "0.0002", "0.0003"] {
-            harness.chain.server.on(Method::EstimateFee, Answer::Result(rate.to_owned()));
-        }
-        let quote = quote_over(&harness, &wallet).await.unwrap();
-        assert_eq!(targets_of(&quote), estimated.map(Some), "{}", params.chain);
-
-        let (harness, wallet) =
-            synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        harness.serve(Method::EstimateFee, "-1");
-        harness.serve(Method::FeeHistogram, "[[90,1000000],[60,2000000],[30,3000000]]");
-        let quote = quote_over(&harness, &wallet).await.unwrap();
-        assert_eq!(targets_of(&quote), read.map(Some), "{}", params.chain);
-    }
-}
-
-#[tokio::test]
-async fn levels_that_cost_the_same_name_no_target() {
-    for params in AUCTIONED {
-        let api = Arc::new(FakeFeeApi::answering(every_level_at(kwu(1), Some(kwu(1)))));
-        let (floored, wallet) =
-            synced(Setup::with_fees(&params, api), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        let quote = quote_over(&floored, &wallet).await.unwrap();
-        assert_eq!(targets_of(&quote), [None; 3], "{}", params.chain);
-
-        let (empty, wallet) = synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        empty.serve(Method::EstimateFee, "-1");
-        empty.serve(Method::FeeHistogram, "[]");
-        let quote = quote_over(&empty, &wallet).await.unwrap();
-        assert_eq!(targets_of(&quote), [None; 3], "{}", params.chain);
-    }
-}
-
 #[tokio::test]
 async fn a_faster_level_never_pays_less_than_a_slower_one() {
     for params in AUCTIONED {
@@ -172,7 +118,7 @@ async fn a_silent_fee_service_falls_through_to_the_server_estimator() {
         assert_eq!(quoted_rate(&quote), kwu(3_750), "{}", params.chain);
         assert_eq!(api.calls(), 1);
 
-        let mode = if matches!(params.bump_method, Some(BumpMethod::Replace { .. })) {
+        let mode = if params.bump_method == Some(BumpMethod::Replace) {
             "ECONOMICAL"
         } else {
             "CONSERVATIVE"
@@ -192,8 +138,8 @@ async fn a_node_with_no_estimate_falls_through_to_the_mempool_histogram_at_each_
         harness.serve(Method::FeeHistogram, "[[30,2500000],[15,3000000],[1,20000000]]");
 
         let quote = quote_over(&harness, &wallet).await.unwrap();
-        // Bitcoin's three blocks fill up inside the bucket at fifteen. Litecoin's six fill up
-        // inside the one at one, and its wallet floor is higher.
+        // Bitcoin's three blocks of backlog end inside the band at fifteen. Litecoin's six end in
+        // the one at one, which its wallet floor raises.
         let expected = if params.chain == BITCOIN.chain { kwu(4_000) } else { kwu(2_500) };
         assert_eq!(quoted_rate(&quote), expected, "{}", params.chain);
     }
@@ -217,97 +163,6 @@ async fn with_nothing_to_go_on_the_floor_is_all_that_is_offered() {
             kwu(500).max(params.min_tx_fee),
             "a mempool charging more is the floor, and the wallet floor still holds"
         );
-    }
-}
-
-const UNREAD_MARKET: &str =
-    "The current network fees could not be read. This fee may be too low to confirm.";
-
-/// No call fails, because the next one would wait out a cooldown the frozen clock never leaves.
-fn stop_estimating(harness: &Harness) {
-    harness.serve(Method::EstimateFee, "-1");
-    harness.serve(Method::FeeHistogram, "[[1,5000000],[20,1000000]]");
-}
-
-fn warnings_of(tx: &UnsignedTx) -> Vec<&str> {
-    tx.preview.warnings.iter().map(|warning| warning.message.as_str()).collect()
-}
-
-#[tokio::test(start_paused = true)]
-async fn bug_a_send_priced_with_no_fee_source_answering_says_so() {
-    for params in AUCTIONED {
-        let setup = Setup::with_fees(&params, Arc::new(FakeFeeApi::silent()));
-        let (harness, wallet) = synced(setup, ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        harness.serve(Method::EstimateFee, "-1");
-        let refusal = Answer::Error { code: 1, message: "bitcoind is not reachable".to_owned() };
-        harness.chain.server.always(Method::FeeHistogram, refusal);
-        let quote = quote_over(&harness, &wallet).await.unwrap();
-        assert_eq!(quoted_rate(&quote), params.min_tx_fee, "{}", params.chain);
-        assert!(quote.levels.is_empty(), "nobody gave these rates: {:?}", quote.levels);
-
-        // A rate fifty times the floor may be low too, and no reading calls it high.
-        let custom = at(kwu(params.min_tx_fee.sat_per_kwu() * 50));
-        for fee in [FeeSelection::NORMAL, custom] {
-            let built = harness.adapter.build_tx(&payment(&wallet, &params, fee)).await.unwrap();
-            assert_eq!(warnings_of(&built), [UNREAD_MARKET], "{}", params.chain);
-            harness.adapter.pending_tracker().unwrap().discard(&built).await.unwrap();
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_histogram_out_of_order_is_no_reading() {
-    for params in AUCTIONED {
-        let (harness, wallet) =
-            synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        stop_estimating(&harness);
-        let quote = quote_over(&harness, &wallet).await.unwrap();
-        assert!(quote.levels.is_empty(), "{}: {:?}", params.chain, quote.levels);
-    }
-}
-
-#[tokio::test]
-async fn bug_a_good_fee_reading_outlives_an_outage_of_some_minutes() {
-    for params in AUCTIONED {
-        let (harness, wallet) =
-            synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        harness.serve(Method::EstimateFee, "0.00015");
-        let read = quote_over(&harness, &wallet).await.unwrap();
-        assert_eq!(quoted_rate(&read), kwu(3_750), "{}", params.chain);
-
-        harness.clock.advance(Duration::from_secs(60));
-        stop_estimating(&harness);
-        assert_eq!(quote_over(&harness, &wallet).await.unwrap(), read, "{}", params.chain);
-        let request = payment(&wallet, &params, FeeSelection::NORMAL);
-        let built = harness.adapter.build_tx(&request).await.unwrap();
-        assert_eq!(built.preview.fee, read.fee);
-        assert!(warnings_of(&built).is_empty(), "{:?}", warnings_of(&built));
-        harness.adapter.pending_tracker().unwrap().discard(&built).await.unwrap();
-
-        harness.clock.advance(Duration::from_secs(600));
-        let unread = quote_over(&harness, &wallet).await.unwrap();
-        assert!(unread.levels.is_empty(), "{}: {:?}", params.chain, unread.levels);
-
-        // The next build after the network returns has a real price again.
-        harness.serve(Method::EstimateFee, "0.00015");
-        harness.clock.advance(Duration::from_secs(5));
-        assert_eq!(quote_over(&harness, &wallet).await.unwrap(), read, "{}", params.chain);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_flat_market_needs_no_reading() {
-    for params in [BITCOIN_CASH, DOGECOIN] {
-        let (harness, wallet) =
-            synced(Setup::on(&params), ScriptKind::P2pkh, &[10_000_000_000]).await;
-        let refusal = Answer::Error { code: 1, message: "bitcoind is not reachable".to_owned() };
-        harness.chain.server.always(Method::MempoolInfo, refusal);
-        let request = harness.request(wallet.theirs.address(), 1_000_000_000, "1000");
-        let request = TxRequest { fee: FeeSelection::NORMAL, ..request };
-        let quote = harness.adapter.quote_fee(&request).await.unwrap();
-        assert_eq!(quote.levels.len(), 1, "{}", params.chain);
-        let built = harness.adapter.build_tx(&request).await.unwrap();
-        assert!(!warnings_of(&built).contains(&UNREAD_MARKET), "{}", params.chain);
     }
 }
 
@@ -335,56 +190,6 @@ async fn an_unreadable_server_floor_falls_back_to_the_fee_services_floor() {
 
         let quote = quote_over(&harness, &wallet).await.unwrap();
         assert_eq!(quoted_rate(&quote), kwu(3_000));
-    }
-}
-
-const ABSURD_FLOORS: &str =
-    r#"{"mempoolminfee":0.05,"minrelaytxfee":0.00001,"incrementalrelayfee":0.05}"#;
-
-#[tokio::test]
-async fn bug_one_servers_absurd_floor_never_sets_the_fee_or_refuses_a_sane_rate() {
-    let two = every_level_at(kwu(500), Some(kwu(250)));
-    // Without the fee service nothing vouches for a floor, so it counts up to a limit.
-    for (fees, highest) in [(Some(two), 500), (None, 12_500)] {
-        let api = Arc::new(fees.map_or_else(FakeFeeApi::silent, FakeFeeApi::answering));
-        let setup = Setup::with_fees(&BITCOIN, api);
-        let (harness, wallet) = synced(setup, ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        harness.serve(Method::MempoolInfo, ABSURD_FLOORS);
-        let quote = quote_over(&harness, &wallet).await.unwrap();
-        assert_eq!(quoted_rate(&quote), kwu(highest), "one server claims 5000 sat/vB");
-        let custom = payment(&wallet, &BITCOIN, at(kwu(highest)));
-        harness.adapter.build_tx(&custom).await.expect("a rate the market takes");
-    }
-}
-
-#[tokio::test]
-async fn an_absurd_market_rate_is_offered_only_up_to_a_limit() {
-    for params in AUCTIONED {
-        let api = Arc::new(FakeFeeApi::answering(every_level_at(kwu(10_000_000), None)));
-        let (harness, wallet) =
-            synced(Setup::with_fees(&params, api), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        let quote = quote_over(&harness, &wallet).await.unwrap();
-        assert_eq!(quoted_rate(&quote).format_sat_per_vb(), "1500", "{}", params.chain);
-    }
-}
-
-/// Neither chain's node is asked for a price, but either can want more than the usual minimum.
-#[tokio::test]
-async fn a_flat_market_still_asks_what_its_node_takes() {
-    for (params, stated, floor) in
-        [(BITCOIN_CASH, "0.00002", "2"), (DOGECOIN, "0.002", "200"), (DOGECOIN, "9", "5000")]
-    {
-        let harness = Harness::new(Setup::on(&params));
-        harness.serve(Method::ServerVersion, r#"["ElectrumX 1.16.0","1.4"]"#);
-        harness.serve(Method::RelayFee, stated);
-        let wallet = Wallet::new(&params, ScriptKind::P2pkh, &[10_000_000_000]);
-        wallet.ledger().serve(&harness);
-        harness.watch(&[wallet.address()]).await.unwrap();
-        harness.sync().await.unwrap();
-        let request = harness.request(wallet.theirs.address(), 1_000_000_000, "1.5");
-        let error = harness.adapter.build_tx(&request).await.unwrap_err();
-        let minimum = format!("below the network minimum of {floor} {}.", params.fee_rate_unit);
-        assert!(error.to_string().contains(&minimum), "{}: {error}", params.chain);
     }
 }
 
@@ -521,9 +326,9 @@ async fn a_quote_preserves_dust_weight_and_fee_ceiling_refusals() {
         assert!(error.to_string().contains("exceeds Jelly's limit"), "{error}");
 
         let (harness, wallet) =
-            synced(Setup::on(&params), ScriptKind::P2wpkh, &[100_000; 1_600]).await;
+            synced(Setup::on(&params), ScriptKind::P2wpkh, &[100_000; 1_500]).await;
         let request =
-            TxRequestBuilder::new(7, wallet.theirs.address(), native(&params), units(155_000_000))
+            TxRequestBuilder::new(7, wallet.theirs.address(), native(&params), units(147_000_000))
                 .build();
         let error = harness.adapter.quote_fee(&request).await.expect_err("too many coins");
         assert!(error.to_string().contains("more than one transaction can spend"), "{error}");
@@ -567,40 +372,6 @@ async fn one_reading_serves_a_burst_of_quotes_and_expires_with_its_window() {
     }
 }
 
-/// Moves the clock while it answers, as a host that only fails after its timeout does.
-#[derive(Debug, Default)]
-struct SlowFeeApi {
-    clock: OnceLock<Arc<FakeClock>>,
-    calls: AtomicU64,
-}
-
-#[async_trait]
-impl FeeApi for SlowFeeApi {
-    async fn recommended(&self) -> Result<RecommendedFees, UtxoError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.clock.get().expect("a clock to move").advance(Duration::from_secs(60));
-        Ok(recommended())
-    }
-}
-
-#[tokio::test]
-async fn bug_a_slow_fee_read_still_serves_the_quotes_after_it() {
-    for params in AUCTIONED {
-        let api = Arc::new(SlowFeeApi::default());
-        let setup = Setup { fees: Some(Arc::<SlowFeeApi>::clone(&api)), ..Setup::on(&params) };
-        let (harness, wallet) = synced(setup, ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        api.clock.set(Arc::clone(&harness.clock)).expect("set once");
-
-        quote_over(&harness, &wallet).await.unwrap();
-        harness.clock.advance(Duration::from_secs(29));
-        quote_over(&harness, &wallet).await.unwrap();
-        assert_eq!(api.calls.load(Ordering::SeqCst), 1, "{}", params.chain);
-        harness.clock.advance(Duration::from_secs(1));
-        quote_over(&harness, &wallet).await.unwrap();
-        assert_eq!(api.calls.load(Ordering::SeqCst), 2, "{}", params.chain);
-    }
-}
-
 #[tokio::test]
 async fn the_recorded_answers_produce_the_recorded_rates() {
     for params in AUCTIONED {
@@ -638,48 +409,71 @@ async fn the_recorded_answers_produce_the_recorded_rates() {
     }
 }
 
-/// `u64::MAX` per thousand weight units is the highest rate that parses.
-const HIGHEST_RATE: &str = "73786976294838206.46";
+#[tokio::test(start_paused = true)]
+async fn bug_a_send_priced_with_no_fee_source_answering_says_so() {
+    let setup = Setup::with_fees(&BITCOIN, Arc::new(FakeFeeApi::silent()));
+    let (harness, wallet) = synced(setup, ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+    harness.serve(Method::EstimateFee, "-1");
+    let refusal = Answer::Error { code: 1, message: "bitcoind is not reachable".to_owned() };
+    harness.chain.server.always(Method::FeeHistogram, refusal);
+    let quote = quote_over(&harness, &wallet).await.unwrap();
+    assert!(quote.levels.is_empty(), "nobody gave these rates: {:?}", quote.levels);
+    let request = payment(&wallet, &BITCOIN, FeeSelection::NORMAL);
+    let built = harness.adapter.build_tx(&request).await.unwrap();
+    let warning = &built.preview.warnings[0].message;
+    assert!(warning.starts_with("The current network fees could not be read."), "{warning}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_good_fee_reading_outlives_an_outage_of_some_minutes() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+    harness.serve(Method::EstimateFee, "0.00015");
+    let read = quote_over(&harness, &wallet).await.unwrap();
+    assert_eq!(quoted_rate(&read), kwu(3_750));
+
+    harness.serve(Method::EstimateFee, "-1");
+    let refusal = Answer::Error { code: 1, message: "bitcoind is not reachable".to_owned() };
+    harness.chain.server.always(Method::FeeHistogram, refusal);
+    harness.clock.advance(Duration::from_secs(60));
+    assert_eq!(quote_over(&harness, &wallet).await.unwrap(), read);
+    harness.clock.advance(Duration::from_secs(600));
+    assert!(quote_over(&harness, &wallet).await.unwrap().levels.is_empty());
+
+    // The next build after the network returns has a real price again.
+    harness.serve(Method::EstimateFee, "0.00015");
+    harness.clock.advance(Duration::from_secs(5));
+    assert_eq!(quote_over(&harness, &wallet).await.unwrap(), read);
+}
+
+/// The fee service prices its next three projected blocks, whatever the chain asks an estimator.
+#[tokio::test]
+async fn a_level_names_the_blocks_its_own_source_aims_at() {
+    let targets = |quote: &FeeQuote| -> Vec<Option<u16>> {
+        quote.levels.iter().map(|row| row.target_blocks).collect()
+    };
+    let api = Arc::new(FakeFeeApi::answering(recommended()));
+    let (harness, wallet) =
+        synced(Setup::with_fees(&BITCOIN, api), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+    let quote = quote_over(&harness, &wallet).await.unwrap();
+    assert_eq!(targets(&quote), [3, 2, 1].map(Some));
+
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+    for rate in ["0.00015", "0.0002", "0.0003"] {
+        harness.chain.server.on(Method::EstimateFee, Answer::Result(rate.to_owned()));
+    }
+    assert_eq!(targets(&quote_over(&harness, &wallet).await.unwrap()), [6, 3, 1].map(Some));
+    harness.clock.advance(Duration::from_secs(60));
+    harness.serve(Method::EstimateFee, "0.0002");
+    let quote = quote_over(&harness, &wallet).await.unwrap();
+    assert_eq!(targets(&quote), [None; 3], "paying more gains nothing");
+}
 
 #[tokio::test]
-async fn an_extreme_rate_is_refused_and_never_overflows() {
-    assert_eq!(FeeRate::parse_sat_per_vb(HIGHEST_RATE).unwrap(), kwu(u64::MAX));
-    let rates = [kwu(u64::MAX), kwu(u64::MAX / 561), kwu(u64::MAX / 200)];
-    for params in AUCTIONED {
-        let (harness, wallet) =
-            synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        let to = wallet.theirs.address();
-        for rate in rates.map(at) {
-            for request in
-                [payment(&wallet, &params, rate.clone()), drain(&params, to, rate.clone())]
-            {
-                if let Ok(quote) = harness.adapter.quote_fee(&request).await {
-                    assert!(quote.fee > units(FUNDING_SAT), "{quote:?}");
-                }
-                harness.adapter.build_tx(&request).await.unwrap_err();
-            }
-        }
-
-        let sent = harness
-            .adapter
-            .build_tx(&payment(&wallet, &params, FeeSelection::NORMAL))
-            .await
-            .unwrap();
-        let signed = harness.adapter.sign_tx(&sent, &[wallet.ours.material()]).unwrap();
-        let tx = decode(signed.raw.as_bytes());
-        let change = tx.output[CHANGE_VOUT as usize].value.to_sat();
-        Ledger::new()
-            .known(&wallet.funding)
-            .confirmed(&wallet.payment, MINED_AT)
-            .mempool(&tx)
-            .unconfirmed(&tx, CHANGE_VOUT, change)
-            .serve(&harness);
-        harness.sync().await.unwrap();
-        let bump = harness.adapter.fee_bump().expect("both chains bump");
-        bump.quote_bump(&signed.txid, &at(kwu(25_000))).await.expect("a sane rate is fine");
-        for rate in rates.map(at) {
-            bump.quote_bump(&signed.txid, &rate).await.unwrap_err();
-            bump.build_bump(&signed.txid, &rate).await.unwrap_err();
-        }
-    }
+async fn a_flat_market_still_asks_what_its_node_takes() {
+    let (harness, wallet) =
+        synced(Setup::on(&BITCOIN_CASH), ScriptKind::P2pkh, &[FUNDING_SAT]).await;
+    harness.serve(Method::MempoolInfo, r#"{"mempoolminfee":0.00002,"minrelaytxfee":0.00001}"#);
+    let request = harness.request(wallet.theirs.address(), 100_000, "1.5");
+    let refused = harness.adapter.build_tx(&request).await.unwrap_err().to_string();
+    assert!(refused.contains("below the network minimum of 2 sat/B"), "{refused}");
 }

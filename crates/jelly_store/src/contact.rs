@@ -27,12 +27,12 @@ statements! {
 
     GET = concat!("SELECT ", columns!(), " FROM contacts WHERE wallet_id = ?1 AND id = ?2");
 
-    /// The unique index on `(wallet_id, chain, address, reference)` supplies this order.
+    /// The unique index on `(wallet_id, chain, address)` supplies this order.
     LIST =
         concat!(
             "SELECT ",
             columns!(),
-            " FROM contacts WHERE wallet_id = ?1 ORDER BY chain ASC, address ASC, reference ASC",
+            " FROM contacts WHERE wallet_id = ?1 ORDER BY chain ASC, address ASC",
         );
 
     UPDATE =

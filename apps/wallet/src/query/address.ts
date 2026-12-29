@@ -1,4 +1,4 @@
-import { queryOptions, skipToken, useQueries } from "@tanstack/react-query"
+import { queryOptions, skipToken } from "@tanstack/react-query"
 
 import type { Amount, ChainId, DerivationPath } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
@@ -16,18 +16,6 @@ export const addressQueries = {
             queryFn: () => ipc.listAddresses(chain),
         }),
 
-    mismatched: () =>
-        queryOptions({
-            queryKey: [...addressKeys.root, "mismatched"] as const,
-            queryFn: () => ipc.listMismatchedAddresses(),
-        }),
-
-    unlistedKeys: () =>
-        queryOptions({
-            queryKey: [...addressKeys.root, "unlisted-keys"] as const,
-            queryFn: () => ipc.listUnlistedKeys(),
-        }),
-
     xpubFor: (addressId: number | null) =>
         queryOptions({
             queryKey: [...addressKeys.root, "xpub", "address", addressId] as const,
@@ -42,13 +30,11 @@ export const addressQueries = {
             retry: false,
         }),
 
-    paymentLink: (chain: ChainId, address: string | null, amount: Amount | null) =>
+    paymentLink: (chain: ChainId, address: string, amount: Amount | null) =>
         queryOptions({
             queryKey: ["payment-link", chain, address, amount] as const,
             queryFn:
-                address === null || amount === null
-                    ? skipToken
-                    : () => ipc.writePaymentLink(chain, address, amount),
+                amount === null ? skipToken : () => ipc.writePaymentLink(chain, address, amount),
             retry: false,
             gcTime: VALIDATION_GC_MS,
         }),
@@ -61,16 +47,4 @@ export const addressQueries = {
             retry: false,
             gcTime: VALIDATION_GC_MS,
         }),
-}
-
-export function useAddressCounts(
-    chains: readonly ChainId[],
-): Partial<Readonly<Record<ChainId, number>>> {
-    const lists = useQueries({ queries: chains.map((chain) => addressQueries.list(chain)) })
-    return Object.fromEntries(
-        chains.flatMap((chain, i) => {
-            const rows = lists[i]?.data
-            return rows === undefined ? [] : [[chain, rows.length]]
-        }),
-    )
 }

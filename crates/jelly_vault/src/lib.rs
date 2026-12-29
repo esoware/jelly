@@ -10,13 +10,12 @@ mod kdf;
 mod keychain;
 mod keys;
 mod payload;
-mod state_file;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 mod vault;
 mod vault_file;
 
-pub use crate::disk::{remove_leftovers, replace_file};
+pub use crate::disk::replace_file;
 pub use crate::entry::{BlobContent, BlobKind, EntryId, SecretBlob};
 pub use crate::error::VaultError;
 pub use crate::kdf::{Argon2Params, VaultPassword};

@@ -1,7 +1,7 @@
 //! Body layouts follow
 //! <https://github.com/ton-blockchain/TEPs/blob/master/text/0074-jettons-standard.md>.
 
-use jelly_core::{Token, TokenId};
+use jelly_core::{Token, TokenId, clean_reference};
 use sha2::{Digest as _, Sha256};
 use tonlib_core::cell::{Cell, CellBuilder, CellParser};
 use tonlib_core::types::TonAddress;
@@ -18,9 +18,8 @@ const COMMENT: u32 = 0;
 const ENCRYPTED_COMMENT: u32 = 0x2167_da4b;
 /// Prefixes a bounced body, followed by the first 256 bits of the original.
 const BOUNCED: u32 = 0xffff_ffff;
-/// Prefixes one in the format contracts can ask for, which has the original in a reference.
-///
-/// <https://github.com/ton-blockchain/ton/blob/master/doc/GlobalVersions.md>, version 12.
+/// Prefixes one that has the original in a reference, which a contract can ask for since version 12
+/// of <https://github.com/ton-blockchain/ton/blob/master/doc/GlobalVersions.md>.
 const NEWER_BOUNCED: u32 = 0xffff_fffe;
 
 /// USDT first, since most wallets hold it and the probe stops at the first deployed jetton
@@ -28,33 +27,18 @@ const NEWER_BOUNCED: u32 = 0xffff_fffe;
 pub(crate) const LISTED: [TokenId; 3] =
     [TokenId::UsdtJetton, TokenId::XautJetton, TokenId::EnaJetton];
 
-/// The hash and depth of the wallet code each listed master names in `get_jetton_data`. USDT's is a
-/// library cell. All three lay a wallet out as
-/// <https://github.com/ton-blockchain/stablecoin-contract> does.
-const LISTED_WALLET_CODES: [(TokenId, &str, u16); 3] = [
-    (TokenId::UsdtJetton, "89468f02c78e570802e39979c8516fc38df07ea76a48357e0536f2ba7b3ee37b", 0),
-    (TokenId::XautJetton, "fda348fb56e6fca2cf790dde7878d89739b59d073fc115b88ba829ebb5eab68e", 5),
-    (TokenId::EnaJetton, "fda348fb56e6fca2cf790dde7878d89739b59d073fc115b88ba829ebb5eab68e", 5),
-];
+/// The hash and depth of the wallet code each master names in `get_jetton_data`.
+const USDT_WALLET_CODE: (&str, u16) =
+    ("89468f02c78e570802e39979c8516fc38df07ea76a48357e0536f2ba7b3ee37b", 0);
+const XAUT_AND_ENA_WALLET_CODE: (&str, u16) =
+    ("fda348fb56e6fca2cf790dde7878d89739b59d073fc115b88ba829ebb5eab68e", 5);
 
-/// What a jetton transfer carries for the token wallets, which bounce one that carries too little.
-///
-/// USDT's fits the network prices of 2026, config params 18, 21, and 25, at which a transfer spends
-/// under 1,800,000. At the prices before the cut of 2026-04-29 every USDT transfer would bounce.
-/// The rest is `MyTonWallet`'s `TOKEN_TRANSFER_AMOUNT`.
+/// USDT spends under 1,800,000 at the network prices of 2026. At those before 2026-04-29, a
+/// transfer that carries this little bounces. The rest is `MyTonWallet`'s `TOKEN_TRANSFER_AMOUNT`.
 pub(crate) const fn attached_nanogram(token: Token) -> u64 {
     match token {
         Token::Listed(TokenId::UsdtJetton) => 5_000_000,
         Token::Listed(_) | Token::Custom(_) => 50_000_000,
-    }
-}
-
-/// The most a transfer spends of what it carries, as `MyTonWallet` measured it: its budget for
-/// `StablecoinWallet`, and `TOKEN_TRANSFER_REAL_AMOUNT` otherwise.
-pub(crate) const fn spent_nanogram(token: Token) -> u64 {
-    match token {
-        Token::Listed(TokenId::UsdtJetton) => 1_800_000,
-        Token::Listed(_) | Token::Custom(_) => 32_100_000,
     }
 }
 
@@ -63,30 +47,25 @@ pub(crate) fn master(token: Token) -> Result<TonAddress, TonError> {
         .map_err(|_| TonError::Internal("a jetton master address does not parse"))
 }
 
-/// The wallet `owner` has of a listed jetton, worked out so that no node can name another contract.
-/// `None` for a jetton the user added.
-pub(crate) fn listed_wallet(
-    token: Token,
-    owner: &TonAddress,
-) -> Result<Option<TonAddress>, TonError> {
-    let known = LISTED_WALLET_CODES.iter().find(|(listed, ..)| Token::Listed(*listed) == token);
-    let Some((_, code_hash, code_depth)) = known else { return Ok(None) };
-    let code_hash = hex::decode(code_hash)
-        .map_err(|_| TonError::Internal("a jetton wallet's code hash does not parse"))?;
+/// Worked out here, since a node could name the wallet of another token the user holds, and a
+/// payment would spend that one.
+pub(crate) fn listed_wallet(token: TokenId, owner: &TonAddress) -> Result<TonAddress, TonError> {
+    let is_usdt = token == TokenId::UsdtJetton;
+    let (code_hash, code_depth) = if is_usdt { USDT_WALLET_CODE } else { XAUT_AND_ENA_WALLET_CODE };
     // `status:uint4 balance:Coins owner:MsgAddress master:MsgAddress`, before any transfer.
     let mut data = CellBuilder::new();
-    data.store_u8(4, 0)?.store_u8(4, 0)?.store_address(owner)?.store_address(&master(token)?)?;
-    // The account's hash is its `StateInit`'s, whose five bits say it holds code and data. A cell
-    // hashes its descriptor, its bits, and the depth and hash of each reference.
-    let hash: [u8; 32] = Sha256::new()
+    data.store_u8(8, 0)?.store_address(owner)?.store_address(&master(token.into())?)?;
+    // An account is the hash of its `StateInit`, whose five bits say it holds code and data. A cell
+    // hashes its descriptor, its bits, and the depth and then the hash of each reference.
+    let account: [u8; 32] = Sha256::new()
         .chain_update([2, 1, 0b0011_0100])
         .chain_update(code_depth.to_be_bytes())
         .chain_update([0, 0])
-        .chain_update(code_hash)
+        .chain_update(hex::decode(code_hash).expect("the hash is hex"))
         .chain_update(data.build()?.cell_hash().as_slice())
         .finalize()
         .into();
-    Ok(Some(TonAddress::new(0, hash.into())))
+    Ok(TonAddress::new(0, account.into()))
 }
 
 #[derive(Debug)]
@@ -106,30 +85,31 @@ pub(crate) fn read_body(body: &Cell) -> Body {
     read(&mut parser).unwrap_or(Body::Other)
 }
 
-/// `None` when it can't be read.
-pub(crate) fn read_comment(parser: &mut CellParser<'_>) -> Option<String> {
+/// Empty when the message has none, and `None` when it can't be read.
+pub(crate) fn read_comment(message: &Cell) -> Option<String> {
+    let mut parser = message.parser();
     if parser.remaining_bits() < 32 {
         return Some(String::new());
     }
     match parser.load_u32(32).ok()? {
         COMMENT => {
-            let bytes = parser.load_snake_format_aligned(false).ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
+            let text = parser.load_snake_format_aligned(false).ok()?;
+            Some(clean_reference(&String::from_utf8_lossy(&text)))
         }
         ENCRYPTED_COMMENT => Some(String::from("Encrypted comment")),
         _ => Some(String::new()),
     }
 }
 
-/// What a transfer passes on to whoever it pays, after `response_address`, the `custom_payload` of
-/// the sender's own request, and `forward_ton_amount`.
-fn forwarded_comment(parser: &mut CellParser<'_>, has_custom_payload: bool) -> Option<String> {
+/// Follows `response_address`, the `custom_payload` that only a `transfer` has, and
+/// `forward_ton_amount`.
+fn forwarded_comment(parser: &mut CellParser<'_>, op: u32) -> Option<String> {
     parser.load_address().ok()?;
-    if has_custom_payload {
+    if op == TRANSFER {
         parser.load_maybe_cell_ref().ok()?;
     }
     parser.load_coins().ok()?;
-    read_comment(&mut parser.load_either_cell_or_cell_ref().ok()?.parser())
+    read_comment(&*parser.load_either_cell_or_cell_ref().ok()?)
 }
 
 fn read(parser: &mut CellParser<'_>) -> Option<Body> {
@@ -139,7 +119,7 @@ fn read(parser: &mut CellParser<'_>) -> Option<Body> {
             let query_id = parser.load_u64(64).ok()?;
             let amount = u128::try_from(&parser.load_coins().ok()?).ok()?;
             let destination = parser.load_address().ok()?;
-            let comment = forwarded_comment(parser, true);
+            let comment = forwarded_comment(parser, op);
             Some(Body::Transfer { query_id, amount, destination, comment })
         }
         BURN => {
@@ -151,7 +131,7 @@ fn read(parser: &mut CellParser<'_>) -> Option<Body> {
             parser.load_u64(64).ok()?;
             let amount = u128::try_from(&parser.load_coins().ok()?).ok()?;
             let from = parser.load_address().ok()?;
-            let comment = forwarded_comment(parser, false);
+            let comment = forwarded_comment(parser, op);
             Some(Body::InternalTransfer { amount, from, comment })
         }
         TRANSFER_NOTIFICATION => {
@@ -170,8 +150,7 @@ fn read(parser: &mut CellParser<'_>) -> Option<Body> {
             let original = parser.next_reference().ok()?;
             let mut original = original.parser();
             let op = original.load_u32(32).ok()?;
-            let query_id = original.load_u64(64).ok()?;
-            Some(Body::Bounced { op, query_id })
+            Some(Body::Bounced { op, query_id: original.load_u64(64).ok()? })
         }
         _ => Some(Body::Other),
     }
@@ -179,7 +158,7 @@ fn read(parser: &mut CellParser<'_>) -> Option<Body> {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, CustomToken};
+    use jelly_core::ChainId;
 
     use super::*;
     use crate::fixtures::address;
@@ -199,18 +178,15 @@ mod tests {
 
     #[test]
     fn a_listed_jettons_wallet_is_the_one_its_master_names() {
-        // toncenter's answers of 2026-12-28 to `get_wallet_address`. The first is recorded in
-        // `tests/fixtures/usdt_wallet_address.json` too.
+        // toncenter's answers to `get_wallet_address`.
         let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
         for (token, wallet) in [
             (TokenId::UsdtJetton, "EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC"),
             (TokenId::XautJetton, "EQB-HDfH3V2yHuhfegArab_4EJqTUzjYegXlGT1g8sKMnaLn"),
             (TokenId::EnaJetton, "EQDatj_IPMv303fW2Cg-qaI2EQfhidCi1azoaKftB6Jxn3g8"),
         ] {
-            assert_eq!(listed_wallet(token.into(), &owner).unwrap(), Some(address(wallet)));
+            assert_eq!(listed_wallet(token, &owner).unwrap(), address(wallet));
         }
-        let added = CustomToken::new(ChainId::Ton, TokenId::UsdtJetton.contract(), 6).unwrap();
-        assert_eq!(listed_wallet(added.into(), &owner).unwrap(), None);
     }
 
     #[test]

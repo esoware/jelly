@@ -1,7 +1,4 @@
-use jelly_core::{
-    AssetId, ChainId, CursorBytes, CursorScope, CursorStore as _, ScanStream, TxDetection,
-    TxDirection,
-};
+use jelly_core::{AssetId, ChainId, TxDetection, TxDirection};
 use jelly_evm::Method;
 
 use crate::common::{
@@ -70,44 +67,13 @@ async fn a_native_payment_the_walk_finds_is_a_full_record_and_never_a_delta() {
     assert_eq!(record.amount.base_units(), 2 * ETH);
     assert_eq!(record.counterparty.as_deref(), Some(PEER));
     assert_eq!(record.txid.value(), TXID);
-    assert_eq!(record.height.value(), Some(TIP + 5));
+    assert_eq!(record.height, Some(TIP + 5));
 
     let filters = harness.node.calls_to(Method::GetLogs);
     assert_eq!(filters.len(), 4, "both sides of the tokens and of the coin");
     for filter in filters.iter().skip(2) {
         assert!(filter.params.contains(BOR_NATIVE_TOKEN), "{}", filter.params);
         assert!(filter.params.contains(LOG_TRANSFER), "{}", filter.params);
-    }
-}
-
-/// Version 0.5.0 counted coin sent through the `0x1010` contract twice.
-#[tokio::test]
-async fn native_history_an_older_version_read_from_logs_is_read_again_once() {
-    let harness = quiet_wallet().await;
-    let mut cursor = harness.stored_cursor().await;
-    let read_to = cursor["forwardTo"].clone();
-    assert_eq!(read_to, TIP);
-    cursor.as_object_mut().expect("a cursor").remove("countsCoinOnce").expect("the mark");
-
-    for (is_indexed, is_read_again) in [(false, true), (true, false)] {
-        let harness = Harness::new(Setup::on(POLYGON).one_window());
-        cursor["indexed"] = is_indexed.into();
-        let stored = CursorBytes::new(cursor.to_string().into_bytes());
-        let scope = CursorScope::Address(7);
-        harness.cursors.advance(scope, ScanStream::EvmLogScan, stored).await.unwrap();
-        harness.watch_owner().await.unwrap();
-        harness.node.quiet(&sheets_on(POLYGON, 1, 5 * ETH));
-        for asked in [4, 0] {
-            harness.node.forget_calls();
-            harness.sync().await.unwrap();
-            let asked = if is_read_again { asked } else { 0 };
-            assert_eq!(
-                harness.node.calls_to(Method::GetLogs).len(),
-                asked,
-                "indexed before: {is_indexed}"
-            );
-        }
-        assert_eq!(harness.stored_cursor().await["countsCoinOnce"], true);
     }
 }
 

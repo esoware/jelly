@@ -3,7 +3,6 @@ use std::future::pending;
 use std::ops::RangeInclusive;
 
 use async_trait::async_trait;
-use zeroize::Zeroizing;
 
 use crate::address::{Address, WatchedAddress};
 use crate::clock::Deadline;
@@ -35,8 +34,7 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
         pending::<()>().await;
     }
 
-    /// The user asked for a sync, so the next pass reads what a slower timer would put off. Doesn't
-    /// wait for a pass that is running.
+    /// Has the next pass read what a slower timer would put off, since the user asked for a sync.
     fn hurry(&self) {}
 
     /// Prices `request.fee` and every other level, reading the market as
@@ -53,13 +51,7 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
     /// [`ChainError::Rejected`] only when it proves the transaction is in no mempool. An
     /// ambiguous failure keeps the reservations and is [`ChainError::Unresolved`]. Any other error
     /// means no node can have the transaction, from this attempt or an earlier one.
-    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError>;
-
-    /// The secret that proves what the wallet's own `txid` paid an address, on a chain that hides
-    /// it. `None` for a transaction whose secret the wallet doesn't have.
-    fn tx_key(&self, _txid: &TxId) -> Option<Zeroizing<String>> {
-        None
-    }
+    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError>;
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {
         None
@@ -82,11 +74,6 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
     }
 
     fn resender(&self) -> Option<&dyn Resender> {
-        None
-    }
-
-    /// `Some` exactly where the spec has search paths.
-    fn address_search(&self) -> Option<&dyn AddressSearch> {
         None
     }
 
@@ -119,8 +106,6 @@ pub trait FeeBump: Send + Sync + fmt::Debug {
 
 /// Replaces an unconfirmed transaction with one that pays nobody else.
 ///
-/// It moves nothing, or everything the original spends back to the wallet.
-///
 /// The rules of [`FeeBump`] apply.
 #[async_trait]
 pub trait TxCancel: Send + Sync + fmt::Debug {
@@ -146,18 +131,8 @@ pub trait ScriptProbe: Send + Sync + fmt::Debug {
     /// Returns those with a balance, a deployed contract, or any history.
     async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError>;
 
-    /// Hands out each one as it is found, so a caller that stops waiting keeps those.
-    async fn find_used(
-        &self,
-        addresses: &[Address],
-        found: &(dyn Fn(Address) + Send + Sync),
-    ) -> Result<(), ChainError> {
-        self.used(addresses).await?.into_iter().for_each(found);
-        Ok(())
-    }
-
-    /// Whether to look after deriving an address too, and not only after importing a key. Looking
-    /// takes time and shows a server which addresses belong together.
+    /// False where a look shows a server which addresses belong together, so only an imported key is
+    /// worth one.
     fn should_check_derived_keys(&self) -> bool {
         true
     }
@@ -167,14 +142,11 @@ pub trait ScriptProbe: Send + Sync + fmt::Debug {
 /// another way meanwhile.
 #[async_trait]
 pub trait Resender: Send + Sync + fmt::Debug {
-    /// The wallet's own payments that no server has shown for about ten minutes. One that a server
-    /// took is listed within seconds.
+    /// The wallet's own payments that no server has shown for about ten minutes.
     fn unseen(&self) -> Vec<UnseenTx>;
 
-    /// Offers the stored payment to servers again.
-    ///
-    /// Whatever they answer, the wallet goes on following it, since an earlier attempt may have
-    /// reached one that still has it.
+    /// Whatever the servers answer, the wallet goes on following the payment, since an earlier attempt
+    /// may have reached one that still has it.
     async fn resend(&self, txid: &TxId) -> Result<(), ChainError>;
 }
 
@@ -185,33 +157,13 @@ pub struct UnseenTx {
     pub can_resend: bool,
 }
 
-/// Tells which addresses of a phrase another wallet used, once the user asks for them.
-///
-/// It isn't a [`ScriptProbe`], which looks on its own after every address the wallet adds.
-#[async_trait]
-pub trait AddressSearch: Send + Sync + fmt::Debug {
-    /// How many addresses in a row have to be unused before nothing more is expected after them,
-    /// which is also the most one call asks about. BIP-44's figure, unless servers answer slowly.
-    fn gap_limit(&self) -> u32 {
-        20
-    }
-
-    /// Hands out each address that holds or ever held something as it is found, so a caller that
-    /// stops waiting keeps those. After an error the rest are unknown.
-    async fn search(
-        &self,
-        addresses: &[Address],
-        found: &(dyn Fn(Address) + Send + Sync),
-    ) -> Result<(), ChainError>;
-}
-
 #[async_trait]
 pub trait Subaddresses: Send + Sync + fmt::Debug {
-    /// Restarts the scan from the birthday if the window grows.
+    /// Reads the blocks from the birthday again if the window grows, and keeps the coins found so far.
     async fn register_window(&self, major: u32, minor: u32) -> Result<(), ChainError>;
 
-    /// The subaddresses paid so far that were never in the watch set, by account, with those
-    /// below them. One that left the watch set again isn't among them.
+    /// The subaddresses paid so far that were never in the watch set, by account, with those below
+    /// them.
     fn unlisted(&self) -> Vec<(u32, RangeInclusive<u32>)> {
         Vec::new()
     }

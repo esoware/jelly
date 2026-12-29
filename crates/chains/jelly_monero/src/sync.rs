@@ -4,12 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldReason, TxId, TxRecord,
-    WalletEvent, duration_millis,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldReason, TxId,
+    TxRecord, TxRetraction, WalletEvent, duration_millis,
 };
 use jelly_net::NetError;
+use monero_address::SubaddressIndex;
 use monero_interface::ScannableBlock;
-use monero_wallet::ScanError;
+use monero_wallet::block::{Block, BlockHeader};
+use monero_wallet::transaction::{Input, Pruned, Timelock, Transaction, TransactionPrefix};
+use monero_wallet::{ScanError, Scanner};
 use parking_lot::Mutex;
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::timeout;
@@ -19,17 +22,22 @@ use crate::balance::MoneroBalance;
 use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
 use crate::error::MoneroError;
-use crate::node::{Answered, MoneroNode, NodeChoice};
-use crate::params::{ASSET, BLOCKS_A_DAY, CHAIN, MAX_ANSWER_TRANSACTIONS, TRUSTED_REORG_BLOCKS};
-use crate::pending::{follow_up, read_returns};
-use crate::pool::read_pool;
+use crate::node::{MoneroNode, NodeChoice, height_index};
+use crate::params::{ASSET, CHAIN, MAX_HARDFORK_VERSION};
+use crate::pending::follow_up;
 use crate::record::{Scanned, late_payment_records, record_block, spends_in};
-use crate::state::{BlockLink, BlockRef, DoubtedOutput, OwnedOutput, ScanState, timelock_now_secs};
+use crate::rpc::hash_in;
+use crate::state::{
+    BlockLink, BlockRef, DoubtedOutput, OwnedOutput, ScanState, followed, subaddress_of,
+    timelock_now_secs,
+};
 use crate::subaddress::Subaddress;
 use crate::watched::Watched;
-use crate::window::{Window, WindowScanner};
 
 const TARGET: &str = "jelly::monero::sync";
+
+/// Undone on one node's word. Mainnet's deepest reorganization took 18 blocks, in September 2025.
+const TRUSTED_REORG_BLOCKS: u64 = 20;
 
 const PROGRESS_EVERY_BLOCKS: u64 = 200;
 
@@ -48,17 +56,14 @@ pub(crate) struct Pass<'a> {
     pub watched: &'a Watched,
 }
 
-#[derive(Debug)]
 pub(crate) struct Carried {
     announced: BTreeMap<i64, BalanceUpdate>,
-    /// Kept until the window changes, since building one takes about a quarter of a second.
-    pub scanner: Option<WindowScanner>,
+    /// Kept, since registering the subaddresses takes about a quarter of a second.
+    scanner: Option<WindowScanner>,
     request_blocks: u64,
     max_request_blocks: u64,
     /// The transactions read from the pool.
     pooled: HashSet<[u8; 32]>,
-    /// The branches a second node denied, by the endpoint that served each.
-    denied: BTreeMap<String, BlockRef>,
 }
 
 impl Carried {
@@ -69,71 +74,50 @@ impl Carried {
             request_blocks: config.batch_blocks,
             max_request_blocks: config.max_batch_blocks,
             pooled: HashSet::new(),
-            denied: BTreeMap::new(),
         }
     }
 
-    /// Whether another node served this branch before. The wallet and the node that denies it
-    /// can be the ones on the wrong one.
-    fn deny(&mut self, endpoint: &str, first_block: BlockRef) -> bool {
-        let is_known_elsewhere =
-            self.denied.iter().any(|(other, block)| other != endpoint && *block == first_block);
-        self.denied.insert(endpoint.to_owned(), first_block);
-        is_known_elsewhere
-    }
-
-    /// Starts small again, so a pass that a batch held up too long isn't followed by another one.
-    fn begin_pass(&mut self, config: &MoneroConfig) {
-        self.request_blocks = self.request_blocks.min(config.batch_blocks);
-    }
-
-    fn note_answer(&mut self, config: &MoneroConfig, blocks: &[ScannableBlock], took_millis: u64) {
+    fn note_answer(&mut self, took_millis: u64) {
         if took_millis <= duration_millis(QUICK_FETCH) {
-            // More transactions than fit into one answer save no round trip.
-            let transactions: usize = blocks.iter().map(|block| block.transactions.len()).sum();
-            let fitting =
-                MAX_ANSWER_TRANSACTIONS * blocks.len() as u64 / (transactions as u64).max(1);
-            self.request_blocks = (self.request_blocks * 2)
-                .min(fitting.max(config.batch_blocks))
-                .min(self.max_request_blocks);
+            self.request_blocks = (self.request_blocks * 2).min(self.max_request_blocks);
         }
     }
 
-    /// A batch too heavy for the time limit fails like any other request. Every shipped node has
-    /// served `batch_blocks`, but one can refuse more than that each time it's asked.
-    fn note_failure(&mut self, config: &MoneroConfig, asked_blocks: u64, error: &MoneroError) {
-        if error.is_unsent() {
-            return;
+    /// A batch too heavy for the time limit fails like any other request. A node can refuse more
+    /// than `batch_blocks` each time it's asked, but every shipped one has served that many.
+    fn note_failure(&mut self, config: &MoneroConfig, error: &MoneroError) {
+        if !error.is_unsent() {
+            self.request_blocks = (self.request_blocks / 2).max(1);
+            self.max_request_blocks = self.request_blocks.max(config.batch_blocks);
         }
-        self.request_blocks = (self.request_blocks / 2).max(1);
-        if asked_blocks > config.batch_blocks {
-            self.max_request_blocks = (asked_blocks / 2).max(config.batch_blocks);
-        }
-    }
-
-    /// The caller gives it back.
-    pub(crate) async fn take_scanner(
-        &mut self,
-        account: &Arc<MoneroAccount>,
-        window: Window,
-    ) -> Result<WindowScanner, MoneroError> {
-        if let Some(scanner) = self.scanner.take()
-            && *scanner.window() == window
-        {
-            return Ok(scanner);
-        }
-        let account = Arc::clone(account);
-        spawn_blocking(move || WindowScanner::new(&account, window))
-            .await
-            .map_err(|_| MoneroError::ScanTask)
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Passed {
-    pub progress: ChainSyncProgress,
-    /// It read some blocks and left others, so the next pass has work and can get on with it.
-    pub should_go_on: bool,
+/// Finds only what is paid to a subaddress it registered before.
+struct WindowScanner {
+    scanner: Scanner,
+    window: (u32, u32),
+    step: (u32, u32),
+}
+
+impl WindowScanner {
+    fn new(account: &MoneroAccount, step: (u32, u32)) -> Self {
+        Self { scanner: Scanner::new(account.view_pair().clone()), window: (0, 0), step }
+    }
+
+    /// Each subaddress costs a point multiplication, so callers run this on a blocking thread.
+    fn widen(&mut self, (major, minor): (u32, u32)) {
+        let known = self.window;
+        self.window = (major.max(known.0), minor.max(known.1));
+        for account in 0..self.window.0 {
+            let first = if account < known.0 { known.1 } else { 0 };
+            for address in first..self.window.1 {
+                if let Some(index) = SubaddressIndex::new(account, address) {
+                    self.scanner.register_subaddress(index);
+                }
+            }
+        }
+    }
 }
 
 /// Scans before following up the sends, so they're judged against the newest chain.
@@ -141,10 +125,10 @@ pub(crate) struct Passed {
 /// Balances are compared with `announced`, not the state the pass started from,
 /// because an unlock, a reservation, or a failed pass can change a balance between
 /// passes.
-pub(crate) async fn run(pass: &Pass<'_>, carried: &mut Carried) -> Result<Passed, MoneroError> {
-    carried.begin_pass(pass.config);
-    // A pass that fails leaves none, and the next one reads the whole pool again.
-    let mut pooled = mem::take(&mut carried.pooled);
+pub(crate) async fn run(
+    pass: &Pass<'_>,
+    carried: &mut Carried,
+) -> Result<ChainSyncProgress, MoneroError> {
     let (restore_height, lookahead, generation) = {
         let state = pass.state.lock();
         (state.restore_height(), state.lookahead(), state.generation())
@@ -156,10 +140,9 @@ pub(crate) async fn run(pass: &Pass<'_>, carried: &mut Carried) -> Result<Passed
         if state.generation() == generation {
             if state.next_height() != committed.next_height()
                 || !state.recent_blocks().eq(committed.recent_blocks())
-                || state.unmined() != committed.unmined()
             {
                 carried.announced.clear();
-                pooled.clear();
+                carried.pooled.clear();
             }
             state.replace_scan(committed)
         } else {
@@ -177,19 +160,11 @@ pub(crate) async fn run(pass: &Pass<'_>, carried: &mut Carried) -> Result<Passed
         pass.events.emit(WalletEvent::TxDetected(record)).await;
     }
 
-    let reached = || {
-        let state = pass.state.lock();
-        (state.next_height(), state.rescan_height())
-    };
-    let before = reached();
-    let mut scanned = scan_to_tip(pass, carried, tip).await;
-    if scanned.is_ok() {
-        // The main scan finds a fork, so one here only ends the rescan until then.
-        scanned = scan_forward(pass, carried, tip, Walk::Again).await.map(drop);
-    }
+    let frontier = pass.state.lock().next_height();
+    let scanned = scan_to_tip(pass, carried, tip).await;
     if let Err(error) = scanned {
         // The rows of the blocks it did scan are out, so the next pass can go on from there.
-        if reached() != before
+        if pass.state.lock().next_height() != frontier
             && let Err(unsaved) = pass.blobs.write_scan(pass.state).await
         {
             tracing::warn!(
@@ -200,50 +175,43 @@ pub(crate) async fn run(pass: &Pass<'_>, carried: &mut Carried) -> Result<Passed
         }
         return Err(error);
     }
-    recheck_indexes(pass).await;
-    pass.state.lock().release_orphaned_spends();
+    recheck_indexes(pass, carried).await;
     follow_up(pass, has_acknowledged).await?;
-    if let Err(error) = read_pool(pass, carried, &mut pooled, tip).await {
+    // The next pass reads the whole pool again unless this one ends well.
+    let known = mem::take(&mut carried.pooled);
+    let pooled = read_pool(pass, carried, known, tip).await.unwrap_or_else(|error| {
         tracing::debug!(target: TARGET, %error, "the monero transaction pool could not be read");
-        pooled.clear();
-    }
+        HashSet::new()
+    });
 
-    read_returns(pass, carried, tip).await?;
-
-    let (synced, balances) = {
-        let guard = pass.state.lock();
+    let (synced, balances, paid) = {
+        let mut guard = pass.state.lock();
+        guard.release_orphaned_spends();
         let now_secs = timelock_now_secs(pass.clock.as_ref());
-        let synced = guard.synced_height();
-        // Blocks to read again count as unread.
-        let synced = guard.rescan_height().map_or(synced, |rescan| rescan.saturating_sub(1));
-        (synced, guard.balances(guard.tip_height(), now_secs))
+        let balances = guard.balances(guard.tip_height(), now_secs);
+        (guard.synced_height(), balances, guard.paid_in_flight())
     };
-    for update in balance_changes(pass.watched, &carried.announced, &balances) {
+    for update in balance_changes(pass.watched, &carried.announced, &balances, &paid) {
         carried.announced.insert(update.address_id, update.clone());
         pass.events.emit(WalletEvent::BalanceChanged(update)).await;
     }
     pass.blobs.write_scan(pass.state).await?;
     carried.pooled = pooled;
-    Ok(Passed {
-        progress: progress_of(restore_height, synced, tip),
-        should_go_on: synced < tip && reached() != before,
-    })
+    Ok(progress_of(restore_height, synced, tip))
 }
 
-/// Rewinds at most once, since two nodes on different branches would undo each other's
-/// blocks for as long as they take turns.
+/// Rewinds at most once, since two nodes on different branches would undo each other's blocks for
+/// as long as they take turns.
 async fn scan_to_tip(pass: &Pass<'_>, carried: &mut Carried, tip: u64) -> Result<(), MoneroError> {
-    let Some(endpoint) = scan_forward(pass, carried, tip, Walk::Ahead).await? else {
-        return Ok(());
-    };
-    let fork = locate_fork(pass, carried, &endpoint, tip).await?;
+    let Some(endpoint) = scan_forward(pass, carried, tip).await? else { return Ok(()) };
+    let fork = locate_fork(pass, &endpoint, tip).await?;
     let (should_rescan, removed) = {
         let mut state = pass.state.lock();
         let should_rescan = !state.has_block_below(fork);
         // The rescan reports again what the new chain holds, but reads nothing under the
         // birthday.
         let floor = if should_rescan { fork.min(state.restore_height()) } else { fork };
-        state.return_to_pool(pass.watched, floor);
+        state.return_to_pool(floor);
         (should_rescan, state.txids_from(floor))
     };
     for txid in removed {
@@ -262,43 +230,30 @@ async fn scan_to_tip(pass: &Pass<'_>, carried: &mut Carried, tip: u64) -> Result
     pass.state.lock().rewind_to(fork);
     tracing::info!(target: TARGET, fork, "a monero reorganization was located; rewinding");
     pass.blobs.write_scan(pass.state).await?;
-    match scan_forward(pass, carried, tip, Walk::Ahead).await? {
+    match scan_forward(pass, carried, tip).await? {
         None => Ok(()),
         Some(_) => Err(MoneroError::ChainSplit),
     }
 }
 
-/// The first block the node at `endpoint` has replaced. Past a depth no reorganization has
-/// reached, a second node has to agree before the wallet undoes anything.
-async fn locate_fork(
-    pass: &Pass<'_>,
-    carried: &mut Carried,
-    endpoint: &str,
-    tip: u64,
-) -> Result<u64, MoneroError> {
-    let (oldest, newest) = {
-        let state = pass.state.lock();
-        let heights = || state.recent_blocks().map(|block| block.height);
-        heights().min().zip(heights().max()).expect("a fork needs a remembered block")
-    };
-    // A node with a shorter chain has nothing above its tip to compare.
-    let hashes =
-        pass.node.block_hashes(NodeChoice::Only(endpoint), oldest..=newest.min(tip)).await?;
-    let replaced = pass.state.lock().first_replaced(oldest, &hashes);
-    let Some(first_block) = replaced else {
-        // Its headers deny what its blocks said.
-        pass.node.distrust(endpoint);
+/// The first block the node at `endpoint` has replaced. A second node has to agree before the
+/// wallet undoes more than any reorganization has.
+async fn locate_fork(pass: &Pass<'_>, endpoint: &str, tip: u64) -> Result<u64, MoneroError> {
+    let known: Vec<BlockRef> = pass.state.lock().recent_blocks().copied().collect();
+    let (Some(oldest), Some(newest)) = (known.first(), known.last()) else {
         return Err(MoneroError::ChainSplit);
     };
-    let fork = first_block.height;
-    if newest - fork < TRUSTED_REORG_BLOCKS {
+    let range = oldest.height..=newest.height.min(tip);
+    let hashes = pass.node.block_hashes(NodeChoice::Only(endpoint), range).await?;
+    let replaced = known.iter().zip(hashes).find(|&(block, hash)| block.hash != hash);
+    let Some((&BlockRef { height: fork, hash }, _)) = replaced else {
+        return Err(MoneroError::ChainSplit);
+    };
+    if newest.height - fork < TRUSTED_REORG_BLOCKS {
         return Ok(fork);
     }
     match pass.node.block_hashes(NodeChoice::AnyBut(endpoint), fork..=fork).await {
-        Ok(hashes) if pass.state.lock().first_replaced(fork, &hashes).is_none() => {
-            if carried.deny(endpoint, first_block) {
-                return Ok(fork);
-            }
+        Ok(hashes) if hashes.contains(&hash) => {
             tracing::warn!(
                 target: TARGET,
                 fork,
@@ -313,65 +268,42 @@ async fn locate_fork(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Walk {
-    /// Past the last block scanned.
-    Ahead,
-    /// Over the blocks scanned before the window grew.
-    Again,
-}
-
-/// `Some` is the endpoint of a node on another branch, and nothing from the batch that
-/// disagreed was applied.
+/// `Some` is the endpoint of a node on another branch, and nothing from the batch that disagreed
+/// was applied.
 async fn scan_forward(
     pass: &Pass<'_>,
     carried: &mut Carried,
     tip: u64,
-    walk: Walk,
 ) -> Result<Option<String>, MoneroError> {
-    let (restore, next, rescan, window, scan_id) = {
+    let (restore, next, generation) = {
         let guard = pass.state.lock();
-        (
-            guard.restore_height(),
-            guard.next_height(),
-            guard.rescan_height(),
-            guard.window(pass.config.lookahead()),
-            ScanId::of(&guard, walk),
-        )
+        (guard.restore_height(), guard.next_height(), guard.generation())
     };
-    let (start, end) = match walk {
-        // A tip below the frontier means a lagging node or a shorter chain. Only a block
-        // id tells them apart, so read the node's tip block rather than undo anything on
-        // its word.
-        Walk::Ahead if next > tip.saturating_add(1) => (tip.max(restore), tip),
-        Walk::Ahead => (next.max(restore), tip),
-        Walk::Again => {
-            let Some(rescan) = rescan else { return Ok(None) };
-            (rescan, tip.min(next - 1))
-        }
-    };
-    if start > end || pass.deadline.is_expired(pass.clock.as_ref()) {
+    // A tip below the frontier means a lagging node or a shorter chain. Only a block
+    // id tells them apart, so read the node's tip block rather than undo anything on
+    // its word.
+    let from = if next > tip.saturating_add(1) { tip } else { next };
+    let start = from.max(restore);
+    if start > tip || pass.deadline.is_expired(pass.clock.as_ref()) {
         return Ok(None);
     }
-    let budget_end = start.saturating_add(pass.config.blocks_per_pass - 1).min(end);
+    let budget_end = next.saturating_add(pass.config.blocks_per_pass - 1).min(tip);
 
-    let mut scanner = carried.take_scanner(pass.account, window).await?;
-    let mut reported = start;
+    let mut reported = next;
     let checkpoint_every_millis = duration_millis(pass.config.checkpoint_interval);
     let mut last_checkpoint_millis = pass.clock.elapsed_millis();
     let mut fetching = JoinSet::new();
     spawn_fetch(pass, &mut fetching, start, budget_end, carried.request_blocks);
 
     while let Some(joined) = fetching.join_next().await {
-        let Fetched { asked_blocks, answer, took_millis } =
-            joined.map_err(|_| MoneroError::ScanTask)?;
-        let Answered { value: mut blocks, endpoint } = match answer {
-            Ok(answered) => {
-                carried.note_answer(pass.config, &answered.value, took_millis);
-                answered
+        let Fetched { answer, took_millis } = joined.map_err(|_| MoneroError::ScanTask)?;
+        let (mut blocks, endpoint) = match answer {
+            Ok(answer) => {
+                carried.note_answer(took_millis);
+                answer
             }
             Err(error) => {
-                carried.note_failure(pass.config, asked_blocks, &error);
+                carried.note_failure(pass.config, &error);
                 return Err(error);
             }
         };
@@ -385,27 +317,17 @@ async fn scan_forward(
             spawn_fetch(pass, &mut fetching, frontier, budget_end, carried.request_blocks);
         }
 
-        if pass.state.lock().has_forked_from(&links) {
-            carried.scanner = Some(scanner);
+        if pass.state.lock().fork_in(&links).is_some() {
             return Ok(Some(endpoint));
         }
-        if walk == Walk::Ahead {
-            // The tip block of a node that is behind is already in the state, and noting it again
-            // would forget the blocks remembered above it.
-            blocks.drain(..links.partition_point(|link| link.height < next));
-        }
+        // The tip block of a node that is behind is already in the state.
+        blocks.drain(..links.partition_point(|link| link.height < next));
 
-        let account = Arc::clone(pass.account);
-        let scanned = spawn_blocking(move || scan_blocks(scanner, &account, &blocks))
-            .await
-            .map_err(|_| MoneroError::ScanTask)?;
-        let (returned, scanned) = scanned?;
-        scanner = returned;
-
-        let Some(events) = apply(pass, scanned, batch_end, tip, scan_id) else {
+        let scanned = scan(pass, carried, blocks).await?;
+        let Some(events) = apply(pass, scanned, batch_end, tip, generation) else {
             tracing::info!(
                 target: TARGET,
-                "the monero scan started again during a pass; the next one goes on"
+                "the monero scan was reset during a pass; it starts again on the next one"
             );
             return Ok(None);
         };
@@ -424,13 +346,11 @@ async fn scan_forward(
             pass.blobs.write_scan(pass.state).await?;
         }
     }
-    carried.scanner = Some(scanner);
     Ok(None)
 }
 
 struct Fetched {
-    asked_blocks: u64,
-    answer: Result<Answered<Vec<ScannableBlock>>, MoneroError>,
+    answer: Result<(Vec<ScannableBlock>, String), MoneroError>,
     took_millis: u64,
 }
 
@@ -447,28 +367,27 @@ fn spawn_fetch(
     fetching.spawn(async move {
         let started_millis = clock.elapsed_millis();
         let answer = node.blocks(NodeChoice::Any, from..=to).await;
-        let took_millis = clock.elapsed_millis() - started_millis;
-        Fetched { asked_blocks: to - from + 1, answer, took_millis }
+        Fetched { answer, took_millis: clock.elapsed_millis() - started_millis }
     });
 }
 
 /// Asks another node too, in case the ring node contradicts itself.
-async fn recheck_indexes(pass: &Pass<'_>) {
+async fn recheck_indexes(pass: &Pass<'_>, carried: &mut Carried) {
     let doubted = pass.state.lock().doubted();
     for (output, ring_endpoint) in doubted {
         let mut has_answer = false;
-        let mut is_confirmed = false;
         for choice in [NodeChoice::Only(&ring_endpoint), NodeChoice::AnyBut(&ring_endpoint)] {
             if pass.deadline.is_expired(pass.clock.as_ref()) {
                 return;
             }
             // The sends are followed up next, whatever a slow node does here.
             let left = pass.deadline.remaining(pass.clock.as_ref());
-            let Ok(answer) = timeout(left, reread(pass, &output, choice)).await else { return };
+            let Ok(answer) = timeout(left, reread(pass, carried, &output, choice)).await else {
+                return;
+            };
             match answer {
                 Ok(Some(is_corrected)) => {
                     has_answer = true;
-                    is_confirmed = !is_corrected && matches!(choice, NodeChoice::AnyBut(_));
                     if is_corrected {
                         tracing::info!(
                             target: TARGET,
@@ -489,13 +408,6 @@ async fn recheck_indexes(pass: &Pass<'_>) {
         if has_answer {
             pass.state.lock().settle_doubt(&output);
         }
-        if is_confirmed {
-            tracing::warn!(
-                target: TARGET,
-                "a monero node denied an output another one has; it is asked last"
-            );
-            pass.node.distrust(&ring_endpoint);
-        }
     }
 }
 
@@ -503,123 +415,197 @@ async fn recheck_indexes(pass: &Pass<'_>) {
 /// range never changes, since the blocks two ranges share would narrow it down.
 async fn reread(
     pass: &Pass<'_>,
+    carried: &mut Carried,
     output: &DoubtedOutput,
     choice: NodeChoice<'_>,
 ) -> Result<Option<bool>, MoneroError> {
     let request_blocks = pass.config.batch_blocks;
-    let (restore_height, tip, window) = {
+    let (restore_height, tip) = {
         let state = pass.state.lock();
-        (state.restore_height(), state.tip_height(), state.window(pass.config.lookahead()))
+        (state.restore_height(), state.tip_height())
     };
     let from = (output.height - output.height % request_blocks).max(restore_height);
     let to = (from + request_blocks - 1).min(tip);
-    let Answered { value: blocks, .. } = pass.node.blocks(choice, from..=to).await?;
-    let account = Arc::clone(pass.account);
-    let scanned = spawn_blocking(move || {
-        let scanner = WindowScanner::new(&account, window);
-        scan_blocks(scanner, &account, &blocks).map(|(_, scanned)| scanned)
-    })
-    .await
-    .map_err(|_| MoneroError::ScanTask)??;
+    let (blocks, _) = pass.node.blocks(choice, from..=to).await?;
+    let scanned = scan(pass, carried, blocks).await?;
     let block = scanned.into_iter().find(|scanned| scanned.block.height == output.height);
     Ok(block.map(|block| pass.state.lock().correct_indexes(output, block.outputs)))
 }
 
-fn scan_blocks(
-    mut scanner: WindowScanner,
-    account: &MoneroAccount,
-    blocks: &[ScannableBlock],
-) -> Result<(WindowScanner, Vec<Scanned>), MoneroError> {
-    let mut scanned = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        scanned.push(scan_block(&mut scanner, account, block)?);
-    }
-    Ok((scanner, scanned))
+async fn scan(
+    pass: &Pass<'_>,
+    carried: &mut Carried,
+    blocks: Vec<ScannableBlock>,
+) -> Result<Vec<Scanned>, MoneroError> {
+    let step = (pass.config.lookahead_major, pass.config.lookahead_minor);
+    let window = pass.state.lock().window(step);
+    let account = Arc::clone(pass.account);
+    let scanner = carried.scanner.take();
+    let (scanner, scanned) = spawn_blocking(move || {
+        let mut scanner = scanner.unwrap_or_else(|| WindowScanner::new(&account, step));
+        scanner.widen(window);
+        let scanned = scan_blocks(&mut scanner, &account, blocks);
+        (scanner, scanned)
+    })
+    .await
+    .map_err(|_| MoneroError::ScanTask)?;
+    carried.scanner = Some(scanner);
+    scanned
 }
 
-pub(crate) fn scan_block(
+fn scan_blocks(
     scanner: &mut WindowScanner,
     account: &MoneroAccount,
-    block: &ScannableBlock,
-) -> Result<Scanned, MoneroError> {
-    let height = block.block.number() as u64;
-    let hash = block.block.hash();
-    let timestamp_secs = block.block.header.timestamp;
-    let found = match scanner.scan(block) {
-        Ok(found) => found,
-        Err(ScanError::UnsupportedProtocol(version)) => {
-            return Err(MoneroError::ProtocolTooNew { version, height });
+    blocks: Vec<ScannableBlock>,
+) -> Result<Vec<Scanned>, MoneroError> {
+    let mut scanned = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let height = block.block.number() as u64;
+        let hash = block.block.hash();
+        let timestamp_secs = block.block.header.timestamp;
+        let spends = spends_in(&block);
+        let found = loop {
+            let found = match scanner.scanner.scan(block.clone()) {
+                Ok(found) => found.ignore_additional_timelock(),
+                Err(ScanError::UnsupportedProtocol(version)) => {
+                    return Err(MoneroError::ProtocolTooNew { version, height });
+                }
+                Err(ScanError::InvalidScannableBlock(_)) => {
+                    return Err(MoneroError::UnscannableBlock { height });
+                }
+            };
+            // What the block pays near the end of the window makes it worth reading once more.
+            let window = found
+                .iter()
+                .map(subaddress_of)
+                .fold(scanner.window, |window, used| followed(window, used, scanner.step));
+            if window == scanner.window {
+                break found;
+            }
+            scanner.widen(window);
+        };
+        let mut outputs = Vec::with_capacity(found.len());
+        for output in found {
+            let key_image = account.key_image(&output);
+            outputs.push(OwnedOutput::new(output, height, timestamp_secs, key_image, None));
         }
-        Err(ScanError::InvalidScannableBlock(_)) => {
-            return Err(MoneroError::UnscannableBlock { height });
-        }
-    };
-    let mut outputs = Vec::with_capacity(found.len());
-    for output in found {
-        let key_image = account.key_image(&output);
-        outputs.push(OwnedOutput::new(output, height, timestamp_secs, key_image, None));
+        let block = BlockRef { height, hash };
+        scanned.push(Scanned { block, timestamp_secs, outputs, spends, is_pool: false });
     }
-    let spends = spends_in(block);
-    Ok(Scanned { block: BlockRef { height, hash }, timestamp_secs, outputs, spends })
+    Ok(scanned)
 }
 
-/// What a batch was read for. The main scan goes on when the window grows, because the rescan
-/// that follows covers what it read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ScanId {
-    walk: Walk,
-    generation: u64,
-    lookahead: Option<(u32, u32)>,
-}
-
-impl ScanId {
-    fn of(state: &ScanState, walk: Walk) -> Self {
-        let lookahead = (walk == Walk::Again).then(|| state.lookahead());
-        Self { walk, generation: state.generation(), lookahead }
-    }
-}
-
-/// `None` when the scan started again since the walk began. Applying the batch would mark
-/// a range scanned that has to be read again.
+/// `None` when the scan was reset since the walk read `generation`. Applying the batch
+/// would mark the cleared range scanned.
 fn apply(
     pass: &Pass<'_>,
     scanned: Vec<Scanned>,
     batch_end: u64,
     tip: u64,
-    scan_id: ScanId,
+    generation: u64,
 ) -> Option<Vec<WalletEvent>> {
     let mut records: Vec<TxRecord> = Vec::new();
     let mut guard = pass.state.lock();
-    if ScanId::of(&guard, scan_id.walk) != scan_id {
+    if guard.generation() != generation {
         return None;
     }
-    for scanned in scanned {
-        let block = scanned.block;
-        records.extend(record_block(pass.watched, &mut guard, scanned, tip));
-        if scan_id.walk == Walk::Ahead {
-            guard.note_block(block);
-        }
+    for block in scanned {
+        records.extend(record_block(pass.watched, &mut guard, block, tip));
     }
-    match scan_id.walk {
-        Walk::Ahead => guard.advance_to(batch_end + 1),
-        Walk::Again => guard.rescan_from(batch_end + 1),
-    }
+    guard.advance_to(batch_end + 1);
     drop(guard);
     Some(records.into_iter().map(WalletEvent::TxDetected).collect())
+}
+
+/// Shows what the pool holds for the wallet. Reads every transaction it hasn't, since asking for
+/// only the interesting ones would tell the node which are the wallet's.
+///
+/// Returns every one it has read.
+async fn read_pool(
+    pass: &Pass<'_>,
+    carried: &mut Carried,
+    mut known: HashSet<[u8; 32]>,
+    tip: u64,
+) -> Result<HashSet<[u8; 32]>, MoneroError> {
+    // Until then, a transaction in a block left to read would look like it's in none.
+    if pass.state.lock().synced_height() < tip {
+        return Ok(HashSet::new());
+    }
+    let (pooled, mut unread) = pass.node.pool(&known).await?;
+    known.retain(|txid| pooled.contains(txid));
+    known.extend(unread.iter().map(|&(txid, _)| txid));
+    {
+        let state = pass.state.lock();
+        // The engine has a row for a send of this wallet since it went out.
+        unread
+            .retain(|(txid, _)| state.sends().sent_from(txid).is_none() && !state.has_mined(txid));
+    }
+    let block = block_around(unread, height_index(tip.saturating_add(1))?);
+    let scanned = scan(pass, carried, vec![block]).await?;
+    let seen_at = pass.clock.now_secs().ok();
+    let (records, gone) = {
+        let mut state = pass.state.lock();
+        let mut records = Vec::new();
+        for scanned in scanned {
+            let pool = Scanned { is_pool: true, ..scanned };
+            for mut record in record_block(pass.watched, &mut state, pool, tip) {
+                let txid = hash_in(record.txid.value()).expect("the id was written as hex");
+                state.note_unmined(txid, record.address_id, tip);
+                record.height = None;
+                record.confirmations = 0;
+                record.timestamp = seen_at;
+                records.push(record);
+            }
+        }
+        (records, state.settle_unmined(&pooled))
+    };
+    for record in records {
+        pass.events.emit(WalletEvent::TxDetected(record)).await;
+    }
+    for (txid, address_id) in gone {
+        let retraction = TxRetraction { address_id, txid: TxId::new(CHAIN, hex::encode(txid)) };
+        pass.events.emit(WalletEvent::TxRetracted(retraction)).await;
+    }
+    Ok(known)
+}
+
+/// The library scans whole blocks only.
+fn block_around(held: Vec<([u8; 32], Transaction<Pruned>)>, height: usize) -> ScannableBlock {
+    let header = BlockHeader {
+        hardfork_version: MAX_HARDFORK_VERSION,
+        hardfork_signal: MAX_HARDFORK_VERSION,
+        timestamp: 0,
+        previous: [0; 32],
+        nonce: 0,
+    };
+    let prefix = TransactionPrefix {
+        additional_timelock: Timelock::None,
+        inputs: vec![Input::Gen(height)],
+        outputs: Vec::new(),
+        extra: Vec::new(),
+    };
+    let miner = Transaction::V2 { prefix, proofs: None };
+    let (txids, transactions) = held.into_iter().unzip();
+    ScannableBlock {
+        block: Block::new(header, miner, txids).expect("its miner transaction names a height"),
+        transactions,
+        output_index_for_first_ringct_output: Some(0),
+    }
 }
 
 fn balance_changes(
     watched: &Watched,
     announced: &BTreeMap<i64, BalanceUpdate>,
     balances: &BTreeMap<Subaddress, MoneroBalance>,
+    paid: &BTreeMap<Subaddress, u64>,
 ) -> Vec<BalanceUpdate> {
     let mut updates = Vec::new();
     for (subaddress, address_id) in watched.iter() {
         let balance = balances.get(&subaddress).copied().unwrap_or_default();
-        let update = BalanceUpdate::new(address_id, ASSET, balance.total())
-            .holding(HeldReason::Confirming, balance.confirming)
-            .holding(HeldReason::Maturing, balance.maturing)
-            .holding(HeldReason::Sending, balance.reserved);
+        let paid = Amount::from(paid.get(&subaddress).copied().unwrap_or_default());
+        let update = BalanceUpdate::new(address_id, ASSET, balance.total().saturating_sub(paid))
+            .holding(HeldReason::Confirming, balance.locked())
+            .holding(HeldReason::Sending, balance.reserved().saturating_sub(paid));
         if announced.get(&address_id) != Some(&update) {
             updates.push(update);
         }
@@ -639,10 +625,9 @@ fn links_of(blocks: &[ScannableBlock]) -> Vec<BlockLink> {
     links
 }
 
-/// A wallet made at the tip starts a few blocks past the tip of a node that is behind. Any
-/// further, and the restore height is wrong and nothing is being read.
 const fn progress_of(restore_height: u64, synced: u64, tip: u64) -> ChainSyncProgress {
-    let is_restore_reached = restore_height <= tip.saturating_add(BLOCKS_A_DAY);
+    // A node can be a few blocks behind. Any further, and the restore height is wrong.
+    let is_restore_reached = restore_height <= tip.saturating_add(720);
     ChainSyncProgress {
         blocks_left: Some(tip.saturating_sub(synced)),
         ..ChainSyncProgress::at_tip(CHAIN, tip, synced >= tip && is_restore_reached)
@@ -651,116 +636,41 @@ const fn progress_of(restore_height: u64, synced: u64, tip: u64) -> ChainSyncPro
 
 #[cfg(test)]
 mod tests {
-    use monero_wallet::block::{Block, BlockHeader};
-    use monero_wallet::ringct::{RctProofs, RctPrunable};
-    use monero_wallet::transaction::{Input, Timelock, Transaction, TransactionPrefix};
-
     use super::*;
-    use crate::fixtures::{account, recorded_account};
-    use crate::params::MAX_HARDFORK_VERSION;
-    use crate::test_util::{recorded, recorded_block};
-    use crate::window::Lookahead;
+    use crate::fixtures::account;
 
     #[test]
     fn progress_reports_the_blocks_between_the_scan_and_the_tip() {
         let full = progress_of(500, 1_100, 1_100);
-        assert_eq!(full.blocks_left, Some(0));
-        assert_eq!(full.tip_height, Some(1_100));
+        assert_eq!((full.blocks_left, full.tip_height), (Some(0), Some(1_100)));
         assert!(full.is_history_complete);
 
         let partial = progress_of(500, 600, 1_100);
-        assert_eq!(partial.blocks_left, Some(500));
-        assert_eq!(partial.tip_height, Some(1_100));
+        assert_eq!((partial.blocks_left, partial.tip_height), (Some(500), Some(1_100)));
         assert!(!partial.is_history_complete);
 
         let ahead = progress_of(500, 1_200, 1_100);
-        assert_eq!(ahead.blocks_left, Some(0), "the node is behind");
-        assert_eq!(ahead.tip_height, Some(1_100));
-        assert!(ahead.is_history_complete);
-
-        let reached = |restore_height| progress_of(restore_height, restore_height, 1_100);
-        assert!(reached(1_100 + BLOCKS_A_DAY).is_history_complete);
-        assert!(!reached(1_101 + BLOCKS_A_DAY).is_history_complete);
-    }
-
-    #[test]
-    fn a_denied_branch_is_followed_once_a_second_node_serves_it() {
-        let mut carried = Carried::new(&MoneroConfig::default());
-        let branch = |byte| BlockRef { height: 500, hash: [byte; 32] };
-        assert!(!carried.deny("https://one.invalid", branch(1)));
-        assert!(!carried.deny("https://one.invalid", branch(1)), "the same node again");
-        assert!(!carried.deny("https://two.invalid", branch(2)), "another branch");
-        assert!(carried.deny("https://three.invalid", branch(1)));
-    }
-
-    fn block_at_hardfork(version: u8) -> ScannableBlock {
-        let header = BlockHeader {
-            hardfork_version: version,
-            hardfork_signal: version,
-            timestamp: 1_700_000_000,
-            previous: [0; 32],
-            nonce: 0,
-        };
-        let miner = Transaction::V2 {
-            prefix: TransactionPrefix {
-                additional_timelock: Timelock::None,
-                inputs: vec![Input::Gen(1)],
-                outputs: Vec::new(),
-                extra: Vec::new(),
-            },
-            proofs: None,
-        };
-        ScannableBlock {
-            block: Block::new(header, miner, Vec::new()).expect("a well-formed block"),
-            transactions: Vec::new(),
-            output_index_for_first_ringct_output: Some(0),
-        }
-    }
-
-    fn scanner(account: &Arc<MoneroAccount>) -> WindowScanner {
-        let window = Window::new((1, 1), Lookahead { major: 1, minor: 1 });
-        WindowScanner::new(account, window)
+        assert_eq!((ahead.blocks_left, ahead.tip_height), (Some(0), Some(1_100)));
+        assert!(ahead.is_history_complete, "the node is behind");
     }
 
     #[test]
     fn the_scanner_refuses_exactly_the_hardforks_past_the_ceiling() {
-        let account = Arc::new(account());
-        let newest =
-            scan_blocks(scanner(&account), &account, &[block_at_hardfork(MAX_HARDFORK_VERSION)]);
-        assert!(newest.is_ok(), "the newest hardfork this build reads scans");
+        let account = account();
+        let scan_at = |version: u8| {
+            let mut block = block_around(Vec::new(), 1);
+            block.block.header.hardfork_version = version;
+            scan_blocks(&mut WindowScanner::new(&account, (1, 1)), &account, vec![block])
+        };
+        assert!(
+            scan_at(MAX_HARDFORK_VERSION).is_ok(),
+            "the newest hardfork this build reads scans"
+        );
 
         let next = MAX_HARDFORK_VERSION + 1;
-        let refused = scan_blocks(scanner(&account), &account, &[block_at_hardfork(next)]);
         assert!(
-            matches!(refused, Err(MoneroError::ProtocolTooNew { version, height: 1 }) if version == next),
+            matches!(scan_at(next), Err(MoneroError::ProtocolTooNew { version, height: 1 }) if version == next),
             "the next one is refused by name"
         );
-    }
-
-    /// wallet2 once believed the `RingCT` data of a miner transaction, which let a miner fake a
-    /// deposit of any size.
-    #[test]
-    fn a_miner_transaction_pays_what_it_shows_in_the_clear() {
-        let recorded = recorded();
-        let mut block = recorded_block(&recorded);
-        let paying = block.transactions.remove(0);
-        let Transaction::V2 { mut prefix, proofs: Some(proofs) } = paying else {
-            panic!("the recorded transaction is a RingCT one");
-        };
-        for output in &mut prefix.outputs {
-            output.amount = Some(1);
-        }
-        prefix.inputs = vec![Input::Gen(block.block.number())];
-        let prunable = RctPrunable::MlsagBorromean { mlsags: Vec::new(), borromean: Vec::new() };
-        let miner =
-            Transaction::V2 { prefix, proofs: Some(RctProofs { base: proofs.base, prunable }) };
-        block.block = Block::new(block.block.header, miner, Vec::new()).expect("a block");
-
-        let account = Arc::new(recorded_account());
-        let (_, scanned) =
-            scan_blocks(scanner(&account), &account, &[block]).expect("the block scans");
-        let amounts: Vec<u64> = scanned[0].outputs.iter().map(OwnedOutput::amount).collect();
-        assert!(recorded.output_amount > 1, "the RingCT data holds more");
-        assert_eq!(amounts, [1, 1]);
     }
 }

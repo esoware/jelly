@@ -267,21 +267,10 @@ mod tests {
 
     /// JSON-RPC 2.0 has a server that can't take a batch answer it with one object.
     #[test]
-    fn a_batch_refused_as_a_whole_keeps_the_code_and_message_of_its_error() {
-        let answer = |error: &str| {
-            let body = format!(r#"{{"jsonrpc":"2.0","id":null,"error":{error}}}"#);
-            json_rpc_decode_batch(&label(), &body, &[1, 2]).expect_err("a refusal")
-        };
-        let limited = answer(r#"{"code":429,"message":"Too many requests"}"#);
-        assert!(matches!(limited, NetError::RateLimited { .. }), "{limited}");
-        let wide = answer(r#"{"code":-32005,"message":"query returned more than 10000 results"}"#);
-        assert!(
-            matches!(wide, NetError::Rpc { code: -32005, ref message, .. }
-                if message == "query returned more than 10000 results"),
-            "{wide}"
-        );
-        let unreadable = answer(r#""no batches""#);
-        assert!(matches!(unreadable, NetError::Protocol { .. }), "{unreadable}");
+    fn a_batch_refused_as_a_whole_keeps_the_code_of_its_error() {
+        let body = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"too wide"}}"#;
+        let refused = json_rpc_decode_batch(&label(), body, &[1, 2]).expect_err("a refusal");
+        assert!(matches!(refused, NetError::Rpc { code: -32005, .. }), "{refused}");
     }
 
     #[test]

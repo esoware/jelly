@@ -3,8 +3,13 @@ import { useVirtualizer } from "@tanstack/react-virtual"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import type { ReactNode } from "react"
 
-import { TxDetailDialog } from "@/features/wallet/tx-detail.tsx"
-import { ConfirmationMark, TxAmount, useTxFiat } from "@/features/wallet/tx-parts.tsx"
+import { SearchInput } from "@/features/wallet/contacts.tsx"
+import {
+    ConfirmationMark,
+    TxAmount,
+    TxDetailDialog,
+    useTxFiat,
+} from "@/features/wallet/tx-detail.tsx"
 import type {
     AddressRecord,
     AssetId,
@@ -13,25 +18,19 @@ import type {
     TxEntry,
     TxQuery,
 } from "@/ipc/bindings.gen.ts"
-import { formatAmount } from "@/lib/amount.ts"
-import { assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
+import { addressName, assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
-import {
-    formatClock,
-    formatDay,
-    startOfDayMs,
-    truncateMiddle,
-    withoutPrefix,
-} from "@/lib/format.ts"
+import { formatClock, formatTimestamp, startOfDayMs } from "@/lib/format.ts"
 import {
     DIRECTION_PARTIES,
     DIRECTION_TITLES,
-    LOOKALIKE_LABEL,
     TX_DIRECTIONS,
     UNSEEN_LABEL,
+    isBalanceChange,
     isPendingSend,
     isTxDirection,
     outcomeLabel,
+    partyName,
     txListEntries,
     txTitle,
 } from "@/lib/tx.ts"
@@ -49,13 +48,11 @@ import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { Row } from "@/ui/row.tsx"
 import { Spinner } from "@/ui/spinner.tsx"
-import { TooltipText } from "@/ui/tooltip.tsx"
 import { useSettled } from "@/ui/use-settled.ts"
 import { FiatValue } from "@/widgets/amounts.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import type { ListState } from "@/widgets/list-status.tsx"
 import { AssetLogo } from "@/widgets/logos.tsx"
-import { SearchInput } from "@/widgets/search-input.tsx"
 
 type TxFilter = Pick<TxQuery, "asset" | "addressId" | "direction">
 
@@ -75,9 +72,7 @@ interface TxStream {
 
 function useTxStream(chain: ChainId | null, filter: TxFilter, search: string): TxStream {
     const query = useInfiniteQuery({
-        ...txQueries.stream(
-            txPageQuery({ chain, ...filter, search: search === "" ? null : search }),
-        ),
+        ...txQueries.stream(txPageQuery({ chain, ...filter, search: search || null })),
         placeholderData: keepPreviousData,
         select: (data) => data.pages.flatMap((page) => page.rows),
     })
@@ -97,9 +92,6 @@ function useTxStream(chain: ChainId | null, filter: TxFilter, search: string): T
 
 const ANY = "any"
 
-const ADDRESS_HEAD_CHARS = 8
-const ADDRESS_TAIL_CHARS = 5
-
 interface Choice {
     value: string
     label: string
@@ -109,13 +101,6 @@ const DIRECTION_CHOICES: readonly Choice[] = TX_DIRECTIONS.map((direction) => ({
     value: direction,
     label: DIRECTION_TITLES[direction],
 }))
-
-function addressName(row: AddressRecord): string {
-    return (
-        row.label ??
-        truncateMiddle(withoutPrefix(row.address), ADDRESS_HEAD_CHARS, ADDRESS_TAIL_CHARS)
-    )
-}
 
 interface ClearChipProps {
     label: string
@@ -284,7 +269,7 @@ function TxFiat({ row, className }: TxFiatProps) {
             currency={fiat.currency}
             isStale={!isHistorical && fiat.isCurrentStale}
             notice={isHistorical ? HISTORICAL_PRICE_NOTICE : undefined}
-            isSigned={fiat.isSigned}
+            isSigned={row.direction !== "self"}
             className={className}
         />
     )
@@ -305,9 +290,8 @@ interface TxRowProps {
 function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
     const symbol = useAssetSymbol(row.asset)
     const outcomeText = outcomeLabel(row)
-    const name = row.party?.name ?? null
-    const clock = formatClock(row.timestampUnixSecs)
-    const timeText = isPendingSend(row) ? `${formatDay(row.timestampUnixSecs)} at ${clock}` : clock
+    const name = partyName(row.party)
+    const formatTime = isPendingSend(row) ? formatTimestamp : formatClock
     return (
         <Row render={<button type="button" />} onClick={onOpen}>
             <span className="relative shrink-0">
@@ -326,20 +310,15 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                 ) : null}
             </span>
             <span className="flex min-w-0 flex-1 flex-col">
-                <span className="flex min-w-0 items-baseline gap-2 text-body">
-                    <span className="shrink-0">{txTitle(row, symbol, shouldShowChain)}</span>
-                    {row.note === null ? null : (
-                        <span className="truncate text-fg-muted">{row.note}</span>
-                    )}
-                </span>
+                <span className="text-body">{txTitle(row, symbol, shouldShowChain)}</span>
                 <span className="flex min-w-0 items-center gap-2 text-caption text-fg-faint">
                     <span className="flex shrink-0 items-center gap-1.5 tabular-nums empty:hidden">
                         {row.isUnseen ? <span className="text-warn">{UNSEEN_LABEL}</span> : null}
-                        {row.lookalikeOf === null ? null : (
-                            <span className="text-danger">{LOOKALIKE_LABEL}</span>
-                        )}
-                        {outcomeText === null ? (
-                            <ConfirmationMark row={row} />
+                        {outcomeText === null && !isBalanceChange(row) ? (
+                            <ConfirmationMark
+                                chain={assetChain(row.asset)}
+                                confirmations={row.confirmations}
+                            />
                         ) : (
                             <span
                                 data-outcome={row.outcome}
@@ -348,7 +327,7 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                                 {outcomeText}
                             </span>
                         )}
-                        {row.timestampUnixSecs === null ? null : timeText}
+                        {row.timestampUnixSecs === null ? null : formatTime(row.timestampUnixSecs)}
                     </span>
                     {row.counterparty === null ? null : (
                         <span className="flex min-w-0 items-center gap-1">
@@ -356,12 +335,7 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                             {name === null ? (
                                 <MiddleTruncate value={row.counterparty} />
                             ) : (
-                                <TooltipText
-                                    content={row.counterparty}
-                                    render={<span className="min-w-0 truncate" />}
-                                >
-                                    {name}
-                                </TooltipText>
+                                <span className="truncate">{name}</span>
                             )}
                         </span>
                     )}
@@ -450,19 +424,11 @@ function TxDayList({ rows, scrollElement, shouldShowChain, onOpen }: TxDayListPr
 const SKELETON_ROWS = 4
 const SEARCH_DELAY_MS = 300
 
-function blocksLeftText(count: number | null): string {
-    if (count === null || count === 0) {
-        return ""
-    }
-    const blocks = count === 1 ? "block" : "blocks"
-    return ` ${formatAmount(BigInt(count), 0)} ${blocks} left to scan.`
-}
-
 interface ActivityListProps {
     chain: ChainId | null
     filter?: TxFilter | undefined
     search: string
-    emptyAction?: ReactNode | undefined
+    emptyAction?: ReactNode
 }
 
 export function ActivityList({
@@ -472,9 +438,7 @@ export function ActivityList({
     emptyAction,
 }: ActivityListProps) {
     const detail = useDialogPayload<TxEntry>()
-    const typed = search.trim()
-    const settled = useSettled(typed, SEARCH_DELAY_MS)
-    const term = typed === "" ? "" : settled
+    const term = useSettled(search.trim(), SEARCH_DELAY_MS)
     const feed = useTxStream(chain, filter, term)
     const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
     const sentinelRef = useRef<HTMLDivElement>(null)
@@ -496,27 +460,25 @@ export function ActivityList({
         }
     }, [canLoadMore, loadMore])
 
-    const isSearching = term !== ""
-    const isFiltered = isSearching || isTxFiltered(filter)
+    const isFiltered = term !== "" || isTxFiltered(filter)
     const loadingChains = useQuery(chainQueries.loading()).data ?? {}
     const isLoading =
-        chain === null ? Object.keys(loadingChains).length > 0 : loadingChains[chain] !== undefined
-    const scanText = blocksLeftText(chain === null ? null : (loadingChains[chain] ?? null))
+        chain === null ? Object.keys(loadingChains).length > 0 : Object.hasOwn(loadingChains, chain)
+    const blocksLeft = chain === null ? null : loadingChains[chain]
+    const loadingText =
+        typeof blocksLeft === "number"
+            ? `Still loading, with ${blocksLeft.toLocaleString("en-US")} blocks left to scan.`
+            : "Some activity is still loading."
     let emptyTitle = "No transactions yet"
     let emptyDescription = "Receive something and it will show up here."
     if (isFiltered) {
-        emptyTitle = isSearching
-            ? "No transactions match your search"
-            : "Nothing matches these filters"
-        emptyDescription = isSearching
-            ? "Search by address or transaction ID."
-            : "Remove a filter to see everything."
-        if (isLoading) {
-            emptyDescription = `Some activity is still loading.${scanText}`
-        }
+        emptyTitle = "No transactions match"
+        emptyDescription = isLoading
+            ? loadingText
+            : "Search by address or transaction ID, or remove a filter."
     } else if (isLoading) {
         emptyTitle = "Loading activity"
-        emptyDescription = `Transactions will show up here as they load.${scanText}`
+        emptyDescription = loadingText
     }
 
     return (
@@ -544,9 +506,7 @@ export function ActivityList({
                         className="flex h-10 items-center justify-center text-caption text-fg-faint"
                     >
                         {feed.isLoadingMore ? <Spinner /> : null}
-                        {isLoading && !canLoadMore
-                            ? `Some activity is still loading.${scanText}`
-                            : null}
+                        {isLoading && !canLoadMore ? loadingText : null}
                     </div>
                 </ListStatus>
             </PanelBody>
@@ -582,18 +542,17 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
             <PanelHeader
                 title="Activity"
                 actions={
-                    <FilterMenu
-                        chain={chain}
-                        addresses={addresses.data ?? []}
-                        filter={filter}
-                        onFilterChange={setChosenFilter}
-                    />
+                    <>
+                        <SearchInput value={search} onValueChange={setSearch} />
+                        <FilterMenu
+                            chain={chain}
+                            addresses={addresses.data ?? []}
+                            filter={filter}
+                            onFilterChange={setChosenFilter}
+                        />
+                    </>
                 }
-            >
-                <div className="flex min-w-0 flex-1 justify-end">
-                    <SearchInput value={search} onValueChange={setSearch} />
-                </div>
-            </PanelHeader>
+            />
             <ActivityList
                 chain={chain}
                 filter={filter}
