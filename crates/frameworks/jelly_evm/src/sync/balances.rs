@@ -129,7 +129,7 @@ pub(super) async fn read_sheets(
         }
         reads.push(BalanceRead::Nonce { owner: entry.owner });
     }
-    let at = inputs.params.reads_balances_at_tip.then_some(tip);
+    let at = inputs.params.balance_depth_blocks.map(|depth| tip.saturating_sub(depth));
     let mut read = inputs.client.balances(&reads, at).await;
     if at.is_some() && read.is_err() {
         // One endpoint can report a height that no chain has.
@@ -216,7 +216,7 @@ pub(super) fn judge_balances(
         let report = |asset: AssetId, balance: u128| {
             // The nonce of the same sheet says which sends its balances count already.
             let outgoing = sheet.nonce.and_then(|mined| {
-                inputs.ledger.lock().outgoing(entry.owner, asset, mined, u64::MAX).ok()
+                inputs.ledger.lock().outgoing(entry.owner, asset, mined, mined, u64::MAX).ok()
             });
             let sending = outgoing.map_or(0, |outgoing| match asset {
                 AssetId::Native(_) => outgoing.native_wei,

@@ -16,6 +16,8 @@ use crate::{schema, token};
 pub(crate) const DB_FILE: &str = "jelly.sqlite";
 
 const LOCK_FILE: &str = "jelly.lock";
+/// From before the last migration, in case that one turns out to have written wrong data.
+pub(crate) const COPY_FILE: &str = "jelly.before-update.sqlite";
 const DAMAGED_PREFIX: &str = "jelly.damaged.";
 const DAMAGED_SUFFIX: &str = ".sqlite";
 
@@ -125,13 +127,21 @@ pub(crate) fn open(
         }
         Err(other) => return Err(other),
     };
-    let (version, _) = schema::versions(&writer, schema::MIGRATIONS)?;
+    let (version, supported) = schema::versions(&writer, schema::MIGRATIONS)?;
     if version == 0 && moved_to.is_none() {
         moved_to = last_damaged(directory)?;
     }
     let mut idle = Vec::with_capacity(IDLE_READERS);
     for _ in 0..IDLE_READERS {
         idle.push(open_reader(&path)?);
+    }
+    if (1..supported).contains(&version) {
+        let copy = directory.join(COPY_FILE);
+        let _ = fs::remove_file(&copy);
+        if let Err(error) = writer.execute("VACUUM INTO ?1", [copy.to_str()]) {
+            tracing::warn!(target: "jelly::store", %error, "no copy was kept from before an update");
+            let _ = fs::remove_file(&copy);
+        }
     }
     // Outside the match, so a failed migration isn't taken for a damaged file. Last, because it
     // stamps the file, and a failure past the stamp would leave a rebuild unreported.

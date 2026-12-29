@@ -139,7 +139,6 @@ impl OutpointClaims {
         ledger.evictions.remove(&owner);
     }
 
-    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn owner(&self, outpoint: OutPoint) -> Option<Txid> {
         self.ledger.lock().holder(outpoint)
     }

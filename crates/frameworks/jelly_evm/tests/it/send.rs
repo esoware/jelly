@@ -536,6 +536,26 @@ async fn bug_a_send_above_a_hole_does_not_take_the_later_ones_with_it() {
 }
 
 #[tokio::test]
+async fn bug_a_send_above_a_hole_costs_the_others_nothing_until_the_hole_is_filled() {
+    const FEE_WEI: u128 = 30 * GWEI * 21_000;
+    let waiting = 3 * ETH + FEE_WEI;
+    for (stranded, nonce, reserved) in
+        [(1_000, None, 0), (6, None, waiting), (1_000, Some(1_001), waiting)]
+    {
+        let harness = Harness::signer(common::Setup::default(), 5).await;
+        let far = pinned(PEER, ETHEREUM.native(), 3 * ETH, 30 * GWEI, GWEI, 21_000);
+        harness.send(&TxRequest { nonce: Some(stranded), ..far }).await;
+        let rest = TxRequest { amount: SendAmount::Max, nonce, ..ordinary() };
+        let max = harness.adapter.quote_fee(&rest).await.unwrap().max_amount;
+        assert_eq!(
+            max.map(Amount::base_units),
+            Some(5 * ETH - reserved - FEE_WEI),
+            "at {nonce:?} with one waiting at {stranded}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn reusing_a_nonce_is_a_replacement_and_has_to_outbid_what_it_replaces() {
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();

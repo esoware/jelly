@@ -127,11 +127,14 @@ export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalle
         walletId !== wallet.id &&
         (hasCode(destroy.error, "vault_missing") || hasCode(destroy.error, "vault_unreadable"))
 
+    const keyCount = wallet.standaloneKeyCount
+    const keyNote = ` This wallet holds ${String(keyCount)} standalone key${keyCount === 1 ? "" : "s"} that your seed phrase cannot restore.`
+
     return (
         <TypedConfirmDialog
             {...dialog}
             title={`Delete ${wallet.name}`}
-            description="This deletes the wallet and its keys from this device. Back up your seed phrase, passphrase, and any standalone keys first, or you may lose access to your funds."
+            description={`This deletes the wallet and its keys from this device. Back up your seed phrase, passphrase, and any standalone keys first, or you may lose access to your funds.${keyCount === 0 ? "" : keyNote}`}
             confirmationText={wallet.name}
             confirmLabel={isKeyFileLost ? "Remove from the list" : "Delete wallet"}
             isBusy={destroy.isPending}

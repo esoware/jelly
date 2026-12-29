@@ -62,27 +62,26 @@ impl Funding<'_> {
     }
 
     fn is_own(&self, tx: &Transaction) -> bool {
-        let spends = self.spends(tx);
+        let Some(spends) = self.spends(tx) else { return false };
         let mut spent = spends.iter().filter_map(|outpoint| self.prevouts.get(*outpoint));
         !spends.is_empty() && spends.len() == tx.input.len() && spent.all(|txout| self.owns(txout))
     }
 
-    /// What `tx` provably spends. A server can make up one that spends the wallet's coins, and that
-    /// must not settle a payment of the wallet.
-    pub(crate) fn spends(&self, tx: &Transaction) -> Vec<OutPoint> {
+    /// What `tx` provably spends, or `None` if the wallet never signed for one of its coins. A
+    /// server can make up such a transaction, and that must not settle a payment of the wallet.
+    pub(crate) fn spends(&self, tx: &Transaction) -> Option<Vec<OutPoint>> {
         let spent = |txin: &TxIn| self.prevouts.get(txin.previous_output).cloned();
         let prevouts: Option<Vec<TxOut>> = tx.input.iter().map(spent).collect();
         let signed = prevouts.map_or_default(|prevouts| signatures(tx, &prevouts));
-        let is_spent = |(index, outpoint): &(usize, OutPoint)| {
-            self.prevouts.get(*outpoint).is_some_and(|txout| {
-                // Electron Cash signs with a Schnorr scheme that libsecp256k1 doesn't have.
-                !self.owns(txout)
-                    || self.params.has_fork_id
-                    || signed.get(*index).is_some_and(Option::is_some)
-            })
-        };
-        let outpoints = tx.input.iter().map(|txin| txin.previous_output).enumerate();
-        outpoints.filter(is_spent).map(|(_, outpoint)| outpoint).collect()
+        let known = tx.input.iter().enumerate().filter_map(|(index, txin)| {
+            let txout = self.prevouts.get(txin.previous_output)?;
+            // Electron Cash signs with a Schnorr scheme that libsecp256k1 doesn't have.
+            let is_spent = !self.owns(txout)
+                || self.params.has_fork_id
+                || signed.get(index).is_some_and(Option::is_some);
+            Some(is_spent.then_some(txin.previous_output))
+        });
+        known.collect()
     }
 }
 

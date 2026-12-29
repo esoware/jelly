@@ -239,9 +239,11 @@ const EXPORTS: readonly SecretExport[] = [
     },
 ]
 
+const FIRST_MONERO_HEIGHT = 1_600_000
+
 function ExportSecrets() {
     const { wallet } = useActiveWallet()
-    const moneroHeight = wallet?.restoreHeights.monero
+    const moneroHeight = Math.max(wallet?.restoreHeights.monero ?? 0, FIRST_MONERO_HEIGHT)
     const exportDialog = useDialogPayload<SecretExport>()
     const canHaveStoredPassphrase = wallet === null || wallet.passphrasePolicy === "stored"
     const offeredExports = EXPORTS.filter(
@@ -280,7 +282,7 @@ function ExportSecrets() {
                     warning={exportDialog.payload.warning}
                     isWordGrid={exportDialog.payload.isWordGrid}
                     note={
-                        exportDialog.payload.id === "monero" && moneroHeight !== undefined
+                        exportDialog.payload.id === "monero"
                             ? `Enter the restore height ${String(moneroHeight)} with the words, or the other wallet scans the whole chain.`
                             : undefined
                     }

@@ -400,7 +400,8 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
                 dispatch({ type: "password-rejected", message: describeFailure(error) })
                 return
             }
-            dispatch({ type: "failed", message: describeFailure(error) })
+            const note = hasCode(error, "rejected") ? " Nothing new was sent." : ""
+            dispatch({ type: "failed", message: `${describeFailure(error)}${note}` })
         }
     }
 

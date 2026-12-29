@@ -422,6 +422,14 @@ impl<C: Send + Sync + 'static> Pool<C> {
             );
             return Err(NetError::NoneReady { chain: self.chain, operation });
         }
+        // Most likely this computer is offline, and none of them is at fault.
+        if attempts.iter().all(|attempt| attempt.kind.is_unreachable()) {
+            for endpoint in &self.endpoints {
+                if attempts.iter().any(|attempt| attempt.endpoint == *endpoint.label()) {
+                    self.runtime.pacer().forgive(endpoint.url());
+                }
+            }
+        }
         let reasons: Vec<&str> = attempts.iter().map(|attempt| attempt.message.as_str()).collect();
         tracing::warn!(
             target: TARGET,

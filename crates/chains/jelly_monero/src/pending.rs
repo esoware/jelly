@@ -138,7 +138,7 @@ impl TerminalSend {
 /// The terminal sends must be durable before `settled_through` moves past them.
 pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result<(), MoneroError> {
     let waiting_sends: Vec<InFlight> = pass.state.lock().sends().to_follow_up().cloned().collect();
-    for send in waiting_sends {
+    for mut send in waiting_sends {
         let (tip, settled) = {
             let state = pass.state.lock();
             (state.tip_height(), send.settled(&state))
@@ -200,16 +200,22 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
         if is_known {
             continue;
         }
-        let should_resend = {
-            let mut state = pass.state.lock();
-            if send.is_dead(&state, pass.config.abandon_after_blocks) {
-                state.retire_failed(&send.txid);
-                continue;
+        if send.is_dead(&pass.state.lock(), pass.config.abandon_after_blocks) {
+            let ring = NodeChoice::Only(&send.endpoint);
+            if !matches!(pass.node.is_known(ring, send.txid).await, Ok(false)) {
+                // The ring node may have kept it to itself. Another one that takes it now can hold
+                // it for three more days.
+                send.sent_at_height = tip;
+                pass.state.lock().sends_mut().track(send.clone());
+                pass.blobs.write_sends(pass.state).await?;
+                if !resend(pass, &send, NodeChoice::AnyBut(&send.endpoint)).await {
+                    continue;
+                }
             }
-            send.age_at(tip) <= pass.config.resend_blocks()
-                && state.sends_mut().claim_resend(send.txid, tip)
-        };
-        if should_resend {
+            pass.state.lock().retire_failed(&send.txid);
+        } else if send.age_at(tip) <= pass.config.resend_blocks()
+            && pass.state.lock().sends_mut().claim_resend(send.txid, tip)
+        {
             resend(pass, &send, via).await;
         }
     }
@@ -236,14 +242,15 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
 
 /// Resending the identical bytes is safe because the network deduplicates by txid.
 ///
-/// A refusal settles nothing, because a node may hold the bytes from an earlier attempt.
-async fn resend(pass: &Pass<'_>, send: &InFlight, via: NodeChoice<'_>) {
+/// Returns whether the node refused it. That alone settles nothing, because another one may hold
+/// the bytes from an earlier attempt.
+async fn resend(pass: &Pass<'_>, send: &InFlight, via: NodeChoice<'_>) -> bool {
     let Ok(transaction) = parse_signed(&send.raw) else {
         tracing::warn!(
             target: TARGET,
             "a stored monero transaction does not decode, so it cannot be resent"
         );
-        return;
+        return false;
     };
     let reply = match via {
         NodeChoice::Only(ring) => broadcast_through_ring(pass.node.as_ref(), ring, &transaction)
@@ -251,6 +258,8 @@ async fn resend(pass: &Pass<'_>, send: &InFlight, via: NodeChoice<'_>) {
             .map(|delivery| delivery.reply),
         NodeChoice::Any | NodeChoice::AnyBut(_) => pass.node.broadcast(via, &transaction).await,
     };
+    let is_refused = matches!(&reply, Ok(BroadcastReply::Refused(rejection))
+        if rejection.retry.proves_absent());
     match reply {
         Ok(BroadcastReply::Accepted) => {}
         Ok(BroadcastReply::Refused(rejection)) => tracing::debug!(
@@ -264,6 +273,7 @@ async fn resend(pass: &Pass<'_>, send: &InFlight, via: NodeChoice<'_>) {
             "a monero resend did not reach a node"
         ),
     }
+    is_refused
 }
 
 async fn report_failed(pass: &Pass<'_>, send: &TerminalSend) {

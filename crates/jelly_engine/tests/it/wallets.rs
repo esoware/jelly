@@ -121,6 +121,23 @@ async fn wallet_colors_survive_every_creation_flow_an_edit_and_restart() {
     harness.engine.unlock_wallet(edited.id, secret(PASSWORD), None).await.unwrap();
 }
 
+/// One in the data directory can hold the API keys.
+#[tokio::test]
+async fn bug_a_start_removes_what_an_unfinished_write_left() {
+    let harness = harness().await;
+    let created = harness.seed_wallet("kept").await;
+    let keystore = Arc::clone(&harness.keystore);
+    let scratch = harness.shut_down().await;
+    let vaults = scratch.path().join("vaults");
+    let leftovers = [scratch.path(), &vaults].map(|directory| directory.join(".jelly-aB3xYz.tmp"));
+    for leftover in &leftovers {
+        fs::write(leftover, b"half").unwrap();
+    }
+    let harness = harness_in(test_util::config(), scratch, keystore).await;
+    assert!(leftovers.iter().all(|leftover| !leftover.exists()));
+    harness.engine.unlock_wallet(created.wallet.id, secret(PASSWORD), None).await.unwrap();
+}
+
 #[tokio::test]
 async fn debug_of_a_created_wallet_leaves_out_its_phrase() {
     let harness = harness().await;

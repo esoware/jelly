@@ -1030,6 +1030,38 @@ async fn bug_being_offline_does_not_cost_a_pin_its_place() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn bug_a_pin_goes_first_as_soon_as_the_computer_is_online_again() {
+    let policy =
+        PacerPolicy { burst: 9, backoff_ceiling: Duration::from_hours(1), ..ONE_AT_A_TIME };
+    let harness = harness_with(&[], policy);
+    let pool = pinned_a_beside_b(&harness);
+    harness.connector.refused_urls.lock().extend([ENDPOINT_A.to_owned(), ENDPOINT_B.to_owned()]);
+    for _ in 0..20u8 {
+        harness.connector.clock.advance(Duration::from_hours(1));
+        pool.call("head", rotate, echo).await.expect_err("the machine is offline");
+    }
+    harness.connector.refused_urls.lock().clear();
+    harness.connector.clock.advance(policy.backoff_floor);
+    assert_eq!(pool.call("head", rotate, echo).await.expect("both are back"), ENDPOINT_A);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_endpoint_is_not_forgiven_with_one_that_is_down() {
+    let policy =
+        PacerPolicy { backoff_ceiling: Duration::from_hours(1), ..PacerPolicy::UNTHROTTLED };
+    let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], policy);
+    harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
+    let limit =
+        async |_| Err::<String, _>(NetError::rate_limited(&EndpointLabel::from_url(ENDPOINT_B)));
+    for url in [ENDPOINT_B; 20].into_iter().chain([ENDPOINT_A, ENDPOINT_B]) {
+        harness.connector.clock.advance(Duration::from_hours(1));
+        harness.pool.call_at(url, "head", rotate, limit).await.expect_err("neither one answers");
+    }
+    harness.connector.clock.advance(policy.backoff_floor);
+    harness.pool.call_at(ENDPOINT_B, "head", rotate, echo).await.expect_err("b still backs off");
+}
+
+#[tokio::test(start_paused = true)]
 async fn bug_a_pin_goes_first_again_as_soon_as_its_pause_is_over() {
     let harness = harness_with(&[], backing_off_for(Duration::from_secs(5)));
     let pool = pinned_a_beside_b(&harness);

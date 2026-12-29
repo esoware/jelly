@@ -23,9 +23,10 @@ pub struct EvmParams {
     /// Depth at which a tracked send stops being watched and a nonce another
     /// transaction took counts as final.
     pub confirmations_target: u32,
-    /// Balances are read at the tip a pass starts from, not at whatever block the node that answers
-    /// is at. Only where the shipped endpoints serve the state of a tip another one just reported.
-    pub reads_balances_at_tip: bool,
+    /// How far below the pass's tip balances are read, where the shipped endpoints serve the state
+    /// of that block once another one reported the tip. `None` reads them at whatever block the
+    /// node that answers is at.
+    pub balance_depth_blocks: Option<u64>,
     /// The widest `eth_getLogs` window and the one the adapter starts at.
     pub log_window_blocks: u64,
     /// Where the log walk stops. A history service is read from genesis.

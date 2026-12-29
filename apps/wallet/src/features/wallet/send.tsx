@@ -101,10 +101,13 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     }
 
     const sourceAddresses = addresses.data ?? []
-    const holder =
-        sourceAddresses.find((row) => (balanceFor(row.id, asset) ?? ZERO_AMOUNT) > ZERO_AMOUNT) ??
-        sourceAddresses.at(0)
-    const fromIds = chosenFromIds ?? (holder === undefined ? [] : [holder.id])
+    const holder = sourceAddresses.find(
+        (row) => (balanceFor(row.id, asset) ?? ZERO_AMOUNT) > ZERO_AMOUNT,
+    )
+    if (chosenFromIds === null && holder !== undefined) {
+        setChosenFromIds([holder.id])
+    }
+    const fromIds = chosenFromIds ?? sourceAddresses.slice(0, 1).map((row) => row.id)
     const sources = fromIds.flatMap((id) => sourceAddresses.filter((row) => row.id === id))
 
     function totalFor(wanted: AssetId): bigint | null {
@@ -328,6 +331,11 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 }}
                                 isLocked={shouldDeleteAccount}
                                 balance={totalFor(asset)}
+                                isUnderfunded={
+                                    asset.kind === "native" &&
+                                    feeQuote.estimate.status === "failed" &&
+                                    feeQuote.estimate.isUnderfunded
+                                }
                                 error={formErrors.amount}
                             />
 

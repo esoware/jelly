@@ -166,7 +166,7 @@ impl MoneroAdapter {
             return Ok(cached.value.clone());
         }
         let ladder = self.node.fee_ladder().await?;
-        *guard = Some(Cached { value: ladder.clone(), at_millis: now_millis });
+        *guard = Some(Cached { value: ladder.clone(), at_millis: self.clock.elapsed_millis() });
         Ok(ladder)
     }
 

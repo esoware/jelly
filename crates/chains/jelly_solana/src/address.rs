@@ -20,7 +20,10 @@ pub(crate) fn payment_request(value: &str) -> Result<PaymentRequest, AddressErro
         return Ok(PaymentRequest::to(validate(value)?.into_value()));
     };
     uri.check(CHAIN)?;
-    if ["reference", "spl-token"].iter().any(|name| uri.param(name).is_some()) {
+    // A Solana Pay transaction request has a server's URL there.
+    if uri.target.contains([':', '%'])
+        || ["reference", "spl-token"].iter().any(|name| uri.param(name).is_some())
+    {
         return Err(AddressError::UnsupportedRequest { chain: CHAIN });
     }
     let address = validate(uri.target)?.into_value();

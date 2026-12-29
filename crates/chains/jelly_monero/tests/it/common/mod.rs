@@ -278,11 +278,12 @@ pub(crate) struct FakeNode {
     rings_time_out_until: AtomicUsize,
     fee_calls: AtomicUsize,
     distribution_calls: AtomicUsize,
-    block_calls: AtomicUsize,
+    block_endpoints: Mutex<Vec<String>>,
     blocks_served: AtomicUsize,
     before_blocks: Mutex<Option<BlocksHook>>,
     should_time_out: Mutex<Option<BlocksPredicate>>,
     before_broadcast: Mutex<Option<BroadcastHook>>,
+    before_fees: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -331,11 +332,12 @@ impl FakeNode {
             rings_time_out_until: AtomicUsize::new(0),
             fee_calls: AtomicUsize::new(0),
             distribution_calls: AtomicUsize::new(0),
-            block_calls: AtomicUsize::new(0),
+            block_endpoints: Mutex::new(Vec::new()),
             blocks_served: AtomicUsize::new(0),
             before_blocks: Mutex::new(None),
             should_time_out: Mutex::new(None),
             before_broadcast: Mutex::new(None),
+            before_fees: Mutex::new(None),
         }
     }
 
@@ -358,6 +360,10 @@ impl FakeNode {
         hook: impl Fn(Option<&str>) -> Pause + Send + Sync + 'static,
     ) {
         *self.before_broadcast.lock() = Some(Box::new(hook));
+    }
+
+    pub(crate) fn hook_fees(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.before_fees.lock() = Some(Box::new(hook));
     }
 
     pub(crate) fn serve(&self, blocks: Vec<ScannableBlock>) {
@@ -401,6 +407,7 @@ impl FakeNode {
 
     pub(crate) fn forget(&self, txid: &[u8; 32]) {
         self.known_txids.lock().remove(txid);
+        self.withheld_txids.lock().remove(txid);
         self.pool.lock().remove(txid);
     }
 
@@ -411,8 +418,8 @@ impl FakeNode {
 
     /// The ring node goes on claiming it, and no other node has it.
     pub(crate) fn withhold(&self, txid: [u8; 32]) {
-        self.withheld_txids.lock().insert(txid);
         self.forget(&txid);
+        self.withheld_txids.lock().insert(txid);
     }
 
     pub(crate) fn refuse_with(&self, refusal: Option<Rejection>) {
@@ -498,7 +505,11 @@ impl FakeNode {
     }
 
     pub(crate) fn block_calls(&self) -> usize {
-        self.block_calls.load(Ordering::SeqCst)
+        self.block_endpoints.lock().len()
+    }
+
+    pub(crate) fn block_endpoints(&self) -> Vec<String> {
+        self.block_endpoints.lock().clone()
     }
 }
 
@@ -520,11 +531,11 @@ impl MoneroNode for FakeNode {
         if let Some(before) = before {
             before.await;
         }
-        self.block_calls.fetch_add(1, Ordering::SeqCst);
+        let endpoint = self.endpoint_for(choice);
+        self.block_endpoints.lock().push(endpoint.to_owned());
         if self.should_time_out.lock().as_ref().is_some_and(|should| should(&range)) {
             return Err(timed_out());
         }
-        let endpoint = self.endpoint_for(choice);
         let blocks: Vec<ScannableBlock> = self.read_chain(endpoint, |chain| {
             range.filter_map(|height| chain.get(&height).cloned()).collect()
         });
@@ -549,6 +560,9 @@ impl MoneroNode for FakeNode {
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
         self.fee_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.before_fees.lock().as_ref() {
+            hook();
+        }
         Ok(FeeLadder::new(RATES, 1).expect("the fake's rates are not zero"))
     }
 

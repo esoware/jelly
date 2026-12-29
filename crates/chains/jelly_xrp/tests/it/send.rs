@@ -77,16 +77,13 @@ async fn reserve_changes_are_read_not_hardcoded() {
 async fn exact_payments_cannot_spend_the_reserve() {
     let adapter = Node::new().adapter().await;
     let mut request = request();
-    request.amount = SendAmount::Exact { value: Amount::from_base_units(8_600_000) };
-    assert_refused(
-        &adapter.build_tx(&request).await.unwrap_err(),
-        "This XRP account must keep a reserve of 1.4 XRP. You can send at most 8.59999 XRP.",
-    );
-    request.amount = SendAmount::Exact { value: Amount::from_base_units(10_000_000) };
-    assert!(matches!(
-        adapter.build_tx(&request).await.unwrap_err(),
-        ChainError::InsufficientFunds { available, .. } if available.base_units() == 10_000_000
-    ));
+    for drops in [8_600_000, 10_000_000] {
+        request.amount = SendAmount::Exact { value: Amount::from_base_units(drops) };
+        assert_refused(
+            &adapter.build_tx(&request).await.unwrap_err(),
+            "This XRP account must keep a reserve of 1.4 XRP. You can send at most 8.59999 XRP.",
+        );
+    }
 }
 
 #[tokio::test]
@@ -107,14 +104,14 @@ async fn a_payment_the_reserve_keeps_back_names_it_and_a_short_balance_is_the_re
         };
         (needed.base_units(), available.base_units())
     };
-    assert_eq!(shortfall(refused(exact(9_999_991)).await), (10_000_001, 10_000_000));
+    assert_eq!(shortfall(refused(exact(10_000_001)).await), (10_000_011, 10_000_000));
 
-    node.state.lock().balance_drops = 1_400_010;
-    for amount in [SendAmount::Max, exact(1_000_000)] {
-        assert_refused(&refused(amount).await, &format!("{kept_back}0 XRP."));
+    for balance_drops in [1_400_010, 10] {
+        node.state.lock().balance_drops = balance_drops;
+        for amount in [SendAmount::Max, exact(10)] {
+            assert_refused(&refused(amount).await, &format!("{kept_back}0 XRP."));
+        }
     }
-    node.state.lock().balance_drops = 10;
-    assert_eq!(shortfall(refused(SendAmount::Max).await), (11, 10));
 }
 
 #[tokio::test]

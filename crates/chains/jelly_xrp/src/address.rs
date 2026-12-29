@@ -18,7 +18,9 @@ pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
 pub(crate) fn request(value: &str) -> Result<PaymentRequest, AddressError> {
     let XrpDestination { account, tag } = XrpDestination::parse(value)?;
     let query = value.split_once('?').map_or("", |(_, query)| query);
-    let amount = PaymentUri { target: "", query }.coins("amount", CHAIN)?;
+    let uri = PaymentUri { target: "", query };
+    uri.check(CHAIN)?;
+    let amount = uri.coins("amount", CHAIN)?;
     let request = PaymentRequest::to(classic_address(&account)).of_coin(amount);
     Ok(PaymentRequest { destination_tag: tag, ..request })
 }
@@ -214,10 +216,12 @@ mod tests {
         ] {
             assert_eq!(request(&value), Err(INVALID), "{value}");
         }
-        assert_eq!(
-            request(&format!("{CLASSIC}?amount=0")),
-            Err(AddressError::RequestedAmount { chain: CHAIN })
-        );
+        for (query, refusal) in [
+            ("amount=0", AddressError::RequestedAmount { chain: CHAIN }),
+            ("amount=1&amount=2", AddressError::UnsupportedRequest { chain: CHAIN }),
+        ] {
+            assert_eq!(request(&format!("{CLASSIC}?{query}")), Err(refusal), "{query}");
+        }
     }
 
     #[test]

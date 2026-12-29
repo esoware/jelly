@@ -1,6 +1,6 @@
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Deadline, TokenId, TxDetection,
-    TxDirection, TxOutcome,
+    Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainError, ChainId, Deadline, HeldReason,
+    TokenId, TxDetection, TxDirection, TxOutcome, WalletEvent,
 };
 use jelly_solana::{Method, SolanaConfig};
 use serde_json::json;
@@ -699,9 +699,15 @@ mod walking {
             harness.node.at(Method::GetAccountInfo, account, Answer::ok(&held));
         }
         harness.watch(&[watched(9, PEER)]).await.unwrap();
-        for balance in [5_u64, 105] {
+        for elsewhere in [0_u64, 100] {
             harness.sync().await.unwrap();
-            assert!(harness.balances().contains(&(9, usdc(), Amount::from(balance))), "{balance}");
+            let held = BalanceUpdate::new(9, usdc(), Amount::from(5 + elsewhere))
+                .holding(HeldReason::OtherAccount, Amount::from(elsewhere));
+            assert!(harness.drain().contains(&WalletEvent::BalanceChanged(held)), "{elsewhere}");
+        }
+        let least_slot = format!(r#""minContextSlot":{}"#, common::SLOT - 32);
+        for call in harness.node.calls_to(Method::GetAccountInfo) {
+            assert!(call.contains(&least_slot), "no balance from a node behind: {call:?}");
         }
 
         let restarted = Harness::over(paged(), Arc::clone(&harness.cursors));
@@ -1318,6 +1324,28 @@ mod budget {
             balances.contains(&(7, native(), Amount::from(common::BALANCE_LAMPORTS))),
             "the first address's balances were read before the second's were refused: {balances:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bug_a_refused_balance_holds_back_no_payment_history_or_later_address() {
+        let max_batch = u32::try_from(ACCOUNTS_PER_OWNER).unwrap();
+        let harness = Harness::with(SolanaConfig { max_batch, ..SolanaConfig::default() });
+        harness.node.priced();
+        harness.node.seed_signatures(OWNER, 1);
+        harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        let addresses = [watched(7, OWNER), watched(8, RECORDED), watched(9, PEER)];
+        harness.watch(&addresses).await.unwrap();
+        common::sent(&harness, &common::request(PEER, native(), 1_000)).await;
+        let landed = common::statuses(&[Some((common::SLOT - 5, "confirmed", false))]);
+        harness.node.always(Method::GetSignatureStatuses, Answer::ok(&landed));
+        harness.node.at(Method::GetBalance, RECORDED, Answer::Unreachable);
+        for _ in 0..2 {
+            harness.sync().await.expect_err("one balance is not read");
+        }
+        assert_eq!(harness.adapter.in_flight(), 0, "the payment landed");
+        assert_eq!(harness.node.count(Method::GetTransaction), 1, "a history is read");
+        let last = (9, native(), Amount::from(common::BALANCE_LAMPORTS));
+        assert!(harness.balances().contains(&last), "the second pass starts past the refused one");
     }
 
     #[tokio::test(start_paused = true)]

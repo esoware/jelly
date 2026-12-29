@@ -12,13 +12,13 @@ use jelly_core::{
     TxRecord, WalletEvent, WatchedAddress,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, balance_updates, records},
 };
-use jelly_evm::{EvmAdapter, Method};
+use jelly_evm::{EvmAdapter, Method, test_util::FakeHistory};
 use tokio::time::timeout;
 
 use crate::common::{
     Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup,
-    TEST_KEY, TIP, USDT, aggregate, detail, key_material, payment, pinned, quantity, receipt,
-    receipt_for, sheet, sheet_index, sheets_on, token_facts, usdt, watched, word,
+    TEST_KEY, TIP, USDT, aggregate, detail, fixture, key_material, payment, pinned, quantity,
+    receipt, receipt_for, sheet, sheet_index, sheets_on, token_facts, usdt, watched, word,
 };
 
 async fn seed_settlement_store(harness: &Harness, cursors: &ControlledCursorStore) -> CursorBytes {
@@ -1316,6 +1316,46 @@ async fn bug_a_send_replaced_while_the_wallet_was_closed_ends() {
         "no node has it and its nonce is spent, but it stays pending: {records:?}"
     );
     assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+/// Nodes forget transactions, so only the history can say what took the nonce of an old send, and
+/// an earlier run may have read past it.
+#[tokio::test]
+async fn bug_a_send_replaced_days_ago_ends_once_the_history_lists_what_took_its_nonce() {
+    for is_replaced in [false, true] {
+        let history = FakeHistory::new();
+        let mut harness = Harness::sent_with(Setup::with_history(Arc::clone(&history))).await;
+        let txid = harness.stored_txids().await.remove(0);
+        let listed = if is_replaced { format!("0x{}", "5b".repeat(32)) } else { txid.clone() };
+        let row = serde_json::json!({
+            "blockNumber": TIP.to_string(),
+            "timeStamp": "1692001200",
+            "hash": listed,
+            "nonce": "12",
+            "from": SIGNER,
+            "to": PEER,
+            "value": ETH.to_string(),
+        });
+        let page = serde_json::json!({ "status": "1", "message": "OK", "result": [row] });
+        history.serve(&page.to_string(), &fixture("etherscan.json", "empty"));
+        harness.node.quiet(&sheet(4 * ETH));
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+        harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+        for hours in [2, 48] {
+            harness.clock.advance(Duration::from_hours(hours));
+            let tip = TIP + hours * 3_600_000 / ETHEREUM.block_millis;
+            harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+            harness = harness.carrying(&[]);
+            harness.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+            harness.sync().await.unwrap();
+        }
+        harness.sync().await.unwrap();
+        let ended = harness
+            .records()
+            .into_iter()
+            .any(|record| record.txid.value() == txid && record.outcome == TxOutcome::Replaced);
+        assert_eq!(ended, is_replaced, "the history lists {listed} at the nonce of {txid}");
+    }
 }
 
 #[tokio::test]

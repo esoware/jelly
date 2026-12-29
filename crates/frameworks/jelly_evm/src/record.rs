@@ -517,6 +517,7 @@ mod tests {
             block_number: 100,
             timestamp: 1_700_000_000,
             hash: B256::repeat_byte(hash),
+            nonce: None,
             from,
             to,
             value,

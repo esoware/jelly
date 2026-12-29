@@ -56,6 +56,22 @@ mod builder {
         assert_eq!(record.timestamp, Some(1_700_000_000));
         assert_eq!(record.confirmations, 1);
     }
+
+    #[test]
+    fn bug_a_height_the_database_cannot_hold_is_left_out() {
+        for (height, is_kept) in [(i64::MAX.cast_unsigned(), true), (1 << 63, false)] {
+            let record = TxRecord::builder(
+                AssetId::Native(ChainId::Solana),
+                1,
+                TxId::new(ChainId::Solana, "aa"),
+                TxDirection::Incoming,
+                Amount::from_base_units(5),
+            )
+            .confirmed_at(height, None, TIP)
+            .build();
+            assert_eq!(record.height, is_kept.then_some(height));
+        }
+    }
 }
 
 mod opaque_bytes {

@@ -480,7 +480,6 @@ fn rewind_to_v2(directory: &Path) {
             "DROP TABLE custom_tokens; DROP TABLE hidden_assets; \
              ALTER TABLE wallet_chain_state DROP COLUMN is_history_complete; \
              ALTER TABLE balances DROP COLUMN held; \
-             ALTER TABLE contacts DROP COLUMN reference; \
              ALTER TABLE txs DROP COLUMN has_stand_in_height; \
              ALTER TABLE txs DROP COLUMN replaced_txid; \
              ALTER TABLE txs DROP COLUMN is_cancel; \
@@ -489,6 +488,24 @@ fn rewind_to_v2(directory: &Path) {
         )
         .expect("the later versions' tables and column drop");
     connection.pragma_update(None, "user_version", 2).expect("the version is stamped");
+}
+
+/// 0.5.0 stored none with a balance change, and shows when it saw one nowhere else.
+#[tokio::test]
+async fn bug_a_balance_change_without_a_time_shows_when_it_was_seen() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "undated").await;
+    let owner = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
+    let seen = harness.clock.now_secs().unwrap();
+    let change = placeholder(owner.id, TxDirection::Incoming, 1, 102);
+    let mut mined = transfer(owner.id, "mined", TxDirection::Incoming, ETH, 100);
+    mined.timestamp = None;
+    write(&harness.store, vec![change, mined]).await.unwrap();
+    for (txid, timestamp) in [("delta:incoming:1:102", Some(seen)), ("mined", None)] {
+        let filter = TxFilter { txid: Some(txid.to_owned()), ..TxFilter::new(wallet.id) };
+        let page = harness.store.list_txs(filter).await.unwrap();
+        assert_eq!(page.rows[0].timestamp_unix_secs, timestamp, "{txid}");
+    }
 }
 
 #[tokio::test]

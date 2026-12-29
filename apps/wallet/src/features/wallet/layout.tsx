@@ -23,6 +23,7 @@ import { Panel } from "@/ui/panel.tsx"
 import { SegmentedGroup, SegmentedList, SegmentedTab, SegmentedTabs } from "@/ui/segmented.tsx"
 import { Skeleton } from "@/ui/skeleton.tsx"
 import { StepTransition } from "@/ui/step-transition.tsx"
+import { notify } from "@/ui/toast.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
 import { CHAIN_BRANDS, ChainLogo } from "@/widgets/logos.tsx"
 
@@ -82,7 +83,11 @@ export function HeroLogo({ chain, children }: HeroLogoProps) {
     const sync = useIpcMutation<ChainId[], ChainId | null>({
         mutationFn: ipc.syncNow,
         errorTitle: "Could not start a sync",
-        successToast: (chains) => (chains.length === 0 ? "No chain to sync" : "Syncing now"),
+        onDone: (chains) => {
+            if (chains.length === 0) {
+                notify.warning("No chain to sync")
+            }
+        },
     })
 
     return (

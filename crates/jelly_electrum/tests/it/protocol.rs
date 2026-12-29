@@ -116,16 +116,21 @@ mod scripts {
 
     /// `ElectrumX` can list a transaction in the block that just took it and still in the mempool.
     #[tokio::test]
-    async fn bug_a_transaction_listed_mined_and_waiting_counts_as_mined() {
+    async fn bug_a_transaction_listed_twice_counts_once_and_as_mined_if_it_is() {
         let fake = FakeElectrum::new();
         let client = fake.client().await.expect("the fake negotiates");
         let txid = GENESIS_COINBASE_TXID.parse().expect("a txid");
-        for heights in [[900_000, 0], [-1, 900_000]] {
+        for (heights, height) in [
+            ([900_000, 0], Some(900_000)),
+            ([-1, 900_000], Some(900_000)),
+            ([900_000, 900_000], Some(900_000)),
+            ([0, 0], None),
+        ] {
             let listed = heights.map(|height| (GENESIS_COINBASE_TXID, height));
             fake.always(Method::GetHistory, listing(&listed));
             let histories = client.histories(&[script()]).await.expect("a history");
             let history = histories[0].as_ref().expect("one script, one history");
-            assert_eq!(*history, [HistoryEntry { txid, height: Some(900_000) }], "{heights:?}");
+            assert_eq!(*history, [HistoryEntry { txid, height }], "{heights:?}");
         }
     }
 

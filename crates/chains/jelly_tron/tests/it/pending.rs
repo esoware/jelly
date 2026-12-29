@@ -15,8 +15,8 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, USDT_ASSET, block_kept, body_of, head_after, history_page,
-    key_material, ready, request, sender, set_clock_after, transfer_row, watched,
+    Answer, FakeNode, Harness, TRX, USDT_ASSET, block_kept, body_of, clock_at_head, head_after,
+    history_page, key_material, ready, request, sender, set_clock_after, transfer_row, watched,
 };
 
 /// Past the expiration of every build in these tests.
@@ -452,7 +452,7 @@ async fn a_pass_whose_deadline_has_passed_leaves_the_send_alone() {
 
 async fn unwritable(fake: &Arc<FakeNode>) -> (TronAdapter, Arc<MemoryCursorStore>, Arc<FakeClock>) {
     let store = Arc::new(MemoryCursorStore::default());
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let adapter = TronAdapter::new(
         Arc::<FakeNode>::clone(fake),
         Arc::<MemoryCursorStore>::clone(&store),

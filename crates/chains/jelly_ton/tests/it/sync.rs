@@ -421,6 +421,28 @@ async fn the_wallet_of_an_added_jetton_is_asked_for_again_by_a_payment_and_after
 }
 
 #[tokio::test]
+async fn bug_one_wrong_answer_about_an_added_jetton_lasts_one_pass() {
+    let node = Node::new();
+    let [right, wrong] = [(ADDED_SEED, 42), (7, 10_000)].map(|(seed, balance)| FakeJetton {
+        status: String::from("active"),
+        balance,
+        ..FakeJetton::new(added().into(), seed)
+    });
+    node.state.lock().jettons.extend([right, wrong]);
+    let events = FakeEventSink::new();
+    // The second start knows the right wallet.
+    for _ in 0..2 {
+        let adapter = node.adapter_carrying(&[added()], watched()).await;
+        for balance in [10_000, 42] {
+            // The first of the two is the one its master names.
+            node.state.lock().jettons.reverse();
+            adapter.sync(Deadline::NEVER, &events).await.unwrap();
+            assert_eq!(balances_of(&events, added()), [balance]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn bug_a_history_page_the_node_cannot_serve_does_not_hide_the_jetton_balances() {
     let node = Node::new();
     {

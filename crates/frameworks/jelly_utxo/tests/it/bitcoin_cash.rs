@@ -87,8 +87,7 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
     assert_eq!(decoded.tx.input.len(), 1);
     assert_eq!(decoded.tx.input[0].previous_output.vout, 0, "only the plain coin leaves");
     assert_eq!(unsigned.preview.amount.checked_add(unsigned.preview.fee), Some(units(FUNDING_SAT)));
-    let [note] = &unsigned.preview.warnings[..] else { panic!("{:?}", unsigned.preview.warnings) };
-    assert_eq!(note.message, "This leaves out 0.000008 BCH on coins that also hold tokens.");
+    assert_eq!(unsigned.preview.warnings, []);
     harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
 
     let error = harness

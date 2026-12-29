@@ -43,6 +43,8 @@ wire_enum! {
         /// The network asks the account to keep it.
         Reserve => "reserve",
         Staked => "staked",
+        /// It is in a token account of the owner other than the one Jelly sends from.
+        OtherAccount => "other_account",
     }
 }
 

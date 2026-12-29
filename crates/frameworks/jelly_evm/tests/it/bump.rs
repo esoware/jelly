@@ -7,8 +7,8 @@ use jelly_core::{
 use jelly_evm::Method;
 
 use crate::common::{
-    ARBITRUM, AVALANCHE, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY,
-    TIP, custom_fee, detail, evm_fee, fixture, key_material, payment, pinned, quantity,
+    ARBITRUM, AVALANCHE, Answer, BSC, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SIGNER, Setup,
+    TEST_KEY, TIP, custom_fee, detail, evm_fee, fixture, key_material, payment, pinned, quantity,
     receipt_for, sheet, token_facts, watched, word,
 };
 
@@ -138,6 +138,20 @@ async fn a_replacement_that_does_not_outbid_the_original_is_refused() {
         .bump(&evm_fee(Some(21_000), Some(CAP_WEI), Some(TIP_WEI)))
         .await
         .expect_err("a replacement has to pay more");
+    assert!(error.to_string().contains(least), "{error}");
+}
+
+/// Its custom fee has one field, the gas price.
+#[tokio::test]
+async fn bug_a_low_replacement_on_bnb_smart_chain_is_told_a_gas_price() {
+    const PRICE_WEI: u128 = GWEI / 10;
+    let harness = Harness::signer(Setup::on(BSC), NONCE).await;
+    let original = pinned(PEER, BSC.native(), ETH, PRICE_WEI, PRICE_WEI, 21_000);
+    let signed = harness.send(&original).await;
+    let bump = harness.adapter.fee_bump().expect("bnb smart chain can replace a transaction");
+    let same_price = evm_fee(None, Some(PRICE_WEI), Some(PRICE_WEI));
+    let error = bump.quote_bump(&signed.txid, &same_price).await.expect_err("it has to pay more");
+    let least = "To replace nonce 7, raise the gas price to at least 0.11 gwei.";
     assert!(error.to_string().contains(least), "{error}");
 }
 
@@ -424,6 +438,27 @@ async fn a_cancel_is_never_refused_for_what_the_other_pending_sends_will_take() 
     sent.harness.node.always(Method::GetBalance, Answer::ok(&quantity(ETH)));
     let cancel = sent.cancel(&FeeSelection::NORMAL).await;
     assert!(cancel.is_ok(), "it only lowers what the pending sends take: {cancel:?}");
+}
+
+#[tokio::test]
+async fn bug_a_canceling_transaction_that_is_sped_up_still_cancels() {
+    let sent = sent().await;
+    let harness = &sent.harness;
+    let later = TxRequest {
+        nonce: Some(NONCE + 1),
+        ..pinned(PEER, AssetId::Native(ChainId::Ethereum), 3 * ETH, CAP_WEI, TIP_WEI, 21_000)
+    };
+    harness.send(&later).await;
+    let cancel = harness.send_built(&sent.cancel(&FeeSelection::NORMAL).await.unwrap()).await;
+
+    harness.node.always(Method::GetBalance, Answer::ok(&quantity(ETH)));
+    let bump = harness.adapter.fee_bump().expect("ethereum can replace a transaction");
+    let bumped = bump.build_bump(&cancel.txid, &FeeSelection::NORMAL).await;
+    let bumped = bumped.expect("what the later send takes doesn't stand in its way");
+    assert!(bumped.replaces.is_some_and(|replaced| replaced.is_canceled));
+    let warnings = &bumped.preview.warnings;
+    assert!(warnings[0].message.starts_with("This cancels the transaction at nonce 7"));
+    assert!(warnings.iter().all(|warning| !warning.message.contains("same address")));
 }
 
 #[tokio::test]

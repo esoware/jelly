@@ -1204,6 +1204,47 @@ async fn bug_a_replacement_pays_for_a_payment_no_pass_has_seen() {
     );
 }
 
+#[tokio::test]
+async fn bug_a_speed_up_also_pays_for_the_slower_payment_it_waits_on() {
+    // The second one moves everything, so a speed-up could only take from its recipient.
+    for (amount, has_lift) in [(Some(50_000), true), (None, false)] {
+        let sent = sent(&BITCOIN).await;
+        sent.listing(&sent.original).serve(&sent.harness);
+        sent.harness.sync().await.unwrap();
+        let adapter = &sent.harness.adapter;
+        let to = sent.wallet.theirs.address();
+        let fee = FeeSelection::Rate { rate: "10".to_owned() };
+        let request = amount.map_or_else(
+            || drain(&BITCOIN, to, fee),
+            |amount| sent.harness.request(to, amount, "10"),
+        );
+        let later = adapter.build_tx(&request).await.unwrap();
+        let mut signed = sent.sign(&later);
+        sent.harness.serve(Method::EstimateFee, "0.0003");
+        sent.harness.clock.advance(Duration::from_secs(60));
+        // The second speed-up only outbids the first, which has paid for both.
+        for (rate, is_first) in [(30, true), (31, false)] {
+            let tx = decode(signed.raw.as_bytes());
+            sent.listing(&sent.original).mempool(&tx).serve(&sent.harness);
+            sent.harness.sync().await.unwrap();
+
+            let bump = adapter.fee_bump().expect("the adapter can replace a transaction");
+            let quote = bump.quote_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
+            let replacement = bump.build_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
+            let paid = replacement.preview.fee;
+            assert_eq!(quote.fee, paid);
+            let vsize = tx.weight().to_vbytes_ceil();
+            let lift = if has_lift { (30 - 4) * 141 } else { 0 };
+            assert_eq!(paid, units(rate * vsize + lift));
+            let warnings = &replacement.preview.warnings;
+            let warned = |text: &str| warnings.iter().any(|warning| warning.message.contains(text));
+            let has_said_so = warned("The fee includes 0.00003666 BTC");
+            assert_eq!(has_said_so, has_lift && is_first, "{warnings:?}");
+            signed = sent.sign(&replacement);
+        }
+    }
+}
+
 /// A server can also claim a block for it and take that back.
 #[tokio::test]
 async fn bug_a_transaction_the_wallet_never_signed_cannot_be_replaced_after_a_claimed_reorg() {

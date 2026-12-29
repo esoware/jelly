@@ -73,6 +73,12 @@ impl Package {
     }
 }
 
+/// What the ancestors that pay less than `rate` lack to reach it.
+pub(crate) fn shortfall(ancestors: &[Unconfirmed], rate: FeeRate) -> Amount {
+    let lifted = Lifted::of(ancestors.iter().filter(|ancestor| ancestor.rate() < rate));
+    fee::fee_for(rate, Weight::from_vb_unwrap(lifted.vsize)).saturating_sub(lifted.fee)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Lifted {
     fee: Amount,

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::slice::from_ref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,7 +17,10 @@ use serde::de::DeserializeOwned;
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::broadcast::BroadcastReply;
-use crate::error::{self, ANCHOR_NOT_FOUND, INVALID_REQUEST, NODE_UNHEALTHY, PARSE_ERROR};
+use crate::error::{
+    self, ANCHOR_NOT_FOUND, INVALID_REQUEST, MIN_CONTEXT_SLOT_NOT_REACHED, NODE_UNHEALTHY,
+    PARSE_ERROR,
+};
 use crate::method::Method;
 use crate::rpc::{
     BlockhashInfo, Commitment, CommitmentQuery, Contextual, EpochInfo, PrioritizationFee,
@@ -143,8 +146,8 @@ pub(crate) struct PooledNode {
     singles: Mutex<HashMap<EndpointLabel, Deadline>>,
     /// Covers only the endpoints asked for an archive read.
     ledgers: Mutex<HashMap<EndpointLabel, Ledger>>,
-    /// Took the last broadcast.
-    last_taker: Mutex<Option<EndpointLabel>>,
+    /// Which endpoint last took each payment, by its bytes.
+    last_takers: Mutex<HashMap<String, EndpointLabel>>,
 }
 
 impl fmt::Debug for PooledNode {
@@ -164,7 +167,7 @@ impl PooledNode {
             next_id: AtomicU64::new(1),
             singles: Mutex::default(),
             ledgers: Mutex::default(),
-            last_taker: Mutex::default(),
+            last_takers: Mutex::default(),
         }
     }
 
@@ -293,7 +296,9 @@ impl SolanaNode for PooledNode {
 
     async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
         let request = self.document(call)?;
-        let last_taker = self.last_taker.lock().clone();
+        // The options after the bytes differ between a first attempt and a resend.
+        let bytes = call.params().get().split('"').nth(1).unwrap_or_default();
+        let last_taker = self.last_takers.lock().get(bytes).cloned();
         // A node retries what it took by itself, so a resend helps only at another. A pin keeps
         // the other hosts from learning of the payment.
         let standing = |endpoint: &Endpoint| {
@@ -305,12 +310,8 @@ impl SolanaNode for PooledNode {
                 Standing::Preferred
             }
         };
-        let denied_by = Mutex::new(Vec::new());
-        let deny = |label: &EndpointLabel| {
-            let mut denied_by = denied_by.lock();
-            denied_by.push(label.clone());
-            denied_by.len()
-        };
+        let has_refused = &AtomicBool::new(false);
+        let behind = &Mutex::new(Vec::new());
         let mut sent = self
             .pool
             .broadcast_once_ranked(
@@ -328,18 +329,18 @@ impl SolanaNode for PooledNode {
                         match BroadcastReply::read(label, &body) {
                             // Agave checks its health before it forwards anything.
                             Err(NetError::Rpc { code: NODE_UNHEALTHY, .. }) => {
-                                deny(label);
+                                behind.lock().push(label.clone());
                                 Err(NetError::passed_over(label, "it is behind"))
                             }
                             Ok(BroadcastReply::Refused(rejection))
                                 if rejection.retry != RetryPolicy::AlreadyLanded
                                     && self.has_another(label)
-                                    && deny(label) == 1 =>
+                                    && !has_refused.swap(true, Ordering::Relaxed) =>
                             {
                                 Err(NetError::set_aside(label, "it refused the transaction"))
                             }
                             reply => {
-                                *self.last_taker.lock() = Some(label.clone());
+                                self.last_takers.lock().insert(bytes.to_owned(), label.clone());
                                 reply
                             }
                         }
@@ -347,10 +348,9 @@ impl SolanaNode for PooledNode {
                 },
             )
             .await;
-        if let Err(NetError::AllFailed { has_sent, .. }) = &mut sent
-            && let [only] = denied_by.lock().as_slice()
-        {
-            *has_sent |= self.has_another(only);
+        if let Err(NetError::AllFailed { has_sent, .. }) = &mut sent {
+            *has_sent |= has_refused.load(Ordering::Relaxed)
+                || matches!(behind.lock().as_slice(), [only] if self.has_another(only));
         }
         sent
     }
@@ -367,6 +367,9 @@ fn usable(
         (Method::GetFirstAvailableBlock, Err(NetError::Rpc { .. }))
         | (Method::GetSignaturesForAddress, Err(NetError::Rpc { code: ANCHOR_NOT_FOUND, .. })) => {
             return Ok(RawValue::NULL.to_owned());
+        }
+        (Method::GetTransaction, Err(NetError::Rpc { code: MIN_CONTEXT_SLOT_NOT_REACHED, .. })) => {
+            return Err(NetError::set_aside(endpoint, "it is behind"));
         }
         (_, answer) => answer?,
     };
@@ -774,7 +777,7 @@ mod tests {
             _ => Ok(json!([])),
         })
         .await;
-        let half_read = json!({ "version": 2, "scan": {
+        let half_read = json!({ "version": 3, "scan": {
             "newest": "read",
             "backfillBefore": "pruned",
             "throughSlot": 9_600_000,
@@ -1019,6 +1022,38 @@ mod tests {
         client.holdings(&[OWNER], &[], 1_001).await.unwrap_err();
     }
 
+    #[tokio::test]
+    async fn bug_an_account_and_a_transaction_come_from_no_endpoint_that_is_behind_them() {
+        const TRANSACTION: &str = include_str!("../tests/fixtures/tx_native_transfer.json");
+        let at = |slot: u64, account: Value, transaction: Value| {
+            answering(move |method, params| {
+                if is_ahead_of(slot, params) {
+                    return Err(-32016);
+                }
+                Ok(match method {
+                    "getTransaction" => transaction.clone(),
+                    _ => json!({ "context": { "slot": slot }, "value": account }),
+                })
+            })
+        };
+        let account = json!({ "owner": OWNER.to_string(), "data": ["", "base64"] });
+        let transaction = serde_json::from_str(TRANSACTION).expect("a transaction");
+        let behind = at(900, Value::Null, Value::Null).await;
+        let current = at(1_000, account, transaction).await;
+        let node = node(&[behind.url(), current.url()]);
+        let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+        let row = |slot| SignatureRow { signature: String::from("sig"), slot };
+        for (slot, is_found) in [(900, false), (901, true)] {
+            let accounts = client.accounts(&[OWNER], Some(slot)).await.unwrap();
+            assert_eq!(accounts[0].is_some(), is_found, "at {slot}");
+            let transaction = client.transaction(&row(slot), Source::Any).await.unwrap();
+            assert_eq!(transaction.is_some(), is_found, "in {slot}");
+        }
+        client.accounts(&[OWNER], Some(1_001)).await.unwrap_err();
+        let newer = client.transaction(&row(1_001), Source::Any).await.unwrap();
+        assert!(newer.is_none(), "no endpoint has it yet, which is no failure");
+    }
+
     fn adapter_over(
         node: PooledNode,
         clock: &Arc<FakeClock>,
@@ -1134,6 +1169,26 @@ mod tests {
             }
             let requests = servers.map(|server| server.requests().len());
             assert_eq!(requests, asked, "pinned: {is_pinned}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_each_of_two_payments_is_resent_to_the_endpoint_that_has_not_had_it() {
+        let taking = || answering(|_, _| Ok(json!("sig")));
+        let servers = [taking().await, taking().await];
+        let node = node(&servers.each_ref().map(LoopbackHttp::url));
+        for skips_preflight in [false, true, true] {
+            for bytes in ["one", "two"] {
+                let options = json!({ "skipPreflight": skips_preflight });
+                let call = RpcCall::new(Method::SendTransaction, &(bytes, options));
+                node.broadcast(&call).await.unwrap();
+            }
+        }
+        for server in servers {
+            let requests = server.requests();
+            for bytes in ["one", "two"] {
+                assert!(requests.iter().any(|request| request.body.contains(bytes)), "{bytes}");
+            }
         }
     }
 
@@ -1478,7 +1533,9 @@ mod tests {
             (&[REFUSED, TAKEN][..], "taken"),
             (&[REFUSED], "refused"),
             (&[REFUSED, REFUSED], "refused"),
-            (&[BEHIND, REFUSED], "refused"),
+            (&[BEHIND, REFUSED], "unknown"),
+            (&[REFUSED, BEHIND], "unknown"),
+            (&[BEHIND, REFUSED, REFUSED], "refused"),
             (&[BEHIND], "unsent"),
             (&[BEHIND, BEHIND], "unsent"),
             (&[REFUSED, BUSY], "unknown"),

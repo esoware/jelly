@@ -88,7 +88,7 @@ fn system_matcher() -> Matcher {
 
 fn is_unread(address: &str) -> bool {
     let read = Matcher::builder().all(address).build();
-    !address.is_empty() && SystemRoute::of(&read).tls == RouteKind::Direct
+    !address.is_empty() && SystemRoute::of(&read).tls != RouteKind::Proxy
 }
 
 /// Windows can also name a proxy per protocol or a script.
@@ -633,7 +633,7 @@ mod tests {
             let matcher = Matcher::builder().http(server).https(server).build();
             let read = SystemRoute { tls: kind, plaintext: kind };
             assert_eq!(SystemRoute::of(&matcher), read, "{server}");
-            assert_eq!(is_unread(server), kind == RouteKind::Direct, "{server}");
+            assert_eq!(is_unread(server), kind != RouteKind::Proxy, "{server}");
         }
     }
 

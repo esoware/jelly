@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use jelly_core::{AdapterBuilder, ChainTable, Clock, CoreError, PinStore, WalletEvent};
 use jelly_store::{Recovered, Store};
-use jelly_vault::MasterKeyStore;
+use jelly_vault::{MasterKeyStore, remove_leftovers};
 use serde::Serialize;
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::spawn_blocking;
@@ -19,6 +19,7 @@ use crate::pin::{self, PinCache};
 use crate::pump;
 use crate::session::{LockReason, SessionSlot};
 use crate::settings::{Settings, StoredSettings};
+use crate::wallet::VAULT_DIR;
 
 #[derive(Debug, Clone)]
 pub struct EngineDeps {
@@ -105,12 +106,16 @@ impl WalletEngine {
         };
         let loaded = async {
             let settings_dir = data_dir.clone();
-            let settings = spawn_blocking(move || Settings::load(&settings_dir)).await.map_err(
-                |source| StartupError::Failed {
-                    context: "loading the settings",
-                    source: Box::new(source),
-                },
-            )??;
+            let settings = spawn_blocking(move || {
+                remove_leftovers(&settings_dir);
+                remove_leftovers(&settings_dir.join(VAULT_DIR));
+                Settings::load(&settings_dir)
+            })
+            .await
+            .map_err(|source| StartupError::Failed {
+                context: "loading the settings",
+                source: Box::new(source),
+            })??;
             let (pins, pin_writes) = pin::load(&store).await?;
             Ok::<_, StartupError>((settings, pins, pin_writes))
         }

@@ -40,10 +40,11 @@ CREATE TABLE contacts (
   wallet_id  INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
   chain      TEXT    NOT NULL,
   address    TEXT    NOT NULL,
+  reference  TEXT    NOT NULL DEFAULT '',
   name       TEXT    NOT NULL CHECK (length(name) > 0),
   note       TEXT,
-  created_at INTEGER NOT NULL, reference TEXT NOT NULL DEFAULT '',
-  UNIQUE (wallet_id, chain, address)
+  created_at INTEGER NOT NULL,
+  UNIQUE (wallet_id, chain, address, reference)
 ) STRICT;
 
 CREATE TABLE custom_tokens (

@@ -718,7 +718,7 @@ async fn bug_a_send_only_its_ring_node_claims_is_offered_to_others_and_given_up_
     harness.node.refuse_with(Some(refusal("invalid input")));
     harness.node.serve(base_chain(harness.height).run(harness.tip + 1, budget, 1).finish());
     for (age, offers, is_failed) in
-        [(29, 0, false), (30, 1, false), (30, 1, false), (41, 1, false), (budget, 1, true)]
+        [(29, 0, false), (30, 1, false), (30, 1, false), (41, 1, false), (budget, 2, true)]
     {
         harness.node.set_tip(harness.tip + age);
         let (_, events) = harness.sync().await;
@@ -727,6 +727,29 @@ async fn bug_a_send_only_its_ring_node_claims_is_offered_to_others_and_given_up_
         assert_eq!(failed(&records(&events)).is_some(), is_failed, "after {age} blocks");
     }
     assert_eq!(account_balance(&harness.adapter, 0).reserved(), Amount::ZERO);
+}
+
+#[tokio::test]
+async fn bug_a_send_no_other_node_was_offered_is_offered_before_it_is_given_up() {
+    let budget = 2_200;
+    let config = MoneroConfig { abandon_after_blocks: budget, ..config() };
+    let mut harness = Harness::with(config.clone()).await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let txid = bytes32(signed.txid.value());
+    harness.node.withhold(txid);
+    harness.node.serve(base_chain(harness.height).run(harness.tip + 1, budget, 1).finish());
+    harness.node.set_tip(harness.tip + budget);
+
+    let (_, events) = harness.sync().await;
+    assert!(failed(&records(&events)).is_none(), "its ring node can still have it mined");
+    assert_eq!(harness.node.broadcast_endpoints().last(), Some(&None), "another node has it now");
+
+    // A restricted node hides a transaction while Dandelion++ relays it.
+    harness.node.forget(&txid);
+    harness.adapter = reopen(&harness, harness.account.clone(), harness.height, config).await;
+    let (_, events) = harness.sync().await;
+    assert!(failed(&records(&events)).is_none(), "a node took it only just now");
+    assert_eq!(in_flight(&harness.adapter), 1);
 }
 
 #[tokio::test]

@@ -20,11 +20,12 @@ use jelly_tron::{
     test_util::{OWNER, OWNER_KEY, RECIPIENT, USDT, account_resource},
 };
 use parking_lot::Mutex;
+use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::common::{
     HISTORY_SWEEP, TRX, USDT_ASSET, body_of, clock_at_head, fixture, head_json, key_material,
-    ready, request, sender, transfer_row, watched, word,
+    ready, request, sender, set_clock_after, transfer_row, watched, word,
 };
 
 const TRONGRID: &str = "https://api.trongrid.io";
@@ -37,6 +38,15 @@ const MAINNET_BLOCK_ZERO: &str =
     r#"{"blockID":"00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc"}"#;
 
 type Served = fn(url: &str, path: &str) -> Option<String>;
+
+/// Stands in a served body for the address or the ID that was asked for.
+const ASKED: &str = "<asked>";
+
+fn asked(request: &ServedRequest) -> String {
+    let body: Value = serde_json::from_str(&request.body).unwrap_or_default();
+    let asked = body["address"].as_str().or_else(|| body["value"].as_str());
+    asked.unwrap_or_default().to_owned()
+}
 
 #[derive(Debug)]
 struct Host {
@@ -59,7 +69,7 @@ impl Host {
             "/wallet/getblock" => ("200 OK", fixture!("now_block").to_owned()),
             "/wallet/getaccount" => (
                 "200 OK",
-                format!(r#"{{"address":"{OWNER}","balance":7000000,"create_time":1542274980000}}"#),
+                format!(r#"{{"address":"{ASKED}","balance":7000000,"create_time":1542274980000}}"#),
             ),
             "/wallet/triggerconstantcontract" => {
                 ("200 OK", fixture!("constant_balance_of").to_owned())
@@ -127,7 +137,7 @@ impl Hosts {
     }
 
     async fn serving(down: &[String], served: Served) -> Self {
-        let clock = Arc::new(FakeClock::default());
+        let clock = Arc::new(clock_at_head());
         let runtime =
             NetRuntime::with_pacing(Arc::<FakeClock>::clone(&clock), PacerPolicy::UNTHROTTLED);
         let registry = EndpointRegistry::new(&[jelly_tron::ENTRY]);
@@ -140,9 +150,12 @@ impl Hosts {
                 can_serve_history: entry.url == TRONGRID,
                 is_down: down.contains(&entry.url),
             };
-            let server = LoopbackHttp::start(move |request| host.reply(request.path()))
-                .await
-                .expect("a loopback server");
+            let server = LoopbackHttp::start(move |request| {
+                let (status, body) = host.reply(request.path());
+                (status, body.replace(ASKED, &asked(request)))
+            })
+            .await
+            .expect("a loopback server");
             local.insert(
                 entry.url.clone(),
                 Endpoint::parse(ChainId::Tron, Transport::TronHttp, server.url())
@@ -521,7 +534,7 @@ async fn full_node_knowing(
             "/wallet/getblock" => head_json(-behind_secs),
             "/wallet/getaccount" => balance_sun.map_or_else(
                 || String::from("{}"),
-                |sun| format!(r#"{{"address":"{OWNER}","balance":{sun},"create_time":1}}"#),
+                |sun| format!(r#"{{"address":"{ASKED}","balance":{sun},"create_time":1}}"#),
             ),
             "/wallet/triggerconstantcontract" => {
                 format!(r#"{{"result":{{"result":true}},"constant_result":["{}"]}}"#, word(usdt))
@@ -530,7 +543,7 @@ async fn full_node_knowing(
             "/wallet/getaccountresource" => account_resource(0, 0, 0),
             _ => receipt.to_owned(),
         };
-        ("200 OK", body)
+        ("200 OK", body.replace(ASKED, &asked(request)))
     })
     .await
     .expect("a loopback server")
@@ -551,9 +564,11 @@ async fn over(servers: &[&LoopbackHttp], clock: &Arc<FakeClock>) -> TronAdapter 
 async fn bug_a_node_that_has_stopped_is_passed_over_for_one_that_goes_on() {
     const HOURS: i64 = 3_600;
     let clock = Arc::new(clock_at_head());
-    for stopped in
-        [full_node(6 * HOURS, Some(9_000_000), 9).await, full_node(6 * HOURS, None, 0).await]
-    {
+    for stopped in [
+        full_node(6 * HOURS, Some(9_000_000), 9).await,
+        full_node(6 * HOURS, None, 0).await,
+        full_node(-23 * HOURS, Some(9_000_000), 9).await,
+    ] {
         let current = full_node(60, Some(7_000_000), 7).await;
         let adapter = over(&[&stopped, &current], &clock).await;
         let sink = FakeEventSink::new();
@@ -637,10 +652,10 @@ async fn bug_a_send_older_than_a_full_node_keeps_is_not_reported_dead_on_its_sil
     let a_month_later = Hosts::serving(&[], |url, path| match path {
         "/wallet/getblock" => Some(head_json(30 * 24 * 60 * 60)),
         "/wallet/gettransactioninfobyid" if url == TOKENPOCKET => Some(String::from(
-            r#"{"id":"aa","blockNumber":85304915,"blockTimeStamp":1786585812000}"#,
+            r#"{"id":"<asked>","blockNumber":85304915,"blockTimeStamp":1786585812000}"#,
         )),
         "/wallet/gettransactionbyid" if url == TOKENPOCKET => {
-            Some(String::from(r#"{"txID":"aa"}"#))
+            Some(String::from(r#"{"txID":"<asked>"}"#))
         }
         _ => pruned(url, path),
     })
@@ -660,7 +675,8 @@ async fn bug_a_send_older_than_a_full_node_keeps_is_not_reported_dead_on_its_sil
 
 #[tokio::test]
 async fn bug_a_send_has_failed_only_once_a_second_endpoint_says_so() {
-    const REVERTED: &str = r#"{"id":"aa","blockNumber":85304890,"receipt":{"result":"REVERT"}}"#;
+    const REVERTED: &str =
+        r#"{"id":"<asked>","blockNumber":85304890,"receipt":{"result":"REVERT"}}"#;
     // What each says of the send, and how long after the build.
     const FAILED: Option<(&str, i64)> = Some((REVERTED, 0));
     const PENDING: Option<(&str, i64)> = Some(("{}", 0));
@@ -696,7 +712,9 @@ async fn bug_a_send_has_failed_only_once_a_second_endpoint_says_so() {
         let urls: Vec<&str> = servers.iter().map(LoopbackHttp::url).collect();
         // On a fake clock, the cooldown of the one that is down would never end.
         let pool = http_pool(ChainId::Tron, Transport::TronHttp, Arc::new(SystemClock), &urls);
-        let clock = Arc::new(FakeClock::default());
+        let clock = Arc::new(clock_at_head());
+        let latest = endpoints.iter().flatten().map(|(_, secs)| *secs).max();
+        set_clock_after(&clock, latest.unwrap_or_default());
         let node = Arc::new(PooledNode::new(pool, None));
         let adapter = TronAdapter::new(node, signer.cursors, Arc::<FakeClock>::clone(&clock), &[]);
         adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
@@ -873,7 +891,7 @@ async fn a_key_lifts_the_interval_between_requests_to_the_indexer() {
 
 fn receipt(result: &str) -> String {
     format!(
-        r#"{{"id":"aa","blockNumber":85304915,"blockTimeStamp":1786585812000,
+        r#"{{"id":"{ASKED}","blockNumber":85304915,"blockTimeStamp":1786585812000,
             "result":"{result}","receipt":{{}}}}"#
     )
 }

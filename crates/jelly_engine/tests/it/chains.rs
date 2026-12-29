@@ -12,7 +12,7 @@ use jelly_keypair::test_util::TEST_PHRASE;
 use serde_json::Value;
 use tokio::time::{pause, sleep, timeout};
 
-use crate::common::{Harness, add_synced_address, harness};
+use crate::common::{Harness, add_synced_address, harness, run_pass};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
@@ -243,7 +243,24 @@ async fn bug_a_restore_height_no_block_has_reached_is_refused() {
     );
     assert_eq!(stored().await, birthday, "the height in use stays");
     assert_eq!(harness.builder.builds(), builds, "the scan goes on");
-    set(Some(3_500_000)).await.unwrap();
+    set(Some(3_600_000)).await.expect("nothing says yet how far the chain is");
+
+    harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
+    let state = harness.builder.state(ChainId::Monero);
+    let past = "The newest block Jelly has seen is 3577645.";
+    for (tip, height, refusal) in [
+        (3_577_645, 3_577_645, None),
+        (3_577_645, 3_590_000, Some(past)),
+        // A node that is still syncing.
+        (1_000_000, 3_590_000, None),
+    ] {
+        state.tip.store(tip, Ordering::SeqCst);
+        while test_util::tip_height(&harness.engine, ChainId::Monero) != Some(tip) {
+            run_pass(&harness, ChainId::Monero).await;
+        }
+        let refused = set(Some(height)).await.err().map(|error| error.to_string());
+        assert_eq!(refused.as_deref(), refusal, "{height} at {tip}");
+    }
 }
 
 #[tokio::test]

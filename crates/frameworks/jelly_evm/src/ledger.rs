@@ -177,16 +177,25 @@ impl Ledger {
 
     /// The balance already reflects the sends below `mined_nonce`. Only one transaction can take
     /// a nonce, so each nonce counts for the dearest of its sends.
+    ///
+    /// One above both `nonce` and the first nonce that nothing fills can't be mined, so it takes
+    /// nothing.
     pub(crate) fn outgoing(
         &self,
         from: Address,
         asset: AssetId,
         mined_nonce: u64,
-        replaced_nonce: u64,
+        node_pending: u64,
+        nonce: u64,
     ) -> Result<Outgoing, EvmError> {
+        let mut hole = self.next_nonce(from, node_pending);
+        if hole == nonce {
+            hole = self.next_nonce(from, nonce.saturating_add(1));
+        }
+        let reachable = mined_nonce..=hole.max(nonce);
         let mut by_nonce: BTreeMap<u64, (u128, u128)> = BTreeMap::new();
         for (entry, envelope) in self.outbound(from, None) {
-            if entry.nonce < mined_nonce || entry.nonce == replaced_nonce {
+            if !reachable.contains(&entry.nonce) || entry.nonce == nonce {
                 continue;
             }
             let is_payment = entry.calldata.is_none() && entry.to != from;
@@ -351,6 +360,16 @@ impl Ledger {
                 entry.sent().map(|envelope| InFlight { txid: envelope.txid, from: entry.from })
             })
             .collect()
+    }
+
+    pub(crate) fn has_fresh_send(&self, now_unix_secs: i64) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.is_sent()
+                && entry.landing.is_none()
+                && entry
+                    .signed_unix_secs
+                    .is_some_and(|signed| (0..12).contains(&now_unix_secs.saturating_sub(signed)))
+        })
     }
 
     pub(crate) fn was_sent(&self, txid: B256) -> bool {

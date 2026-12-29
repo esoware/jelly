@@ -428,16 +428,21 @@ async fn bug_a_send_priced_with_no_fee_source_answering_says_so() {
     assert!(warning.starts_with("The current network fees could not be read."), "{warning}");
 }
 
-/// 1500 sat/vB is where Electrum stops too.
+/// 1500 sat/vB is where Electrum stops too. What a server's node takes at the least counts up to 50
+/// sat/vB, or up to the dearest rate the fee service names.
 #[tokio::test]
 async fn bug_a_server_never_names_a_price_without_end() {
-    let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &[50_000_000]).await;
     let floors = r#"{"mempoolminfee":1,"minrelaytxfee":1,"incrementalrelayfee":1}"#;
-    for (method, answer) in [(Method::EstimateFee, "1"), (Method::MempoolInfo, floors)] {
+    let service = || Setup::with_fees(&BITCOIN, Arc::new(FakeFeeApi::answering(recommended())));
+    for (setup, method, answer, limit) in [
+        (Setup::on(&BITCOIN), Method::EstimateFee, "1", kwu(375_000)),
+        (Setup::on(&BITCOIN), Method::MempoolInfo, floors, kwu(12_500)),
+        (service(), Method::MempoolInfo, floors, recommended().fastest),
+    ] {
+        let (harness, wallet) = synced(setup, ScriptKind::P2wpkh, &[50_000_000]).await;
         harness.serve(method, answer);
-        harness.clock.advance(Duration::from_secs(60));
         let quote = quote_over(&harness, &wallet).await.unwrap();
-        assert_eq!(quoted_rate(&quote), kwu(375_000), "{method}");
+        assert_eq!(quoted_rate(&quote), limit, "{method}");
     }
 }
 
@@ -502,7 +507,7 @@ async fn a_level_names_the_blocks_its_own_source_aims_at() {
 #[tokio::test]
 async fn a_flat_market_still_asks_what_its_node_takes() {
     for (params, stated, floor) in
-        [(BITCOIN_CASH, "0.00002", "2"), (DOGECOIN, "0.002", "200"), (DOGECOIN, "9", "900000")]
+        [(BITCOIN_CASH, "0.00002", "2"), (DOGECOIN, "0.002", "200"), (DOGECOIN, "9", "50000")]
     {
         let harness = Harness::new(Setup::on(&params));
         harness.serve(Method::ServerVersion, r#"["ElectrumX 1.16.0","1.4"]"#);

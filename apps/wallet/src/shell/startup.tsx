@@ -93,7 +93,7 @@ export function StartupFailed({ message }: StartupFailedProps) {
             description={message}
             callout={
                 <Callout tone="danger" heading="No wallet was opened">
-                    Your wallet files are unchanged. Check the log for details, then restart Jelly.
+                    Your key files are unchanged. Check the log for details, then restart Jelly.
                 </Callout>
             }
         >
@@ -161,9 +161,10 @@ function DatabaseRebuiltDialog({ rebuilt }: DatabaseRebuiltDialogProps) {
                 <DialogBody>
                     <Callout tone="warn" heading="Add your addresses again">
                         Your key files are still on this device. Unlock each wallet with its
-                        password, add its addresses, and import its standalone keys again. Jelly
-                        will then reload its balances and history. A payment you sent just before
-                        can still go through.
+                        password, add its addresses, and import the standalone keys you exported.
+                        Jelly will then reload its balances and history. A key you never exported is
+                        only in the file of its wallet, so do not delete the wallet or the file. A
+                        payment you sent just before can still go through.
                     </Callout>
 
                     <FileLocation label="Old database" path={rebuilt.movedTo} />

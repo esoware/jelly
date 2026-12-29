@@ -11,6 +11,7 @@ import { FeeSection, useFeeQuote } from "@/features/wallet/fee.tsx"
 import { ReviewStep } from "@/features/wallet/send-review.tsx"
 import { useSend } from "@/features/wallet/send-state.ts"
 import type {
+    Amount,
     ChainId,
     FeeSelection,
     FiatCurrency,
@@ -212,6 +213,35 @@ function TxCopyFact({ label, values, name }: TxCopyFactProps) {
     )
 }
 
+interface TxCostProps {
+    label: string
+    row: TxEntry
+    amount: Amount
+}
+
+function TxCost({ label, row, amount }: TxCostProps) {
+    const { currency, isPreviousDay } = useTxFiat(row)
+    const native = nativeAsset(assetChain(row.asset))
+    const historicalPrice = useHistoricalPrice(
+        native,
+        currency,
+        isPreviousDay ? row.timestampUnixSecs : null,
+    )
+    const historicalValue = fiatValue(amount, assetDecimals(native), historicalPrice)
+    return (
+        <TxFact label={label}>
+            <CryptoAmount amount={amount} asset={native} hasFiat={!isPreviousDay} />
+            {historicalValue === null ? null : (
+                <FiatValue
+                    value={historicalValue}
+                    currency={currency}
+                    notice={HISTORICAL_PRICE_NOTICE}
+                />
+            )}
+        </TxFact>
+    )
+}
+
 function statusText(row: TxEntry, chain: ChainId): string {
     return row.isUnseen
         ? UNSEEN_LABEL
@@ -244,8 +274,6 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
         successToast: "The payment was sent again",
     })
     const fiat = useTxFiat(row)
-    const hasFeeFiat = !fiat.isPreviousDay
-    const native = nativeAsset(chain)
     const ownAddresses = useQuery(addressQueries.list(chain))
     const ownRows = ownAddresses.data ?? []
     function addressesOf(ids: readonly number[]): string[] {
@@ -304,14 +332,10 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
             ) : null}
             {height === null ? null : <TxFact label="Block">{String(height)}</TxFact>}
             {row.fee === null || row.outcome === "replaced" ? null : (
-                <TxFact label="Network fee">
-                    <CryptoAmount amount={row.fee} asset={native} hasFiat={hasFeeFiat} />
-                </TxFact>
+                <TxCost label="Network fee" row={row} amount={row.fee} />
             )}
             {row.rent === null ? null : (
-                <TxFact label="Token account rent">
-                    <CryptoAmount amount={row.rent} asset={native} hasFiat={hasFeeFiat} />
-                </TxFact>
+                <TxCost label="Token account rent" row={row} amount={row.rent} />
             )}
             {fiat.currentValue === null && fiat.historicalValue === null ? null : (
                 <>
@@ -571,7 +595,12 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
     )
     if (flow.isReviewing) {
         step = "review"
-        content = <ReviewStep flow={flow} />
+        content = (
+            <ReviewStep
+                flow={flow}
+                isReturningCoins={replacement === "cancel" && chainMeta(chain).canPoolSources}
+            />
+        )
     } else if (replacement !== null && (flow.isBusy || isPendingSend(row))) {
         step = "fee"
         content = (

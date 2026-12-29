@@ -1,5 +1,6 @@
 use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
+use crate::address::{address_of, script_pubkey};
 use crate::config::CHAIN;
 use crate::fee::conventional_fee;
 use crate::payload::Payment;
@@ -10,12 +11,13 @@ pub(crate) fn zec(zat: u64) -> String {
 
 pub(crate) fn of(payment: &Payment) -> TxPreview {
     let mut warnings = Vec::new();
-    if payment.to.starts_with("u1") {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            "This pays the transparent receiver of the unified address, so the addresses and \
-             amount are public.",
-        ));
+    let paid = script_pubkey(&payment.to).and_then(|script| address_of(&script));
+    if let Some(paid) = paid.filter(|paid| *paid != payment.to) {
+        let text = format!(
+            "This pays the transparent address {paid}, which Activity shows instead. The addresses \
+             and amount are public."
+        );
+        warnings.push(TxWarning::new(TxWarningKind::Note, text));
     }
     if payment.dropped_change_zat > 0 {
         warnings.push(TxWarning::new(

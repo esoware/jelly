@@ -50,6 +50,9 @@ impl Replacing {
         let price = self.price(fee)?;
         let paid = self.original.amount;
         let is_send_max = self.original.is_send_max;
+        let is_cancel = self.original.to == self.original.from
+            && paid.is_zero()
+            && self.original.calldata.is_none();
         Ok(Draft {
             from_address_id: self.from_address_id,
             to: Ok(self.original.to),
@@ -58,7 +61,7 @@ impl Replacing {
             amount: if is_send_max { SendAmount::Max } else { SendAmount::Exact { value: paid } },
             at_most: is_send_max.then_some(paid),
             overrides: Overrides { calldata: self.original.calldata, ..price },
-            is_cancel: false,
+            is_cancel,
             original_gas_limit: self.gas_limit,
         })
     }
@@ -89,7 +92,7 @@ impl FeeBump for EvmAdapter {
 
     async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
         let draft = self.replacing(txid)?.speed_up(&self.tokens, fee)?;
-        let replaces = Some(ReplacedTx { txid: txid.clone(), is_canceled: false });
+        let replaces = Some(ReplacedTx { txid: txid.clone(), is_canceled: draft.is_cancel });
         Ok(UnsignedTx { replaces, ..self.prepare(&draft).await? })
     }
 }

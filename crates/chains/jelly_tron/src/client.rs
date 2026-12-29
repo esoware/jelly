@@ -24,9 +24,6 @@ use crate::rpc::{
 /// 65,536, a little over two days.
 const KEPT_MILLIS: i64 = 86_400_000;
 
-/// A node this far behind has stopped. A block comes every three seconds.
-const STALE_HEAD_MILLIS: i64 = 120_000;
-
 /// So deep, a node a minute behind has the block, and no fork drops it.
 const REFERENCE_DEPTH: u64 = 19;
 
@@ -55,23 +52,26 @@ impl TronClient {
         Self { node, contracts: Mutex::new(HashMap::new()) }
     }
 
-    /// The newest one if all are old, since a wallet with a wrong clock still has balances.
+    /// The newest one if none fits the clock, since a wallet with a wrong clock still has balances.
     pub(crate) async fn newest_head(
         &self,
         clock: &dyn Clock,
         left_out: Option<&EndpointLabel>,
     ) -> Result<Head, TronError> {
         let now_millis = clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
-        let timestamp_millis = now_millis.map_or(i64::MIN, |now| now - STALE_HEAD_MILLIS);
-        let request = Request::now_block().wanting(Wanted::HeadSince { timestamp_millis });
-        self.head(&request.but(left_out)).await
+        let wanted =
+            now_millis.map_or(Wanted::Anything, |now_millis| Wanted::HeadNear { now_millis });
+        self.head(&Request::now_block().wanting(wanted).but(left_out)).await
     }
 
     /// The block a send names. The head stands in for one its endpoint doesn't have.
     pub(crate) async fn reference_block(&self, head: &Head) -> BlockRef {
         let number = head.block.number.saturating_sub(REFERENCE_DEPTH);
         let read = self.head(&Request::block(number)).await.map(|read| read.block);
-        read.ok().filter(|block| block.number == number).unwrap_or(head.block)
+        let is_it = |block: &BlockRef| {
+            block.number == number && block.timestamp_millis <= head.block.timestamp_millis
+        };
+        read.ok().filter(is_it).unwrap_or(head.block)
     }
 
     async fn head(&self, request: &Request) -> Result<Head, TronError> {

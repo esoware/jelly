@@ -42,9 +42,12 @@ pub(crate) struct CommitmentQuery {
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct AccountQuery {
     pub(crate) encoding: Encoding,
     pub(crate) commitment: Commitment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -72,6 +75,8 @@ pub(crate) struct TxQuery {
     pub(crate) encoding: Encoding,
     pub(crate) commitment: Commitment,
     pub(crate) max_supported_transaction_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

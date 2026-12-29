@@ -133,6 +133,11 @@ impl ChainEntry for XrpEntry {
         input: &str,
         _password: Option<&SecretText>,
     ) -> Result<ImportedKey, KeyError> {
+        if let Some(("ED" | "ed", key)) = input.trim().split_at_checked(2)
+            && is_secret_hex(key)
+        {
+            return Err(KeyError::Ed25519Unsupported { chain: CHAIN });
+        }
         let secret = if is_family_seed(input) {
             family_seed_key(input)?
         } else {

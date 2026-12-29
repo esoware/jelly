@@ -250,8 +250,16 @@ impl WalletEngine {
         let now_unix_secs = self.inner.clock.now_secs().ok();
         let reached =
             now_unix_secs.and_then(|now| self.inner.table.entry(chain).height_range_at(now));
-        if height.zip(reached).is_some_and(|(height, reached)| height > *reached.end()) {
-            return Err(CoreError::invalid_input("This block does not exist yet."));
+        if let Some((height, reached)) = height.zip(reached) {
+            // A node that is still syncing reports an old tip.
+            let tip = self.inner.chains.status.tips().get(&chain).copied();
+            let tip = tip.filter(|tip| tip >= reached.start());
+            if height > tip.unwrap_or_else(|| *reached.end()) {
+                return Err(CoreError::invalid_input(tip.map_or_else(
+                    || String::from("This block does not exist yet."),
+                    |tip| format!("The newest block Jelly has seen is {tip}."),
+                )));
+            }
         }
         let patch = ChainStatePatch {
             restore_height: Patch::set_or_clear(height),

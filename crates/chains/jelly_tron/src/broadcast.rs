@@ -104,7 +104,11 @@ impl BroadcastCode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BroadcastReply {
-    Accepted { txid: Option<String> },
+    Accepted {
+        txid: Option<String>,
+        /// java-tron answers so for an ID it has seen, whether or not it kept the transaction.
+        is_repeat: bool,
+    },
     Refused(Rejection),
 }
 
@@ -117,11 +121,12 @@ impl BroadcastReply {
             (_, Some(code)) => {
                 let code = BroadcastCode::classify(code);
                 if code.is_accepted() {
-                    return Ok(Self::Accepted { txid: reply.txid });
+                    let is_repeat = code == BroadcastCode::DupTransactionError;
+                    return Ok(Self::Accepted { txid: reply.txid, is_repeat });
                 }
                 Ok(Self::Refused(code.into_rejection(reply.message.as_deref())))
             }
-            (Some(true), None) => Ok(Self::Accepted { txid: reply.txid }),
+            (Some(true), None) => Ok(Self::Accepted { txid: reply.txid, is_repeat: false }),
             (_, None) => Ok(Self::Refused(
                 BroadcastCode::OtherError.into_rejection(reply.message.as_deref()),
             )),

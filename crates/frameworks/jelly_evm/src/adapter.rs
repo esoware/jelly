@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
@@ -16,6 +17,7 @@ use jelly_core::{
 use jelly_net::{Pool, WsClient, WsSubscription};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::sleep;
 
 use self::draft::Draft;
 use crate::client::EvmClient;
@@ -29,6 +31,9 @@ use crate::sync::{self, Carried, PassInputs};
 use crate::token::TokenTable;
 use crate::watched::{self, Watched};
 use crate::{address, send, sent_set, sign};
+
+/// How soon a pass looks for a send just made, on a network that mines faster than passes run.
+const EARLY_LOOK: Duration = Duration::from_secs(2);
 
 pub struct EvmAdapter {
     params: &'static EvmParams,
@@ -255,6 +260,15 @@ impl ChainAdapter for EvmAdapter {
     }
 
     async fn wait_activity(&self) {
+        if self.pass.lock().await.is_behind {
+            return;
+        }
+        if Duration::from_millis(self.params.block_millis) < self.params.watch_floor
+            && self.clock.now_secs().is_ok_and(|now| self.ledger.lock().has_fresh_send(now))
+        {
+            sleep(EARLY_LOOK).await;
+            return;
+        }
         let Some(pushes) = self.pushes.as_ref() else {
             pending::<()>().await;
             return;

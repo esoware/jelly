@@ -253,6 +253,7 @@ impl Pass<'_> {
                 }
             }
         };
+        self.states.ask_again(self.entry.address_id, token);
         cursor.learn(token, &wallet, answered);
         Ok(())
     }

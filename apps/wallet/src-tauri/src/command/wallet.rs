@@ -188,6 +188,7 @@ mod tests {
                 restore_heights: BTreeMap::new(),
                 poll_secs: BTreeMap::new(),
                 enabled_chains: Vec::new(),
+                standalone_key_count: 0,
             },
             phrase: Zeroizing::new(String::from(MARKER_PHRASE)),
         }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use jelly_core::{AssetId, EndpointLabel};
+use jelly_core::{AssetId, EndpointLabel, FailureKind};
 use jelly_net::{NetError, WsSubscription};
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -35,8 +35,11 @@ pub(crate) const READ_COMMITMENT: Commitment = Commitment::Confirmed;
 /// History is stored for good, so it waits for rooted blocks.
 const HISTORY_COMMITMENT: Commitment = Commitment::Finalized;
 
-const ACCOUNT_QUERY: AccountQuery =
-    AccountQuery { encoding: Encoding::Base64, commitment: READ_COMMITMENT };
+const ACCOUNT_QUERY: AccountQuery = AccountQuery {
+    encoding: Encoding::Base64,
+    commitment: READ_COMMITMENT,
+    min_context_slot: None,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -138,9 +141,8 @@ impl SolanaClient {
         tokens: &[SolanaToken],
         least_slot: u64,
     ) -> Result<Vec<Holdings>, SolanaError> {
-        // An owner's token accounts are read in one batch with it, which fails over as a whole.
-        let query =
-            CommitmentQuery { commitment: READ_COMMITMENT, min_context_slot: Some(least_slot) };
+        let min_context_slot = Some(least_slot);
+        let query = CommitmentQuery { commitment: READ_COMMITMENT, min_context_slot };
         let reads: Vec<(&Pubkey, Option<SolanaToken>)> = owners
             .iter()
             .flat_map(|owner| {
@@ -155,7 +157,7 @@ impl SolanaClient {
                 .iter()
                 .map(|(owner, token)| match token {
                     None => RpcCall::new(Method::GetBalance, &(owner.to_string(), query)),
-                    Some(token) => account_call(&token.account_of(owner)),
+                    Some(token) => account_call(&token.account_of(owner), min_context_slot),
                 })
                 .collect();
             let answered = self.node.batch(&calls).await?;
@@ -178,10 +180,12 @@ impl SolanaClient {
     pub(crate) async fn accounts(
         &self,
         addresses: &[Pubkey],
+        least_slot: Option<u64>,
     ) -> Result<Vec<Option<RawAccount>>, SolanaError> {
         let mut accounts = Vec::with_capacity(addresses.len());
         for addresses in addresses.chunks(self.batch_size) {
-            let calls: Vec<RpcCall> = addresses.iter().map(account_call).collect();
+            let calls: Vec<RpcCall> =
+                addresses.iter().map(|address| account_call(address, least_slot)).collect();
             let answered = self.node.batch(&calls).await?;
             for index in 0..calls.len() {
                 accounts.push(account_at(&answered, index)?);
@@ -200,13 +204,13 @@ impl SolanaClient {
         let mut calls = vec![
             RpcCall::blockhash(READ_COMMITMENT, block_height),
             RpcCall::new(Method::GetBalance, &(route.payer.to_string(), query)),
-            account_call(&route.recipient),
+            account_call(&route.recipient, None),
         ];
         if let Leg::Token { token, source, destination } = route.leg {
-            calls.push(account_call(&destination));
-            calls.push(account_call(&source));
+            calls.push(account_call(&destination, None));
+            calls.push(account_call(&source, None));
             if token.is_token_2022() {
-                calls.push(account_call(&token.mint()));
+                calls.push(account_call(&token.mint(), None));
             }
         }
         let statuses_index = calls.len();
@@ -462,17 +466,26 @@ impl SolanaClient {
     /// `meta.fee` already includes the priority fee.
     pub(crate) async fn transaction(
         &self,
-        signature: &str,
+        row: &SignatureRow,
         source: Source,
     ) -> Result<Option<TransactionRow>, SolanaError> {
         let query = TxQuery {
             encoding: Encoding::JsonParsed,
             commitment: HISTORY_COMMITMENT,
             max_supported_transaction_version: 1,
+            min_context_slot: (source == Source::Any).then_some(row.slot),
         };
-        let call = RpcCall::new(Method::GetTransaction, &(signature, query));
+        let call = RpcCall::new(Method::GetTransaction, &(&row.signature, query));
         let answered = match source {
-            Source::Any => self.node.call(&call).await?,
+            Source::Any => match self.node.call(&call).await {
+                // Every endpoint that answers is still behind the row.
+                Err(NetError::AllFailed { attempts, .. })
+                    if attempts.iter().any(|attempt| attempt.kind == FailureKind::MissingData) =>
+                {
+                    return Ok(None);
+                }
+                answered => answered?,
+            },
             Source::Archive => self.node.archive(&[call]).await?,
         };
         Ok(answered.decode()?)
@@ -483,8 +496,9 @@ pub(crate) fn account_subscription(account: &Pubkey) -> WsSubscription {
     WsSubscription::new("accountSubscribe", serde_json::json!([account.to_string(), ACCOUNT_QUERY]))
 }
 
-fn account_call(account: &Pubkey) -> RpcCall {
-    RpcCall::new(Method::GetAccountInfo, &(account.to_string(), ACCOUNT_QUERY))
+fn account_call(account: &Pubkey, min_context_slot: Option<u64>) -> RpcCall {
+    let query = AccountQuery { min_context_slot, ..ACCOUNT_QUERY };
+    RpcCall::new(Method::GetAccountInfo, &(account.to_string(), query))
 }
 
 fn signatures_call(

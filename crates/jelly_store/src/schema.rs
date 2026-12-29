@@ -232,7 +232,6 @@ ALTER TABLE wallet_chain_state ADD COLUMN is_history_complete INTEGER NOT NULL D
 /// a missing one that nobody looked. TON's servers name no block, so its heights stand in for one.
 const V6: &str = "
 ALTER TABLE balances ADD COLUMN held TEXT NOT NULL DEFAULT '{}';
-ALTER TABLE contacts ADD COLUMN reference TEXT NOT NULL DEFAULT '';
 ALTER TABLE txs ADD COLUMN has_stand_in_height INTEGER NOT NULL DEFAULT 0
   CHECK (has_stand_in_height IN (0,1));
 ALTER TABLE txs ADD COLUMN replaced_txid TEXT;
@@ -240,6 +239,24 @@ ALTER TABLE txs ADD COLUMN is_cancel INTEGER NOT NULL DEFAULT 0 CHECK (is_cancel
 ALTER TABLE txs ADD COLUMN reference TEXT;
 ALTER TABLE txs ADD COLUMN call TEXT;
 UPDATE txs SET has_stand_in_height = 1 WHERE chain = 'ton' AND height IS NOT NULL;
+
+ALTER TABLE contacts RENAME TO contacts_v5;
+CREATE TABLE contacts (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  wallet_id  INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+  chain      TEXT    NOT NULL,
+  address    TEXT    NOT NULL,
+  reference  TEXT    NOT NULL DEFAULT '',
+  name       TEXT    NOT NULL CHECK (length(name) > 0),
+  note       TEXT,
+  created_at INTEGER NOT NULL,
+  UNIQUE (wallet_id, chain, address, reference)
+) STRICT;
+INSERT INTO contacts (id, wallet_id, chain, address, name, note, created_at)
+  SELECT id, wallet_id, chain, address, name, note, created_at FROM contacts_v5;
+DELETE FROM sqlite_sequence WHERE name = 'contacts';
+UPDATE sqlite_sequence SET name = 'contacts' WHERE name = 'contacts_v5';
+DROP TABLE contacts_v5;
 ";
 
 /// Drops the balance-delta placeholders that earlier builds stored beside the transaction they

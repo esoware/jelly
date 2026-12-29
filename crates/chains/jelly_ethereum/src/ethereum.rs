@@ -53,7 +53,7 @@ pub const PARAMS: EvmParams = EvmParams {
     max_tx_gas: Some(16_777_216),
     // Covers a short reorg and a public node lagging the one that reported the tip.
     confirmations_target: 12,
-    reads_balances_at_tip: false,
+    balance_depth_blocks: None,
     log_window_blocks: 1_000,
     // LINK's deployment, the oldest supported contract.
     backfill_floor: 4_281_611,

@@ -9,6 +9,9 @@ use tempfile::NamedTempFile;
 
 use crate::error::VaultError;
 
+const STAGED_PREFIX: &str = ".jelly-";
+const STAGED_SUFFIX: &str = ".tmp";
+
 pub(crate) fn create(destination: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let directory = parent_of(destination);
     let staged = stage(directory, bytes).map_err(|error| VaultError::io(destination, error))?;
@@ -35,6 +38,19 @@ pub fn replace_file(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Best effort. Only a write that never finished leaves one.
+pub fn remove_leftovers(directory: &Path) {
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let is_staged = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(STAGED_PREFIX) && name.ends_with(STAGED_SUFFIX));
+        if is_staged {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub(crate) fn remove_if_present(path: &Path) -> Result<(), VaultError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -55,7 +71,7 @@ fn stage(directory: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     directories.create(directory)?;
 
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".jelly-").suffix(".tmp");
+    builder.prefix(STAGED_PREFIX).suffix(STAGED_SUFFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

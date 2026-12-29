@@ -781,7 +781,9 @@ mod tests {
             .filter_map(|&(currency, price)| kraken_rate_key(currency).map(|key| (key, price)));
         let entries: Vec<String> = coins
             .chain(pairs)
-            .map(|(key, price)| format!("\"{key}\":{{\"c\":[\"{price}\",\"1.0\"]}}"))
+            .map(|(key, price)| {
+                format!(r#""{key}":{{"c":["{price}"],"b":["{price}"],"a":["{price}"]}}"#)
+            })
             .collect();
         format!("{{\"error\":[],\"result\":{{{}}}}}", entries.join(","))
     }

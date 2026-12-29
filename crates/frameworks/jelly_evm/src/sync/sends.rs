@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{AssetId, Deadline, TxId, TxRecord, TxRetraction, WalletEvent, confirmations};
+use jelly_core::{AssetId, TxId, TxRecord, TxRetraction, WalletEvent, confirmations};
 
 use super::balances::Explained;
 use super::{Carried, PassInputs, TARGET, name_placeholder, store_cursor};
@@ -224,7 +224,7 @@ pub(super) async fn poll_sends(
         cursors,
         &in_flight.into_iter().zip(receipts).collect::<Vec<_>>(),
         recheck.as_ref(),
-        &mut carried.replaced_at,
+        carried,
         tip,
     );
     credits.extend(new_credits);
@@ -399,12 +399,13 @@ fn would_be_found(
 fn judge(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
-    cursors: &BTreeMap<i64, ScanCursor>,
+    cursors: &mut BTreeMap<i64, ScanCursor>,
     polled: &[(InFlight, Option<Receipt>)],
     recheck: Option<&Recheck>,
-    replaced_at: &mut HashMap<B256, Deadline>,
+    carried: &mut Carried,
     tip: u64,
 ) -> Verdicts {
+    let Carried { indexing_by_address, replaced_at, .. } = carried;
     let chain = inputs.params.chain;
     let target = inputs.params.confirmations_target;
     let unix_secs = inputs.clock.now_secs().ok();
@@ -457,6 +458,12 @@ fn judge(
         let is_forgotten = is_nonce_taken
             && place == Some(Place::Nowhere)
             && !would_be_found(tracked, inputs.params, unix_secs, tip);
+        let indexing = indexing_by_address.get(&address_id);
+        let listed = indexing.and_then(|indexing| indexing.mined_at_nonce.get(&tracked.nonce));
+        // An earlier run can have read past what took the nonce, so the first pass starts over.
+        if is_forgotten && indexing.is_none() {
+            cursors.entry(address_id).or_default().is_indexed = false;
+        }
         let is_still_mined = is_forgotten || matches!(place, Some(Place::Block(_)));
         if observed == Observation::Unlanded && !is_still_mined {
             tracing::warn!(
@@ -477,7 +484,10 @@ fn judge(
                 .entry(entry.txid)
                 .or_insert_with(|| inputs.clock.deadline_in(REPLACED_AFTER))
                 .is_expired(inputs.clock);
-        if landed_deep.contains(&(tracked.from, tracked.nonce)) || has_waited {
+        if landed_deep.contains(&(tracked.from, tracked.nonce))
+            || has_waited
+            || (is_forgotten && listed.is_some_and(|txid| *txid != entry.txid))
+        {
             verdicts.retired.push((entry.txid, None));
             verdicts.records.push(record::of_replaced(tracked, address_id, entry.txid));
             verdicts.retractions.extend(income_retraction(watched, tracked, entry.txid));

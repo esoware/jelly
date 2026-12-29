@@ -31,7 +31,7 @@ type FeeEstimate =
     | { status: "unquotable" }
     | { status: "estimating" }
     | { status: "quoted"; quote: FeeQuote }
-    | { status: "failed"; message: string; isRefused: boolean }
+    | { status: "failed"; message: string; isRefused: boolean; isUnderfunded: boolean }
 
 interface FeeQuoteState {
     estimate: FeeEstimate
@@ -69,6 +69,7 @@ export function useFeeQuote(
             status: "failed",
             message: describeFailure(result.error),
             isRefused: hasCode(result.error, "invalid_input"),
+            isUnderfunded: hasCode(result.error, "insufficient_funds"),
         }
     } else if (isQuotable) {
         estimate =

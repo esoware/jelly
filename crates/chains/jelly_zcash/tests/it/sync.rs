@@ -370,14 +370,15 @@ async fn bug_every_balance_shows_before_a_long_history_is_read() {
     let node = Node::new();
     seed_rewards(&node, 80);
     node.state.lock().page_size = 1;
-    node.state.lock().address_history.insert(RECIPIENT.to_owned(), Vec::new());
     let adapter = paced(&node);
-    let second = WatchedAddressBuilder::new(2, CHAIN, RECIPIENT).build();
-    adapter.set_watch_set(&[watched(), second]).await.unwrap();
+    let mut addresses = crowd(&node, 3);
+    node.state.lock().refused_address = Some(RECIPIENT.to_owned());
+    addresses.insert(1, WatchedAddressBuilder::new(4, CHAIN, RECIPIENT).build());
+    adapter.set_watch_set(&addresses).await.unwrap();
     let sink = FakeEventSink::new();
     timed_pass(&node, &adapter, &sink).await.unwrap();
     let shown: Vec<i64> = balances(&sink.drain()).into_iter().map(|(id, ..)| id).collect();
-    assert_eq!(shown, [1, 2]);
+    assert_eq!(shown, [1, 2, 3], "the servers refuse the address between them");
 }
 
 #[tokio::test]

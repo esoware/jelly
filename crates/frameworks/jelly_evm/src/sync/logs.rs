@@ -116,10 +116,11 @@ pub(super) async fn log_history(
     cursors: &mut BTreeMap<i64, ScanCursor>,
     tip: u64,
     mut size: WindowSize,
-) -> WindowSize {
+) -> (WindowSize, bool) {
     let params = inputs.params;
     let floor = inputs.tokens.first_block(params);
     let native = params.has_native_transfer_logs.then(|| params.native());
+    let mut is_behind = false;
     for group in groups(watched, cursors) {
         let mut cursor = group.cursor;
         let mut forward_left = inputs.config.max_forward_windows;
@@ -185,6 +186,8 @@ pub(super) async fn log_history(
                             }
                             // A node short of the window's end leaves the rest to the next pass.
                             forward_left = if reached < window.to { 0 } else { forward_left - 1 };
+                            is_behind |=
+                                reached == window.to && tip - reached > params.log_window_blocks;
                             overlap = 0;
                             let to = cursor.forward_to.map_or(reached, |done| done.max(reached));
                             cursor.apply(Window { to, ..window });
@@ -232,7 +235,7 @@ pub(super) async fn log_history(
             size = size.grow();
         }
     }
-    size
+    (size, is_behind)
 }
 
 async fn emit(

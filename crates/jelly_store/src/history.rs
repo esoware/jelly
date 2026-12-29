@@ -10,6 +10,8 @@ use crate::tx::{HEIGHT, TX};
 
 /// An unmined row reports `sort_time` as its timestamp, so it shows a first-seen time even
 /// when no sighting had one or a reorg cleared its block time.
+///
+/// So does a balance change, which 0.5.0 stored without a time.
 macro_rules! columns {
     () => {
         "t.address_id AS address_id, t.chain AS chain, t.asset AS asset, t.txid AS txid, \
@@ -18,7 +20,8 @@ macro_rules! columns {
          t.pays_for AS pays_for, t.replaced_txid AS replaced_txid, t.is_cancel AS is_cancel, \
          t.reference AS reference, t.call AS call, t.height AS height, \
          t.has_stand_in_height AS has_stand_in_height, \
-         CASE WHEN t.height IS NULL THEN t.sort_time ELSE t.timestamp END AS timestamp"
+         CASE WHEN t.height IS NULL OR t.detection = 'balance_delta' AND t.outcome = 'unknown' \
+           THEN t.sort_time ELSE t.timestamp END AS timestamp"
     };
 }
 
@@ -181,8 +184,8 @@ pub struct TxRow {
     pub call: Option<TxCall>,
     pub height: Option<u64>,
     pub has_stand_in_height: bool,
-    /// The block time, or for an unmined row the first-seen time. `None` only for a mined
-    /// row with an unknown block time.
+    /// The block time, or for an unmined row or a balance change the first-seen time. `None`
+    /// only for a mined row with an unknown block time.
     pub timestamp_unix_secs: Option<i64>,
 }
 

@@ -111,7 +111,9 @@ impl HistoryApi for FakeHistory {
         _clock: &dyn Clock,
     ) -> Result<HistoryPage<NativeRow>, EvmError> {
         self.read(address, start_block)?;
-        Ok(self.page(self.native.lock().clone()))
+        let mut rows = self.native.lock().clone();
+        rows.retain(|row| row.block_number >= start_block);
+        Ok(self.page(rows))
     }
 
     async fn tokens(

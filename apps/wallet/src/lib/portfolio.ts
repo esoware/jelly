@@ -18,6 +18,7 @@ export const HELD_LABELS: Record<HeldReason, string> = {
     sending: "being sent",
     reserve: "kept as the account reserve",
     staked: "staked",
+    other_account: "in another token account, which Jelly cannot send from",
 }
 
 export function spendableAmount({ amount, held }: BalanceRecord): bigint {

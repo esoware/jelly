@@ -271,7 +271,15 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
                 </Field>
 
                 {form.passphrasePolicy === "none" ? null : (
-                    <Field label="Enter passphrase" error={errors.passphrase}>
+                    <Field
+                        label="Enter passphrase"
+                        error={errors.passphrase}
+                        hint={
+                            form.passphrase === form.passphrase.trim()
+                                ? undefined
+                                : "The space at the start or end is part of this passphrase."
+                        }
+                    >
                         <PasswordInput
                             autoComplete="off"
                             value={form.passphrase}
@@ -336,7 +344,8 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
             <Callout tone="danger" heading="Keep your seed phrase private">
                 These words can restore your wallet. Back up your passphrase too, if you use one.
                 You can view the phrase again in Security settings with your password. Most other
-                Monero wallets need the 25-word seed you can export there.
+                Monero wallets need the 25-word seed you can export there. Close any screen sharing
+                before you show the words.
             </Callout>
 
             <div className="-mx-3 min-h-0 flex-1 scroll-y-3">

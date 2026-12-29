@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -48,13 +48,13 @@ impl Horizon {
 #[derive(Debug)]
 pub(super) struct UtxoClient {
     pool: Arc<Pool<ElectrumClient>>,
-    /// The last servers whose chain was old or incomplete while another's wasn't.
-    outdated: Mutex<Vec<EndpointLabel>>,
+    /// Servers whose chain was old or incomplete, or that listed what no server has.
+    pub(super) outdated: Mutex<HashSet<EndpointLabel>>,
 }
 
 impl UtxoClient {
-    pub(super) const fn new(pool: Arc<Pool<ElectrumClient>>) -> Self {
-        Self { pool, outdated: Mutex::new(Vec::new()) }
+    pub(super) fn new(pool: Arc<Pool<ElectrumClient>>) -> Self {
+        Self { pool, outdated: Mutex::default() }
     }
 
     fn standing(&self, endpoint: &Endpoint) -> Standing {
@@ -216,23 +216,20 @@ impl UtxoClient {
                 Err(UtxoError::Net(NetError::set_aside(client.label(), detail)))
             })
             .await;
-        let doubted = doubted.into_inner().into_iter();
+        let doubted = doubted.into_inner();
+        self.outdated.lock().extend(doubted.iter().filter_map(|(server, _)| server.clone()));
         let failure = match whole {
-            Ok(Some(snapshot)) => {
-                let outdated: Vec<EndpointLabel> =
-                    doubted.filter_map(|(server, _)| server).collect();
-                if !outdated.is_empty() {
-                    *self.outdated.lock() = outdated;
-                }
-                return Ok(snapshot);
-            }
+            Ok(Some(snapshot)) => return Ok(snapshot),
             Ok(None) => None,
             Err(error) => Some(error),
         };
-        let best = doubted.min_by_key(|(outdated, snapshot)| {
-            (outdated.is_some(), snapshot.refused.len(), Reverse(snapshot.tip.height))
+        let is_alone = doubted.len() == 1;
+        let best = doubted.into_iter().min_by_key(|(outdated, snapshot)| {
+            let Snapshot { has_lost_history, ref refused, tip, .. } = *snapshot;
+            (outdated.is_some(), has_lost_history, refused.len(), Reverse(tip.height))
         });
         best.map(|(_, snapshot)| snapshot)
+            .filter(|snapshot| !(is_alone && snapshot.has_lost_history))
             .ok_or_else(|| failure.expect("a walk without a snapshot failed"))
     }
 
@@ -274,9 +271,9 @@ impl UtxoClient {
                 let headers = headers.lock();
                 heights.iter().filter(|height| !headers.contains_key(*height)).copied().collect()
             };
-            for batch in missing.chunks(MAX_BATCH) {
-                let served = client.block_headers(batch).await?;
-                headers.lock().extend(batch.iter().copied().zip(served));
+            for batches in missing.chunks(2 * MAX_BATCH) {
+                let served = client.block_headers(batches).await?;
+                headers.lock().extend(batches.iter().copied().zip(served));
             }
             Ok(())
         })

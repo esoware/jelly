@@ -19,6 +19,8 @@ pub(crate) struct Replaced {
     pub(crate) reduced_payment: Option<PaymentReduction>,
     /// Nobody gets paid in its place.
     pub(crate) is_canceled: bool,
+    /// The part of the fee that is for the slower transactions it waits on.
+    pub(crate) lift: Amount,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

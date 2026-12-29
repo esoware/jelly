@@ -371,12 +371,11 @@ fn spawn_fetch(
     });
 }
 
-/// Asks another node too, in case the ring node contradicts itself.
+/// The request shows the ring node which coin it denied, so it's asked only if no other answers.
 async fn recheck_indexes(pass: &Pass<'_>, carried: &mut Carried) {
     let doubted = pass.state.lock().doubted();
     for (output, ring_endpoint) in doubted {
-        let mut has_answer = false;
-        for choice in [NodeChoice::Only(&ring_endpoint), NodeChoice::AnyBut(&ring_endpoint)] {
+        for choice in [NodeChoice::AnyBut(&ring_endpoint), NodeChoice::Only(&ring_endpoint)] {
             if pass.deadline.is_expired(pass.clock.as_ref()) {
                 return;
             }
@@ -387,15 +386,15 @@ async fn recheck_indexes(pass: &Pass<'_>, carried: &mut Carried) {
             };
             match answer {
                 Ok(Some(is_corrected)) => {
-                    has_answer = true;
                     if is_corrected {
                         tracing::info!(
                             target: TARGET,
                             height = output.height,
                             "a monero output was placed wrongly on the blockchain; corrected"
                         );
-                        break;
                     }
+                    pass.state.lock().settle_doubt(&output);
+                    break;
                 }
                 Ok(None) => {}
                 Err(error) => tracing::debug!(
@@ -404,9 +403,6 @@ async fn recheck_indexes(pass: &Pass<'_>, carried: &mut Carried) {
                     "a monero output's position could not be checked again"
                 ),
             }
-        }
-        if has_answer {
-            pass.state.lock().settle_doubt(&output);
         }
     }
 }

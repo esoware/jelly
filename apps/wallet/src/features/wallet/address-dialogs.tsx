@@ -18,6 +18,7 @@ import { addressKeys } from "@/query/address.ts"
 import { moneyKeys, moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys, txQueries } from "@/query/tx.ts"
+import { walletKeys } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import {
@@ -44,7 +45,7 @@ import type { DetailRow } from "@/widgets/copyable.tsx"
 import { TypedConfirmDialog } from "@/widgets/dialogs.tsx"
 import { useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
-const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
+const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root, walletKeys.root]
 
 type ScriptChoice = ScriptKind | "default"
 
@@ -165,6 +166,11 @@ export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
     )
 }
 
+const OTHER_WALLET_PATHS: Partial<Record<string, string>> = {
+    "m/44'/501'/0'/0'": "Trust Wallet uses m/44'/501'/0'.",
+    "m/44'/60'/0'/0/0": "The second account of a Ledger is at m/44'/60'/1'/0/0.",
+}
+
 interface CustomPathDialogProps extends DialogStateProps {
     chain: ChainId
 }
@@ -205,7 +211,7 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
             <Field
                 label="Derivation path"
                 error={isRejected ? message : null}
-                hint={`The default path is ${example}.`}
+                hint={`The default path is ${example}. ${OTHER_WALLET_PATHS[example] ?? ""}`}
             >
                 <Input
                     isMono

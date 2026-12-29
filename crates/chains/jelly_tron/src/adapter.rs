@@ -201,7 +201,7 @@ impl ChainAdapter for TronAdapter {
         }
         let deliver = async |_send| match broadcast::deliver(&self.client, tx.raw.as_bytes()).await
         {
-            Ok(BroadcastReply::Accepted { txid: echoed }) => {
+            Ok(BroadcastReply::Accepted { txid: echoed, .. }) => {
                 // Harmless, since follow-up only asks about our own txid.
                 if echoed.is_some_and(|echoed| !echoed.is_empty() && echoed != tx.txid.value()) {
                     tracing::warn!(

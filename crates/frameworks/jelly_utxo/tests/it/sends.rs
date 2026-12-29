@@ -124,6 +124,31 @@ async fn a_refused_payment_is_not_kept_and_gives_its_coin_back() {
     assert_eq!(build(&harness, &wallet, PAYMENT_SAT).await.preview.warnings, []);
 }
 
+/// Only one of the two can confirm, and the review says so.
+#[tokio::test]
+async fn bug_a_payment_that_may_never_have_left_does_not_lock_its_coin() {
+    for params in CHAINS {
+        for coins in [&[FUNDING_SAT][..], &[FUNDING_SAT, FUNDING_SAT]] {
+            let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), coins).await;
+            let first = build(&harness, &wallet, PAYMENT_SAT).await;
+            let signed = sign(&harness, &wallet, &first);
+            send_unclearly(&harness, &signed).await;
+            for has_synced in [false, true] {
+                if has_synced {
+                    harness.sync().await.unwrap();
+                }
+                let next = build(&harness, &wallet, LATER_SAT).await;
+                let spent = |tx: &UnsignedTx| payload(tx).tx.input[0].previous_output;
+                let is_same_coin = spent(&next) == spent(&first);
+                assert_eq!(is_same_coin, coins.len() == 1, "{}", params.chain);
+                let has_warned = has_warned_of(&next, &signed.txid);
+                assert_eq!(has_warned, is_same_coin, "{:?}", next.preview.warnings);
+                harness.adapter.pending_tracker().unwrap().discard(&next).await.unwrap();
+            }
+        }
+    }
+}
+
 /// Nobody lists the payment, so the cancel builds on the wallet's own copy of it.
 #[tokio::test]
 async fn a_canceled_payment_ends_and_cannot_be_sent_again() {

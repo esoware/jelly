@@ -1,19 +1,20 @@
 use std::collections::BTreeSet;
 
 use bitcoin::{Script, Txid};
-use jelly_core::{Amount, FeeRate};
+use jelly_core::{Amount, FeeLevel, FeeRate};
 
 use crate::adapter::market::FeeContext;
 use crate::adapter::watched::{Watched, sources_led_by, sources_of, spenders};
 use crate::build::BuiltTx;
+use crate::cpfp::{Unconfirmed, shortfall};
 use crate::error::UtxoError;
-use crate::fee::check_relay_floor;
+use crate::fee::{check_relay_floor, fee_for};
 use crate::original::Original;
 use crate::params::UtxoParams;
 use crate::replacement::{ReplacementRequest, build_replacement, min_replacement_rate};
 use crate::sent::SentTx;
 use crate::unsettled::Eviction;
-use crate::utxo::Utxo;
+use crate::utxo::{Utxo, sum};
 
 /// How many times the chain's incremental relay fee a fee level adds to what it replaces. Nodes from
 /// before Bitcoin Core 29.1 want that much, and Dogecoin Core's wallet adds it.
@@ -27,6 +28,7 @@ pub(super) struct Replacing {
     recipient: Option<usize>,
     to: String,
     eviction: Eviction,
+    ancestors: Vec<Unconfirmed>,
 }
 
 impl Replacing {
@@ -35,6 +37,7 @@ impl Replacing {
         watched: &[Watched],
         original: Original,
         eviction: Eviction,
+        ancestors: Vec<Unconfirmed>,
         is_cancel: bool,
     ) -> Result<Self, UtxoError> {
         let txid = original.txid();
@@ -72,7 +75,7 @@ impl Replacing {
             params.address_of(paid).ok_or(UtxoError::UnnameableRecipient { txid })?
         };
         let recipient = (!is_cancel).then_some(recipient);
-        Ok(Self { original, sources, recipient, to, eviction })
+        Ok(Self { original, sources, recipient, to, eviction, ancestors })
     }
 
     /// The least a fee level pays. A custom rate can be as low as the node takes.
@@ -121,6 +124,11 @@ impl Replacing {
             let minimum = min_replacement_rate(incremental, &self.original, Amount::ZERO)?;
             check_relay_floor(params, rate, minimum.max(fee_context.relay_floor))?;
         }
+        // A rate that only outbids says nothing about what an ancestor should pay.
+        let package_rate = rate.min(fee_context.level(FeeLevel::Fast));
+        let weight = self.original.weight();
+        let lift = sum([shortfall(&self.ancestors, package_rate), fee_for(package_rate, weight)])
+            .saturating_sub(fee_for(rate, weight));
         let request = ReplacementRequest {
             fee_rate: rate,
             sources: sources_of(&self.sources),
@@ -130,7 +138,15 @@ impl Replacing {
             tip_height,
             descendant_fee: self.eviction.descendant_fee,
             incremental_relay_fee: fee_context.incremental_relay_fee,
+            lift,
         };
-        build_replacement(params, &self.original, &request)
+        // The recipient never pays for an earlier payment.
+        if let Ok(built) = build_replacement(params, &self.original, &request)
+            && built.payload.intent().replaces.is_some_and(|by| by.reduced_payment.is_none())
+        {
+            return Ok(built);
+        }
+        let alone = ReplacementRequest { lift: Amount::ZERO, ..request };
+        build_replacement(params, &self.original, &alone)
     }
 }

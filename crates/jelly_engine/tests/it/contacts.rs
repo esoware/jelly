@@ -143,6 +143,9 @@ async fn bug_a_contact_keeps_the_comment_or_tag_its_owner_needs() {
     let edited =
         engine.update_contact(linked.id, REQUEST, Some("other"), "Exchange", None).await.unwrap();
     assert_eq!(edited.reference.as_deref(), Some("other"));
+    engine.add_contact(ChainId::Ton, REQUEST, None, "Friend", None).await.expect("another comment");
+    let again = engine.add_contact(ChainId::Ton, REQUEST, None, "Friend", None).await;
+    assert!(matches!(again, Err(CoreError::AlreadyExists { entity: "contact" })), "{again:?}");
 
     let listed = engine.list_contacts().await.unwrap();
     let tagged: Vec<(&str, Option<&str>)> = listed

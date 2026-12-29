@@ -546,6 +546,27 @@ async fn a_quiet_address_is_read_at_growing_intervals_up_to_the_sweep() {
     assert_eq!(history.internal_reads().len(), 7, "one first read and six due ones");
 }
 
+/// Keyless Routescan allows 10,000 requests a day, which Ethereum and Avalanche share.
+#[tokio::test]
+async fn bug_many_quiet_addresses_do_not_use_up_the_requests_of_a_day() {
+    let addresses: Vec<_> = (1..=20)
+        .map(|byte| {
+            let owner = Address::repeat_byte(byte).to_string();
+            watched(i64::from(byte), ChainId::Ethereum, &owner)
+        })
+        .collect();
+    let (harness, history) = quiet_indexer(0).await;
+    harness.watch(&addresses).await.unwrap();
+    let sheets = sheets_on(ETHEREUM, addresses.len(), 0);
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheets)));
+    for _ in 0..24 * 12 {
+        harness.sync().await.unwrap();
+        harness.clock.advance(Duration::from_mins(5));
+    }
+    let requests = history.reads().len() + history.internal_reads().len();
+    assert!(requests <= 5_000, "one network used {requests}");
+}
+
 #[tokio::test]
 async fn a_cold_address_is_read_on_its_first_pass() {
     let both =
@@ -1316,6 +1337,7 @@ fn sent_in(block: u64) -> NativeRow {
         block_number: block,
         timestamp: 1_692_000_000,
         hash: B256::from(U256::from(block)),
+        nonce: None,
         from: OWNER.parse().expect("the owner is an address"),
         to: Some(PEER.parse().expect("the peer is an address")),
         value: GWEI,

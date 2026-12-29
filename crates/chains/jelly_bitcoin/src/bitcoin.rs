@@ -58,6 +58,10 @@ const CODEC: UtxoCodec = UtxoCodec {
             message: "This is a Lightning invoice, which Jelly cannot pay. Ask for a Bitcoin address.",
         },
         AddressRefusal {
+            prefix: "lightning:",
+            message: "This is a Lightning invoice, which Jelly cannot pay. Ask for a Bitcoin address.",
+        },
+        AddressRefusal {
             prefix: "sp1",
             message: "This is a silent payment address, which Jelly cannot pay. Ask for a regular Bitcoin address.",
         },

@@ -68,7 +68,7 @@ const PROBE_FAILURE_OUTCOMES: Record<ProbeFailure, ProbeOutcome> = {
     },
     login_required: {
         ...UNUSABLE_ANSWER,
-        detail: "The endpoint asks for a login. Put the user name and password in the URL.",
+        detail: "The endpoint asks for a login. Put the user name and password in the URL. A Monero node started with a login of its own accepts only a kind Jelly does not support.",
     },
     dropped: { ...NO_ANSWER, detail: "The connection closed before the endpoint answered." },
     http_status: { ...UNUSABLE_ANSWER, detail: "The endpoint answered with an error." },

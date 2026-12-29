@@ -89,6 +89,7 @@ impl UtxoAdapter {
             self.params.bump_method.ok_or(UtxoError::NoBumpMethod { chain: self.params.chain })?;
         let watched = self.watch_set();
         let original = self.pending_original(txid, &watched).await?;
+        let ancestors = self.unconfirmed_ancestors(&original, &watched).await;
         let bumping = match method {
             BumpMethod::Replace => {
                 let eviction = self.unsettled().eviction(original.txid())?;
@@ -97,12 +98,12 @@ impl UtxoAdapter {
                     &watched,
                     original,
                     eviction,
+                    ancestors.unwrap_or_default(),
                     is_cancel,
                 )?)
             }
             BumpMethod::ChildPaysForParent => {
-                let ancestors = self.unconfirmed_ancestors(&original, &watched).await?;
-                Bumping::Child(ChildPaying::resolve(&watched, &original, ancestors)?)
+                Bumping::Child(ChildPaying::resolve(&watched, &original, ancestors?)?)
             }
         };
         let fee_context = self.fee_context().await;

@@ -373,7 +373,7 @@ fn results_of(
 fn classify_batch(error: &NetError) -> Outcome {
     if let NetError::Rpc { message, .. } = error {
         let text = message.to_ascii_lowercase();
-        if ["out of gas", "header not found", "block not found"]
+        if ["out of gas", "header not found", "block not found", "unsupported block number"]
             .iter()
             .any(|needle| text.contains(needle))
         {
@@ -463,6 +463,13 @@ mod tests {
             let checked = call.checked(&endpoint(), answer);
             assert!(matches!(checked, Err(NetError::Protocol { .. })), "{body}: {checked:?}");
         }
+    }
+
+    #[test]
+    fn an_arbitrum_node_short_of_the_block_a_balance_is_read_at_is_not_at_fault() {
+        let message = String::from("unsupported block number 401234567");
+        let error = NetError::Rpc { endpoint: endpoint(), code: -32_000, message };
+        assert_eq!(classify_batch(&error), Outcome::Skip);
     }
 
     fn answered(results: &[&str]) -> Answered {

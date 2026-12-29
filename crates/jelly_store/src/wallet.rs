@@ -1,7 +1,11 @@
+use std::fs;
+use std::path::Path;
+
 use jelly_core::{ChainId, PassphrasePolicy, WalletColor};
 use rusqlite::{Row, params};
 
 use crate::codec::{self, Column};
+use crate::db::COPY_FILE;
 use crate::error::{Classify as _, StoreError};
 use crate::patch::Patch;
 use crate::sql::{self, statements};
@@ -183,6 +187,10 @@ impl Writer<'_> {
         let removed = sql::run(self.connection, DELETE, params![wallet_id])?;
         if removed == 0 {
             return Err(StoreError::not_found(WALLET, wallet_id));
+        }
+        // It holds every wallet of its time.
+        if let Some(path) = self.connection.path() {
+            let _ = fs::remove_file(Path::new(path).with_file_name(COPY_FILE));
         }
         Ok(())
     }

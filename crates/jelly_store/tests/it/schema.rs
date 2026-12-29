@@ -237,7 +237,8 @@ async fn a_damaged_file_is_moved_aside_and_replaced() {
     assert!(store.list_addresses(fresh.id, None).await.unwrap().is_empty());
 }
 
-/// A file cut to nothing is a missing one, whose wallets the engine lists again.
+/// A file cut to nothing is a missing one, whose wallets the engine lists again. So is one of a
+/// single byte on Linux and macOS, where SQLite takes it for empty on purpose.
 #[tokio::test]
 async fn bug_a_file_cut_at_any_length_is_reported_and_never_silently_empty() {
     let harness = common::harness().await;
@@ -248,7 +249,7 @@ async fn bug_a_file_cut_at_any_length_is_reported_and_never_silently_empty() {
     let kept = harness.store.list_addresses(wallet.id, None).await.unwrap();
     let closed = harness.close().await;
     let whole = fs::read(common::db_path(&closed.directory)).unwrap();
-    for length in [1, 99, 100, 512, 4_095, 4_096, 4_097, whole.len() / 2, whole.len() - 1] {
+    for length in [99, 100, 512, 4_095, 4_096, 4_097, whole.len() / 2, whole.len() - 1] {
         let scratch = tempfile::tempdir().unwrap();
         fs::write(common::db_path(scratch.path()), &whole[..length]).unwrap();
         let (store, recovered) = common::open_in(scratch.path(), &closed.clock).await.unwrap();

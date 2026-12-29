@@ -252,15 +252,30 @@ export function describeKeySource(source: KeySource): string {
     }
 }
 
+const SCRIPT_PURPOSES: Partial<Record<ScriptKind, string>> = {
+    p2tr: "m/86'",
+    p2wpkh: "m/84'",
+    p2sh_p2wpkh: "m/49'",
+    p2pkh: "m/44'",
+}
+
 export function addressName(row: AddressRecord): string {
     if (row.label !== null || row.source.kind !== "derived") {
         return row.label ?? describeKeySource(row.source)
+    }
+    const index = String(row.derivationIndex)
+    const purpose = row.scriptKind === null ? undefined : SCRIPT_PURPOSES[row.scriptKind]
+    const usualPath = chainMeta(row.chain)
+        .defaultPath.replace("{index}", index)
+        .replace(/^m\/\d+'/u, purpose ?? "$&")
+    if (row.source.path !== usualPath) {
+        return row.source.path
     }
     const type =
         row.scriptKind === null || !hasScriptChoice(row.chain)
             ? "Address"
             : SCRIPT_LABELS[row.scriptKind]
-    return `${type} #${String(row.derivationIndex)}`
+    return `${type} #${index}`
 }
 
 export function isStandaloneKey(source: KeySource): boolean {

@@ -10,7 +10,7 @@ use zcash_protocol::{TxId, consensus::BranchId};
 use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
-    HEIGHT, Node, OWNER, RECIPIENT, SCRIPT_HASH, UNIFIED, document, key, pay_to_owner_pubkey,
+    HEIGHT, Node, OWNER, RECIPIENT, SCRIPT_HASH, TEX, UNIFIED, document, key, pay_to_owner_pubkey,
     request, transaction,
 };
 
@@ -417,18 +417,21 @@ async fn a_server_that_never_upgraded_to_nu8_signs_nothing() {
 }
 
 #[tokio::test]
-async fn a_payment_to_a_unified_address_pays_its_transparent_receiver_and_says_so() {
-    let adapter = Node::new().adapter().await;
-    let request = TxRequest { to: UNIFIED.to_owned(), ..request() };
-    let unsigned = adapter.build_tx(&request).await.unwrap();
-    assert_eq!(unsigned.preview.to, UNIFIED);
-    let expected = "This pays the transparent receiver of the unified address, so the addresses and \
-                    amount are public.";
-    assert_eq!(unsigned.preview.warnings, [TxWarning::new(TxWarningKind::Note, expected)]);
-    let signed = signed_and_discarded(&adapter, &unsigned).await;
-    let paid = &signed.transparent_bundle().unwrap().vout()[0];
-    let receiver = "t1V9mnyk5Z5cTNMCkLbaDwSskgJZucTLdgW";
-    assert_eq!(paid.script_pubkey().0.0, ENTRY.script_pubkey(receiver).unwrap());
+async fn bug_a_payment_names_the_transparent_address_it_pays_beside_another_spelling() {
+    for (to, receiver) in [(UNIFIED, "t1V9mnyk5Z5cTNMCkLbaDwSskgJZucTLdgW"), (TEX, RECIPIENT)] {
+        let adapter = Node::new().adapter().await;
+        let unsigned =
+            adapter.build_tx(&TxRequest { to: to.to_owned(), ..request() }).await.unwrap();
+        assert_eq!(unsigned.preview.to, to);
+        let expected = format!(
+            "This pays the transparent address {receiver}, which Activity shows instead. The \
+             addresses and amount are public."
+        );
+        assert_eq!(unsigned.preview.warnings, [TxWarning::new(TxWarningKind::Note, expected)]);
+        let signed = signed_and_discarded(&adapter, &unsigned).await;
+        let paid = &signed.transparent_bundle().unwrap().vout()[0];
+        assert_eq!(paid.script_pubkey().0.0, ENTRY.script_pubkey(receiver).unwrap());
+    }
 }
 
 #[tokio::test]
@@ -573,6 +576,19 @@ async fn a_send_from_many_coins_reads_their_transactions_in_pages() {
         assert_eq!(node.state.lock().single_reads, single_reads, "{has_history_txs}");
         adapter.quote_fee(&request()).await.unwrap();
         assert_eq!(node.state.lock().single_reads, single_reads, "a later quote reads none again");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_payment_that_is_refused_looks_up_no_coin() {
+    let node = Node::new();
+    seed_coins(&node, &[(100_000, 21); 40]);
+    let adapter = node.adapter().await;
+    let fee = FeeSelection::Total { fee: Amount::from_base_units(10_000_000) };
+    let fee_too_high = TxRequest { fee, ..request() };
+    for refused in [paying(exactly(5_000_000)), paying(exactly(1)), fee_too_high] {
+        adapter.quote_fee(&refused).await.unwrap_err();
+        assert_eq!(node.state.lock().single_reads, 0, "{refused:?}");
     }
 }
 

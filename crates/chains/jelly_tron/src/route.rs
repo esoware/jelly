@@ -56,8 +56,8 @@ pub(crate) const MAX_RESPONSE_BYTES: usize = 4_194_304;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wanted {
     Anything,
-    HeadSince {
-        timestamp_millis: i64,
+    HeadNear {
+        now_millis: i64,
     },
     /// A node answers `{}` for a transaction in a block it has dropped, as for one it never saw.
     Transaction,

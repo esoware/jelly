@@ -89,7 +89,9 @@ function BalancePanel({
                         asset={asset}
                         onAssetChange={onAssetChange}
                         onOpenChange={onAssetMenuOpenChange}
-                        amountFor={(option) => positionOf(holdings, option).amount}
+                        amountFor={(option) =>
+                            holdings.isUnread ? null : positionOf(holdings, option).amount
+                        }
                         manage={<TokenMenu chain={chain} />}
                         trigger={
                             <Button variant="ghost" size="icon-sm">

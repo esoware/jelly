@@ -245,6 +245,7 @@ impl UtxoAdapter {
         let rate = rate_for(payload.fee(), payload.predicted_weight());
         // A child pays for what it waits on.
         let waits_for_slower = payload.intent().pays_for.is_none()
+            && payload.intent().replaces.is_none_or(|replaced| replaced.lift.is_zero())
             && self
                 .sent()
                 .filter(|sent| outpoints.iter().any(|spent| spent.txid == sent.txid()))
@@ -336,7 +337,15 @@ impl ChainAdapter for UtxoAdapter {
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         self.ensure_readable().map_err(|error| error.into_chain_error(self.params.chain))?;
-        self.sends.submit(tx, async |sent| self.deliver(&sent.tx).await).await
+        let sent = self.sends.submit(tx, async |sent| self.deliver(&sent.tx).await).await;
+        if matches!(sent, Err(ChainError::Unresolved(_)))
+            && let Some(held) = self.sends.find(&tx.txid)
+            && let Some(owner) = self.claims.owner(held.payment.tx.input[0].previous_output)
+        {
+            // It may never have left, and the send book still counts its coins as taken.
+            self.claims.release(owner);
+        }
+        sent
     }
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {

@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid, block};
 use jelly_core::{
-    Amount, AssetId, ChainSyncProgress, EventSink, TxDirection, TxOutcome, TxRecord, WalletEvent,
-    confirmations,
+    Amount, AssetId, ChainSyncProgress, EndpointLabel, EventSink, TxDirection, TxOutcome, TxRecord,
+    WalletEvent, confirmations,
 };
 use jelly_electrum::{ElectrumClient, HistoryEntry, Tip, Unspent};
 
@@ -56,6 +56,8 @@ pub(crate) struct PassOutcome {
     pub(crate) tip_height: u32,
     pub(crate) addresses: Vec<AddressPass>,
     pub(crate) is_caught_up: bool,
+    /// The server listed a transaction that spends the wallet's coins without its signature.
+    pub(crate) has_unsigned: bool,
     has_refused: bool,
 }
 
@@ -74,6 +76,7 @@ impl PassOutcome {
 /// One server answers all of it, so the histories and the coins describe the same chain.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
+    pub(crate) server: EndpointLabel,
     pub(crate) tip: Tip,
     pub(crate) histories: Vec<Vec<HistoryEntry>>,
     pub(crate) heights: HashMap<Txid, Option<u32>>,
@@ -153,7 +156,8 @@ impl Snapshot {
             tip.height.saturating_sub(height) >= CONFIRMATION_WATCH_DEPTH
                 && !heights.get(&txid).is_some_and(Option::is_some)
         });
-        Ok(Self { tip, histories, heights, unspents, refused, has_lost_history, shared })
+        let server = client.label().clone();
+        Ok(Self { server, tip, histories, heights, unspents, refused, has_lost_history, shared })
     }
 
     /// Call before the first round. An address the user added or deleted changes who paid what in
@@ -317,8 +321,23 @@ pub(crate) fn reconcile(
         prevouts: &prevouts,
         own_scripts: watched.iter().map(|entry| entry.script.script_pubkey()).collect(),
     };
+    // A txid doesn't cover the witness, so a damaged copy takes nothing back.
+    let before: BTreeMap<Txid, Vec<OutPoint>> = watched
+        .iter()
+        .filter_map(|entry| entry.cursor.as_ref())
+        .flat_map(SyncCursor::pending)
+        .filter(|tx| !tx.spends.is_empty())
+        .map(|tx| (tx.txid, tx.spends.clone()))
+        .collect();
+    let spends_of = |txid: &Txid| {
+        let proven = before.get(txid).cloned().or_else(|| funding.spends(&fetched.txs[txid]));
+        let height = heights.get(txid).copied().flatten().map(u64::from);
+        // Old blocks hold signatures that no node relays today.
+        let is_deep = confirmations(height, u64::from(tip.height)) >= CONFIRMATION_WATCH_DEPTH;
+        proven.or_else(|| is_deep.then(Vec::new))
+    };
     let spends: BTreeMap<Txid, Vec<OutPoint>> =
-        round.txids.iter().map(|txid| (*txid, funding.spends(&fetched.txs[txid]))).collect();
+        round.txids.iter().filter_map(|txid| Some((*txid, spends_of(txid)?))).collect();
     let mut settled = replaced_pending(watched, heights, &spends, &funding);
     if snapshot.refused.is_empty() {
         // Whoever sent one can replace it with a payment to somebody else, which no history of the
@@ -363,6 +382,7 @@ pub(crate) fn reconcile(
         tip_height: tip.height,
         addresses,
         is_caught_up,
+        has_unsigned: spends.len() < round.txids.len(),
         has_refused: !snapshot.refused.is_empty(),
     }
 }
@@ -410,7 +430,7 @@ fn heights_of(histories: &[Vec<HistoryEntry>]) -> HashMap<Txid, Option<u32>> {
 
 struct Read<'a> {
     tip_height: u32,
-    /// Of each transaction the round read.
+    /// Of each transaction the round read, but for the unsigned ones.
     spends: &'a BTreeMap<Txid, Vec<OutPoint>>,
     headers: &'a BTreeMap<u32, block::Header>,
     funding: &'a Funding<'a>,
@@ -445,9 +465,6 @@ fn refreshed(
         if entry.has_read(item) {
             remembered.extend(known().filter(|tx| tx.txid == item.txid).cloned());
         } else if let Some(spends) = spends.get(&item.txid) {
-            // A txid doesn't cover the witness, so a damaged copy takes nothing back.
-            let before = known().find(|tx| tx.txid == item.txid && !tx.spends.is_empty());
-            let spends = before.map_or(spends, |tx| &tx.spends);
             let tx = &funding.txs[&item.txid];
             let confirmed = item.height.map(|height| Confirmed {
                 height,
@@ -587,8 +604,8 @@ mod tests {
     use super::*;
     use crate::fixtures::{BITCOIN, RECEIVED_SAT, Received, received};
     use crate::test_util::{
-        BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, TestKey, test_key, tx_paying, tx_spending,
-        units,
+        BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, TestKey, signed_by, test_key, tx_paying,
+        tx_spending, units,
     };
 
     const SENT_SAT: u64 = 50_000;
@@ -821,7 +838,9 @@ mod tests {
             0,
             &[(theirs.script_pubkey(), SENT_SAT), (ours.script_pubkey(), CHANGE_SAT)],
         );
+        let outgoing = signed_by(&BITCOIN, &[ours], &[incoming], outgoing);
         let child = tx_spending(&outgoing, 1, &[(ours.script_pubkey(), RETURNED_SAT)]);
+        let child = signed_by(&BITCOIN, &[ours], &[&outgoing], child);
         fake.history(&[
             (incoming.compute_txid(), i32::try_from(MINED_AT).unwrap()),
             (outgoing.compute_txid(), 0),

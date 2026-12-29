@@ -25,6 +25,9 @@ const OUTAGE_MILLIS: u64 = 600_000;
 /// where Electrum stops, at 1500 sat/vB.
 const MAX_RATE_FACTOR: u64 = 1_500;
 
+/// For the least a server says its node takes, when no fee service answers.
+const MAX_FLOOR_FACTOR: u64 = 50;
+
 /// mempool.space recommends the medians of its next three projected blocks.
 const FEE_API_BLOCKS: [u16; 3] = [3, 2, 1];
 
@@ -50,13 +53,18 @@ impl FeeContext {
         market: [FeeRate; 3],
         relay_floor: FeeRate,
         incremental_relay_fee: FeeRate,
+        dearest: Option<FeeRate>,
     ) -> Self {
-        let most = FeeRate::from_sat_per_kwu(params.min_tx_fee.sat_per_kwu() * MAX_RATE_FACTOR);
+        let minimum = params.min_tx_fee;
+        let times_minimum = |factor| FeeRate::from_sat_per_kwu(minimum.sat_per_kwu() * factor);
+        let most = times_minimum(MAX_RATE_FACTOR);
+        let most_stated =
+            dearest.unwrap_or_else(|| times_minimum(MAX_FLOOR_FACTOR)).max(minimum).min(most);
         let [relay_floor, incremental_relay_fee] =
-            [relay_floor, incremental_relay_fee].map(|rate| rate.min(most));
+            [relay_floor, incremental_relay_fee].map(|rate| rate.min(most_stated));
         let [slow_market, normal_market, fast_market] =
             market.map(|rate| rate.max(relay_floor).min(most));
-        let slow = slow_market.max(params.min_tx_fee);
+        let slow = slow_market.max(minimum);
         let normal = normal_market.max(slow);
         let fast = fast_market.max(normal);
         Self {
@@ -134,6 +142,7 @@ async fn flat(params: &UtxoParams, client: &UtxoClient) -> FeeContext {
         params.relay_floor(stated.and_then(MempoolInfo::relay_floor)),
         // Dogecoin's is a tenth of its relay fee, so the relay fee never stands in for it.
         params.incremental_relay_floor(stated.and_then(|info| info.incremental_relay_fee)),
+        None,
     )
 }
 
@@ -163,8 +172,9 @@ async fn bid(
     // Core has always used one default for both, and an old server states only the first.
     let increment = observed.and_then(|info| info.incremental_relay_fee.or(info.min_relay_tx_fee));
     let incremental_relay_fee = params.incremental_relay_floor(increment);
+    let dearest = recommended.and_then(|fees| fees.minimum.max(Some(fees.fastest)));
     let settle = |market: [FeeRate; 3]| {
-        FeeContext::settle(params, market, relay_floor, incremental_relay_fee)
+        FeeContext::settle(params, market, relay_floor, incremental_relay_fee, dearest)
     };
 
     if let Some(fees) = recommended {

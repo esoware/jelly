@@ -7,7 +7,7 @@ use crate::error::UtxoError;
 use crate::fee::rate_for;
 use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
-use crate::select::LeftOut;
+use crate::select::{HeldCoins, LeftOut};
 use crate::utxo::value_of;
 
 const HIGH_RATE_MULTIPLE: u64 = 20;
@@ -139,7 +139,7 @@ fn warnings(
         ));
     }
 
-    let held = quote.left_out.held.notes(params.chain);
+    let held = HeldCoins { with_tokens: Amount::ZERO, ..quote.left_out.held }.notes(params.chain);
     warnings.extend(held.into_iter().map(|note| TxWarning::new(TxWarningKind::Note, note)));
     let overflow = params.chain.format_amount(quote.left_out.overflow);
     match quote.left_out.overflow_count {
@@ -191,6 +191,15 @@ fn warnings(
             format!("This replaces {}, which is still unconfirmed.", replaced.txid)
         };
         warnings.push(TxWarning::new(TxWarningKind::Replacement, message));
+        if !replaced.lift.is_zero() {
+            warnings.push(TxWarning::new(
+                TxWarningKind::Note,
+                format!(
+                    "The fee includes {} for an earlier unconfirmed payment that this one waits on.",
+                    params.chain.format_amount(replaced.lift)
+                ),
+            ));
+        }
         // Bitcoin Core refuses a bump that evicts descendants. This allows it and says
         // what it cancels.
         match quote.evicted {

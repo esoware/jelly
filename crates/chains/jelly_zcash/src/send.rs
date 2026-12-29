@@ -85,7 +85,7 @@ pub(crate) async fn resolve(
     // Looking up a coin takes seconds, so only the chosen ones are, unless one can't be spent.
     let is_final = match &selected {
         Ok(selection) => client.drop_unspendable(&mut selection.inputs.clone()).await? == 0,
-        Err(_) => false,
+        Err(_) => true,
     };
     if !is_final {
         unspendable_zat = client.drop_unspendable(&mut coins).await?;

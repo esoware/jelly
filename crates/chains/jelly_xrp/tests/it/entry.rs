@@ -137,10 +137,15 @@ fn bug_the_secrets_xrp_wallets_give_out_open_the_accounts_they_publish() {
 #[test]
 fn an_ed25519_secret_is_refused_and_never_read_as_another_account() {
     assert_eq!(ENTRY.recognize_key(ED25519_SEED), Some("XRP family seed"));
-    let refused = ENTRY.import_key(ED25519_SEED, None).unwrap_err();
-    assert!(matches!(refused, KeyError::Ed25519Unsupported { chain: ChainId::Xrp }), "{refused:?}");
     assert_eq!(ENTRY.recognize_key(ED25519_KEY), None);
-    assert!(matches!(ENTRY.import_key(ED25519_KEY, None), Err(KeyError::UnknownFormat)));
+    for input in [ED25519_SEED, ED25519_KEY, &format!(" {}\n", ED25519_KEY.to_lowercase())] {
+        let refused = ENTRY.import_key(input, None).unwrap_err();
+        assert!(
+            matches!(refused, KeyError::Ed25519Unsupported { chain: ChainId::Xrp }),
+            "{input}: {refused:?}"
+        );
+    }
+    ENTRY.import_key(&ED25519_KEY[..64], None).expect("an ordinary key can begin with ED");
 }
 
 #[test]

@@ -474,7 +474,9 @@ export type HeldReason =
 /**  A payment that is on its way takes it. */
 "sending" | 
 /**  The network asks the account to keep it. */
-"reserve" | "staked";
+"reserve" | "staked" | 
+/**  It is in a token account of the owner other than the one Jelly sends from. */
+"other_account";
 
 /**  The frontend branches on `code` and `detail`, never on the wording. */
 export type IpcError = {
@@ -894,6 +896,7 @@ export type WalletRecord = {
 	restoreHeights: Partial<{ [key in ChainId]: number }>,
 	pollSecs: Partial<{ [key in ChainId]: number }>,
 	enabledChains: ChainId[],
+	standaloneKeyCount: number,
 };
 
 export type WalletTokens = {

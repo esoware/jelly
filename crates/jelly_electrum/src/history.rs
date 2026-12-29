@@ -50,7 +50,10 @@ impl Listing {
             .collect();
         let mined: HashSet<Txid> =
             entries.iter().filter(|entry| entry.height.is_some()).map(|entry| entry.txid).collect();
-        entries.retain(|entry| entry.height.is_some() || !mined.contains(&entry.txid));
+        let mut listed = HashSet::new();
+        entries.retain(|entry| {
+            (entry.height.is_some() || !mined.contains(&entry.txid)) && listed.insert(entry.txid)
+        });
         entries
     }
 }

@@ -17,6 +17,7 @@ import {
     chainMeta,
     chainName,
     describeKeySource,
+    examplePath,
     explorerAddressUrl,
     hasScriptChoice,
     isStandaloneKey,
@@ -402,9 +403,16 @@ interface AddressDetailsProps {
 function AddressDetails({ address }: AddressDetailsProps) {
     const explorer = explorerAddressUrl(address.chain, address.address)
     const derivedPath = address.source.kind === "derived" ? address.source.path : null
+    const { hasSubaddresses } = chainMeta(address.chain)
+    const keySource = describeKeySource(address.source)
     const items: readonly DetailRow[] = [
         { label: "Chain", value: chainName(address.chain) },
-        { label: "Key source", value: describeKeySource(address.source) },
+        {
+            label: "Key source",
+            value: hasSubaddresses
+                ? `${examplePath(address.chain)} (SLIP-10 ed25519), ${keySource}`
+                : keySource,
+        },
         ...(address.scriptKind === null || !hasScriptChoice(address.chain)
             ? []
             : [{ label: "Address type", value: SCRIPT_LABELS[address.scriptKind] }]),
@@ -418,6 +426,12 @@ function AddressDetails({ address }: AddressDetailsProps) {
     return (
         <>
             <DetailList items={items} />
+            {hasSubaddresses ? (
+                <p className="text-caption text-fg-muted">
+                    Most other wallets open a different Monero account from your seed phrase. They
+                    need the 25-word Monero seed, which you can export in Security settings.
+                </p>
+            ) : null}
             {explorer === null ? null : (
                 <div className="flex gap-2">
                     <ExplorerActions

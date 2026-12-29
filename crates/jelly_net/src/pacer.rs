@@ -202,6 +202,12 @@ impl Pacer {
         }
     }
 
+    pub(crate) fn forgive(&self, url: &str) {
+        if let Some(lane) = self.lanes.lock().get_mut(url) {
+            lane.consecutive_failures = 0;
+        }
+    }
+
     /// Whether the failure counts. One incident fails every request in flight, so one that began
     /// before the last failure adds nothing, though a wait the server named still holds.
     pub(crate) fn record_failure(

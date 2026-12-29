@@ -238,7 +238,7 @@ impl ChainAdapter for SolanaAdapter {
 impl TokenReader for SolanaAdapter {
     async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
         let mint = address::parse("the token", contract)?;
-        let accounts = self.client.accounts(&[mint, token::metaplex_address(&mint)]).await?;
+        let accounts = self.client.accounts(&[mint, token::metaplex_address(&mint)], None).await?;
         let [mint, metaplex] = accounts.as_slice() else {
             unreachable!("one answer comes back for each address")
         };

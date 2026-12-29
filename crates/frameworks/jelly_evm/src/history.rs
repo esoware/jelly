@@ -83,6 +83,8 @@ pub struct NativeRow {
     #[serde(rename = "timeStamp", deserialize_with = "text::decimal")]
     pub timestamp: i64,
     pub hash: B256,
+    #[serde(default, deserialize_with = "text::optional_decimal")]
+    pub nonce: Option<u64>,
     pub from: Address,
     #[serde(default, deserialize_with = "text::address")]
     pub to: Option<Address>,

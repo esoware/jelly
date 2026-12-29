@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{AssetId, Backoff, Clock, Deadline, TokenNews, TxRecord, WalletEvent};
+use jelly_core::{
+    AssetId, Backoff, Clock, Deadline, TokenNews, TxRecord, WalletEvent, confirmations,
+};
 use jelly_net::NetError;
 
 use super::balances::{Explained, Sheet, Sheets};
@@ -45,6 +47,7 @@ pub(super) struct Indexing {
     emitted_to: Option<u64>,
     /// A mined transaction's receipt never changes, so each is read once.
     receipt_fee_wei: HashMap<B256, u128>,
+    pub(super) mined_at_nonce: HashMap<u64, B256>,
 }
 
 impl Indexing {
@@ -110,6 +113,9 @@ pub(super) async fn indexed_history(
     entries.sort_by_key(|(entry, _)| {
         indexing_by_address.get(&entry.address_id).and_then(|state| state.failed_millis)
     });
+    // A read is three requests, and Ethereum and Avalanche share keyless Routescan's 10,000 a day.
+    let addresses = u32::try_from(watched.len()).unwrap_or(u32::MAX);
+    let sweep = inputs.config.history_sweep.max(Duration::from_mins(1).saturating_mul(addresses));
     let mut outcome = Indexed::default();
     let mut has_stopped = false;
     for (entry, sheet) in entries {
@@ -203,7 +209,6 @@ pub(super) async fn indexed_history(
                 // judgment until a read succeeds.
                 has_stopped = error.is_transient();
                 if !has_stopped {
-                    let sweep = inputs.config.history_sweep;
                     state.reread.back_off(FIRST_REREAD, sweep, inputs.clock);
                 }
                 if has_stopped || state.is_deferring(inputs.clock) {
@@ -213,6 +218,11 @@ pub(super) async fn indexed_history(
             }
         };
         state.failed_millis = None;
+        let target = inputs.params.confirmations_target;
+        let sent = native.rows().iter().filter(|row| {
+            row.from == entry.owner && confirmations(Some(row.block_number), tip) >= target
+        });
+        state.mined_at_nonce.extend(sent.filter_map(|row| Some((row.nonce?, row.hash))));
 
         let is_truncated = native.is_truncated()
             || internal.is_truncated()
@@ -265,7 +275,7 @@ pub(super) async fn indexed_history(
             if state.has_news(inputs.clock) {
                 state.reread.restart();
             }
-            state.reread.back_off(FIRST_REREAD, inputs.config.history_sweep, inputs.clock);
+            state.reread.back_off(FIRST_REREAD, sweep, inputs.clock);
         }
         let has_coin_change = cursor.native_balance.is_some()
             && sheet.native.is_some()
@@ -386,6 +396,7 @@ mod tests {
             block_number: 97,
             timestamp: 0,
             hash: B256::ZERO,
+            nonce: None,
             from: address(1),
             to: None,
             value: 0,

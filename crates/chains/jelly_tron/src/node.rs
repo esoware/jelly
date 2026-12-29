@@ -10,15 +10,21 @@ use jelly_net::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use zeroize::Zeroizing;
 
+use crate::abi;
+use crate::address;
 use crate::broadcast::BroadcastReply;
 use crate::error::TronError;
 use crate::route::{MAX_RESPONSE_BYTES, Request, Route, Wanted};
-use crate::rpc::{ConstantCall, NowBlock};
+use crate::rpc::{Account, ConstantCall, NowBlock, Resources, SmartContract};
 
 const API_KEY_HEADER: &str = "TRON-PRO-API-KEY";
+
+/// A node this far behind has stopped, and one this far ahead is wrong. A block comes every three
+/// seconds.
+const MAX_HEAD_GAP_MILLIS: u64 = 120_000;
 
 const TRONGRID_HOST: &str = "api.trongrid.io";
 
@@ -98,20 +104,20 @@ impl Answered {
     }
 
     /// After [`NetError::PassedOver`], this answer is still one to settle for.
-    fn shortfall(&self, wanted: Wanted) -> Option<NetError> {
+    fn shortfall(&self, request: &Request) -> Option<NetError> {
         let detail = match self.fault() {
             Some(fault) if fault.contains(BUSY_FAULT) => return Some(self.turned_away()),
             Some(_) => "the request was refused",
-            None if !self.is_readable() => {
+            None if !self.is_readable(request) => {
                 return Some(NetError::protocol(&self.endpoint, "the answer lacks what it is for"));
             }
-            None => match wanted {
-                Wanted::HeadSince { timestamp_millis } => {
+            None => match request.wanted() {
+                Wanted::HeadNear { now_millis } => {
                     let block: NowBlock = serde_json::from_str(&self.body).ok()?;
-                    if block.timestamp_millis() >= timestamp_millis {
+                    if block.timestamp_millis().abs_diff(now_millis) <= MAX_HEAD_GAP_MILLIS {
                         return None;
                     }
-                    "the newest block is old"
+                    "the newest block is not from now"
                 }
                 Wanted::Transaction if self.is_empty() => "there is no such transaction",
                 Wanted::Anything if self.is_call_not_run() => "it did not run the contract call",
@@ -121,10 +127,37 @@ impl Answered {
         Some(NetError::passed_over(&self.endpoint, detail))
     }
 
-    fn is_readable(&self) -> bool {
-        serde_json::from_str::<Map<String, Value>>(&self.body).is_ok_and(|members| {
-            members.is_empty() || members.contains_key(self.route.answer_member())
-        })
+    /// Whether it says what `request` asks for.
+    fn is_readable(&self, request: &Request) -> bool {
+        let read = |body: &str| serde_json::from_str::<Value>(body).unwrap_or_default();
+        let (answer, asked) = (read(&self.body), read(request.body().unwrap_or_default()));
+        let member = &answer[self.route.answer_member()];
+        let account = |value: &Value| address::Body::parse("account", value.as_str()?).ok();
+        let is_whole = match self.route {
+            Route::ChainParameters => !member[0].is_null(),
+            Route::Contract => self.decode::<SmartContract>().is_ok(),
+            _ if self.is_empty() => return true,
+            Route::Account => {
+                account(member) == account(&asked["address"]) && self.decode::<Account>().is_ok()
+            }
+            Route::AccountResource => self.decode::<Resources>().is_ok(),
+            Route::ConstantContract => self.decode::<ConstantCall>().is_ok_and(|call| {
+                let is_test_run = asked["function_selector"] == abi::TRANSFER_SIGNATURE;
+                let has_energy = call.energy_used() > 0 || !is_test_run;
+                call.failure().is_some() || (call.first_word().is_some() && has_energy)
+            }),
+            Route::TransactionById => *member == asked["value"],
+            Route::TransactionInfoById => {
+                *member == asked["value"] && answer["blockNumber"].is_u64()
+            }
+            Route::NowBlock
+            | Route::BroadcastHex
+            | Route::BroadcastTransaction
+            | Route::NativeHistory
+            | Route::TokenHistory
+            | Route::InternalHistory => true,
+        };
+        is_whole && !member.is_null()
     }
 
     fn is_call_not_run(&self) -> bool {
@@ -257,7 +290,7 @@ impl TronNode for PooledNode {
             .pool
             .call_ranked(route.as_str(), classify, standing, async |endpoint: Arc<HttpEndpoint>| {
                 let answer = self.exchange(&endpoint, request).await?;
-                let Some(shortfall) = answer.shortfall(request.wanted()) else {
+                let Some(shortfall) = answer.shortfall(request) else {
                     return Ok(answer);
                 };
                 // Any other node may have dropped the block.
@@ -280,7 +313,7 @@ impl TronNode for PooledNode {
         preferred: &Request,
         fallback: &Request,
     ) -> Result<Answered, TronError> {
-        let refusals = BestAnswer::default();
+        let (refusals, repeats) = (BestAnswer::default(), BestAnswer::default());
         let refusal_count = AtomicUsize::new(0);
         let sent = self
             .pool
@@ -298,13 +331,18 @@ impl TronNode for PooledNode {
                     if answer.is_busy() {
                         return Err(answer.turned_away());
                     }
-                    let Ok(BroadcastReply::Refused(rejection)) = BroadcastReply::read(&answer)
-                    else {
-                        return Ok(answer);
+                    let is_pinned = endpoint.endpoint().origin() == EndpointOrigin::Pinned;
+                    let rejection = match BroadcastReply::read(&answer) {
+                        // It may have refused the bytes before, so the next one is offered them too.
+                        Ok(BroadcastReply::Accepted { is_repeat: true, .. }) if !is_pinned => {
+                            return Err(repeats.set_aside(endpoint.label(), 0, answer));
+                        }
+                        Ok(BroadcastReply::Refused(rejection)) => rejection,
+                        Ok(BroadcastReply::Accepted { .. }) | Err(_) => return Ok(answer),
                     };
                     let is_absent = rejection.retry.proves_absent();
                     // No other host learns of a payment the user's own node refuses.
-                    if is_absent && endpoint.endpoint().origin() == EndpointOrigin::Pinned {
+                    if is_absent && is_pinned {
                         return Ok(answer);
                     }
                     refusal_count.fetch_add(1, Ordering::Relaxed);
@@ -315,7 +353,7 @@ impl TronNode for PooledNode {
             )
             .await;
         let is_lone = refusal_count.into_inner() == 1 && self.pool.endpoints().len() > 1;
-        match sent {
+        match repeats.settle(sent) {
             Err(NetError::AllFailed { chain, operation, attempts, .. }) if is_lone => {
                 Err(NetError::AllFailed { chain, operation, attempts, has_sent: true })
             }
@@ -336,6 +374,7 @@ mod tests {
     use crate::cursor::Stream;
     use crate::fixtures::{answered, body, header};
     use crate::history::Page;
+    use crate::route::Order;
     use crate::test_util::{OWNER, RECIPIENT};
     use crate::{broadcast, raw};
 
@@ -451,7 +490,9 @@ mod tests {
             (&[BUSY, TAPOS], Offer::Unknown, &[1, 1]),
             (&[BUSY], Offer::Unknown, &[1]),
             (&[BUSY, UNRELAYED], Offer::Unknown, &[1, 1]),
-            (&[SEEN, TAKEN], Offer::Taken, &[1, 0]),
+            (&[SEEN, TAKEN], Offer::Taken, &[1, 1]),
+            (&[SEEN, LOST], Offer::Taken, &[1, 1]),
+            (&[SEEN, TAPOS, TAPOS], Offer::Taken, &[1, 1, 1]),
             (&[SEEN], Offer::Taken, &[1]),
             (&[TAPOS, SEEN], Offer::Taken, &[1, 1]),
         ] {
@@ -459,6 +500,8 @@ mod tests {
         }
         let pinned = offer(&[TAPOS, TAKEN], true).await;
         assert_eq!(pinned, (Offer::Refused, vec![1, 0]), "no other host learns of the payment");
+        let pinned = offer(&[SEEN, TAKEN], true).await;
+        assert_eq!(pinned, (Offer::Taken, vec![1, 0]), "nor of one it has seen");
     }
 
     #[tokio::test]
@@ -472,22 +515,40 @@ mod tests {
         const NO_KEY: &str = r#"{"success":false,"message":"no key"}"#;
         let usdt = TokenId::UsdtTrc20.contract();
         let account = format!(r#"{{"address":"{OWNER}","balance":7}}"#);
+        let of_another = format!(r#"{{"address":"{RECIPIENT}","balance":7}}"#);
+        let in_text = format!(r#"{{"address":"{OWNER}","balance":"7"}}"#);
         let contract = format!(r#"{{"origin_address":"{RECIPIENT}"}}"#);
-        let head = || {
-            Request::now_block().wanting(Wanted::HeadSince { timestamp_millis: 1_786_585_800_000 })
-        };
+        let balance_of = || Request::balance_of(&body(OWNER), usdt);
+        let measured = Request::measure_transfer(&body(OWNER), usdt, &body(RECIPIENT), 5);
+        let receipt = || Request::transaction_info_by_id("aa");
+        let head =
+            || Request::now_block().wanting(Wanted::HeadNear { now_millis: 1_786_585_800_000 });
+        let a_day_ahead = HEAD.replace("1786585806000", "1786672206000");
+        assert_ne!(a_day_ahead, HEAD);
         for (request, right, wrong) in [
             (head(), HEAD, "{}"),
             (head(), HEAD, r#"{"blockID":"00ff","block_header":{}}"#),
+            (head(), HEAD, &a_day_ahead),
             (Request::account(OWNER), &account, r#"{"balance":7}"#),
+            (Request::account(OWNER), &account, &of_another),
+            (Request::account(OWNER), &account, &in_text),
             (Request::account(OWNER), &account, "<html>"),
             (Request::account(OWNER), &account, FAULT),
             (Request::account_resource(OWNER), RESOURCES, NO_KEY),
+            (Request::account_resource(OWNER), "{}", r#"{"freeNetLimit":"600"}"#),
+            (Request::account_resource(OWNER), "{}", r#"{"freeNetLimit":600,"NetLimit":"5"}"#),
             (Request::chain_parameters(), PARAMETERS, NO_KEY),
-            (Request::balance_of(&body(OWNER), usdt), BALANCE, NO_KEY),
+            (Request::chain_parameters(), PARAMETERS, r#"{"chainParameter":[]}"#),
+            (balance_of(), BALANCE, NO_KEY),
+            (balance_of(), BALANCE, r#"{"result":{"result":true}}"#),
+            (measured, BALANCE, r#"{"result":{"result":true},"constant_result":["01"]}"#),
             (Request::contract(usdt), &contract, NO_KEY),
+            (Request::contract(usdt), &contract, "{}"),
             (Request::transaction_by_id("aa"), r#"{"txID":"aa"}"#, NO_KEY),
-            (Request::transaction_info_by_id("aa"), RECEIPT, NO_KEY),
+            (Request::transaction_by_id("aa"), r#"{"txID":"aa"}"#, r#"{"txID":"bb"}"#),
+            (receipt(), RECEIPT, NO_KEY),
+            (receipt(), RECEIPT, r#"{"id":"bb","blockNumber":7}"#),
+            (receipt(), RECEIPT, r#"{"id":"aa","fee":5}"#),
         ] {
             let answering = async |answer: &str| {
                 let answer = answer.to_owned();
@@ -509,6 +570,7 @@ mod tests {
     #[test]
     fn a_page_without_a_list_is_no_page_and_one_with_an_odd_row_is() {
         for stream in Stream::ALL {
+            let request = Request::history(stream, OWNER, Order::NewestFirst, 1, None);
             for (body, is_page) in [
                 (r#"{"success":true}"#, false),
                 (r#"{"data":null}"#, false),
@@ -516,7 +578,7 @@ mod tests {
                 (r#"{"data":[7]}"#, true),
             ] {
                 let answer = answered(stream.route(), body);
-                let is_read = answer.is_readable() && answer.decode::<Page>().is_ok();
+                let is_read = answer.is_readable(&request) && answer.decode::<Page>().is_ok();
                 assert_eq!(is_read, is_page, "{stream:?}: {body}");
             }
         }

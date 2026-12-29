@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{Amount, ChainAdapter as _, FeeLevel, FeeSelection, TxRequest};
@@ -55,6 +56,17 @@ async fn every_level_comes_from_one_round_trip_until_the_window_closes() {
     harness.clock.advance(Duration::from_secs(121));
     harness.adapter.quote_fee(&harness.request(Some(1_000))).await.unwrap();
     assert_eq!(harness.node.fee_calls() - before, 2, "the window closed");
+}
+
+#[tokio::test]
+async fn bug_a_slow_fee_read_still_serves_the_quotes_after_it() {
+    let harness = Harness::new().await;
+    let clock = Arc::clone(&harness.clock);
+    harness.node.hook_fees(move || clock.advance(Duration::from_secs(121)));
+    for _ in 0..2 {
+        harness.adapter.quote_fee(&harness.request(Some(1_000))).await.unwrap();
+    }
+    assert_eq!(harness.node.fee_calls(), 1);
 }
 
 #[tokio::test]

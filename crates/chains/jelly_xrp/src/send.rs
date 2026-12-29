@@ -125,7 +125,7 @@ pub(crate) async fn resolve(
         .ok_or(XrpError::Invalid("The XRP amount is too large."))?;
     if needed_drops > available_drops || amount_drops == 0 {
         let needed_drops = needed_drops.max(fee_drops + 1);
-        if needed_drops > balance_drops {
+        if reserve_drops == 0 || amount_drops > balance_drops {
             return Err(XrpError::Funds { needed_drops, available_drops: balance_drops });
         }
         let sendable_drops = available_drops.saturating_sub(fee_drops);

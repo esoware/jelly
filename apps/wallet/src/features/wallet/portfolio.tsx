@@ -1,4 +1,4 @@
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 
@@ -20,6 +20,7 @@ import { formatFiat } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import { allocate, formatShare } from "@/lib/portfolio.ts"
 import type { Allocation, AssetValue } from "@/lib/portfolio.ts"
+import { chainQueries } from "@/query/chain.ts"
 import { useHasUnreadBalances, useHoldings } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { usePrices } from "@/store.ts"
@@ -59,6 +60,7 @@ interface SummaryPanelProps {
 
 function SummaryPanel({ allocation, isPriceFeedEnabled }: SummaryPanelProps) {
     const hasUnread = useHasUnreadBalances()
+    const hasStaleChain = (useQuery(chainQueries.stale()).data ?? []).length > 0
     const isEmpty = allocation.assets.length === 0
     const isKnown = !isUnvalued(allocation) && !(isEmpty && hasUnread)
     const text = isKnown ? formatFiat(allocation.total, allocation.currency) : NONE
@@ -82,7 +84,8 @@ function SummaryPanel({ allocation, isPriceFeedEnabled }: SummaryPanelProps) {
                         <FiatValue
                             value={allocation.total}
                             currency={allocation.currency}
-                            isStale={allocation.isStale}
+                            isStale={allocation.isStale || hasStaleChain}
+                            notice={hasStaleChain ? "Some balances are not up to date." : undefined}
                         />
                     ) : (
                         <span className="text-fg-faint">{text}</span>
@@ -191,7 +194,11 @@ function HoldingsPanel({ allocation, activeKey, onActiveChange, onSelect }: Hold
                     <EmptyState
                         isCompact
                         title={emptyTitle(hasUnread)}
-                        description="Your coins will show up here."
+                        description={
+                            hasUnread
+                                ? "Your coins will show up here."
+                                : "Jelly sees only what your addresses hold. Open each chain you use and add an address."
+                        }
                     />
                 ) : (
                     allocation.assets.map((entry) => (

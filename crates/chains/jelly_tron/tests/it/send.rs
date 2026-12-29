@@ -351,16 +351,17 @@ async fn bug_a_send_its_key_can_no_longer_authorize_is_refused_before_anything_i
 async fn bug_a_send_names_a_block_that_an_endpoint_a_little_behind_has_too() {
     const NINETEEN_BACK: (&str, u64) = ("a63e 1122334455667788", 1_786_585_749_000);
     const HEAD: (&str, u64) = ("a651 af7c721ebc0c55d8", 1_786_585_806_000);
-    let numbered = |number: u64| {
+    let numbered = |number: u64, millis: u64| {
         Answer::body(&format!(
             r#"{{"blockID":"000000000515a63e1122334455667788{}",
-                "block_header":{{"raw_data":{{"number":{number},"timestamp":1786585749000}}}}}}"#,
+                "block_header":{{"raw_data":{{"number":{number},"timestamp":{millis}}}}}}}"#,
             "00".repeat(16)
         ))
     };
     for (answer, (reference, millis)) in [
-        (numbered(85_304_894), NINETEEN_BACK),
-        (numbered(85_304_000), HEAD),
+        (numbered(85_304_894, NINETEEN_BACK.1), NINETEEN_BACK),
+        (numbered(85_304_894, HEAD.1 + 3_600_000), HEAD),
+        (numbered(85_304_000, NINETEEN_BACK.1), HEAD),
         (Answer::body("{}"), HEAD),
         (Answer::Transport, HEAD),
     ] {
@@ -392,14 +393,16 @@ async fn bug_a_send_names_a_block_that_an_endpoint_a_little_behind_has_too() {
 }
 
 #[tokio::test]
-async fn bug_a_node_hours_behind_is_refused_instead_of_dating_a_send_in_the_past() {
+async fn bug_a_node_hours_off_is_refused_instead_of_dating_a_send_wrong() {
     let harness = ready(&funded(100_000_000)).await;
     let head_millis = 1_786_585_806_000;
-    harness.clock.set_unix_millis(head_millis + 6 * 3_600_000);
-    let built = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await;
-    assert!(
-        matches!(built, Err(ChainError::InvalidInput { .. })),
-        "a ten-minute window counted from a six-hour-old head is over before it is signed: \
-         {built:?}"
-    );
+    for now_millis in [head_millis + 6 * 3_600_000, head_millis - 23 * 3_600_000] {
+        harness.clock.set_unix_millis(now_millis);
+        let built = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await;
+        assert!(
+            matches!(built, Err(ChainError::InvalidInput { .. })),
+            "a ten-minute window counted from that head is over before it is signed, or lasts a \
+             day: {built:?}"
+        );
+    }
 }

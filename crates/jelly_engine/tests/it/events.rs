@@ -310,6 +310,22 @@ async fn a_row_the_database_never_takes_discards_no_result_of_another_chain() {
     assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
 }
 
+/// Like an Ethereum pass over 400 addresses.
+#[tokio::test]
+async fn bug_a_pass_that_states_many_balances_at_once_loses_none() {
+    let harness = harness().await;
+    harness.seed_wallet("many").await;
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let sink = test_util::event_sink(&harness.engine);
+    for units in 1..=400 * 19 {
+        let update = BalanceUpdate::new(added.id, asset(), Amount::from_base_units(units));
+        sink.try_emit(WalletEvent::BalanceChanged(update));
+    }
+    test_util::settled(&harness.engine).await;
+    let balances = harness.engine.list_balances().await.unwrap();
+    assert_eq!(balances[0].amount, Amount::from_base_units(400 * 19), "the last one stated");
+}
+
 #[tokio::test]
 async fn bug_a_balance_stated_again_is_not_announced() {
     let harness = harness().await;

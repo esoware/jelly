@@ -90,9 +90,8 @@ pub enum EvmError {
     #[error("The value for {field} is too large to calculate the fee.")]
     FeeOverflow { field: &'static str },
     #[error(
-        "To replace nonce {nonce}, raise the fee per gas to at least {} and the priority fee to at least {}.",
-        gwei(*min_max_fee_per_gas),
-        gwei(*min_priority_fee_per_gas)
+        "To replace nonce {nonce}, raise the {}.",
+        least_price(*min_max_fee_per_gas, *min_priority_fee_per_gas)
     )]
     ReplacementUnderpriced { nonce: u64, min_max_fee_per_gas: u128, min_priority_fee_per_gas: u128 },
     #[error(
@@ -123,6 +122,15 @@ pub enum EvmError {
     Signing(#[source] KeyError),
     #[error("the signature carries recovery id {got}, which no typed transaction can encode")]
     UnencodableRecovery { got: u8 },
+}
+
+/// BNB Smart Chain's form sets both to one gas price.
+fn least_price(max_fee_wei: u128, tip_wei: u128) -> String {
+    let (max_fee, tip) = (gwei(max_fee_wei), gwei(tip_wei));
+    if max_fee == tip {
+        return format!("gas price to at least {tip}");
+    }
+    format!("fee per gas to at least {max_fee} and the priority fee to at least {tip}")
 }
 
 impl EvmError {

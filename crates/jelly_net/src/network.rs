@@ -110,11 +110,17 @@ impl Network {
     }
 
     pub fn with_proxy(&self, proxy: Option<ProxySetting>) -> Result<Self, NetError> {
+        let current = self.egress.load();
+        let prepared = Arc::new(self.prepare_proxy(proxy)?);
+        // The system proxy may have changed since the shared client was built.
+        if prepared.proxy == current.proxy {
+            self.egress.compare_and_swap(&current, Arc::clone(&prepared));
+        }
         Ok(Self {
             runtime: Arc::clone(&self.runtime),
             registry: Arc::clone(&self.registry),
             pins: Arc::clone(&self.pins),
-            egress: ArcSwap::from_pointee(self.prepare_proxy(proxy)?),
+            egress: ArcSwap::new(prepared),
         })
     }
 
@@ -233,15 +239,21 @@ mod tests {
         let http = HttpClient::routed(HttpRoute::System(Arc::new(stale))).expect("a client");
         let network = direct_network(&[]);
         let proxy = Some(ProxySetting::System);
-        network.apply_proxy(PreparedProxy { http, proxy: proxy.clone() });
-        network.apply_proxy(network.prepare_proxy(proxy).expect("a route"));
+        for is_rebuild in [false, true] {
+            network.apply_proxy(PreparedProxy { http: http.clone(), proxy: proxy.clone() });
+            if is_rebuild {
+                network.with_proxy(proxy.clone()).expect("a route");
+            } else {
+                network.apply_proxy(network.prepare_proxy(proxy.clone()).expect("a route"));
+            }
 
-        let label = EndpointLabel::new("http", "target.invalid", None);
-        let request = HttpRequest::get().with_timeout(Duration::from_secs(1));
-        let http = network.http();
-        tokio::select! {
-            _ = http.send_to(&label, "http://target.invalid", request) => {}
-            _ = old_proxy.accept() => panic!("the old proxy was asked"),
+            let label = EndpointLabel::new("http", "target.invalid", None);
+            let request = HttpRequest::get().with_timeout(Duration::from_secs(1));
+            let http = network.http();
+            tokio::select! {
+                _ = http.send_to(&label, "http://target.invalid", request) => {}
+                _ = old_proxy.accept() => panic!("the old proxy was asked"),
+            }
         }
     }
 

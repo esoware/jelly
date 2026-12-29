@@ -64,11 +64,18 @@ impl QuoteRequest {
     }
 }
 
+/// Every field but `t` starts with a price.
 #[derive(Debug, Deserialize)]
 struct Entry {
-    /// The last trade, as price then lot volume.
+    /// The last trade.
     #[serde(default)]
     c: Vec<String>,
+    /// The best bid.
+    #[serde(default)]
+    b: Vec<String>,
+    /// The best ask.
+    #[serde(default)]
+    a: Vec<String>,
     /// How many trades there were today, then in the last 24 hours.
     #[serde(default)]
     t: Vec<u64>,
@@ -77,8 +84,13 @@ struct Entry {
 fn last_trade(result: &BTreeMap<String, Entry>, pair: Pair) -> Result<Price, QuoteRejection> {
     // A trade older than a day is no current price.
     let entry = pair.find(result).filter(|entry| entry.t.get(1) != Some(&0));
-    let last = entry.and_then(|entry| entry.c.first()).ok_or(QuoteRejection::Absent)?;
-    let quoted = Price::quote(last)?;
+    let entry = entry.ok_or(QuoteRejection::Absent)?;
+    let first = |prices: &[String]| Price::quote(prices.first().ok_or(QuoteRejection::Absent)?);
+    let (last, bid, ask) = (first(&entry.c)?, first(&entry.b)?, first(&entry.a)?);
+    if bid > ask {
+        return Err(QuoteRejection::Absent);
+    }
+    let quoted = last.clamp(bid, ask);
     match pair.listed {
         Listed::AsQuoted => Ok(quoted),
         Listed::Inverted => quoted.inverse().ok_or(QuoteRejection::Zero),
@@ -279,8 +291,31 @@ mod tests {
 
     #[test]
     fn a_market_without_a_trade_in_a_day_has_no_price() {
-        let body = r#"{"error":[],"result":{"XXBTZUSD":{"c":["100","1"],"t":[0,0]}}}"#;
+        let body =
+            r#"{"error":[],"result":{"XXBTZUSD":{"c":["100"],"b":["99"],"a":["101"],"t":[0,0]}}}"#;
         let quotes = planned(&tickers(&["BTC".to_owned()])).decode(body).expect("a result");
         assert_eq!(quotes.rejected[0].reason, QuoteRejection::Absent);
+    }
+
+    #[test]
+    fn bug_a_last_trade_outside_the_book_is_not_the_price() {
+        for (bid, ask, expected) in [
+            ("99", "101", Ok("100")),
+            ("103", "104", Ok("103")),
+            ("97", "98", Ok("98")),
+            ("101", "99", Err(QuoteRejection::Absent)),
+            ("0.00000", "101", Err(QuoteRejection::Zero)),
+        ] {
+            let body = format!(
+                r#"{{"error":[],"result":{{"XXBTZUSD":{{"c":["100"],"b":["{bid}"],"a":["{ask}"]}}}}}}"#
+            );
+            let quotes = planned(&tickers(&["BTC".to_owned()])).decode(&body).expect("a result");
+            let priced = quotes
+                .accepted
+                .first()
+                .map(|quote| quote.usd)
+                .ok_or_else(|| quotes.rejected[0].reason);
+            assert_eq!(priced, expected.and_then(Price::quote), "{bid} {ask}");
+        }
     }
 }

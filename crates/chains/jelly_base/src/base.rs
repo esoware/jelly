@@ -44,7 +44,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // Covers a public node lagging the one that reported the tip. Base's nodes run reth, which
     // keeps the state a nonce read this deep needs.
     confirmations_target: 100,
-    reads_balances_at_tip: true,
+    balance_depth_blocks: Some(0),
     // Every shipped endpoint that serves old logs accepts this width.
     log_window_blocks: 10_000,
     // The WETH predeploy is in genesis.

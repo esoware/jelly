@@ -199,9 +199,10 @@ impl TxRecordBuilder {
     }
 
     pub fn confirmed_at(mut self, height: u64, unix_secs: Option<i64>, tip: u64) -> Self {
-        self.record.height = Some(height);
+        // The database can't hold a larger one.
+        self.record.height = i64::try_from(height).is_ok().then_some(height);
         self.record.timestamp = unix_secs;
-        self.record.confirmations = confirmations(Some(height), tip);
+        self.record.confirmations = confirmations(self.record.height, tip);
         self
     }
 

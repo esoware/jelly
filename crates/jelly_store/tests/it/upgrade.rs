@@ -119,6 +119,22 @@ async fn bug_a_deleted_wallet_leaves_no_address_in_the_file() {
     }
 }
 
+#[tokio::test]
+async fn bug_an_upgrade_keeps_the_old_file_until_a_wallet_is_deleted() {
+    let closed = written_by_v0_5_0().await;
+    let copy = closed.directory.join("jelly.before-update.sqlite");
+    fs::write(&copy, b"from the update before").unwrap();
+    let reopened = closed.open().await.close().await.open().await;
+    {
+        let kept = Connection::open(&copy).unwrap();
+        let version: i64 = kept.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 5);
+        assert!(!rows(&kept, "contacts", &[String::from("name")]).is_empty());
+    }
+    reopened.store.delete_wallet(SAVINGS).await.unwrap();
+    assert!(!copy.exists(), "it holds the deleted wallet");
+}
+
 /// Files what a user added themselves before a release listed it.
 fn add_custom(directory: &Path, listed: TokenId, decimals: u8) -> CustomToken {
     let custom = CustomToken::new(listed.chain(), listed.contract(), decimals).expect("a contract");

@@ -50,7 +50,8 @@ pub const PARAMS: EvmParams = EvmParams {
     max_tx_gas: None,
     // Covers a public node lagging the one that reported the tip.
     confirmations_target: 20,
-    reads_balances_at_tip: false,
+    // Offchain Labs' endpoint trails the others by up to three blocks.
+    balance_depth_blocks: Some(5),
     // The shipped endpoints that serve old logs accept this width.
     log_window_blocks: 50_000,
     // WETH's first transfers are in block 56.

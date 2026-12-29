@@ -152,7 +152,6 @@ impl SyncCursor {
         self.is_partial = true;
         self.coins.retain(|coin| !txids.contains(&coin.outpoint.txid));
         self.seen.retain(|txid, _| !txids.contains(txid));
-        self.settle(txids);
     }
 
     pub(crate) fn settle(&mut self, txids: &BTreeSet<Txid>) {
@@ -654,7 +653,7 @@ mod tests {
         assert!(cursor.is_seen(&mined(3)));
         assert!(!cursor.is_seen(&mined(4)));
         assert_eq!(cursor.balance(), units(1_000), "its coin is verified again");
-        assert_eq!(cursor.pending(), &pending[1..]);
+        assert_eq!(cursor.pending(), pending, "what they spend is still known");
         assert_eq!(SyncCursor::decode(&cursor.encode()), Some(cursor));
     }
 

@@ -24,7 +24,7 @@ use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::wallet";
 
-const VAULT_DIR: &str = "vaults";
+pub(crate) const VAULT_DIR: &str = "vaults";
 
 /// Each skip is a vault file or keychain master key a forgotten wallet left behind, so
 /// only a machine with hundreds of orphans reaches this.
@@ -44,6 +44,7 @@ pub struct WalletRecord {
     pub restore_heights: BTreeMap<ChainId, u64>,
     pub poll_secs: BTreeMap<ChainId, u32>,
     pub enabled_chains: Vec<ChainId>,
+    pub standalone_key_count: u32,
 }
 
 pub struct CreatedWallet {
@@ -492,6 +493,14 @@ impl WalletEngine {
     async fn wallet_record(&self, row: WalletRow) -> Result<WalletRecord, CoreError> {
         let settings = self.inner.store.get_wallet_settings(row.id).await?;
         let states = self.inner.store.list_chain_states(row.id).await?;
+        let addresses = self.inner.store.list_addresses(row.id, None).await?;
+        let standalone_keys: BTreeSet<String> = addresses
+            .into_iter()
+            .filter_map(|address| match address.source {
+                KeySource::Imported { vault_entry } => Some(vault_entry),
+                KeySource::Derived { .. } | KeySource::Subaddress { .. } => None,
+            })
+            .collect();
         Ok(WalletRecord {
             id: row.id,
             name: row.name,
@@ -501,6 +510,7 @@ impl WalletEngine {
             restore_heights: restore_heights(&states),
             poll_secs: poll_overrides(&states),
             enabled_chains: enabled_chains(&states),
+            standalone_key_count: u32::try_from(standalone_keys.len()).unwrap_or(u32::MAX),
         })
     }
 }

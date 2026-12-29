@@ -11,8 +11,8 @@ use monero_wallet::WalletOutput;
 use parking_lot::Mutex;
 
 use crate::common::{
-    CHAIN_BLOCKS, ChainBuilder, Harness, base_chain, config, owned_in, recorded_block, reopen,
-    rings_in, stored_sends,
+    CHAIN_BLOCKS, ChainBuilder, ENDPOINT, Harness, base_chain, config, owned_in, recorded_block,
+    reopen, rings_in, stored_sends,
 };
 
 async fn abandoned(harness: &Harness, amount: u64) -> SignedTx {
@@ -166,8 +166,38 @@ async fn bug_a_retry_after_a_failed_request_asks_for_the_same_ring() {
     harness.node.time_out_rings_until_distribution(2);
     let request = harness.request(Some(1_000));
     harness.adapter.build_tx(&request).await.expect_err("the node took the request and hung up");
-    let seen = harness.node.ring_requests().swap_remove(0);
-    assert_eq!(rings_in(&abandoned(&harness, 1_000).await), [seen]);
+    let [ring] = &rings_in(&abandoned(&harness, 1_000).await)[..] else { panic!("one input") };
+    let requests = harness.node.ring_requests();
+    assert!(requests.iter().all(|seen| ring.iter().all(|position| seen.contains(position))));
+}
+
+#[tokio::test]
+async fn bug_members_a_node_denies_are_replaced_without_asking_again() {
+    let harness = Harness::new().await;
+    let real: Vec<u64> = harness.outputs.iter().map(WalletOutput::index_on_blockchain).collect();
+    let is_denied = |position: &u64| position.is_multiple_of(3) && !real.contains(position);
+    (0..CHAIN_BLOCKS * 4).filter(is_denied).for_each(|position| harness.node.drop_member(position));
+
+    let first = rings_in(&abandoned(&harness, 1_000).await);
+    assert_eq!(harness.node.ring_requests().len(), 1, "a second one shows what the ring keeps");
+    assert_eq!(first[0].len(), 16);
+    assert!(!first[0].iter().any(is_denied));
+    assert_eq!(rings_in(&abandoned(&harness, 1_000).await), first);
+}
+
+#[tokio::test]
+async fn bug_a_node_that_denies_a_coin_is_not_asked_for_the_blocks_around_it() {
+    let harness = Harness::new().await;
+    for output in &harness.outputs {
+        harness.node.drop_member(output.index_on_blockchain());
+    }
+    let request = harness.request(Some(1_000));
+    harness.adapter.build_tx(&request).await.expect_err("the ring node denies the coin");
+    let before = harness.node.block_calls();
+    harness.sync().await;
+    let asked = harness.node.block_endpoints().split_off(before);
+    assert!(!asked.is_empty(), "the coin in doubt was not checked again");
+    assert!(!asked.contains(&ENDPOINT.to_owned()), "another node answers: {asked:?}");
 }
 
 #[tokio::test]

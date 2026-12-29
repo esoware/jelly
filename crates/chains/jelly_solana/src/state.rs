@@ -3,7 +3,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
@@ -22,7 +22,9 @@ use crate::token::SolanaToken;
 
 const TARGET: &str = "jelly::solana::state";
 const SCAN_STREAM: ScanStream = ScanStream::SolanaSignatures;
-const SCAN_VERSION: u8 = 2;
+const SCAN_VERSION: u8 = 3;
+/// 0.5.0's, whose walk of the owner passed over the token accounts it came across.
+const OLD_SCAN_VERSION: u8 = 2;
 const SENDS_VERSION: u8 = 1;
 const ARCHIVE_PAUSE: Duration = Duration::from_secs(60);
 
@@ -104,7 +106,11 @@ struct SendsWire {
 impl ScanWire {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let wire: Self = serde_json::from_slice(bytes).ok()?;
-        (wire.version == SCAN_VERSION).then_some(wire)
+        match wire.version {
+            SCAN_VERSION => Some(wire),
+            OLD_SCAN_VERSION => Some(Self { scan: SignatureCursor::default(), ..wire }),
+            _ => None,
+        }
     }
 }
 
@@ -141,6 +147,8 @@ pub(crate) struct States {
     custom: Vec<CustomToken>,
     addresses: Mutex<BTreeMap<i64, AddressState>>,
     archive_paused_until: Mutex<Option<Deadline>>,
+    /// Where the next pass starts to read balances.
+    pub(crate) balances_asked: AtomicUsize,
     /// Where the next pass starts to list.
     first_listed: Mutex<Option<String>>,
     read_through: Mutex<BTreeSet<String>>,
@@ -161,6 +169,7 @@ impl States {
             custom,
             addresses: Mutex::new(BTreeMap::new()),
             archive_paused_until: Mutex::new(None),
+            balances_asked: AtomicUsize::new(0),
             first_listed: Mutex::new(None),
             read_through: Mutex::default(),
             missing: Mutex::default(),
@@ -542,14 +551,14 @@ mod tests {
     #[test]
     fn a_scan_blob_with_no_token_walks_still_reads() {
         let wire =
-            ScanWire::decode(br#"{"version":2,"scan":{"newest":"a","backfillComplete":true}}"#)
+            ScanWire::decode(br#"{"version":3,"scan":{"newest":"a","backfillComplete":true}}"#)
                 .expect("a sparse current blob");
         assert_eq!(wire.scan.newest.as_deref(), Some("a"));
         assert!(wire.tokens.is_empty());
     }
 
     #[tokio::test]
-    async fn a_scan_0_5_0_stored_keeps_every_walk() {
+    async fn a_scan_0_5_0_stored_keeps_its_token_walks_and_reads_the_owners_again() {
         let key = usdc().asset().key();
         let stored = format!(
             r#"{{"version":2,"scan":{{"newest":"a","throughSlot":9,"backfillComplete":true}},
@@ -560,10 +569,9 @@ mod tests {
         let stored = CursorBytes::new(stored.into_bytes());
         store.advance(CursorScope::Address(7), SCAN_STREAM, stored).await.unwrap();
         states.load(&[7]).await.unwrap();
-        for (token, newest) in [(None, "a"), (Some(usdc()), "b")] {
-            let scan = states.scan(7, token);
-            assert_eq!((scan.newest.as_deref(), scan.is_complete()), (Some(newest), true));
-        }
+        assert_eq!(states.scan(7, None), SignatureCursor::default());
+        let scan = states.scan(7, Some(usdc()));
+        assert_eq!((scan.newest.as_deref(), scan.is_complete()), (Some("b"), true));
         let seen = states.token_account(7, usdc().asset());
         assert_eq!(seen, Some(TokenAccountSeen::ClosedAt(5)));
     }

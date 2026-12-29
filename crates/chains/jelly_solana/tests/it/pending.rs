@@ -220,15 +220,42 @@ async fn bug_a_listing_from_a_node_that_is_behind_proves_nothing() {
 
 #[tokio::test]
 async fn a_tip_far_behind_shortens_no_send() {
-    let harness = Harness::priced().await;
+    for (slot, block_height) in [
+        (common::SLOT, common::BLOCK_HEIGHT - 1_000),
+        (common::SLOT - 20_000, common::BLOCK_HEIGHT - 20_000),
+    ] {
+        let harness = Harness::priced().await;
+        in_flight(&harness).await;
+        harness.node.always(Method::SendTransaction, Answer::Unreachable);
+        harness.node.set_tip(slot, block_height);
+        harness.sync().await.unwrap();
+        harness.node.set_tip(common::SLOT, common::EXPIRY_HEIGHT);
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), 1, "its window is still open");
+        assert!(harness.records().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn bug_a_window_an_endpoint_makes_far_too_long_still_ends() {
+    let mut harness = Harness::priced().await;
+    let blockhash = json!({ "blockhash": common::BLOCKHASH, "lastValidBlockHeight": common::SLOT });
+    let blockhash = Answer::ok(&common::contextual(&blockhash));
+    harness.node.always(Method::GetLatestBlockhash, blockhash);
     in_flight(&harness).await;
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
-    harness.node.set_tip(common::SLOT, common::BLOCK_HEIGHT - 1_000);
-    harness.sync().await.unwrap();
-    harness.node.set_tip(common::SLOT, common::EXPIRY_HEIGHT);
-    harness.sync().await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 1, "its window is still open");
-    assert!(harness.records().is_empty());
+    let silent = json!({ "context": { "slot": common::SLOT + 10_000 }, "value": [null] });
+    for (blocks, followed) in [(0, 1), (1, 1), (9_151, 1), (9_152, 0)] {
+        if blocks == 9_151 {
+            harness = Harness::over(SolanaConfig::default(), harness.cursors);
+            harness.node.priced();
+            harness.watch_owner().await.unwrap();
+        }
+        harness.node.always(Method::SendTransaction, Answer::Unreachable);
+        harness.node.always(Method::GetSignatureStatuses, Answer::ok(&silent));
+        harness.node.set_tip(common::SLOT + blocks, common::BLOCK_HEIGHT + blocks);
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), followed, "{blocks} blocks later");
+    }
 }
 
 #[tokio::test]

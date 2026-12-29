@@ -17,7 +17,7 @@ pub(crate) const SIGNATURE_VERIFY_FAILED: i64 = -32003;
 const SIGNATURE_LENGTH_MISMATCH: i64 = -32013;
 const UNSUPPORTED_TRANSACTION_VERSION: i64 = -32015;
 pub(crate) const NODE_UNHEALTHY: i64 = -32005;
-const MIN_CONTEXT_SLOT_NOT_REACHED: i64 = -32016;
+pub(crate) const MIN_CONTEXT_SLOT_NOT_REACHED: i64 = -32016;
 /// Agave's `FilterTransactionNotFound`.
 pub(crate) const ANCHOR_NOT_FOUND: i64 = -32020;
 

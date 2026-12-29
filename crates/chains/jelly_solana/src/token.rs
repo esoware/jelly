@@ -392,7 +392,7 @@ impl TokenTable {
             return Ok(known);
         }
         let mints: Vec<Pubkey> = unread.iter().map(|(_, mint)| *mint).collect();
-        let accounts = client.accounts(&mints).await?;
+        let accounts = client.accounts(&mints, None).await?;
         let read = unread.iter().zip(accounts).filter_map(|((token, mint), account)| {
             SolanaToken::custom(*token, *mint, account.as_ref()?)
         });

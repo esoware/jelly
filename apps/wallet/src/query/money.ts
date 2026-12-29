@@ -9,7 +9,7 @@ import { useEffect, useRef } from "react"
 
 import type { AssetId, CandleInterval, ChainId, FiatCurrency } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
-import { assetKey, customToken } from "@/lib/chain.ts"
+import { assetKey, chainMeta, customToken } from "@/lib/chain.ts"
 import { holdingsFor } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
@@ -59,7 +59,9 @@ export function useHasUnreadBalances(only?: ChainId): boolean {
     const balances = useQuery(moneyQueries.balances()).data ?? []
     const loadingChains = useQuery(chainQueries.loading()).data ?? {}
     const lists = useQueries({ queries: chains.map((chain) => addressQueries.list(chain)) })
-    const isScanning = chains.some((chain) => typeof loadingChains[chain] === "number")
+    const isScanning = chains.some(
+        (chain) => chainMeta(chain).hasSubaddresses && Object.hasOwn(loadingChains, chain),
+    )
     const rows = lists.flatMap((list) => list.data ?? [])
     return (
         isScanning || rows.some((row) => balances.every((balance) => balance.addressId !== row.id))

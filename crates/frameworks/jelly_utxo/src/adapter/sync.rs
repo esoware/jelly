@@ -89,6 +89,7 @@ impl UtxoAdapter {
 
             let progress = outcome.progress(params);
             let is_caught_up = outcome.is_caught_up;
+            let is_stuck = !unread.is_empty() || outcome.has_unsigned;
             let live = outcome.live_outpoints();
             let mut state = ChainState::at_tip(outcome.tip_height);
             for pass in outcome.addresses {
@@ -126,7 +127,9 @@ impl UtxoAdapter {
             for sent in ended {
                 self.sends.settle(&params.txid(sent.txid())).await.map_err(UtxoError::Cursor)?;
             }
-            let is_stuck = !unread.is_empty();
+            if is_stuck {
+                self.client.outdated.lock().insert(snapshot.server.clone());
+            }
             if is_caught_up || is_stuck || deadline.is_expired(self.clock.as_ref()) {
                 self.is_behind.store(!is_caught_up && !is_stuck, Ordering::Release);
                 return Ok(Some(progress));

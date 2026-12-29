@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::{Interval, interval};
 
+use crate::client::is_answered;
 use crate::error::ZcashError;
 use crate::route::Route;
 use crate::status::Status;
@@ -130,6 +131,9 @@ impl PooledNode {
                 // Blockbook names no hash for a block it doesn't have.
                 if matches!(route, Route::BlockHash(_)) && hash_of(&value) == Some("") {
                     return Err(behind(&endpoint));
+                }
+                if !is_answered(route, &value) {
+                    return Err(NetError::protocol(endpoint.label(), "unusable Zcash answer"));
                 }
                 Ok((endpoint.label().clone(), value))
             })
@@ -404,6 +408,28 @@ mod tests {
              time(s): {hash:?}",
             current.requests().len()
         );
+    }
+
+    #[tokio::test]
+    async fn bug_an_answer_that_cannot_be_used_goes_to_the_next_server() {
+        let usable = json!({"page":1,"totalPages":1,"address":RECIPIENT,"balance":"7",
+            "unconfirmedBalance":"0","txs":1,"unconfirmedTxs":0,"txids":[block_hash(1)]});
+        let mut miscounted = usable.clone();
+        miscounted["txs"] = json!(2);
+        let mut incomplete = usable.clone();
+        incomplete.as_object_mut().unwrap().remove("balance");
+        let serving = async |answer: &Value| {
+            let answer = answer.to_string();
+            LoopbackHttp::start(move |_| ("200 OK", answer.clone())).await.unwrap()
+        };
+        let good = serving(&usable).await;
+        for unusable in [miscounted, incomplete] {
+            let bad = serving(&unusable).await;
+            let client = ZcashClient::new(node_over(&[&bad, &good]));
+            let history = client.history_page(RECIPIENT, 1).await;
+            assert!(history.is_ok_and(|history| history.balance_zat == 7), "{unusable}");
+            assert_eq!(bad.requests().len(), 1);
+        }
     }
 
     #[tokio::test]

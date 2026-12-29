@@ -51,10 +51,10 @@ pub enum TronError {
     )]
     KeyCannotSignAlone,
     #[error(
-        "The newest TRON block your endpoints report is too old to send with. Check this \
-         computer's clock, or try another endpoint."
+        "The time of the newest TRON block does not match this computer's clock. Check the clock, \
+         or try another endpoint."
     )]
-    HeadTooOld,
+    ClockMismatch,
     #[error(
         "The network expects this transfer to fail, so Jelly will not send it. The token may be \
          paused or may block one of the addresses."
@@ -122,7 +122,7 @@ impl From<TronError> for ChainError {
             | TronError::OwnerNotWatched
             | TronError::TrxToSelf
             | TronError::KeyCannotSignAlone
-            | TronError::HeadTooOld
+            | TronError::ClockMismatch
             | TronError::WouldFail
             | TronError::Rescaled
             | TronError::AmountZero

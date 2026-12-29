@@ -575,6 +575,7 @@ impl ScriptProbe for FakeAdapter {
             .probes
             .lock()
             .push(addresses.iter().map(|address| address.value().to_owned()).collect());
+        self.state.read_from_node().await;
         if self.state.should_fail_probe.load(Ordering::SeqCst) {
             return Err(ChainError::rpc("the fake probe was refused"));
         }

@@ -113,8 +113,14 @@ pub(crate) async fn run(
             break;
         }
         let entry = &watched[position % watched.len()];
-        let Ok(page) = pass.newest(entry).await else { break };
-        pass.newest.insert(entry.address_id, page);
+        match pass.newest(entry).await {
+            Ok(page) => {
+                pass.newest.insert(entry.address_id, page);
+            }
+            Err(ZcashError::Net(error)) if !error.has_answer() => break,
+            // The history loop asks again and reports this.
+            Err(_) => {}
+        }
     }
     let mut failure = None;
     for position in first..first + watched.len() {
@@ -162,9 +168,6 @@ impl Pass<'_> {
             return Ok(newest);
         }
         let newest = self.client.history_page(&entry.address, 1).await?;
-        if newest.next_page().is_none() {
-            newest.check_count()?;
-        }
         self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
             entry.address_id,
             AssetId::Native(CHAIN),

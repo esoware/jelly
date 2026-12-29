@@ -331,6 +331,7 @@ interface AmountFieldProps {
     onSendMax: () => void
     isLocked: boolean
     balance: bigint | null
+    isUnderfunded: boolean
     error: string | undefined
 }
 
@@ -347,6 +348,7 @@ export function AmountField({
     onSendMax,
     isLocked,
     balance,
+    isUnderfunded,
     error,
 }: AmountFieldProps) {
     const currency = useFiatCurrency()
@@ -356,12 +358,16 @@ export function AmountField({
     const balanceFiat = useFiatValue(balance, asset)
     const isPriceStale = useIsFiatStale(asset)
     const limit = shouldSendMax || chainMeta(assetChain(asset)).hasSubaddresses ? null : balance
+    const isWithinBalance =
+        amount !== null && balance !== null && amount > ZERO_AMOUNT && amount <= balance
 
     let problem = error
     if (!shouldSendMax && !parsedAmount.isOk && input.text !== "") {
         problem ??= parsedAmount.error
     } else if (amount !== null && limit !== null && amount > limit) {
         problem ??= "This is more than the source can spend now."
+    } else if (isUnderfunded && isWithinBalance) {
+        problem ??= "Use Max to send what is left after the fee."
     } else if (entry === "fiat" && isPriceStale) {
         problem ??= "The price is out of date."
     }

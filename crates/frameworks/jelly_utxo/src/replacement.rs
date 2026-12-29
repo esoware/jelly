@@ -24,6 +24,7 @@ pub(crate) struct ReplacementRequest<'a> {
     pub(crate) tip_height: u32,
     pub(crate) descendant_fee: Amount,
     pub(crate) incremental_relay_fee: FeeRate,
+    pub(crate) lift: Amount,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +105,7 @@ pub(crate) fn build_replacement(
                 txid: original.txid(),
                 reduced_payment: priced.reduced_payment,
                 is_canceled: request.recipient.is_none(),
+                lift: request.lift,
             }),
             pays_for: None,
         },
@@ -223,7 +225,7 @@ impl Planner<'_> {
         let payment = self.payment.map(|payment| payment.script_pubkey.as_script());
         let scripts = payment.into_iter().chain(has_change.then(|| self.own.script_pubkey()));
         let weight = weight::predict_weight(inputs.iter().map(Utxo::kind), scripts);
-        let by_rate = fee::fee_for(self.request.fee_rate, weight);
+        let by_rate = sum([fee::fee_for(self.request.fee_rate, weight), self.request.lift]);
         let by_rule_four =
             fee::replacement_floor(self.request.incremental_relay_fee, self.evicted_fee, weight);
         (weight, by_rate.max(by_rule_four))
@@ -282,6 +284,7 @@ mod tests {
                 tip_height: TIP,
                 descendant_fee: Amount::ZERO,
                 incremental_relay_fee: self.scene.params.incremental_relay_fee,
+                lift: Amount::ZERO,
             }
         }
 

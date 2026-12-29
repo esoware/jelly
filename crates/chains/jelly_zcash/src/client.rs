@@ -141,6 +141,38 @@ pub(crate) struct History {
 }
 
 impl History {
+    fn read(answer: &Value, address: &str, page: u32) -> Result<Self, ZcashError> {
+        let wire: AddressPage = decode(answer)?;
+        if wire.address != address || wire.page != page || wire.total_pages > MAX_HISTORY_PAGES {
+            return Err(ZcashError::Protocol);
+        }
+        let confirmed_zat = decimal_zat(&wire.balance)?;
+        let balance_zat = if let Some(negative) = wire.unconfirmed_balance.strip_prefix('-') {
+            confirmed_zat.checked_sub(decimal_zat(negative)?).ok_or(ZcashError::Protocol)?
+        } else {
+            add(confirmed_zat, decimal_zat(&wire.unconfirmed_balance)?)?
+        };
+        for txid in &wire.txids {
+            hash_bytes(txid)?;
+        }
+        let history = Self {
+            snapshot: Snapshot {
+                balance: wire.balance,
+                unconfirmed_balance: wire.unconfirmed_balance,
+                txs: wire.txs,
+                unconfirmed_txs: wire.unconfirmed_txs,
+            },
+            total_pages: wire.total_pages,
+            pages_read: 1,
+            balance_zat,
+            txids: wire.txids,
+        };
+        if history.next_page().is_none() {
+            history.check_count()?;
+        }
+        Ok(history)
+    }
+
     pub(crate) fn is_continued_from(&self, newest: &Self) -> bool {
         self.snapshot == newest.snapshot
             && self.total_pages == newest.total_pages
@@ -179,8 +211,20 @@ struct Unspent {
     confirmations: u32,
 }
 
-fn decode<T: DeserializeOwned>(value: Value) -> Result<T, ZcashError> {
-    serde_json::from_value(value).map_err(|_| ZcashError::Protocol)
+fn decode<T: DeserializeOwned>(value: &Value) -> Result<T, ZcashError> {
+    T::deserialize(value).map_err(|_| ZcashError::Protocol)
+}
+
+/// Another endpoint can do better than one that leaves out what was asked for.
+pub(crate) fn is_answered(route: Route<'_>, answer: &Value) -> bool {
+    match route {
+        Route::Status | Route::HistoryTxs { .. } => true,
+        Route::BlockHash(_) => answer["blockHash"].is_string(),
+        Route::Block(_) => answer["hash"].is_string() && answer["time"].is_i64(),
+        Route::Tx(_) => answer["hex"].is_string(),
+        Route::Unspent(_) => decode::<Vec<Unspent>>(answer).is_ok(),
+        Route::History { address, page } => History::read(answer, address, page).is_ok(),
+    }
 }
 
 fn decimal_zat(text: &str) -> Result<u64, ZcashError> {
@@ -380,7 +424,7 @@ impl ZcashClient {
         address: &str,
         states: &States,
     ) -> Result<(Vec<(u32, Utxo)>, u64), ZcashError> {
-        let rows: Vec<Unspent> = decode(self.node.get(Route::Unspent(address)).await?)?;
+        let rows: Vec<Unspent> = decode(&self.node.get(Route::Unspent(address)).await?)?;
         if rows.len() > MAX_UNSPENT_ROWS {
             return Err(ZcashError::Protocol);
         }
@@ -456,31 +500,7 @@ impl ZcashClient {
         address: &str,
         page: u32,
     ) -> Result<History, ZcashError> {
-        let wire: AddressPage = decode(self.node.get(Route::History { address, page }).await?)?;
-        if wire.address != address || wire.page != page || wire.total_pages > MAX_HISTORY_PAGES {
-            return Err(ZcashError::Protocol);
-        }
-        let confirmed_zat = decimal_zat(&wire.balance)?;
-        let balance_zat = if let Some(negative) = wire.unconfirmed_balance.strip_prefix('-') {
-            confirmed_zat.checked_sub(decimal_zat(negative)?).ok_or(ZcashError::Protocol)?
-        } else {
-            add(confirmed_zat, decimal_zat(&wire.unconfirmed_balance)?)?
-        };
-        for txid in &wire.txids {
-            hash_bytes(txid)?;
-        }
-        Ok(History {
-            snapshot: Snapshot {
-                balance: wire.balance,
-                unconfirmed_balance: wire.unconfirmed_balance,
-                txs: wire.txs,
-                unconfirmed_txs: wire.unconfirmed_txs,
-            },
-            total_pages: wire.total_pages,
-            pages_read: 1,
-            balance_zat,
-            txids: wire.txids,
-        })
+        History::read(&self.node.get(Route::History { address, page }).await?, address, page)
     }
 
     pub(crate) async fn is_unused(&self, address: &str) -> Result<bool, ZcashError> {
@@ -494,7 +514,7 @@ impl ZcashClient {
         address: &str,
         page: usize,
     ) -> Result<BTreeMap<String, ListedTx>, ZcashError> {
-        let wire: TxsPage = decode(self.node.get(Route::HistoryTxs { address, page }).await?)?;
+        let wire: TxsPage = decode(&self.node.get(Route::HistoryTxs { address, page }).await?)?;
         let rows: BTreeMap<String, ListedTx> =
             wire.transactions.iter().filter_map(ListedTx::read).collect();
         self.remember(rows.iter().map(|(txid, row)| (txid.as_str(), row.info.tx.as_ref())));

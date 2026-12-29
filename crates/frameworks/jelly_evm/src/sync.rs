@@ -76,6 +76,8 @@ impl PassInputs<'_> {
 #[derive(Debug)]
 pub(crate) struct Carried {
     window: WindowSize,
+    /// The log walk read a whole window that ends over another one short of the tip.
+    pub(crate) is_behind: bool,
     logs_until: Deadline,
     indexing_by_address: HashMap<i64, Indexing>,
     log_news: HashMap<i64, (Sheet, u64)>,
@@ -96,6 +98,7 @@ impl Carried {
     pub(crate) fn new(params: &EvmParams, config: &EvmConfig) -> Self {
         Self {
             window: WindowSize::new(params, config),
+            is_behind: false,
             logs_until: Deadline::EXPIRED,
             indexing_by_address: HashMap::new(),
             log_news: HashMap::new(),
@@ -150,7 +153,12 @@ pub(crate) async fn run(
     expect_credits(&mut carried.expected, credits, inputs.clock);
     let sheets = read_sheets(inputs, watched, tip, &mut carried.missing_until).await?;
     for (entry, _) in watched.iter().zip(&sheets.rows).filter(|(_, sheet)| sheet.is_unused()) {
-        cursors.entry(entry.address_id).or_default().has_been_unused = true;
+        let cursor = cursors.entry(entry.address_id).or_default();
+        // Only the second time, because one node can answer zero by mistake.
+        if cursor.has_been_unused && cursor.backfill_from.is_some_and(|from| from <= sheets.since) {
+            cursor.backfill_from = Some(0);
+        }
+        cursor.has_been_unused = true;
     }
     // Wide, because a node can trail the one an earlier pass asked.
     let highest = tip.max(sheets.height).saturating_add(inputs.params.indexer_lag_blocks());
@@ -175,9 +183,11 @@ pub(crate) async fn run(
         }
     }
     let is_indexed = inputs.history.is_some() && carried.logs_until.is_expired(inputs.clock);
+    carried.is_behind = false;
     if !is_indexed {
         let due = due(inputs, watched, &sheets, &cursors, &mut carried.log_news, tip);
-        carried.window = log_history(inputs, &due, &mut cursors, tip, carried.window).await;
+        (carried.window, carried.is_behind) =
+            log_history(inputs, &due, &mut cursors, tip, carried.window).await;
         // The log scan records every native transfer eventually, so a delta for a
         // change it hasn't reached yet would record the transfer twice.
         if inputs.params.has_native_transfer_logs {

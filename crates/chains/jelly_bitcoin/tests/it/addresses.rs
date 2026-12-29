@@ -31,6 +31,7 @@ fn what_people_paste_for_an_address_is_refused_by_name() {
     for (pasted, name) in [
         (invoice.to_owned(), "Lightning invoice"),
         (invoice.to_uppercase(), "Lightning invoice"),
+        (format!("lightning:{invoice}"), "Lightning invoice"),
         (silent.to_owned(), "silent payment address"),
     ] {
         let refused = ENTRY.validate_address(&pasted).unwrap_err();

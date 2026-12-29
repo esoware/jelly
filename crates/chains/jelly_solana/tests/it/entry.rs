@@ -203,10 +203,10 @@ fn payment_requests_that_jelly_cannot_meet_are_refused() {
         (format!("solana:{ADDRESS}?amount=0"), amount),
         (format!("solana:{ADDRESS}?amount=0.0000000001"), amount),
         // From the Solana Pay spec, for a server that builds the transaction.
-        (String::from("solana:https://example.com/solana-pay"), AddressError::Malformed { chain }),
+        (String::from("solana:https://example.com/solana-pay"), unsupported),
         (
             String::from("solana:https%3A%2F%2Fexample.com%2Fsolana-pay%3Forder%3D12345"),
-            AddressError::WrongLength { chain },
+            unsupported,
         ),
     ] {
         assert_eq!(ENTRY.payment_request(&uri), Err(refusal), "{uri}");

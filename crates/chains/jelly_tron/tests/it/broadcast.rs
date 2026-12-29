@@ -195,7 +195,7 @@ async fn a_send_already_out_stays_unresolved_when_another_attempt_cannot_start()
     let adapter = TronAdapter::new(
         fake,
         Arc::<MemoryCursorStore>::clone(&store),
-        Arc::new(FakeClock::default()),
+        Arc::new(clock_at_head()),
         &[],
     );
     adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
@@ -385,7 +385,7 @@ async fn a_refused_send_whose_record_cannot_be_removed_is_still_followed() {
     let adapter = TronAdapter::new(
         Arc::<SlowRefusal>::clone(&held),
         Arc::<MemoryCursorStore>::clone(&store),
-        Arc::new(FakeClock::default()),
+        Arc::new(clock_at_head()),
         &[],
     );
     adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
@@ -412,7 +412,7 @@ async fn bug_a_pass_leaves_a_send_alone_while_its_first_attempt_is_out() {
         entered: Notify::new(),
         release: Notify::new(),
     });
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let adapter = TronAdapter::new(
         Arc::<SlowRefusal>::clone(&held),
         Arc::new(MemoryCursorStore::new()),
