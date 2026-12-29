@@ -147,12 +147,12 @@ impl EvmAdapter {
         // transaction is never shorter and its L1 fee is an upper bound.
         let stack_fees = if self.params.has_l1_data_fee {
             let sized = payload::transaction(self.params, nonce, gas.limit(), pair, &shape);
-            self.client.stack_fees(sized.payload_len_for_signature(), gas.limit()).await?
+            self.client.stack_fees(sized.payload_len_for_signature(), gas).await?
         } else {
             StackFees::default()
         };
         let native_wei =
-            native_wei.saturating_sub(stack_fees.total_wei()?.saturating_mul(outgoing.sends));
+            native_wei.saturating_sub(stack_fees.max_wei()?.saturating_mul(outgoing.sends));
 
         let amount = match draft.amount {
             SendAmount::Max => {

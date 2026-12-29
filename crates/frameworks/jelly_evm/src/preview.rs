@@ -6,7 +6,7 @@ use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
 use crate::abi::{self, TokenCall};
 use crate::error::EvmError;
-use crate::fee::{FeeMarket, GasSource, StackFees};
+use crate::fee::{FeeMarket, GasSource, OperatorFee, StackFees};
 use crate::params::EvmParams;
 use crate::payload::EvmPayload;
 use crate::send::Plan;
@@ -78,7 +78,8 @@ pub(crate) fn of(
         details.push(TxDetail::new("Token contract", token.address().to_string()));
         details.push(TxDetail::new("Token decimals", token.decimals().to_string()));
     }
-    let StackFees { l1_data_wei, operator_wei } = plan.stack_fees;
+    let StackFees { l1_data_wei, operator: OperatorFee { expected_wei: operator_wei, .. } } =
+        plan.stack_fees;
     if params.has_l1_data_fee {
         details.push(TxDetail::new(
             "L1 data fee",

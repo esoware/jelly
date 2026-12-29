@@ -6,7 +6,7 @@ use jelly_core::{ChainId, TokenFacts};
 
 use crate::abi::{self, MULTICALL3};
 use crate::error::EvmError;
-use crate::fee::{self, StackFees};
+use crate::fee::{self, GasLimit, OperatorFee, StackFees};
 use crate::method::Method;
 use crate::node::{Answered, EvmNode, RpcCall};
 use crate::rpc::{
@@ -450,11 +450,12 @@ impl EvmClient {
     pub(crate) async fn stack_fees(
         &self,
         unsigned_tx_size: usize,
-        gas_limit: u64,
+        gas: GasLimit,
     ) -> Result<StackFees, EvmError> {
         let calls = [
             abi::l1_fee_upper_bound_calldata(unsigned_tx_size),
-            abi::operator_fee_calldata(gas_limit),
+            abi::operator_fee_calldata(gas.expected()),
+            abi::operator_fee_calldata(gas.limit()),
         ]
         .map(|calldata| {
             let read = CallObject::read(abi::GAS_PRICE_ORACLE, calldata);
@@ -463,12 +464,16 @@ impl EvmClient {
         let answered = self.node.batch(&calls).await?;
         let l1_data: Bytes = answered.decode_at(0, Method::Call)?;
         let operator: Bytes = answered.decode_at(1, Method::Call)?;
-        if l1_data.is_empty() || operator.is_empty() {
+        let max_operator: Bytes = answered.decode_at(2, Method::Call)?;
+        if l1_data.is_empty() || operator.is_empty() || max_operator.is_empty() {
             return Err(EvmError::NoContract { address: abi::GAS_PRICE_ORACLE, chain: self.chain });
         }
         Ok(StackFees {
             l1_data_wei: units::to_u128("L1 data fee", abi::decode_l1_fee(&l1_data)?)?,
-            operator_wei: units::to_u128("operator fee", abi::decode_operator_fee(&operator)?)?,
+            operator: OperatorFee {
+                expected_wei: units::to_u128("operator fee", abi::decode_operator_fee(&operator)?)?,
+                max_wei: units::to_u128("operator fee", abi::decode_operator_fee(&max_operator)?)?,
+            },
         })
     }
 

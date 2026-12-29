@@ -10,14 +10,26 @@ use crate::units;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct StackFees {
     pub(crate) l1_data_wei: u128,
+    pub(crate) operator: OperatorFee,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OperatorFee {
+    pub(crate) expected_wei: u128,
     /// For the whole gas limit. The network returns what the gas left unused had cost.
-    pub(crate) operator_wei: u128,
+    pub(crate) max_wei: u128,
 }
 
 impl StackFees {
-    pub(crate) fn total_wei(self) -> Result<u128, EvmError> {
+    pub(crate) fn expected_wei(self) -> Result<u128, EvmError> {
         self.l1_data_wei
-            .checked_add(self.operator_wei)
+            .checked_add(self.operator.expected_wei)
+            .ok_or(EvmError::FeeOverflow { field: "network fee" })
+    }
+
+    pub(crate) fn max_wei(self) -> Result<u128, EvmError> {
+        self.l1_data_wei
+            .checked_add(self.operator.max_wei)
             .ok_or(EvmError::FeeOverflow { field: "network fee" })
     }
 }

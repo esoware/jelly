@@ -267,7 +267,7 @@ pub(crate) struct FakeNode {
     batches: AtomicUsize,
     delay: Mutex<Option<Duration>>,
     /// An OP Stack network's, zero on each of them today.
-    operator_fee_wei: Mutex<u128>,
+    operator_wei_per_gas: Mutex<u128>,
 }
 
 impl FakeNode {
@@ -290,8 +290,8 @@ impl FakeNode {
         self
     }
 
-    pub(crate) fn charge_operator_fee(&self, wei: u128) {
-        *self.operator_fee_wei.lock() = wei;
+    pub(crate) fn charge_operator_fee(&self, wei_per_gas: u128) {
+        *self.operator_wei_per_gas.lock() = wei_per_gas;
     }
 
     pub(crate) fn quiet(&self, balances: &[Option<u128>]) -> &Self {
@@ -340,8 +340,9 @@ impl FakeNode {
         self.calls
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
-        if call.params().get().contains(&operator_fee_selector()) {
-            return Ok(raw(&word(*self.operator_fee_wei.lock())));
+        if let Some((_, argument)) = call.params().get().split_once(&operator_fee_selector()) {
+            let gas = u128::from_str_radix(&argument[..64], 16).expect("a gas amount");
+            return Ok(raw(&word(gas * *self.operator_wei_per_gas.lock())));
         }
         match self.take(call.method()) {
             Answer::Result(json) if json.contains(ASKED_TXID) => {

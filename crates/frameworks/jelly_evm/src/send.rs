@@ -61,13 +61,14 @@ impl Plan {
     }
 
     fn expected_fee_wei_at(&self, pair: FeePair) -> Result<u128, EvmError> {
-        let gas_wei = match self.market {
-            Some(market) => pair.expected_cost_wei(self.gas.expected(), market.base_fee_per_gas()),
-            None => pair.max_cost_wei(self.gas.limit()),
-        }?;
-        gas_wei
-            .checked_add(self.stack_fees.total_wei()?)
-            .ok_or(EvmError::FeeOverflow { field: "expected fee" })
+        let (gas_wei, stack_wei) = match self.market {
+            Some(market) => (
+                pair.expected_cost_wei(self.gas.expected(), market.base_fee_per_gas())?,
+                self.stack_fees.expected_wei()?,
+            ),
+            None => (pair.max_cost_wei(self.gas.limit())?, self.stack_fees.max_wei()?),
+        };
+        gas_wei.checked_add(stack_wei).ok_or(EvmError::FeeOverflow { field: "expected fee" })
     }
 
     pub(crate) fn native_cost_wei(&self) -> Result<u128, EvmError> {
@@ -131,7 +132,7 @@ const DATA_FEE_HEADROOM_PCT: u64 = 200;
 fn reserved_wei(fee: FeePair, gas_limit: u64, stack_fees: StackFees) -> Result<u128, EvmError> {
     let l1_data_wei =
         units::scale_pct("L1 data fee", stack_fees.l1_data_wei, DATA_FEE_HEADROOM_PCT)?;
-    let stack_wei = StackFees { l1_data_wei, ..stack_fees }.total_wei()?;
+    let stack_wei = StackFees { l1_data_wei, ..stack_fees }.max_wei()?;
     fee.max_cost_wei(gas_limit)?
         .checked_add(stack_wei)
         .ok_or(EvmError::FeeOverflow { field: "max total fee" })
@@ -226,7 +227,7 @@ mod tests {
     use jelly_core::{ChainId, FeeLevel};
 
     use super::*;
-    use crate::fee::GasSource;
+    use crate::fee::{GasSource, OperatorFee};
     use crate::fixtures::{ETHEREUM, address};
     use crate::rpc::FeeHistory;
 
@@ -266,7 +267,8 @@ mod tests {
         )
         .expect("the recorded answer decodes");
         let market = FeeMarket::from_history(&history, &ETHEREUM).expect("a market");
-        let stack_fees = StackFees { l1_data_wei: 2, operator_wei: 3 };
+        let stack_fees =
+            StackFees { l1_data_wei: 2, operator: OperatorFee { expected_wei: 3, max_wei: 9 } };
         let quote = Plan { stack_fees, ..plan(Some(market), market.level(FeeLevel::Fast)) }
             .quote()
             .expect("a quote");

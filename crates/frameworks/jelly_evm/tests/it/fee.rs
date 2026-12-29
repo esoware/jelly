@@ -384,7 +384,7 @@ async fn an_op_stack_quote_adds_the_oracles_l1_data_fee_to_the_gas() {
     );
 
     let asked = harness.node.calls_to(Method::Call);
-    let [oracle, operator] = asked.as_slice() else { panic!("two oracle reads: {asked:?}") };
+    let [oracle, operator @ ..] = asked.as_slice() else { panic!("no oracle read: {asked:?}") };
     let params = oracle.params.to_ascii_lowercase();
     assert!(params.contains(r#""to":"0x420000000000000000000000000000000000000f""#), "{params}");
     assert!(
@@ -392,25 +392,66 @@ async fn an_op_stack_quote_adds_the_oracles_l1_data_fee_to_the_gas() {
         "the oracle prices the 52 unsigned bytes of the payment: {params}"
     );
     let gas_limit = format!("{}{:064x}", common::operator_fee_selector(), 21_000);
-    assert!(operator.params.contains(&gas_limit), "{}", operator.params);
+    assert_eq!(operator.len(), 2, "the gas it uses and the gas limit: {operator:?}");
+    assert!(operator.iter().all(|read| read.params.contains(&gas_limit)), "{operator:?}");
 }
 
 #[tokio::test]
 async fn bug_an_op_stack_operator_fee_is_quoted_and_left_behind_by_a_send_max() {
-    const OPERATOR_FEE_WEI: u128 = 5 * GWEI;
+    const OPERATOR_WEI_PER_GAS: u128 = 250_000;
     let harness = Harness::new(Setup::on(BASE));
     harness.watch(&[common::watched(7, BASE.chain, OWNER)]).await.unwrap();
     preflight(&harness, 0, ETH, "result");
-    harness.node.charge_operator_fee(OPERATOR_FEE_WEI);
+    harness.node.charge_operator_fee(OPERATOR_WEI_PER_GAS);
 
     let mut request = request(PEER, BASE.native(), 0);
     request.amount = SendAmount::Max;
     let quote = harness.adapter.quote_fee(&request).await.unwrap();
     let gas_wei = 21_000 * (12 * GWEI + NORMAL_TIP_WEI);
-    assert_eq!(quote.fee.base_units(), gas_wei + L1_FEE_WEI + OPERATOR_FEE_WEI);
+    let operator_wei = 21_000 * OPERATOR_WEI_PER_GAS;
+    assert_eq!(quote.fee.base_units(), gas_wei + L1_FEE_WEI + operator_wei);
     let (limit, cap, _) = custom_fee(&quote);
-    let reserved = u128::from(limit) * cap + 2 * L1_FEE_WEI + OPERATOR_FEE_WEI;
+    let reserved = u128::from(limit) * cap + 2 * L1_FEE_WEI + operator_wei;
     assert_eq!(quote.max_amount.map(Amount::base_units), Some(ETH - reserved));
+}
+
+#[tokio::test]
+async fn bug_an_op_stack_token_send_is_quoted_the_operator_fee_of_the_gas_it_uses() {
+    const OPERATOR_WEI_PER_GAS: u128 = 250_000;
+    let harness = Harness::new(Setup::on(BASE));
+    harness.watch(&[common::watched(7, BASE.chain, OWNER)]).await.unwrap();
+    preflight(&harness, 0, ETH, "result");
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(46_109)));
+    harness.node.charge_operator_fee(OPERATOR_WEI_PER_GAS);
+
+    let mut ask = request(PEER, AssetId::Token(TokenId::UsdcBase.into()), 1);
+    let quote = harness.adapter.quote_fee(&ask).await.unwrap();
+    let (limit, cap, tip) = custom_fee(&quote);
+    assert_eq!(limit, 46_109 + 97_920);
+    let used_wei = 46_109 * (12 * GWEI + NORMAL_TIP_WEI + OPERATOR_WEI_PER_GAS) + L1_FEE_WEI;
+    assert_eq!(quote.fee.base_units(), used_wei);
+    let normal = quote.levels.iter().find(|row| row.level == FeeLevel::Normal);
+    assert_eq!(normal.map(|row| row.fee), Some(quote.fee));
+
+    let limit_wei = u128::from(limit) * (cap + OPERATOR_WEI_PER_GAS);
+    let reserved_wei = limit_wei + 2 * L1_FEE_WEI;
+    let unsigned = harness.adapter.build_tx(&ask).await.unwrap();
+    let details = &unsigned.preview.details;
+    assert_eq!(unsigned.preview.fee, quote.fee);
+    for (label, wei) in [
+        ("Operator fee", 46_109 * OPERATOR_WEI_PER_GAS),
+        ("Estimated fee", used_wei),
+        ("Max total fee", reserved_wei),
+    ] {
+        let shown = detail(details, label);
+        assert!(shown.ends_with(&format!("({wei} wei)")), "{label}: {shown}");
+    }
+    harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+
+    harness.node.always(Method::FeeHistory, Answer::refused("the method does not exist"));
+    ask.fee = evm_fee(None, Some(cap), Some(tip));
+    let quote = harness.adapter.quote_fee(&ask).await.unwrap();
+    assert_eq!(quote.fee.base_units(), limit_wei + L1_FEE_WEI, "priced at the whole limit");
 }
 
 #[tokio::test]
