@@ -79,6 +79,7 @@ sol! {
 sol! {
     interface IGasPriceOracle {
         function getL1FeeUpperBound(uint256 unsignedTxSize) external view returns (uint256);
+        function getOperatorFee(uint256 gasUsed) external view returns (uint256);
     }
 }
 
@@ -200,6 +201,15 @@ pub(crate) fn decode_l1_fee(returned: &[u8]) -> Result<U256, EvmError> {
         .map_err(|source| EvmError::AbiDecode { what: "getL1FeeUpperBound", source })
 }
 
+pub(crate) fn operator_fee_calldata(gas: u64) -> Vec<u8> {
+    IGasPriceOracle::getOperatorFeeCall { gasUsed: U256::from(gas) }.abi_encode()
+}
+
+pub(crate) fn decode_operator_fee(returned: &[u8]) -> Result<U256, EvmError> {
+    IGasPriceOracle::getOperatorFeeCall::abi_decode_returns(returned)
+        .map_err(|source| EvmError::AbiDecode { what: "getOperatorFee", source })
+}
+
 pub(crate) fn decode_aggregate3(returned: &[u8]) -> Result<Vec<Call3Result>, EvmError> {
     IMulticall3::aggregate3Call::abi_decode_returns(returned)
         .map_err(|source| EvmError::AbiDecode { what: "aggregate3", source })
@@ -231,6 +241,7 @@ pub(crate) fn decode_native_transfer(topics: &[B256], data: &[u8]) -> Option<Tra
 #[cfg(test)]
 mod tests {
     use alloy::hex;
+    use alloy::primitives::keccak256;
 
     use super::*;
 
@@ -420,5 +431,16 @@ mod tests {
                 .unwrap();
         assert_eq!(decode_l1_fee(&answered).unwrap(), U256::from(973_558_459u64));
         assert!(decode_l1_fee(&[]).is_err(), "an empty answer is no fee");
+    }
+
+    #[test]
+    fn the_oracle_is_asked_for_the_operator_fee_of_a_gas_limit() {
+        assert_eq!(
+            hex::encode(operator_fee_calldata(21_000)),
+            format!("{}{:064x}", hex::encode(&keccak256("getOperatorFee(uint256)")[..4]), 21_000),
+        );
+        let answered = U256::from(7u64).to_be_bytes::<32>();
+        assert_eq!(decode_operator_fee(&answered).unwrap(), U256::from(7u64));
+        assert!(decode_operator_fee(&[]).is_err(), "an empty answer is no fee");
     }
 }

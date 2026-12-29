@@ -11,7 +11,7 @@ yanked = "deny"
 unmaintained = "workspace"
 ignore = [
   { id = "RUSTSEC-2026-0387", reason = "monero-ed25519 0.1.0 pins crypto-bigint 0.5, and no monero-ed25519 release moves to the fixed 0.7 yet" },
-  { id = "RUSTSEC-2026-0620", reason = "monero-oxide 0.1.0 pins curve25519-dalek 4, whose AVX-512 backend only builds on nightly, and the pinned toolchain is stable" },
+  { id = "RUSTSEC-2026-0620", reason = "monero-oxide 0.1.0 and solana-address 2 pin curve25519-dalek 4, whose 4.1.4 has the fix, but the advisory names only 5.1.0 as patched" },
 ]
 
 [bans]
@@ -29,5 +29,3 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git      = "deny"
-# monero-oxide publishes monero-seed from git only.
-allow-git        = ["https://github.com/monero-oxide/monero-wallet-util"]

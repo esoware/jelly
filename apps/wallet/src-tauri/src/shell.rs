@@ -38,7 +38,7 @@ pub fn run() -> Result<(), AppError> {
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(ipc.invoke_handler())
         .setup(move |app| {
-            ipc.mount_events(app);
+            ipc.mount_events(app)?;
             app.set_theme(Some(Theme::Dark));
             start_services(app)?;
             window::open_main(app)?;

@@ -11,19 +11,18 @@ use jelly_core::EndpointLabel;
 use jelly_net::{Connect, Endpoint, Identity, NetError, Socket, WsSockets};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, duplex};
 use tokio::task::JoinSet;
 
 use crate::chain::ElectrumChain;
 use crate::client::ElectrumClient;
 use crate::error::ElectrumError;
-use crate::frame::{LineReader, encode_line};
+use crate::frame::{TERMINATOR, encode_line};
 use crate::method::Method;
 use crate::script_hash::ElectrumScriptHash;
 
 const DEFAULT_SERVER_VERSION: &str = r#"["Fulcrum 1.12.0","1.6"]"#;
 const DEFAULT_PIPE_CAPACITY_BYTES: usize = 65_536;
-const READ_CHUNK_BYTES: usize = 4096;
 
 pub fn bitcoin_genesis() -> BlockHash {
     genesis_block(Network::Bitcoin).block_hash()
@@ -375,40 +374,35 @@ fn failure(id: Option<u64>, code: i64, message: &str) -> String {
     )
 }
 
-async fn serve(state: Weak<State>, mut stream: DuplexStream) {
-    let mut lines = LineReader::new(usize::MAX);
-    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+async fn serve(state: Weak<State>, stream: DuplexStream) {
+    let mut stream = BufReader::new(stream);
     let mut held: Option<String> = None;
 
     loop {
-        let read_bytes = match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
-            Ok(read_bytes) => read_bytes,
-        };
-        lines.extend(&chunk[..read_bytes]);
-
-        while let Some(line) = lines.take_line() {
-            let Some(fake) = state.upgrade().map(|state| FakeElectrum { state }) else { return };
-            let mut replies: Vec<String> = Vec::new();
-            match fake.respond(&line) {
-                Reply::Nothing => {}
-                Reply::HangUp => return,
-                Reply::Now(text) => {
+        let mut line = Vec::new();
+        let is_read = stream.read_until(TERMINATOR, &mut line).await.is_ok();
+        if !is_read || !line.ends_with(&[TERMINATOR]) {
+            return;
+        }
+        let Some(fake) = state.upgrade().map(|state| FakeElectrum { state }) else { return };
+        let mut replies: Vec<String> = Vec::new();
+        match fake.respond(&line) {
+            Reply::Nothing => {}
+            Reply::HangUp => return,
+            Reply::Now(text) => {
+                replies.push(text);
+                if let Some(text) = held.take() {
                     replies.push(text);
-                    if let Some(text) = held.take() {
-                        replies.push(text);
-                    }
                 }
-                Reply::Later(text) => held = Some(text),
             }
-            replies.extend(fake.take_notifications());
-            drop(fake);
-            for text in replies {
-                if stream.write_all(&encode_line(&text)).await.is_err()
-                    || stream.flush().await.is_err()
-                {
-                    return;
-                }
+            Reply::Later(text) => held = Some(text),
+        }
+        replies.extend(fake.take_notifications());
+        drop(fake);
+        for text in replies {
+            if stream.write_all(&encode_line(&text)).await.is_err() || stream.flush().await.is_err()
+            {
+                return;
             }
         }
     }

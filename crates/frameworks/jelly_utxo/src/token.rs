@@ -1,3 +1,6 @@
+use bitcoin::VarInt;
+use bitcoin::consensus::Decodable as _;
+
 const PREFIX_TOKEN: u8 = 0xef;
 
 const CATEGORY_BYTES: usize = 32;
@@ -11,27 +14,13 @@ pub(crate) fn locking_script(script: &[u8]) -> Option<&[u8]> {
     };
     let (&bitfield, mut rest) = rest.get(CATEGORY_BYTES..)?.split_first()?;
     if bitfield & HAS_COMMITMENT_LENGTH != 0 {
-        let (length, after) = compact_size(rest)?;
-        rest = after.get(usize::try_from(length).ok()?..)?;
+        let length = VarInt::consensus_decode(&mut rest).ok()?;
+        rest = rest.get(usize::try_from(length.0).ok()?..)?;
     }
     if bitfield & HAS_AMOUNT != 0 {
-        rest = compact_size(rest)?.1;
+        VarInt::consensus_decode(&mut rest).ok()?;
     }
     Some(rest)
-}
-
-fn compact_size(bytes: &[u8]) -> Option<(u64, &[u8])> {
-    let (&first, rest) = bytes.split_first()?;
-    let width = match first {
-        0xfd => 2,
-        0xfe => 4,
-        0xff => 8,
-        value => return Some((u64::from(value), rest)),
-    };
-    let (body, rest) = rest.split_at_checked(width)?;
-    let mut value = [0u8; 8];
-    value[..width].copy_from_slice(body);
-    Some((u64::from_le_bytes(value), rest))
 }
 
 #[cfg(test)]
@@ -123,6 +112,8 @@ mod tests {
         bytes.push(0x05);
         bytes.extend_from_slice(&[0xcc; 4]);
         assert_eq!(locking_script(&bytes), None, "a commitment shorter than its length");
-        assert_eq!(compact_size(&[0xfd, 0x01]), None, "a two-byte integer with one byte");
+        bytes.truncate(1 + CATEGORY_BYTES);
+        bytes.extend_from_slice(&[HAS_AMOUNT, 0xfd, 0x01]);
+        assert_eq!(locking_script(&bytes), None, "a two-byte integer with one byte");
     }
 }

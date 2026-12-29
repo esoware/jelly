@@ -154,6 +154,7 @@ impl<T> Classify<T> for Result<T, StoreError> {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::num::NonZeroI32;
 
     use jelly_core::{ClockError, CoreError, ErrorCode as CoreCode};
     use rusqlite::{ErrorCode, ffi};
@@ -161,10 +162,8 @@ mod tests {
     use super::{Classify as _, StoreError};
 
     fn failure(code: ErrorCode, extended: i32, message: &str) -> rusqlite::Error {
-        rusqlite::Error::SqliteFailure(
-            ffi::Error { code, extended_code: extended },
-            Some(message.to_owned()),
-        )
+        let extended_code = NonZeroI32::new(extended).expect("a failure has a code");
+        rusqlite::Error::SqliteFailure(ffi::Error { code, extended_code }, Some(message.to_owned()))
     }
 
     fn constraint(extended: i32, message: &str) -> Result<(), StoreError> {

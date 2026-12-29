@@ -65,26 +65,22 @@ pub(crate) struct AssetMeta {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_app_version(handle: AppHandle) -> Result<String, IpcError> {
     Ok(handle.package_info().version.to_string())
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_data_dir(state: State<'_, AppState>) -> Result<String, IpcError> {
     Ok(state.data_dir().display().to_string())
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn open_download_page() -> Result<(), IpcError> {
     open_in_browser(String::from(DOWNLOAD_PAGE_URL)).await
 }
 
 /// Answers at once, unlike the commands that wait for startup.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_startup_status(
     state: State<'_, AppState>,
 ) -> Result<StartupStatus, IpcError> {
@@ -93,7 +89,6 @@ pub(crate) async fn get_startup_status(
 
 /// Takes effect once Jelly is reopened.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn repair_proxy(
     state: State<'_, AppState>,
     proxy: Option<ProxySetting>,
@@ -103,13 +98,11 @@ pub(crate) async fn repair_proxy(
 
 /// Answers during a proxy repair too.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_system_route() -> Result<SystemRoute, IpcError> {
     Ok(SystemRoute::read())
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_window_backdrop(
     backdrop: State<'_, WindowBackdrop>,
 ) -> Result<WindowBackdrop, IpcError> {
@@ -117,13 +110,11 @@ pub(crate) async fn get_window_backdrop(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_window_controls() -> Result<WindowControls, IpcError> {
     Ok(WINDOW_CONTROLS)
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_chain_metadata() -> Result<Vec<ChainMeta>, IpcError> {
     let metadata = jelly_chains::chains().entries().iter().map(|entry| {
         let spec = entry.spec();
@@ -159,7 +150,6 @@ pub(crate) async fn list_chain_metadata() -> Result<Vec<ChainMeta>, IpcError> {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_coin_metadata() -> Result<Vec<CoinMeta>, IpcError> {
     let metadata = Coin::ALL.into_iter().map(|coin| CoinMeta {
         coin,
@@ -171,7 +161,6 @@ pub(crate) async fn list_coin_metadata() -> Result<Vec<CoinMeta>, IpcError> {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_asset_metadata() -> Result<Vec<AssetMeta>, IpcError> {
     let metadata = AssetId::all().filter_map(|asset| {
         Some(AssetMeta {

@@ -80,8 +80,7 @@ where
 /// Launching the browser can block.
 async fn open_in_browser(url: String) -> Result<(), IpcError> {
     spawn_blocking(move || {
-        tauri_plugin_opener::open_url(url, None::<&str>)
-            .map_err(|_| IpcError::internal("Could not open the browser."))
+        open::that_detached(url).map_err(|_| IpcError::internal("Could not open the browser."))
     })
     .await?
 }

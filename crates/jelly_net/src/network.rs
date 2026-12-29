@@ -1,11 +1,12 @@
 use std::fmt;
+use std::mem::replace;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use jelly_core::{
     BuildError, ChainId, ChainSpec, Clock, PinStore, ProxySetting, Transport, random_bytes,
 };
+use parking_lot::RwLock;
 
 use crate::connect::{Connect, NoIdentity};
 use crate::dialer::Dialer;
@@ -41,13 +42,13 @@ pub struct Network {
     runtime: Arc<NetRuntime>,
     registry: Arc<EndpointRegistry>,
     pins: Arc<dyn PinStore>,
-    egress: ArcSwap<PreparedProxy>,
+    egress: RwLock<Arc<PreparedProxy>>,
 }
 
 impl fmt::Debug for Network {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Network")
-            .field("is_proxied", &self.egress.load().proxy.is_some())
+            .field("is_proxied", &self.egress.read().proxy.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -64,7 +65,7 @@ impl Network {
             runtime: NetRuntime::new(clock),
             registry: Arc::new(EndpointRegistry::new(chains)),
             pins,
-            egress: ArcSwap::from_pointee(PreparedProxy { http, proxy }),
+            egress: RwLock::new(Arc::new(PreparedProxy { http, proxy })),
         }))
     }
 
@@ -81,16 +82,16 @@ impl Network {
     }
 
     pub fn http(&self) -> HttpClient {
-        self.egress.load().http.clone()
+        self.egress.read().http.clone()
     }
 
     pub fn proxy(&self) -> Option<ProxySetting> {
-        self.egress.load().proxy.clone()
+        self.egress.read().proxy.clone()
     }
 
     /// Lets the caller persist the setting before any traffic uses it.
     pub fn prepare_proxy(&self, proxy: Option<ProxySetting>) -> Result<PreparedProxy, NetError> {
-        let current = self.egress.load();
+        let current = self.egress();
         // A client keeps the system proxy it was built with.
         let http = if current.proxy == proxy && proxy != Some(ProxySetting::System) {
             current.http.clone()
@@ -102,26 +103,33 @@ impl Network {
 
     /// Pools built before this keep the old route until rebuilt.
     pub fn apply_proxy(&self, prepared: PreparedProxy) {
-        let has_changed = self.egress.load().proxy != prepared.proxy;
-        self.egress.store(Arc::new(prepared));
-        if has_changed {
+        let prepared = Arc::new(prepared);
+        let replaced = replace(&mut *self.egress.write(), Arc::clone(&prepared));
+        if replaced.proxy != prepared.proxy {
             self.runtime.pacer().reset();
         }
     }
 
     pub fn with_proxy(&self, proxy: Option<ProxySetting>) -> Result<Self, NetError> {
-        let current = self.egress.load();
+        let current = self.egress();
         let prepared = Arc::new(self.prepare_proxy(proxy)?);
         // The system proxy may have changed since the shared client was built.
         if prepared.proxy == current.proxy {
-            self.egress.compare_and_swap(&current, Arc::clone(&prepared));
+            let mut shared = self.egress.write();
+            if Arc::ptr_eq(&shared, &current) {
+                *shared = Arc::clone(&prepared);
+            }
         }
         Ok(Self {
             runtime: Arc::clone(&self.runtime),
             registry: Arc::clone(&self.registry),
             pins: Arc::clone(&self.pins),
-            egress: ArcSwap::new(prepared),
+            egress: RwLock::new(prepared),
         })
+    }
+
+    fn egress(&self) -> Arc<PreparedProxy> {
+        Arc::clone(&self.egress.read())
     }
 
     fn connect_timeout(&self) -> Duration {

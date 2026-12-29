@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alloy::hex;
-use alloy::primitives::U256;
+use alloy::primitives::{U256, keccak256};
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainEntry, ChainError, ChainId, ChainSyncProgress, Clock,
@@ -266,6 +266,8 @@ pub(crate) struct FakeNode {
     calls: Mutex<Vec<Call>>,
     batches: AtomicUsize,
     delay: Mutex<Option<Duration>>,
+    /// An OP Stack network's, zero on each of them today.
+    operator_fee_wei: Mutex<u128>,
 }
 
 impl FakeNode {
@@ -286,6 +288,10 @@ impl FakeNode {
     pub(crate) fn always(&self, method: Method, answer: Answer) -> &Self {
         self.standing.lock().insert(method, answer);
         self
+    }
+
+    pub(crate) fn charge_operator_fee(&self, wei: u128) {
+        *self.operator_fee_wei.lock() = wei;
     }
 
     pub(crate) fn quiet(&self, balances: &[Option<u128>]) -> &Self {
@@ -334,6 +340,9 @@ impl FakeNode {
         self.calls
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
+        if call.params().get().contains(&operator_fee_selector()) {
+            return Ok(raw(&word(*self.operator_fee_wei.lock())));
+        }
         match self.take(call.method()) {
             Answer::Result(json) if json.contains(ASKED_TXID) => {
                 let [asked]: [String; 1] =
@@ -360,6 +369,10 @@ impl FakeNode {
             )),
         }
     }
+}
+
+pub(crate) fn operator_fee_selector() -> String {
+    format!("0x{}", hex::encode(&keccak256("getOperatorFee(uint256)")[..4]))
 }
 
 fn raw(json: &str) -> Box<RawValue> {

@@ -34,9 +34,9 @@ pub struct EvmParams {
     /// The node logs native transfers, as Bor does, so the log walk finds native
     /// history without an indexer.
     pub has_native_transfer_logs: bool,
-    /// The OP Stack charges an L1 data fee on top of gas. Its `GasPriceOracle`
-    /// predeploy quotes it and receipts report it as `l1Fee`. Arbitrum folds the
-    /// same cost into gas.
+    /// The OP Stack charges an L1 data fee and an operator fee on top of gas. Its
+    /// `GasPriceOracle` predeploy quotes both and receipts report them. Arbitrum folds the
+    /// same costs into gas.
     pub has_l1_data_fee: bool,
     /// The shipped history service, such as Routescan, needs no key. The adapter never
     /// sends it the saved Etherscan key.

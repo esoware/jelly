@@ -128,8 +128,8 @@ fn a_label_loses_what_would_hide_or_reorder_it() {
 
 /// `Default_Ignorable_Code_Point` in Unicode's `DerivedCoreProperties.txt`.
 #[test]
-fn bug_a_label_loses_the_musical_format_characters_that_draw_nothing() {
-    for invisible in '\u{1d173}'..='\u{1d17a}' {
+fn bug_a_label_loses_the_musical_and_shorthand_format_characters_that_draw_nothing() {
+    for invisible in ('\u{1d173}'..='\u{1d17a}').chain('\u{1bca0}'..='\u{1bca3}') {
         let within = clean_label(&format!("US{invisible}DT"), 16);
         assert_eq!(within.as_deref(), Some("USDT"), "a ticker loses {invisible:?}");
         let alone = clean_label(&invisible.to_string(), 16);

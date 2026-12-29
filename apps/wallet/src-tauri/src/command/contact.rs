@@ -8,7 +8,6 @@ use crate::state::AppState;
 
 /// Sorted by chain, then address.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_contacts(
     state: State<'_, AppState>,
 ) -> Result<Vec<ContactRecord>, IpcError> {
@@ -17,7 +16,6 @@ pub(crate) async fn list_contacts(
 
 /// `reference` is the destination tag or comment that the contact needs.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn add_contact(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -35,7 +33,6 @@ pub(crate) async fn add_contact(
 
 /// The contact keeps its chain.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn update_contact(
     state: State<'_, AppState>,
     contact_id: i64,
@@ -52,7 +49,6 @@ pub(crate) async fn update_contact(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn delete_contact(
     state: State<'_, AppState>,
     contact_id: i64,

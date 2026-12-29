@@ -16,7 +16,6 @@ test-util = ["jelly_core/test-util"]
 [dependencies]
 jelly_core = { workspace = true }
 
-arc-swap          = { workspace = true }
 async-trait       = { workspace = true }
 base64            = { workspace = true }
 futures-util      = { workspace = true }

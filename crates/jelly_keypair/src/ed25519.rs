@@ -1,8 +1,10 @@
 use std::fmt;
 
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use jelly_core::{KeyError, KeyKind, KeyMaterial};
 use zeroize::Zeroizing;
+
+use crate::secp256k1::FAULT;
 
 /// The public key is always recomputed from the seed, never taken from a caller, because
 /// signing with a mismatched pair can leak the private scalar.
@@ -37,7 +39,11 @@ impl Ed25519Key {
     }
 
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
-        SigningKey::from_bytes(&self.seed).sign(message).to_bytes()
+        let signature = SigningKey::from_bytes(&self.seed).sign(message);
+        VerifyingKey::from_bytes(&self.public)
+            .and_then(|public| public.verify_strict(message, &signature))
+            .expect(FAULT);
+        signature.to_bytes()
     }
 }
 
@@ -80,5 +86,13 @@ mod tests {
         keypair[63] ^= 1;
         let refused = Ed25519Key::from_keypair_bytes(&keypair);
         assert!(matches!(refused, Err(KeyError::InvalidSecretKey)), "{refused:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "only a memory or CPU fault")]
+    fn a_signature_that_does_not_verify_is_never_returned() {
+        let other = Ed25519Key::from_seed_bytes(&[2; 32]);
+        let faulty = Ed25519Key { public: other.public, ..Ed25519Key::from_seed_bytes(&[1; 32]) };
+        faulty.sign(b"a payment");
     }
 }

@@ -1,18 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::mem::take;
+use std::mem::{replace, take};
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use jelly_core::{
     AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError, CursorScope,
     CustomToken, ScanAdvance, ScanStream,
 };
 use jelly_store::{ChainStatePatch, ChainStateRow, Patch, SyncBatch};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -112,7 +111,7 @@ impl PassLog {
 
 #[derive(Debug, Default)]
 pub(crate) struct Chains {
-    adapters: ArcSwap<AdapterSet>,
+    adapters: RwLock<Arc<AdapterSet>>,
     slots: Mutex<HashMap<ChainId, Arc<ChainSlot>>>,
     supervision: Mutex<BTreeMap<ChainId, CancellationToken>>,
     rebuild: AsyncMutex<()>,
@@ -143,7 +142,7 @@ impl Chains {
     }
 
     pub(crate) fn adapters(&self) -> Arc<AdapterSet> {
-        self.adapters.load_full()
+        Arc::clone(&self.adapters.read())
     }
 
     pub(crate) fn slot(&self, chain: ChainId) -> Arc<ChainSlot> {
@@ -156,7 +155,7 @@ impl Chains {
         for running in previous.into_values() {
             running.cancel();
         }
-        self.adapters.store(Arc::default());
+        let _retired = take(&mut *self.adapters.write());
         self.slots.lock().clear();
         self.outdated.lock().clear();
         self.show_tokens(BTreeSet::new());
@@ -377,7 +376,7 @@ impl WalletEngine {
         self.inner.session.while_current(&session, || {
             set.adopt(&self.inner.chains.adapters(), &plan.kept);
             let set = Arc::new(set);
-            self.inner.chains.adapters.store(Arc::clone(&set));
+            let _replaced = replace(&mut *self.inner.chains.adapters.write(), Arc::clone(&set));
             for chain in ChainId::ALL.into_iter().filter(|chain| set.adapter(*chain).is_none()) {
                 self.inner.chains.status.set_stale(chain, None);
             }

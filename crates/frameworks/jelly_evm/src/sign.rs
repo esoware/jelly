@@ -41,23 +41,11 @@ pub(crate) fn sign(payload: &EvmPayload, key: &KeyMaterial) -> Result<Envelope, 
         return Err(EvmError::KeyNotOwner);
     }
 
-    let compact = signing.sign_prehash_recoverable(&digest.0);
-    let signature = signature_from_compact(&compact)?;
+    let recoverable = signing.sign_prehash_recoverable(&digest.0);
+    let signature =
+        Signature::from_raw_array(&recoverable).map_err(|_| EvmError::UnencodableRecovery)?;
     let signed: Signed<_> = payload.tx().clone().into_signed(signature);
     Ok(Envelope { txid: *signed.hash(), raw: Bytes::from(signed.encoded_2718()) })
-}
-
-/// Recovery ids two and three need R's x-coordinate at or above the curve order, with
-/// probability around 2^-128. Folding one onto a parity would verify against the wrong
-/// key.
-fn signature_from_compact(compact: &[u8; 65]) -> Result<Signature, EvmError> {
-    let [body @ .., recovery] = *compact;
-    let parity = match recovery {
-        0 => false,
-        1 => true,
-        got => return Err(EvmError::UnencodableRecovery { got }),
-    };
-    Ok(Signature::from_bytes_and_parity(&body, parity))
 }
 
 #[cfg(test)]
@@ -71,28 +59,6 @@ mod tests {
     use super::*;
     use crate::fixtures::POLYGON;
     use crate::payload::Intent;
-
-    #[test]
-    fn a_recovery_id_above_one_is_refused_rather_than_folded() {
-        let mut compact = [0u8; 65];
-        compact[63] = 1;
-        compact[31] = 1;
-        for recovery in [0u8, 1] {
-            compact[64] = recovery;
-            let signature = signature_from_compact(&compact).expect("a signature");
-            assert_eq!(signature.v(), recovery == 1);
-        }
-        for recovery in [2u8, 3, 27, 255] {
-            compact[64] = recovery;
-            assert!(
-                matches!(
-                    signature_from_compact(&compact),
-                    Err(EvmError::UnencodableRecovery { got }) if got == recovery
-                ),
-                "{recovery}"
-            );
-        }
-    }
 
     /// Trust Wallet Core's Polygon signing vector, mined in block 41,713,617.
     #[test]

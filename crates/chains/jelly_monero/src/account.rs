@@ -2,12 +2,12 @@ use std::fmt;
 
 use jelly_core::{KeyError, KeyKind, KeyMaterial};
 use monero_address::Network;
-use monero_seed::{Language, Seed};
 use monero_wallet::ed25519::{Commitment, Point, Scalar};
 use monero_wallet::{ViewPair, WalletOutput};
 use zeroize::Zeroizing;
 
 use crate::error::MoneroError;
+use crate::seed_words::seed_words;
 use crate::subaddress::Subaddress;
 
 /// The one key every subaddress is spent with, and the view key wallet2 hashes from it.
@@ -53,10 +53,7 @@ impl MoneroAccount {
     }
 
     pub(crate) fn to_seed_words(&self) -> Zeroizing<String> {
-        let entropy = Zeroizing::new(<[u8; 32]>::from(*self.spend));
-        Seed::from_entropy(Language::English, entropy)
-            .expect("the spend key is a reduced scalar")
-            .to_string()
+        seed_words(&Zeroizing::new(<[u8; 32]>::from(*self.spend)))
     }
 
     pub fn public_spend(&self) -> [u8; 32] {
@@ -269,9 +266,21 @@ mod tests {
         fn every_seed_restores_the_spend_key_it_was_written_for(raw in prop::array::uniform32(any::<u8>())) {
             let spend = <[u8; 32]>::from(Scalar::hash(raw));
             let words = MoneroAccount::from_spend_bytes(&spend).expect("a reduced key").to_seed_words();
-            prop_assert_eq!(words.split(' ').count(), 25);
-            let seed = Seed::from_string(Language::English, words).expect("a valid seed");
-            prop_assert_eq!(*seed.entropy(), spend);
+            let list: Vec<&str> = include_str!("english_words.txt").lines().collect();
+            let place = |word: &str| list.iter().position(|listed| *listed == word).expect("a word");
+            let places: Vec<usize> = words.split(' ').map(place).collect();
+            let (triples, last) = places.as_chunks::<3>();
+            let base = list.len();
+            let read: Vec<u8> = triples
+                .iter()
+                .flat_map(|&[first, second, third]| {
+                    let high = (third + base - second) % base * base + (second + base - first) % base;
+                    u32::try_from(high * base + first).expect("four bytes").to_le_bytes()
+                })
+                .collect();
+            prop_assert_eq!(read, spend);
+            prop_assert_eq!(last.len(), 1);
+            prop_assert!(triples.as_flattened().contains(&last[0]));
         }
     }
 }

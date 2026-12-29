@@ -1,16 +1,13 @@
 use jelly_core::{Address, AddressError, PaymentRequest, payment_uri};
-use solana_pubkey::Pubkey;
+use solana_pubkey::{ParsePubkeyError, Pubkey};
 use url::form_urlencoded;
 
 use crate::config::CHAIN;
 use crate::entry::SPEC;
 use crate::error::SolanaError;
 
-/// What thirty-two bytes take in Base58 at most.
-const MAX_ADDRESS_CHARS: usize = 44;
-
 pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
-    address_bytes(value)?;
+    pubkey(value)?;
     Ok(Address::assume_canonical(CHAIN, value.trim()))
 }
 
@@ -33,25 +30,20 @@ pub(crate) fn payment_request(value: &str) -> Result<PaymentRequest, AddressErro
     Ok(PaymentRequest { comment, ..request })
 }
 
-/// Program-derived addresses are off the curve by design, so this doesn't check the curve. The
-/// length comes first because decoding is quadratic, and a node can name an owner of any length.
-fn address_bytes(value: &str) -> Result<[u8; 32], AddressError> {
+/// Program-derived addresses are off the curve by design, so this doesn't check the curve.
+fn pubkey(value: &str) -> Result<Pubkey, AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
-    if trimmed.len() > MAX_ADDRESS_CHARS {
-        return Err(AddressError::WrongLength { chain: CHAIN });
-    }
-    let raw =
-        bs58::decode(trimmed).into_vec().map_err(|_| AddressError::Malformed { chain: CHAIN })?;
-    raw.as_slice().try_into().map_err(|_| AddressError::WrongLength { chain: CHAIN })
+    trimmed.parse().map_err(|error| match error {
+        ParsePubkeyError::WrongSize => AddressError::WrongLength { chain: CHAIN },
+        ParsePubkeyError::Invalid => AddressError::Malformed { chain: CHAIN },
+    })
 }
 
 pub(crate) fn parse(field: &'static str, value: &str) -> Result<Pubkey, SolanaError> {
-    address_bytes(value)
-        .map(Pubkey::from)
-        .map_err(|reason| SolanaError::InvalidAddress { field, reason })
+    pubkey(value).map_err(|reason| SolanaError::InvalidAddress { field, reason })
 }
 
 #[cfg(test)]
@@ -81,7 +73,7 @@ mod tests {
     #[test]
     fn bug_an_address_far_too_long_is_refused_without_decoding_all_of_it() {
         let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || sender.send(address_bytes(&"z".repeat(4_000_000)).is_err()));
+        thread::spawn(move || sender.send(pubkey(&"z".repeat(4_000_000)).is_err()));
         assert_eq!(
             receiver.recv_timeout(Duration::from_secs(5)),
             Ok(true),
@@ -92,7 +84,7 @@ mod tests {
     #[test]
     fn a_character_outside_the_alphabet_is_called_invalid() {
         for value in ["HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpq0", "ab\u{e9}c"] {
-            let refused = address_bytes(value);
+            let refused = pubkey(value);
             assert_eq!(refused, Err(AddressError::Malformed { chain: CHAIN }), "{value}");
         }
     }

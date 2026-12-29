@@ -18,6 +18,7 @@ jelly_core    = { workspace = true }
 jelly_net     = { workspace = true }
 
 async-trait      = { workspace = true }
+crc32fast        = { workspace = true }
 hex              = { workspace = true }
 parking_lot      = { workspace = true }
 serde            = { workspace = true }
@@ -32,7 +33,6 @@ monero-interface  = { workspace = true }
 monero-wallet     = { workspace = true }
 monero-daemon-rpc = { workspace = true }
 monero-epee       = { workspace = true }
-monero-seed       = { workspace = true }
 
 # monero-wallet's RNG bounds are rand_core 0.6 traits.
 rand_core_06 = { workspace = true }

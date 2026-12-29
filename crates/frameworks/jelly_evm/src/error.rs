@@ -120,8 +120,9 @@ pub enum EvmError {
     KeyNotOwner,
     #[error("the signature could not be produced")]
     Signing(#[source] KeyError),
-    #[error("the signature carries recovery id {got}, which no typed transaction can encode")]
-    UnencodableRecovery { got: u8 },
+    /// Only where R's x-coordinate is at or above the curve order, about once in 2^128 signatures.
+    #[error("the signature carries a recovery id that no typed transaction can encode")]
+    UnencodableRecovery,
 }
 
 /// BNB Smart Chain's form sets both to one gas price.
@@ -246,7 +247,7 @@ impl EvmError {
             | Self::HistoryShape
             | Self::KeyNotOwner
             | Self::Signing(_)
-            | Self::UnencodableRecovery { .. } => false,
+            | Self::UnencodableRecovery => false,
         }
     }
 }
@@ -299,7 +300,7 @@ impl From<EvmError> for ChainError {
 
             error @ (EvmError::KeyNotOwner
             | EvmError::Signing(_)
-            | EvmError::UnencodableRecovery { .. }) => Self::signing(error),
+            | EvmError::UnencodableRecovery) => Self::signing(error),
 
             error @ (EvmError::UnwatchedSigner | EvmError::Payload) => {
                 Self::internal("evm adapter", error)

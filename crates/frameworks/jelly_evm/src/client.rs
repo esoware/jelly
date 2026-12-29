@@ -6,7 +6,7 @@ use jelly_core::{ChainId, TokenFacts};
 
 use crate::abi::{self, MULTICALL3};
 use crate::error::EvmError;
-use crate::fee;
+use crate::fee::{self, StackFees};
 use crate::method::Method;
 use crate::node::{Answered, EvmNode, RpcCall};
 use crate::rpc::{
@@ -447,20 +447,29 @@ impl EvmClient {
         })
     }
 
-    pub(crate) async fn l1_fee_upper_bound(
+    pub(crate) async fn stack_fees(
         &self,
         unsigned_tx_size: usize,
-    ) -> Result<u128, EvmError> {
-        let calldata = abi::l1_fee_upper_bound_calldata(unsigned_tx_size);
-        let call = RpcCall::new(
-            Method::Call,
-            &(CallObject::read(abi::GAS_PRICE_ORACLE, calldata), BlockNumberOrTag::Latest),
-        );
-        let returned: Bytes = self.node.call(&call).await?.decode(Method::Call)?;
-        if returned.is_empty() {
+        gas_limit: u64,
+    ) -> Result<StackFees, EvmError> {
+        let calls = [
+            abi::l1_fee_upper_bound_calldata(unsigned_tx_size),
+            abi::operator_fee_calldata(gas_limit),
+        ]
+        .map(|calldata| {
+            let read = CallObject::read(abi::GAS_PRICE_ORACLE, calldata);
+            RpcCall::new(Method::Call, &(read, BlockNumberOrTag::Latest))
+        });
+        let answered = self.node.batch(&calls).await?;
+        let l1_data: Bytes = answered.decode_at(0, Method::Call)?;
+        let operator: Bytes = answered.decode_at(1, Method::Call)?;
+        if l1_data.is_empty() || operator.is_empty() {
             return Err(EvmError::NoContract { address: abi::GAS_PRICE_ORACLE, chain: self.chain });
         }
-        units::to_u128("L1 data fee", abi::decode_l1_fee(returned.as_ref())?)
+        Ok(StackFees {
+            l1_data_wei: units::to_u128("L1 data fee", abi::decode_l1_fee(&l1_data)?)?,
+            operator_wei: units::to_u128("operator fee", abi::decode_operator_fee(&operator)?)?,
+        })
     }
 
     pub(crate) async fn send_raw(&self, raw: &[u8]) -> Result<B256, EvmError> {

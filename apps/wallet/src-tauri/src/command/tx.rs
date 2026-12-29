@@ -13,7 +13,6 @@ const MAX_TXID_BYTES: usize = 128;
 
 /// Builds nothing and reserves no funds.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn quote_fees(
     state: State<'_, AppState>,
     request: TxRequest,
@@ -23,7 +22,6 @@ pub(crate) async fn quote_fees(
 
 /// Builds a transaction. Its ID authorizes what the returned preview shows, once.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn prepare_tx(
     state: State<'_, AppState>,
     request: TxRequest,
@@ -34,7 +32,6 @@ pub(crate) async fn prepare_tx(
 /// A wrong password or a signing failure leaves the authorization usable, and a failed broadcast
 /// consumes it.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn submit_tx(
     state: State<'_, AppState>,
     pending_id: PendingTxId,
@@ -46,7 +43,6 @@ pub(crate) async fn submit_tx(
 
 /// Reserves no funds. A fee level is raised to the network's minimum for the change.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn quote_change(
     state: State<'_, AppState>,
     txid: TxId,
@@ -58,7 +54,6 @@ pub(crate) async fn quote_change(
 
 /// Takes only the price from `fee`. Everything else comes from the original transaction.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn prepare_change(
     state: State<'_, AppState>,
     txid: TxId,
@@ -70,7 +65,6 @@ pub(crate) async fn prepare_change(
 
 /// Releases whatever the adapter reserved.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn delete_pending_tx(
     state: State<'_, AppState>,
     pending_id: PendingTxId,
@@ -80,7 +74,6 @@ pub(crate) async fn delete_pending_tx(
 
 /// One keyset page.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_txs(
     state: State<'_, AppState>,
     query: TxQuery,
@@ -91,13 +84,11 @@ pub(crate) async fn list_txs(
 /// Sends a payment again that no server has shown for a while. It stays pending whatever this
 /// answers.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn resend_tx(state: State<'_, AppState>, txid: TxId) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| engine.resend_tx(&txid).await).await
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn open_tx_explorer(txid: TxId) -> Result<(), IpcError> {
     let value = txid.value();
     let is_plain = !value.is_empty()

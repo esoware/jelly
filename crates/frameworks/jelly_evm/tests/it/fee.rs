@@ -384,13 +384,33 @@ async fn an_op_stack_quote_adds_the_oracles_l1_data_fee_to_the_gas() {
     );
 
     let asked = harness.node.calls_to(Method::Call);
-    let [oracle] = asked.as_slice() else { panic!("one oracle read: {asked:?}") };
+    let [oracle, operator] = asked.as_slice() else { panic!("two oracle reads: {asked:?}") };
     let params = oracle.params.to_ascii_lowercase();
     assert!(params.contains(r#""to":"0x420000000000000000000000000000000000000f""#), "{params}");
     assert!(
         params.contains(&format!("0xf1c7a58b{:064x}", 52)),
         "the oracle prices the 52 unsigned bytes of the payment: {params}"
     );
+    let gas_limit = format!("{}{:064x}", common::operator_fee_selector(), 21_000);
+    assert!(operator.params.contains(&gas_limit), "{}", operator.params);
+}
+
+#[tokio::test]
+async fn bug_an_op_stack_operator_fee_is_quoted_and_left_behind_by_a_send_max() {
+    const OPERATOR_FEE_WEI: u128 = 5 * GWEI;
+    let harness = Harness::new(Setup::on(BASE));
+    harness.watch(&[common::watched(7, BASE.chain, OWNER)]).await.unwrap();
+    preflight(&harness, 0, ETH, "result");
+    harness.node.charge_operator_fee(OPERATOR_FEE_WEI);
+
+    let mut request = request(PEER, BASE.native(), 0);
+    request.amount = SendAmount::Max;
+    let quote = harness.adapter.quote_fee(&request).await.unwrap();
+    let gas_wei = 21_000 * (12 * GWEI + NORMAL_TIP_WEI);
+    assert_eq!(quote.fee.base_units(), gas_wei + L1_FEE_WEI + OPERATOR_FEE_WEI);
+    let (limit, cap, _) = custom_fee(&quote);
+    let reserved = u128::from(limit) * cap + 2 * L1_FEE_WEI + OPERATOR_FEE_WEI;
+    assert_eq!(quote.max_amount.map(Amount::base_units), Some(ETH - reserved));
 }
 
 #[tokio::test]

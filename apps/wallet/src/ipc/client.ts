@@ -63,7 +63,9 @@ export function onSessionLost(listener: () => void): void {
 function unwrapped<A extends unknown[], T>(
     command: (...args: A) => Promise<IpcResult<T>>,
 ): (...args: A) => Promise<T> {
+    const argumentCount = command.length - 1
     return async (...args) => {
+        args.splice(argumentCount)
         const result = await command(...args).catch((error: unknown) => {
             throw new IpcError("transport", String(error), null, { cause: error })
         })

@@ -8,9 +8,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::retry_after::RetryAfter;
 
-/// The most a server's `Retry-After` can ask for.
-const LONGEST_COOLDOWN: Duration = Duration::from_mins(15);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacerPolicy {
     pub min_interval: Duration,
@@ -211,7 +208,7 @@ impl Pacer {
             lane.last_failure_millis = now_millis;
             wait = wait.max(backoff(&self.policy, lane.consecutive_failures));
         }
-        let wait_millis = duration_millis(wait.min(LONGEST_COOLDOWN));
+        let wait_millis = duration_millis(wait);
         lane.cooldown_until_millis = lane.cooldown_until_millis.max(now_millis + wait_millis);
         is_counted
     }

@@ -12,7 +12,6 @@ use crate::state::AppState;
 const ADDRESS_PLACEHOLDER: &str = "{address}";
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_addresses(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -21,7 +20,6 @@ pub(crate) async fn list_addresses(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn open_address_explorer(chain: ChainId, address: String) -> Result<(), IpcError> {
     let chains = jelly_chains::chains();
     let template = chains
@@ -34,7 +32,6 @@ pub(crate) async fn open_address_explorer(chain: ChainId, address: String) -> Re
 
 /// Derives the lowest free index on the script's path, and answers with the new row's ID.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn add_address(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -48,7 +45,6 @@ pub(crate) async fn add_address(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn add_address_at(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -64,7 +60,6 @@ pub(crate) async fn add_address_at(
 
 /// The seed phrase can't restore the new key.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn create_imported_address(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -79,7 +74,6 @@ pub(crate) async fn create_imported_address(
 
 /// `key_password` is the keystore-v3 password. Every other format ignores it.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn import_private_key(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -97,7 +91,6 @@ pub(crate) async fn import_private_key(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_address_label(
     state: State<'_, AppState>,
     address_id: i64,
@@ -111,7 +104,6 @@ pub(crate) async fn set_address_label(
 
 /// Whether a payment from any of these addresses has not settled yet.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn has_pending_sends(
     state: State<'_, AppState>,
     address_ids: Vec<i64>,
@@ -121,7 +113,6 @@ pub(crate) async fn has_pending_sends(
 
 /// Refused for the last address on a standalone key, which only `delete_key` removes.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn delete_address(
     state: State<'_, AppState>,
     address_id: i64,
@@ -130,7 +121,6 @@ pub(crate) async fn delete_address(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn delete_key(
     state: State<'_, AppState>,
     address_id: i64,
@@ -145,7 +135,6 @@ pub(crate) async fn delete_key(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn read_payment_request(
     chain: ChainId,
     value: String,
@@ -155,7 +144,6 @@ pub(crate) async fn read_payment_request(
 
 /// The link that asks for `amount` of the coin, for a chain with `hasPaymentLinks`.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn write_payment_link(
     chain: ChainId,
     address: String,
@@ -165,7 +153,6 @@ pub(crate) async fn write_payment_link(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_xpub(
     state: State<'_, AppState>,
     path: DerivationPath,
@@ -174,7 +161,6 @@ pub(crate) async fn get_xpub(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_xpub_for_address(
     state: State<'_, AppState>,
     address_id: i64,

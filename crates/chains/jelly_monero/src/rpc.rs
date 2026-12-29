@@ -4,19 +4,14 @@ use serde::Deserialize;
 
 use crate::broadcast::{BroadcastRefusal, BroadcastReply};
 use crate::error::MoneroError;
-use crate::fee::{FeeLadder, MAX_PICONERO_PER_WEIGHT, TIER_CEILINGS_PICONERO};
+use crate::fee::{FEE_QUANTIZATION_MASK, FeeLadder, TIER_CEILINGS_PICONERO};
 
-/// A daemon that omits `quantization_mask` quantizes by one.
+/// `quantization_mask` goes unread. monerod only ever answers [`FEE_QUANTIZATION_MASK`], and a fee
+/// rounded to another would tell which node the payment went through.
 #[derive(Debug, Deserialize)]
 pub(crate) struct FeeEstimateAnswer {
     status: String,
     fees: Option<Vec<u64>>,
-    #[serde(default = "one")]
-    quantization_mask: u64,
-}
-
-const fn one() -> u64 {
-    1
 }
 
 impl FeeEstimateAnswer {
@@ -32,11 +27,7 @@ impl FeeEstimateAnswer {
             ));
         };
         let per_weight = [*unimportant, *normal, *elevated];
-        // Rounding up to a mask at the ceiling adds at most one weight unit's fee.
-        if self.quantization_mask > MAX_PICONERO_PER_WEIGHT {
-            return Err(MoneroError::answer(endpoint, "the node rounds fees up too far"));
-        }
-        let ladder = FeeLadder::new(per_weight, self.quantization_mask)
+        let ladder = FeeLadder::new(per_weight, FEE_QUANTIZATION_MASK)
             .ok_or_else(|| MoneroError::answer(endpoint, "the node quoted a zero fee"))?;
         for (rate, ceiling) in ladder.rates().iter().zip(TIER_CEILINGS_PICONERO) {
             if rate.per_weight() > ceiling {
@@ -226,7 +217,7 @@ mod tests {
         assert_eq!(
             ladder.rate(MoneroPriority::Unimportant),
             FeeRate::new(20_000, 10_000).expect("a rate"),
-            "every rate carries the daemon's quantization mask"
+            "every rate rounds as wallet2 does"
         );
     }
 
@@ -304,22 +295,15 @@ mod tests {
     }
 
     #[test]
-    fn bug_a_quantization_mask_cannot_lift_a_fee_past_the_ceiling() {
-        // monerod's own mask is 10^4, from `PER_KB_FEE_QUANTIZATION_DECIMALS`. This is 5 XMR.
-        let answer = estimate(
-            r#"{"status":"OK","fees":[20000,80000,320000,4000000],"fee":20000,
-                "quantization_mask":5000000000000}"#,
-        );
-        let ceiling = u128::from(MAX_PICONERO_PER_WEIGHT) * u128::from(estimate_weight(1));
-        let fee = answer
-            .ladder(&endpoint())
-            .ok()
-            .map(|ladder| estimate_fee(ladder.rate(MoneroPriority::Unimportant), 1).base_units());
-        assert!(
-            fee.is_none_or(|fee| fee <= ceiling),
-            "expected a quote that costs more than {ceiling} piconero to be refused, but a \
-             one-input transaction pays {fee:?}"
-        );
+    fn bug_a_node_cannot_choose_what_a_fee_is_a_multiple_of() {
+        for mask in [1, 9_973, 99_999_989, 5_000_000_000_000u64] {
+            let body = json!({"status": "OK", "fees": [20_000, 80_000, 320_000, 4_000_000],
+                "quantization_mask": mask});
+            let ladder = estimate(&body.to_string()).ladder(&endpoint()).expect("a ladder");
+            let fee = estimate_fee(ladder.rate(MoneroPriority::Unimportant), 1).base_units();
+            let exact = u128::from(estimate_weight(1)) * 20_000;
+            assert_eq!(fee, exact.next_multiple_of(10_000), "a mask of {mask}");
+        }
     }
 
     #[test]

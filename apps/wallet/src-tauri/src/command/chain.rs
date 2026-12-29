@@ -9,7 +9,6 @@ use crate::state::AppState;
 /// Wakes sync loops instead of starting a pass, so passes can't overlap. Returns the chains
 /// it woke.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn sync_now(
     state: State<'_, AppState>,
     chain: Option<ChainId>,
@@ -18,7 +17,6 @@ pub(crate) async fn sync_now(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_enabled_chains(
     state: State<'_, AppState>,
 ) -> Result<Vec<ChainId>, IpcError> {
@@ -28,7 +26,6 @@ pub(crate) async fn list_enabled_chains(
 /// The chains whose history isn't all read yet, with the blocks a scan has left where they are
 /// known.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_loading_chains(
     state: State<'_, AppState>,
 ) -> Result<LoadingChains, IpcError> {
@@ -37,7 +34,6 @@ pub(crate) async fn list_loading_chains(
 
 /// The chains that keep failing to sync.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_stale_chains(
     state: State<'_, AppState>,
 ) -> Result<Vec<StaleChain>, IpcError> {
@@ -45,7 +41,6 @@ pub(crate) async fn list_stale_chains(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_chain_enabled(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -56,7 +51,6 @@ pub(crate) async fn set_chain_enabled(
 
 /// `None` restores the shipped interval for the chain.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_poll_interval(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -67,7 +61,6 @@ pub(crate) async fn set_poll_interval(
 
 /// `None` starts the scan from block zero.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_restore_height(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -78,7 +71,6 @@ pub(crate) async fn set_restore_height(
 
 /// Stores a height some months before the date, since a block's time is only estimated.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_restore_date(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -92,7 +84,6 @@ pub(crate) async fn set_restore_date(
 
 /// Adds what earlier reads missed and deletes nothing.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn read_history_again(
     state: State<'_, AppState>,
     chain: ChainId,

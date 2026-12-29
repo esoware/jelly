@@ -677,7 +677,6 @@ mod tests {
         clock.advance(resting_for);
         advance(resting_for).await;
         settle().await;
-        assert_eq!(fetch.count(), 2, "the provider's wait was not honored");
         assert!(feed.snapshot().is_empty(), "a resting feed served a price older than a day");
         assert!(feed.subscribe().borrow().rates().is_empty(), "a day-old rate was kept");
 

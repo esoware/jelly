@@ -7,7 +7,7 @@ use super::EvmAdapter;
 use crate::address;
 use crate::client::Preflight;
 use crate::error::EvmError;
-use crate::fee::{FeeMarket, FeePair, GasLimit, GasSource, Overrides};
+use crate::fee::{FeeMarket, FeePair, GasLimit, GasSource, Overrides, StackFees};
 use crate::ledger::{Outgoing, Tracked};
 use crate::payload::{self, Shape};
 use crate::rpc::CallObject;
@@ -145,13 +145,14 @@ impl EvmAdapter {
         let (gas, gas_warning) = self.gas_limit(draft, from, &shape, native_wei).await?;
         // The provisional amount is never below the real one, so the sized
         // transaction is never shorter and its L1 fee is an upper bound.
-        let data_fee_wei = if self.params.has_l1_data_fee {
+        let stack_fees = if self.params.has_l1_data_fee {
             let sized = payload::transaction(self.params, nonce, gas.limit(), pair, &shape);
-            self.client.l1_fee_upper_bound(sized.payload_len_for_signature()).await?
+            self.client.stack_fees(sized.payload_len_for_signature(), gas.limit()).await?
         } else {
-            0
+            StackFees::default()
         };
-        let native_wei = native_wei.saturating_sub(data_fee_wei.saturating_mul(outgoing.sends));
+        let native_wei =
+            native_wei.saturating_sub(stack_fees.total_wei()?.saturating_mul(outgoing.sends));
 
         let amount = match draft.amount {
             SendAmount::Max => {
@@ -161,7 +162,7 @@ impl EvmAdapter {
                     holding,
                     pair,
                     gas.limit(),
-                    data_fee_wei,
+                    stack_fees,
                 )?;
                 draft.at_most.map_or(everything, |at_most| everything.min(at_most))
             }
@@ -189,7 +190,7 @@ impl EvmAdapter {
             native_balance_wei: native_wei,
             replaces,
             is_cancel: draft.is_cancel,
-            data_fee_wei,
+            stack_fees,
         })
     }
 

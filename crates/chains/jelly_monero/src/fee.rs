@@ -12,6 +12,9 @@ pub(crate) enum MoneroPriority {
     Elevated,
 }
 
+/// Monero's `PER_KB_FEE_QUANTIZATION_DECIMALS`, in piconero.
+pub(crate) const FEE_QUANTIZATION_MASK: u64 = 10_000;
+
 /// For a rate the user enters.
 pub(crate) const MAX_PICONERO_PER_WEIGHT: u64 = 100_000_000;
 

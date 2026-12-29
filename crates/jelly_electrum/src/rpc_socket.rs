@@ -9,14 +9,17 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, split};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+    split,
+};
 use tokio::join;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::error::ElectrumError;
-use crate::frame::{Frame, LineReader, Message, encode_line, parse_frame};
+use crate::frame::{Frame, Message, TERMINATOR, encode_line, parse_frame};
 use crate::method::Method;
 
 const TARGET: &str = "jelly::electrum::rpc_socket";
@@ -24,7 +27,7 @@ const TARGET: &str = "jelly::electrum::rpc_socket";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_CHUNK_BYTES: usize = 65_536;
 const QUEUE_DEPTH: usize = 32;
-const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LINE_BYTES: u64 = 32 * 1024 * 1024;
 /// Blockstream's electrs closes the socket on a larger batch.
 pub const MAX_BATCH: usize = 20;
 /// What `ElectrumX`, Blockstream's electrs, and Fulcrum answer to a batch that is too large.
@@ -444,27 +447,25 @@ fn decode<T: DeserializeOwned>(
     })
 }
 
-async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, inner: Arc<Inner>) {
-    let reason = read_frames(&mut reader, &inner).await;
+async fn read_loop<R: AsyncRead + Unpin>(reader: R, inner: Arc<Inner>) {
+    let reason = read_frames(reader, &inner).await;
     inner.retire(reason);
 }
 
-async fn read_frames<R: AsyncRead + Unpin>(reader: &mut R, inner: &Inner) -> RetireReason {
-    let mut lines = LineReader::new(MAX_LINE_BYTES);
-    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+async fn read_frames<R: AsyncRead + Unpin>(reader: R, inner: &Inner) -> RetireReason {
+    let mut reader = BufReader::with_capacity(READ_CHUNK_BYTES, reader);
     loop {
-        let read_bytes = match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => return RetireReason::Gone,
-            Ok(read_bytes) => read_bytes,
-        };
-        lines.extend(&chunk[..read_bytes]);
-        while let Some(line) = lines.take_line() {
-            if let Err(reason) = inner.deliver(&line) {
-                return reason;
-            }
+        let mut line = Vec::new();
+        let mut limited = (&mut reader).take(MAX_LINE_BYTES);
+        if limited.read_until(TERMINATOR, &mut line).await.is_err() {
+            return RetireReason::Gone;
         }
-        if lines.is_oversized() {
-            return RetireReason::Oversize;
+        if !line.ends_with(&[TERMINATOR]) {
+            let is_cut = limited.limit() == 0;
+            return if is_cut { RetireReason::Oversize } else { RetireReason::Gone };
+        }
+        if let Err(reason) = inner.deliver(&line) {
+            return reason;
         }
     }
 }
@@ -485,7 +486,18 @@ async fn write_loop<W: AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::repeat;
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_line_without_an_end_retires_the_socket_before_it_fills_the_memory() {
+        let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
+        let reason = read_frames(repeat(b' '), &inner).await;
+        assert!(matches!(reason, RetireReason::Oversize));
+        let reason = read_frames(&b"{\"id\":1}\r\n{\"id\""[..], &inner).await;
+        assert!(matches!(reason, RetireReason::Gone), "the socket ended in the second line");
+    }
 
     #[test]
     fn a_full_batch_with_duplicate_or_unknown_ids_fails_without_waiting() {

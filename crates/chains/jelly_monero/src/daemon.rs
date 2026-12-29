@@ -262,7 +262,7 @@ impl DaemonEndpoint {
         let request = [
             HEADER.as_slice(),
             &[VERSION, 5 << 2],
-            b"\x07amounts\x88\x04\0",
+            b"\x07amounts\x85\x04\0\0\0\0\0\0\0\0",
             b"\x08compress\x0b\x01",
             b"\x0acumulative\x0b\0",
             // monerod caches one distribution, and another start evicts it for every wallet.
@@ -819,7 +819,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_request_is_the_one_wallet2_sends() {
-        const ARRAY_OF_BYTES: u8 = 0x88;
+        const ARRAY_OF_U64: u8 = 0x85;
         let server = LoopbackHttp::start(|_| ("200 OK", NO_BATCHES)).await.expect("a server");
         let _refused = open(&server).await.output_distribution(0x0102).await;
         let requests = server.requests();
@@ -829,7 +829,7 @@ mod tests {
             .expect("the counts are asked for");
         // The server keeps text, and every other byte is ASCII.
         let request: Vec<u8> =
-            request.body.chars().map(|read| u8::try_from(read).unwrap_or(ARRAY_OF_BYTES)).collect();
+            request.body.chars().map(|read| u8::try_from(read).unwrap_or(ARRAY_OF_U64)).collect();
         let mut epee = Epee::new(request.as_slice()).unwrap();
         let mut fields = epee.entry().unwrap().fields().unwrap();
         let mut names = Vec::new();
@@ -837,10 +837,9 @@ mod tests {
             let (name, value) = field.unwrap();
             let name = String::from_utf8(name.consume().to_vec()).unwrap();
             match name.as_str() {
-                "amounts" => assert_eq!(value.to_u8().unwrap(), 0),
                 "compress" => assert!(value.to_bool().unwrap()),
                 "cumulative" => assert!(!value.to_bool().unwrap()),
-                "from_height" => assert_eq!(value.to_u64().unwrap(), 0),
+                "amounts" | "from_height" => assert_eq!(value.to_u64().unwrap(), 0),
                 "to_height" => assert_eq!(value.to_u64().unwrap(), 0x0102),
                 other => panic!("nothing asks for {other}"),
             }

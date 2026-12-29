@@ -8,14 +8,12 @@ use crate::state::AppState;
 use crate::window;
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, IpcError> {
     with_engine(&state, async move |engine| Ok(engine.app_settings().await)).await
 }
 
 /// `None` removes the key. Only indexed EVM history uses it.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_etherscan_api_key(
     state: State<'_, AppState>,
     key: Option<SecretText>,
@@ -24,7 +22,6 @@ pub(crate) async fn set_etherscan_api_key(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_trongrid_api_key(
     state: State<'_, AppState>,
     key: Option<SecretText>,
@@ -34,7 +31,6 @@ pub(crate) async fn set_trongrid_api_key(
 
 /// Zero turns auto-lock off. The change applies to the open session too.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_auto_lock_minutes(
     state: State<'_, AppState>,
     minutes: u32,
@@ -44,7 +40,6 @@ pub(crate) async fn set_auto_lock_minutes(
 
 /// Also switches amount entry to fiat when on, and to units when off.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_price_feed_enabled(
     state: State<'_, AppState>,
     is_enabled: bool,
@@ -54,7 +49,6 @@ pub(crate) async fn set_price_feed_enabled(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_price_chart_enabled(
     state: State<'_, AppState>,
     is_enabled: bool,
@@ -64,7 +58,6 @@ pub(crate) async fn set_price_chart_enabled(
 
 /// Prices update at once from the rates already held.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_fiat_currency(
     state: State<'_, AppState>,
     currency: FiatCurrency,
@@ -73,7 +66,6 @@ pub(crate) async fn set_fiat_currency(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_amount_entry(
     state: State<'_, AppState>,
     entry: AmountEntry,
@@ -84,7 +76,6 @@ pub(crate) async fn set_amount_entry(
 /// Prices switch at once, even while locked. Chain connections follow after a debounced
 /// adapter rebuild.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_proxy(
     state: State<'_, AppState>,
     proxy: Option<ProxySetting>,
@@ -94,7 +85,6 @@ pub(crate) async fn set_proxy(
 
 /// A window that can't blur behind itself stays solid whatever is saved.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_backdrop(
     handle: AppHandle,
     state: State<'_, AppState>,
@@ -106,7 +96,6 @@ pub(crate) async fn set_backdrop(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_reduced_motion_enabled(
     state: State<'_, AppState>,
     is_enabled: bool,
@@ -117,7 +106,6 @@ pub(crate) async fn set_reduced_motion_enabled(
 
 /// Shows a token in place of the native coin in its chain's balance panel.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_shown_asset(
     state: State<'_, AppState>,
     asset: AssetId,

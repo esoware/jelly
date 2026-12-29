@@ -5,7 +5,7 @@ use jelly_core::{
 
 use crate::client::EvmClient;
 use crate::error::EvmError;
-use crate::fee::{FeeMarket, FeePair, GasLimit};
+use crate::fee::{FeeMarket, FeePair, GasLimit, StackFees};
 use crate::params::EvmParams;
 use crate::payload::{self, EvmPayload, Intent, Shape};
 use crate::token::{TokenHolding, TokenTable};
@@ -38,7 +38,7 @@ pub(crate) struct Plan {
     /// The floor to clear when this build reuses a nonce slot.
     pub(crate) replaces: Option<FeePair>,
     pub(crate) is_cancel: bool,
-    pub(crate) data_fee_wei: u128,
+    pub(crate) stack_fees: StackFees,
 }
 
 impl Plan {
@@ -53,7 +53,7 @@ impl Plan {
     }
 
     pub(crate) fn worst_case_fee_wei(&self) -> Result<u128, EvmError> {
-        reserved_wei(self.fee, self.gas.limit(), self.data_fee_wei)
+        reserved_wei(self.fee, self.gas.limit(), self.stack_fees)
     }
 
     pub(crate) fn expected_fee_wei(&self) -> Result<u128, EvmError> {
@@ -66,7 +66,7 @@ impl Plan {
             None => pair.max_cost_wei(self.gas.limit()),
         }?;
         gas_wei
-            .checked_add(self.data_fee_wei)
+            .checked_add(self.stack_fees.total_wei()?)
             .ok_or(EvmError::FeeOverflow { field: "expected fee" })
     }
 
@@ -111,12 +111,12 @@ pub(crate) fn send_max_amount(
     token: Option<TokenHolding>,
     fee: FeePair,
     gas_limit: u64,
-    data_fee_wei: u128,
+    stack_fees: StackFees,
 ) -> Result<Amount, EvmError> {
     if let Some(holding) = token {
         return Ok(Amount::from_base_units(holding.balance));
     }
-    let reserved = reserved_wei(fee, gas_limit, data_fee_wei)?;
+    let reserved = reserved_wei(fee, gas_limit, stack_fees)?;
     native_balance_wei
         .checked_sub(reserved)
         .map(Amount::from_base_units)
@@ -126,12 +126,14 @@ pub(crate) fn send_max_amount(
 /// L1 prices can rise between the oracle read and inclusion.
 const DATA_FEE_HEADROOM_PCT: u64 = 200;
 
-/// An OP Stack node refuses a transaction whose sender can't pay the gas and the data
-/// fee together.
-fn reserved_wei(fee: FeePair, gas_limit: u64, data_fee_wei: u128) -> Result<u128, EvmError> {
-    let data_wei = units::scale_pct("L1 data fee", data_fee_wei, DATA_FEE_HEADROOM_PCT)?;
+/// An OP Stack node refuses a transaction whose sender can't pay the gas, the data fee, and the
+/// operator fee together.
+fn reserved_wei(fee: FeePair, gas_limit: u64, stack_fees: StackFees) -> Result<u128, EvmError> {
+    let l1_data_wei =
+        units::scale_pct("L1 data fee", stack_fees.l1_data_wei, DATA_FEE_HEADROOM_PCT)?;
+    let stack_wei = StackFees { l1_data_wei, ..stack_fees }.total_wei()?;
     fee.max_cost_wei(gas_limit)?
-        .checked_add(data_wei)
+        .checked_add(stack_wei)
         .ok_or(EvmError::FeeOverflow { field: "max total fee" })
 }
 
@@ -252,19 +254,20 @@ mod tests {
             native_balance_wei: 5 * GWEI,
             replaces: None,
             is_cancel: false,
-            data_fee_wei: 0,
+            stack_fees: StackFees::default(),
         }
     }
 
     #[test]
-    fn a_quote_prices_every_level_at_the_plans_gas_and_data_fee() {
+    fn a_quote_prices_every_level_at_the_plans_gas_and_stack_fees() {
         let history: FeeHistory = serde_json::from_str(
             r#"{"baseFeePerGas":["0x2540be400","0x2540be400"],
                 "reward":[["0x3b9aca00","0x77359400","0xb2d05e00"]]}"#,
         )
         .expect("the recorded answer decodes");
         let market = FeeMarket::from_history(&history, &ETHEREUM).expect("a market");
-        let quote = Plan { data_fee_wei: 5, ..plan(Some(market), market.level(FeeLevel::Fast)) }
+        let stack_fees = StackFees { l1_data_wei: 2, operator_wei: 3 };
+        let quote = Plan { stack_fees, ..plan(Some(market), market.level(FeeLevel::Fast)) }
             .quote()
             .expect("a quote");
         let levels: Vec<FeeLevel> = quote.levels.iter().map(|level| level.level).collect();

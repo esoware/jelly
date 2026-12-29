@@ -29,3 +29,13 @@ fn a_malformed_header_is_no_header() {
         assert_eq!(RetryAfter::parse(header), None, "{header}");
     }
 }
+
+#[test]
+fn bug_a_server_cannot_ask_for_more_than_fifteen_minutes() {
+    let longest = Duration::from_mins(15);
+    let short = Duration::from_mins(2);
+    assert_eq!(RetryAfter::After(short).resolve(0), short);
+    assert_eq!(RetryAfter::After(Duration::from_hours(24)).resolve(0), longest);
+    assert_eq!(RetryAfter::AtUnixSecs(86_400).resolve(0), longest);
+    assert_eq!(RetryAfter::AtUnixSecs(0).resolve(86_400), Duration::ZERO, "it has passed");
+}

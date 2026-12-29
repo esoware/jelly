@@ -600,7 +600,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn switching_on_again_still_waits_as_long_as_the_provider_asked() {
-        let resting_for = Duration::from_hours(1);
+        let resting_for = Duration::from_mins(10);
         let fetch =
             Arc::new(HistoryFetch { retry_after: Some(resting_for), ..HistoryFetch::default() });
         let clock = Arc::new(FakeClock::default());

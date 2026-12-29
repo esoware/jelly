@@ -6,6 +6,22 @@ use crate::params::EvmParams;
 use crate::rpc::FeeHistory;
 use crate::units;
 
+/// What the OP Stack charges apart from gas. A network off it charges neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StackFees {
+    pub(crate) l1_data_wei: u128,
+    /// For the whole gas limit. The network returns what the gas left unused had cost.
+    pub(crate) operator_wei: u128,
+}
+
+impl StackFees {
+    pub(crate) fn total_wei(self) -> Result<u128, EvmError> {
+        self.l1_data_wei
+            .checked_add(self.operator_wei)
+            .ok_or(EvmError::FeeOverflow { field: "network fee" })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FeePair {
     max_fee_per_gas: u128,

@@ -24,6 +24,7 @@ mod pending;
 mod preview;
 mod record;
 mod rpc;
+mod seed_words;
 mod send;
 mod sign;
 mod state;

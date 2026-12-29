@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 use crate::keccak::keccak256;
 
 /// Published beside the right signature, a wrong one can give the key away.
-const FAULT: &str = "only a memory or CPU fault makes a signature that doesn't verify";
+pub(crate) const FAULT: &str = "only a memory or CPU fault makes a signature that doesn't verify";
 
 pub fn signing_context() -> &'static Secp256k1<SignOnly> {
     static CONTEXT: OnceLock<Secp256k1<SignOnly>> = OnceLock::new();

@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use bitcoin::Txid;
+use bitcoin::hashes::{Hash as _, sha256};
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 
 /// A mempool transaction is listed at 0, or at -1 when it spends an unconfirmed one.
 pub(crate) fn mined_height(listed: i32) -> Option<u32> {
@@ -31,7 +31,7 @@ pub(crate) fn status_of(listed: &[ListedTx]) -> Option<String> {
     for ListedTx { tx_hash, height } in listed {
         let _ = write!(preimage, "{tx_hash}:{height}:");
     }
-    Some(hex::encode(Sha256::digest(preimage.as_bytes())))
+    Some(sha256::Hash::hash(preimage.as_bytes()).to_string())
 }
 
 /// `ElectrumX` can list a transaction that was just mined in its block and still in the mempool.

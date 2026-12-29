@@ -2,6 +2,9 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 
+/// The most a server can ask for.
+const LONGEST_WAIT: Duration = Duration::from_mins(15);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryAfter {
     After(Duration),
@@ -22,13 +25,14 @@ impl RetryAfter {
     }
 
     pub fn resolve(self, now_unix_secs: i64) -> Duration {
-        match self {
+        let asked = match self {
             Self::After(delay) => delay,
             Self::AtUnixSecs(at_unix_secs) => {
                 u64::try_from(at_unix_secs.saturating_sub(now_unix_secs))
                     .map_or(Duration::ZERO, Duration::from_secs)
             }
-        }
+        };
+        asked.min(LONGEST_WAIT)
     }
 }
 
