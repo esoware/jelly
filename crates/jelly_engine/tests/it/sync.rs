@@ -391,9 +391,10 @@ async fn bug_progress_left_over_from_a_locked_wallet_hides_no_first_sync_of_the_
     test_util::settled(&harness.engine).await;
 
     harness.builder.state(CHAIN).should_fail_sync.store(true, Ordering::SeqCst);
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
     harness.seed_wallet("second").await;
-    harness.engine.add_address(CHAIN, None, None).await.unwrap();
-    run_pass(&harness, CHAIN).await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
+    add_synced_address(&harness, CHAIN).await;
     assert!(
         harness.engine.loading_chains().borrow().contains_key(&CHAIN),
         "the second wallet never finished a pass, so the chain must count as loading"

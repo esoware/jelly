@@ -194,8 +194,8 @@ async fn locking_clears_every_authorization() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
     let created = harness.seed_wallet("spender").await;
-    let from = harness.engine.add_address(CHAIN, None, None).await.unwrap().id;
-    run_pass(&harness, CHAIN).await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
+    let from = add_synced_address(&harness, CHAIN).await.id;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     harness.engine.lock_wallet().await;
 
