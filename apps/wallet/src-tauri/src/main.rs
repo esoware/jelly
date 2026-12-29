@@ -37,10 +37,8 @@ fn relaunch_without_webview2_overrides() -> std::io::Result<Option<ExitCode>> {
     use std::ffi::OsString;
     use std::process::Command;
 
-    let overrides: Vec<OsString> = env::vars_os()
-        .map(|(name, _)| name)
-        .filter(|name| name.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_"))
-        .collect();
+    let overrides: Vec<OsString> =
+        env::vars_os().map(|(name, _)| name).filter(|name| is_webview2_override(name)).collect();
     if overrides.is_empty() {
         return Ok(None);
     }
@@ -51,4 +49,30 @@ fn relaunch_without_webview2_overrides() -> std::io::Result<Option<ExitCode>> {
     }
     let is_success = relaunch.status()?.success();
     Ok(Some(if is_success { ExitCode::SUCCESS } else { ExitCode::FAILURE }))
+}
+
+#[cfg(windows)]
+fn is_webview2_override(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_")
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn only_webview2_variables_are_overrides() {
+        for name in [
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "webview2_browser_executable_folder",
+            "WebView2_User_Data_Folder",
+        ] {
+            assert!(is_webview2_override(OsStr::new(name)), "{name} would reach the webview");
+        }
+        for name in ["PATH", "MY_WEBVIEW2_NOTE", "WEBVIEW"] {
+            assert!(!is_webview2_override(OsStr::new(name)), "{name} would be lost");
+        }
+    }
 }

@@ -66,8 +66,19 @@ pub(crate) fn account(recorded: &Recorded) -> MoneroAccount {
     MoneroAccount::from_spend_bytes(&bytes32(&recorded.spend_key)).expect("a reduced key")
 }
 
+/// Account `a` of `vectors/monero_seed.json`.
+const STRANGER_SPEND: &str = "8d8c8eeca38ac3b46aa293fd519b3860e96b5f873c12a95e3e1cdeda0bac4903";
+const STRANGER_VIEW: &str = "99c57d1f0f997bc8ca98559a0ccc3fada3899756e63d1516dba58b7e468cfc05";
+
 pub(crate) fn stranger() -> MoneroAccount {
-    MoneroAccount::from_spend_bytes(&[2; 32]).expect("a reduced key")
+    MoneroAccount::from_spend_bytes(&bytes32(STRANGER_SPEND)).expect("a reduced key")
+}
+
+pub(crate) fn paid_to_stranger(
+    block: ScannableBlock,
+    subaddresses: &[SubaddressIndex],
+) -> Vec<WalletOutput> {
+    scanned_with(&stranger(), STRANGER_VIEW, block, subaddresses)
 }
 
 /// The last block a pass read.
@@ -88,13 +99,22 @@ pub(crate) fn owned_in(
     block: ScannableBlock,
     subaddresses: &[SubaddressIndex],
 ) -> Vec<WalletOutput> {
-    let spend = CompressedPoint::from(account(recorded).public_spend())
+    scanned_with(&account(recorded), &recorded.view_key, block, subaddresses)
+}
+
+fn scanned_with(
+    account: &MoneroAccount,
+    view_key: &str,
+    block: ScannableBlock,
+    subaddresses: &[SubaddressIndex],
+) -> Vec<WalletOutput> {
+    let spend = CompressedPoint::from(account.public_spend())
         .decompress()
-        .expect("the fixture's public spend key is a curve point");
+        .expect("a public spend key is a curve point");
     let view = Zeroizing::new(
-        Scalar::read(&mut bytes32(&recorded.view_key).as_slice()).expect("a reduced view key"),
+        Scalar::read(&mut bytes32(view_key).as_slice()).expect("a reduced view key"),
     );
-    let view_pair = ViewPair::new(spend, view).expect("the fixture's keys are a usable view pair");
+    let view_pair = ViewPair::new(spend, view).expect("the keys are a usable view pair");
     let mut scanner = Scanner::new(view_pair);
     for &index in subaddresses {
         scanner.register_subaddress(index);
@@ -218,6 +238,10 @@ impl ChainBuilder {
 
     pub(crate) fn finish(self) -> Vec<ScannableBlock> {
         self.blocks
+    }
+
+    pub(crate) fn blocks(&self) -> &[ScannableBlock] {
+        &self.blocks
     }
 }
 

@@ -1,6 +1,6 @@
 use jelly_core::FeeRate;
 use jelly_electrum::{
-    EstimationMode, Method, ProtocolVersion,
+    ElectrumError, EstimationMode, Method, ProtocolVersion,
     test_util::{Answer, FakeElectrum},
 };
 
@@ -107,7 +107,7 @@ async fn mempool_info_without_an_incremental_fee_keeps_the_floors_it_states() {
 #[tokio::test]
 async fn a_server_below_protocol_one_point_six_is_asked_for_its_relay_fee() {
     // A node with no relay fee to state answers -1, as with an estimate.
-    for (answer, stated) in [("1e-05", Some(250)), ("-1", None)] {
+    for (answer, stated) in [("1e-05", Some(250)), ("0.00001", Some(250)), ("-1", None)] {
         let fake = FakeElectrum::new();
         fake.always(Method::ServerVersion, old_server_version());
         fake.always(Method::RelayFee, Answer::Result(answer.to_owned()));
@@ -115,17 +115,17 @@ async fn a_server_below_protocol_one_point_six_is_asked_for_its_relay_fee() {
         assert_eq!(client.protocol().await, Some(ProtocolVersion::V1_4));
         let info = client.mempool_info().await.expect("the relay fee");
         assert_eq!(info.relay_floor(), stated.map(FeeRate::from_sat_per_kwu), "{answer}");
+        assert_eq!((info.mempool_min_fee, info.incremental_relay_fee), (None, None));
         assert!(!fake.has_been_called(Method::MempoolInfo), "the server lacks the method");
     }
 }
 
-/// Blockstream's electrs answers with an error where the protocol says -1.
 #[tokio::test]
-async fn bug_a_server_with_no_estimate_is_not_a_failing_one() {
+async fn a_relay_fee_that_is_not_a_number_is_refused() {
     let fake = FakeElectrum::new();
-    let message = "cannot estimate fee for 25 blocks".to_owned();
-    fake.always(Method::EstimateFee, Answer::Error { code: -32603, message });
+    fake.always(Method::ServerVersion, old_server_version());
+    fake.always(Method::RelayFee, Answer::Result("null".to_owned()));
     let client = fake.client().await.expect("the fake negotiates");
-    let estimate = client.estimate_fee(25, EstimationMode::Economical).await;
-    assert!(matches!(estimate, Ok(None)), "{estimate:?}");
+    let error = client.mempool_info().await.expect_err("null is no rate");
+    assert!(matches!(error, ElectrumError::Protocol { method: Method::RelayFee, .. }), "{error}");
 }

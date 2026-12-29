@@ -199,29 +199,39 @@ mod records {
     async fn a_token_send_that_opens_the_recipients_account_is_one_record_with_its_rent() {
         const SENDER: &str = "AvxmrCrmPxWVeQ7DWUmc6WsJnSU6CMzZsDNevxuMxnKX";
         const RECIPIENT: &str = "2ARtzy35wXV1nvsoWqb5YHqYiYxrSLiZnfZ56q4Qf6CM";
-        let harness = Harness::with(paged());
-        harness.node.quiet();
-        harness.node.always(Method::GetAccountInfo, Answer::ok(&common::missing_account()));
-        harness.node.seed_signatures(SENDER, 1);
-        harness.node.always(Method::GetTransaction, Answer::raw(TX_USDT_TRANSFER_NEW_ACCOUNT));
-        harness.watch(&[watched(8, SENDER), watched(9, RECIPIENT)]).await.unwrap();
-        harness.sync().await.unwrap();
+        let prefunding = TX_USDT_TRANSFER_NEW_ACCOUNT
+            .replace(r#""type": "createAccount""#, r#""type": "createAccountAllowPrefund""#);
+        assert_ne!(prefunding, TX_USDT_TRANSFER_NEW_ACCOUNT, "the fixture opens an account");
+        for transaction in [TX_USDT_TRANSFER_NEW_ACCOUNT, &prefunding] {
+            let harness = Harness::with(paged());
+            harness.node.quiet();
+            harness.node.always(Method::GetAccountInfo, Answer::ok(&common::missing_account()));
+            harness.node.seed_signatures(SENDER, 1);
+            harness.node.always(Method::GetTransaction, Answer::raw(transaction));
+            harness.watch(&[watched(8, SENDER), watched(9, RECIPIENT)]).await.unwrap();
+            harness.sync().await.unwrap();
 
-        let records = harness.records();
-        assert_eq!(records.len(), 2, "a USDT record for each side and no SOL record: {records:?}");
-        let usdt = AssetId::Token(TokenId::UsdtSpl.into());
-        let sent = records.iter().find(|record| record.address_id == 8).expect("the send");
-        assert_eq!((sent.asset, sent.direction), (usdt, TxDirection::Outgoing));
-        assert_eq!(sent.amount, Amount::from_base_units(1_131_686));
-        assert_eq!(sent.counterparty.as_deref(), Some(RECIPIENT));
-        assert_eq!(sent.detection, TxDetection::Full);
-        assert_eq!(sent.fee, Some(Amount::from_base_units(10_013)));
-        assert_eq!(sent.rent, Some(Amount::from_base_units(1_488_440)));
-        let received = records.iter().find(|record| record.address_id == 9).expect("the receipt");
-        assert_eq!((received.asset, received.direction), (usdt, TxDirection::Incoming));
-        assert_eq!(received.amount, Amount::from_base_units(1_131_686));
-        assert_eq!(received.fee, None, "the sender paid the fee");
-        assert_eq!(received.rent, Some(Amount::ZERO), "and the rent");
+            let records = harness.records();
+            assert_eq!(
+                records.len(),
+                2,
+                "a USDT record for each side and no SOL record: {records:?}"
+            );
+            let usdt = AssetId::Token(TokenId::UsdtSpl.into());
+            let sent = records.iter().find(|record| record.address_id == 8).expect("the send");
+            assert_eq!((sent.asset, sent.direction), (usdt, TxDirection::Outgoing));
+            assert_eq!(sent.amount, Amount::from_base_units(1_131_686));
+            assert_eq!(sent.counterparty.as_deref(), Some(RECIPIENT));
+            assert_eq!(sent.detection, TxDetection::Full);
+            assert_eq!(sent.fee, Some(Amount::from_base_units(10_013)));
+            assert_eq!(sent.rent, Some(Amount::from_base_units(1_488_440)));
+            let received =
+                records.iter().find(|record| record.address_id == 9).expect("the receipt");
+            assert_eq!((received.asset, received.direction), (usdt, TxDirection::Incoming));
+            assert_eq!(received.amount, Amount::from_base_units(1_131_686));
+            assert_eq!(received.fee, None, "the sender paid the fee");
+            assert_eq!(received.rent, Some(Amount::ZERO), "and the rent");
+        }
     }
 
     #[tokio::test]
@@ -693,6 +703,17 @@ mod walking {
             harness.sync().await.unwrap();
             assert!(harness.balances().contains(&(9, usdc(), Amount::from(balance))), "{balance}");
         }
+
+        let restarted = Harness::over(paged(), Arc::clone(&harness.cursors));
+        restarted.node.quiet();
+        restarted.watch(&[watched(9, PEER)]).await.unwrap();
+        for (holder, balance) in [(PEER, 100_u64), (OWNER, 0)] {
+            let held = common::token_account(holder, common::USDC_MINT, 100);
+            restarted.node.at(Method::GetAccountInfo, OTHER, Answer::ok(&held));
+            restarted.sync().await.unwrap();
+            let balances = restarted.balances();
+            assert!(balances.contains(&(9, usdc(), Amount::from(balance))), "held by {holder}");
+        }
     }
 
     /// Agave refuses a read for a slot it has not reached.
@@ -866,7 +887,10 @@ mod walking {
 /// Measured on mainnet. The preferred public node keeps under three days of ledger, lists an
 /// older signature as if it never happened, and answers `null` for its transaction.
 mod pruned {
+    use std::collections::BTreeSet;
     use std::time::Duration;
+
+    use jelly_core::Clock as _;
 
     use super::*;
 
@@ -957,6 +981,27 @@ mod pruned {
         assert_eq!(harness.node.archive_listed(), expected, "no archive page is read twice");
     }
 
+    /// One of the nodes behind an archive's name can be behind the others.
+    #[tokio::test]
+    async fn an_anchor_the_archive_lacked_twice_keeps_its_place() {
+        let config = SolanaConfig { signature_page_size: 10, ..paged() };
+        let harness = pruned_with(config, 12, Answer::raw(TX_NATIVE_TRANSFER)).await;
+        harness.sync().await.unwrap();
+        harness.node.lose_anchor(PEER, "sig00004", true);
+        for _ in 0..2 {
+            harness.sync().await.unwrap();
+            harness.clock.advance(Duration::from_secs(60));
+        }
+        harness.node.lose_anchor(PEER, "sig00004", false);
+        for _ in 0..10 {
+            if harness.sync().await.unwrap().is_history_complete {
+                break;
+            }
+        }
+        let expected: Vec<String> = (0..12).map(|index| format!("sig{index:05}")).collect();
+        assert_eq!(harness.node.archive_listed(), expected, "no archive page is read twice");
+    }
+
     #[tokio::test]
     async fn an_archive_that_does_not_answer_is_asked_again_later_and_costs_no_balance() {
         let harness = pruned(Answer::Unreachable).await;
@@ -991,6 +1036,50 @@ mod pruned {
             }
         }
         assert_eq!(recorded, 6, "every transaction, the one first asked for too early included");
+    }
+
+    #[tokio::test]
+    async fn bug_a_transaction_the_archive_lacked_once_is_asked_for_again() {
+        let harness = pruned(Answer::raw(TX_NATIVE_TRANSFER)).await;
+        harness.node.archive_lacks("sig00000", true);
+        for _ in 0..5 {
+            assert!(!harness.sync().await.unwrap().is_history_complete);
+        }
+
+        harness.node.archive_lacks("sig00000", false);
+        let mut recorded = BTreeSet::new();
+        for _ in 0..10 {
+            harness.clock.advance(Duration::from_secs(60));
+            let progress = harness.sync().await.unwrap();
+            let records = harness.records();
+            recorded.extend(records.iter().map(|record| record.txid.value().to_owned()));
+            if progress.is_history_complete {
+                break;
+            }
+        }
+        let expected: BTreeSet<String> = (0..6).map(|index| format!("sig{index:05}")).collect();
+        assert_eq!(recorded, expected);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_the_archive_keeps_lacking_is_given_up_after_some_minutes() {
+        let harness = pruned(Answer::raw(TX_NATIVE_TRANSFER)).await;
+        harness.node.archive_lacks("sig00000", true);
+        let started = harness.clock.elapsed_millis();
+        let mut recorded = BTreeSet::new();
+        for _ in 0..60 {
+            let progress = harness.sync().await.unwrap();
+            let records = harness.records();
+            recorded.extend(records.iter().map(|record| record.txid.value().to_owned()));
+            if progress.is_history_complete {
+                break;
+            }
+            harness.clock.advance(Duration::from_secs(8));
+        }
+        assert!(harness.sync().await.unwrap().is_history_complete);
+        assert_eq!(recorded.len(), 5, "every other transaction: {recorded:?}");
+        let waited = Duration::from_millis(harness.clock.elapsed_millis() - started);
+        assert!(waited >= Duration::from_secs(120), "{waited:?}");
     }
 
     /// Agave answers `null` when its long-term storage fails to look one up.

@@ -1,9 +1,9 @@
-use jelly_core::{ChainId, CoreError, KeyError, SecretText, WalletColor};
+use jelly_core::{ChainId, CoreError, KeyError};
 use jelly_engine::{AddressRecord, PassphraseInput};
 use jelly_keypair::test_util::TEST_PHRASE;
 use jelly_mnemonic::Mnemonic;
 
-use crate::common::{Harness, PASSWORD, harness, secret};
+use crate::common::{Harness, harness, secret_text};
 
 const SEED_PHRASE: &str =
     "This is a seed phrase, not a private key. Restore it as a wallet instead.";
@@ -20,10 +20,7 @@ async fn import(
     chain: ChainId,
     input: &str,
 ) -> Result<AddressRecord, CoreError> {
-    harness
-        .engine
-        .import_private_key(chain, SecretText::new(input.to_owned()), None, None, None)
-        .await
+    harness.engine.import_private_key(chain, secret_text(input), None, None, None).await
 }
 
 fn is_named_a_seed_phrase(outcome: &Result<AddressRecord, CoreError>) -> bool {
@@ -84,18 +81,55 @@ async fn monero_holds_no_standalone_keys() {
     assert!(harness.engine.list_addresses(Some(ChainId::Monero)).await.unwrap().is_empty());
 }
 
+/// The first from `MyTonWallet`'s `tonMnemonic.ts`, the second from tonlib-core.
 #[tokio::test]
 async fn bug_a_ton_phrase_is_named_when_restored_as_a_wallet() {
-    const TON_SEED: &str = "fancy carpet hello mandate penalty trial consider property top vicious exit rebuild tragic profit urban major total month holiday sudden rib gather media vicious";
     let harness = harness().await;
-    let phrase = SecretText::new(TON_SEED.to_owned());
-    assert_eq!(harness.engine.second_reading(phrase.clone()).await.unwrap(), Some(ChainId::Ton));
-    let (color, passphrase) = (WalletColor::default(), PassphraseInput::None);
-    let refused =
-        harness.engine.import_seed_wallet("ton", color, secret(PASSWORD), phrase, passphrase).await;
-    let expected = KeyError::ChainSeedPhrase { chain: ChainId::Ton }.to_string();
-    assert!(
-        matches!(refused, Err(CoreError::InvalidInput { ref detail }) if *detail == expected),
-        "{refused:?}"
-    );
+    let mistyped = TWENTY_FOUR_WORDS.replace("lava", "trap");
+    let ton = KeyError::ChainSeedPhrase { chain: ChainId::Ton }.to_string();
+    let checksum = "The seed phrase checksum is incorrect. Check the words and their order.";
+    for (phrase, reading, expected) in [
+        (
+            "this solve pencil path magnet sea extra input kangaroo economy home define spoil \
+             anger arctic document van display devote monitor wedding exile jewel cause",
+            Some(ChainId::Ton),
+            ton.as_str(),
+        ),
+        (
+            "fancy carpet hello mandate penalty trial consider property top vicious exit rebuild \
+             tragic profit urban major total month holiday sudden rib gather media vicious",
+            Some(ChainId::Ton),
+            ton.as_str(),
+        ),
+        (mistyped.as_str(), None, checksum),
+    ] {
+        assert_eq!(harness.engine.second_reading(secret_text(phrase)).await.unwrap(), reading);
+        let refused = harness.restore(phrase, PassphraseInput::None).await;
+        assert!(
+            matches!(refused, Err(CoreError::InvalidInput { ref detail }) if detail == expected),
+            "{refused:?}"
+        );
+    }
+    assert!(harness.engine.list_wallets().await.unwrap().is_empty());
+}
+
+/// Both found by search.
+#[tokio::test]
+async fn a_phrase_that_is_a_ton_one_too_is_restored_and_its_second_reading_told() {
+    let harness = harness().await;
+    for phrase in [
+        "nominee nation pyramid transfer wild elder ranch suspect honey spike finger hidden donor \
+         cliff useful disagree average walnut modify color profit coach system cat",
+        "scrub quote monster wealth depth crisp used female void beyond black ice liberty grain \
+         dawn health lunar chapter scale seminar pipe erase abandon mail",
+    ] {
+        harness.restore(phrase, PassphraseInput::None).await.unwrap();
+        let reading = harness.engine.second_reading(secret_text(phrase)).await;
+        assert_eq!(reading.unwrap(), Some(ChainId::Ton));
+        import(&harness, ChainId::Ton, phrase).await.expect("TON reads it as a key");
+    }
+    for phrase in [TEST_PHRASE, TWENTY_FOUR_WORDS] {
+        let reading = harness.engine.second_reading(secret_text(phrase)).await;
+        assert_eq!(reading.unwrap(), None);
+    }
 }

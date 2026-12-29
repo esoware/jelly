@@ -12,7 +12,7 @@ use solana_transaction::versioned::VersionedTransaction;
 
 use crate::broadcast::{Attempt, BroadcastReply};
 use crate::config::{NATIVE, SolanaConfig};
-use crate::cursor::{PageRequest, SignaturePage};
+use crate::cursor::{PageRequest, SignaturePage, TIP_LAG_SLOTS};
 use crate::error::SolanaError;
 use crate::method::Method;
 use crate::node::{Answered, RpcCall, SolanaNode};
@@ -372,17 +372,19 @@ impl SolanaClient {
     pub(crate) async fn listing(
         &self,
         entry: &Tracked,
+        tip: Tip,
         source: Source,
         checked: Option<&EndpointLabel>,
     ) -> Result<Listing, SolanaError> {
         // The node that lists may trail the one that gave the tip.
-        let tip = self.tip(HISTORY_COMMITMENT, 0, checked).await?;
+        let least_slot = tip.slot.saturating_sub(TIP_LAG_SLOTS);
+        let tip = self.tip(HISTORY_COMMITMENT, least_slot, checked).await?;
         let listed =
             signatures_call(&entry.payer, SolanaConfig::MAX_SIGNATURE_PAGE, None, tip.slot);
         let mut calls = vec![listed.checking(checked)];
         let answered = match source {
             Source::Any => {
-                calls.push(first_block_call());
+                calls.extend([first_block_call(), first_block_call()]);
                 self.node.batch_from_one(&calls).await?
             }
             Source::Archive => self.node.archive(&calls).await?,
@@ -391,13 +393,18 @@ impl SolanaClient {
             tip,
             rows: answered.decode_at(0)?,
             first_slot: match source {
-                Source::Any => answered.decode_at(1)?,
+                // The nodes behind one name don't all keep the same ledger.
+                Source::Any => {
+                    let first: Option<u64> = answered.decode_at(1)?;
+                    let second = answered.decode_at(2)?;
+                    first.zip(second).map(|(first, second)| first.max(second))
+                }
                 Source::Archive => Some(0),
             },
         })
     }
 
-    /// A node that hasn't come as far as `tip` counts as one at height zero.
+    /// A node that hasn't come as far as `tip` counts as one at height zero, if no other answers.
     pub(crate) async fn statuses(
         &self,
         signatures: &[&str],
@@ -406,8 +413,18 @@ impl SolanaClient {
     ) -> Result<Vec<StatusReading>, SolanaError> {
         let mut found = Vec::with_capacity(signatures.len());
         for group in signatures.chunks(MAX_STATUS_SIGNATURES) {
-            let answered = self.node.call(&statuses_call(group).checking(checked)).await?;
-            let statuses = statuses_at(&answered, 0, group.len())?;
+            let ask = async |checked| {
+                let answered = self.node.call(&statuses_call(group).checking(checked)).await?;
+                let statuses = statuses_at(&answered, 0, group.len())?;
+                Ok::<_, SolanaError>((answered, statuses))
+            };
+            let (mut answered, mut statuses) = ask(checked).await?;
+            if checked.is_none()
+                && statuses.context.slot < tip.slot
+                && let Ok(another) = ask(Some(answered.endpoint())).await
+            {
+                (answered, statuses) = another;
+            }
             let has_come_as_far = statuses.context.slot >= tip.slot;
             let block_height = if has_come_as_far { tip.block_height } else { 0 };
             let statuses = statuses.value.into_iter();

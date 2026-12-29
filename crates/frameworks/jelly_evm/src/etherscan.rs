@@ -451,6 +451,14 @@ mod tests {
                 "Unexpected err, timeout occurred or server too busy. Please try again later",
                 HistoryRefusal::RateLimited,
             ),
+            (
+                "NOTOK Community Free API limit reached. Resets 2026-06-24 12:00:00 UTC.",
+                HistoryRefusal::Unclassified,
+            ),
+            (
+                "NOTOK Max daily rate limit reached. 110000 (100%) of 100000 day/limit",
+                HistoryRefusal::Unclassified,
+            ),
             ("Error! Invalid address format", HistoryRefusal::BadQuery),
             (
                 "Query Timeout occured. Please select a smaller result dataset",

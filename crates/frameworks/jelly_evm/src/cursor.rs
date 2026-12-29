@@ -440,6 +440,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rewound_cursor_forgets_only_how_far_it_read() {
+        let mut cursor = ScanCursor {
+            native_balance: Some(5),
+            native_nonce: Some(2),
+            settled_through: 18_000_000,
+            native_since: Some(17_000_000),
+            custom_tokens: vec![String::from("first")],
+            ..ScanCursor::default()
+        };
+        cursor.remember(Placeholder { from: 1, at: 2, is_incoming: true, wei: 5 });
+        let unread = cursor.clone();
+        indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
+        cursor.rewind();
+        assert_eq!(cursor, unread);
+    }
+
+    #[test]
     fn a_frontier_past_the_chain_is_forgotten_and_the_backfill_goes_on() {
         let mut cursor = ScanCursor::default();
         cursor.apply(Window { from: 700, to: 9_000, frontier: Frontier::Forward });
@@ -486,6 +503,15 @@ mod tests {
         assert_eq!(cursor.forward_to, Some(9));
         assert!(!cursor.is_indexed);
         assert!(!cursor.has_been_unused);
+    }
+
+    #[test]
+    fn an_address_version_0_5_0_marked_as_unused_keeps_its_mark() {
+        let stored = br#"{"version":1,"forwardTo":9000,"backfillFrom":8000,"nativeBalance":0,"nativeNonce":0,"settledThrough":0,"unused":true}"#;
+        let cursor = ScanCursor::decode(stored).expect("an older cursor still reads");
+        assert_eq!(cursor.forward_to, Some(9_000));
+        assert!(cursor.has_been_unused, "it has no older history to wait for");
+        assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
     }
 
     #[test]

@@ -428,10 +428,15 @@ mod tests {
         let (url, plaintext) = ("ssl://node.example.test:50002", PlaintextPolicy::LoopbackOnly);
         services.trust_endpoint_key(ChainId::Bitcoin, url, KEY).await.unwrap_err();
         services.add_endpoint(ChainId::Bitcoin, url, plaintext).await.unwrap();
+        services.trust_endpoint_key(ChainId::Bitcoin, url, "2942").await.unwrap_err();
         services.trust_endpoint_key(ChainId::Bitcoin, url, KEY).await.unwrap();
         let pins = services.engine().unwrap().pin_store();
         let pinned = pins.get(ChainId::Bitcoin, "node.example.test", 50002).unwrap();
         assert_eq!(pinned.to_string(), KEY);
+
+        let web = "https://rpc.example.test";
+        services.add_endpoint(ChainId::Ethereum, web, plaintext).await.unwrap();
+        services.trust_endpoint_key(ChainId::Ethereum, web, KEY).await.unwrap_err();
         services.shutdown().await;
     }
 
@@ -439,21 +444,26 @@ mod tests {
     async fn bug_a_start_removes_the_health_record_of_an_endpoint_no_longer_listed() {
         let directory = tempfile::tempdir().unwrap();
         let services = started(directory.path()).await;
-        let removed = EndpointHealthRecord {
+        let shipped = services.network.registry().defaults(ChainId::Ethereum).unwrap();
+        let shipped = shipped.endpoints[0].url.clone();
+        let removed = "https://rpc.example.test/v2?api_key=PRIVATEKEY".to_owned();
+        let record = |url: &str| EndpointHealthRecord {
             chain: ChainId::Ethereum,
-            url: "https://rpc.example.test/v2?api_key=PRIVATEKEY".to_owned(),
+            url: url.to_owned(),
             health: EndpointHealth {
                 score_permille: 900,
                 latency_ms: None,
-                last_seen_unix_secs: 1,
+                last_seen_unix_secs: 1_785_000_000,
             },
         };
-        services.engine().unwrap().put_endpoint_health(vec![removed]).await.unwrap();
+        let records = vec![record(&shipped), record(&removed)];
+        services.engine().unwrap().put_endpoint_health(records).await.unwrap();
         services.shutdown().await;
 
         let reopened = started(directory.path()).await;
-        assert!(reopened.engine().unwrap().list_endpoint_health().await.unwrap().is_empty());
+        let stored = reopened.engine().unwrap().list_endpoint_health().await.unwrap();
         reopened.shutdown().await;
+        assert_eq!(stored, [record(&shipped)]);
     }
 
     #[tokio::test]

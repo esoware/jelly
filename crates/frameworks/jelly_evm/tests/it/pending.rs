@@ -1,14 +1,16 @@
 use std::future::pending;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use alloy::hex;
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _,
-    CustomToken, EventSink, HeldReason, ReservationSlot, ScanStream, TxCall, TxDetection,
-    TxDirection, TxId, TxOutcome, TxRecord, WalletEvent, WatchedAddress,
-    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, records},
+    Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainError, ChainId, CursorBytes,
+    CursorScope, CursorStore as _, CustomToken, EventSink, FeeSelection, HeldReason,
+    ReservationSlot, ScanStream, TokenId, TxCall, TxDetection, TxDirection, TxId, TxOutcome,
+    TxRecord, WalletEvent, WatchedAddress,
+    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, balance_updates, records},
 };
 use jelly_evm::{EvmAdapter, Method};
 use tokio::time::timeout;
@@ -16,7 +18,7 @@ use tokio::time::timeout;
 use crate::common::{
     Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup,
     TEST_KEY, TIP, USDT, aggregate, detail, key_material, payment, pinned, quantity, receipt,
-    receipt_for, sheet, sheets_on, token_facts, watched, word,
+    receipt_for, sheet, sheet_index, sheets_on, token_facts, usdt, watched, word,
 };
 
 async fn seed_settlement_store(harness: &Harness, cursors: &ControlledCursorStore) -> CursorBytes {
@@ -403,6 +405,30 @@ fn known(harness: &Harness) {
     harness.node.always(Method::GetTransactionByHash, Answer::ok(r#"{"blockNumber":null}"#));
 }
 
+async fn sent_and_replaced() -> Harness {
+    let harness = Harness::sent().await;
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    harness.node.always(Method::SendRawTransaction, Answer::refused("already known"));
+    harness
+}
+
+/// Two passes far enough apart to settle a send whose nonce another transaction took.
+async fn settle(harness: &Harness) {
+    harness.sync().await.expect("the pass syncs");
+    harness.clock.advance(REPLACED_AFTER);
+    harness.sync().await.expect("the pass syncs");
+}
+
+/// What the pass says of `asset`, or `None` if it says nothing.
+async fn told(harness: &Harness, asset: AssetId) -> Option<BalanceUpdate> {
+    harness.drain();
+    harness.sync().await.expect("the pass syncs");
+    balance_updates(&harness.drain()).into_iter().find(|update| update.asset == asset)
+}
+
 #[tokio::test]
 async fn a_send_no_receipt_answers_for_is_watched_however_long_that_takes() {
     let harness = Harness::sent().await;
@@ -470,6 +496,10 @@ async fn the_bytes_a_pass_sends_again_survive_a_restart() {
     assert_eq!(sent[0].params, format!("[\"0x{}\"]", hex::encode(signed.raw.as_bytes())));
     let listed = &restarted.events.detected()[0];
     assert!(listed.is_only_broadcast(), "the app can close before it lists one");
+    assert_eq!((listed.asset, listed.amount.base_units()), (ETHEREUM.native(), ETH));
+    assert_eq!(listed.direction, TxDirection::Outgoing);
+    assert_eq!(listed.counterparty.as_deref(), Some(PEER));
+    assert_eq!((listed.fee, listed.timestamp), (None, None), "nothing states them yet");
 }
 
 #[tokio::test]
@@ -652,6 +682,34 @@ async fn an_unreadable_stored_sent_set_blocks_every_operation_and_is_never_overw
         assert!(restarted.node.calls_to(Method::SendRawTransaction).is_empty());
         assert_eq!(restarted.cursors.reserve_count(), 2);
     }
+}
+
+#[tokio::test]
+async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
+    let harness = Harness::signer(Setup::default().one_window(), 12).await;
+    harness.node.quiet(&sheet(5 * ETH));
+    let cursors = Arc::new(ControlledCursorStore::default());
+    let adapter = settlement_adapter(&harness, &cursors);
+    let signer = [watched(7, ChainId::Ethereum, SIGNER)];
+    for failure in [cursors.reservation_failure(), cursors.scan_failure()] {
+        failure.store(true, Ordering::SeqCst);
+        adapter.set_watch_set(&signer).await.expect_err("a new address is read first");
+        failure.store(false, Ordering::SeqCst);
+        adapter.quote_fee(&payment(PEER, 12)).await.expect_err("nobody read this address");
+    }
+    adapter.set_watch_set(&signer).await.expect("the store reads again");
+
+    cursors.reservation_failure().store(true, Ordering::SeqCst);
+    adapter.set_watch_set(&signer).await.expect("an address already read isn't read again");
+    cursors.reservation_failure().store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        cursors.scan_failure().store(true, Ordering::SeqCst);
+        let pass = adapter.sync(harness.deadline(), &harness.events).await;
+        pass.expect_err("a pass reads how far the last one came");
+        cursors.scan_failure().store(false, Ordering::SeqCst);
+        adapter.sync(harness.deadline(), &harness.events).await.expect("the store reads again");
+    }
+    adapter.build_tx(&payment(PEER, 12)).await.expect("the address can pay");
 }
 
 #[tokio::test]
@@ -1078,44 +1136,68 @@ async fn a_settled_payment_between_own_addresses_is_forgotten_once_both_have_sto
 }
 
 #[tokio::test]
-async fn a_pending_payment_is_held_out_of_the_balance() {
-    let harness = Harness::sent().await;
-    harness.node.quiet(&sheet(5 * ETH));
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+async fn bug_a_pending_send_is_held_from_the_balance_until_it_is_mined() {
+    let native = ETHEREUM.native();
+    let harness = Harness::signer(Setup::default().one_window(), 12).await;
     known(&harness);
-    harness.sync().await.unwrap();
-    let held = Amount::from_base_units(ETH + 30 * GWEI * 21_000);
-    assert!(harness.drain().iter().any(|event| {
-        matches!(event, WalletEvent::BalanceChanged(update)
-            if update.held.get(&HeldReason::Sending) == Some(&held))
-    }));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.quiet(&sheet(5 * ETH));
+    let whole = BalanceUpdate::new(7, native, Amount::from_base_units(5 * ETH));
+    assert_eq!(told(&harness, native).await, Some(whole.clone()));
+
+    let signed = harness.send(&payment(PEER, 12)).await;
+    let held =
+        whole.holding(HeldReason::Sending, Amount::from_base_units(ETH + 30 * GWEI * 21_000));
+    for _ in 0..2 {
+        assert_eq!(told(&harness, native).await, Some(held.clone()), "it is held once");
+    }
+
+    let left = 4 * ETH - 21_000 * 20 * GWEI;
+    harness.node.quiet(&sheet(left));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(
+        Method::GetTransactionReceipt,
+        Answer::ok(&receipt_for(signed.txid.value(), TIP - 1)),
+    );
+    let mined = BalanceUpdate::new(7, native, Amount::from_base_units(left));
+    assert_eq!(told(&harness, native).await, Some(mined), "the balance counts it now");
+
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
+    assert_eq!(told(&harness, native).await, None, "a node that lags is not believed");
 }
 
+/// Receipts come before the balances, and an endpoint can serve the one and refuse the other.
 #[tokio::test]
 async fn bug_a_receipt_no_endpoint_gives_does_not_keep_the_balances_from_being_reported() {
-    let harness = Harness::sent().await;
-    harness.node.quiet(&sheet(5 * ETH));
-    harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
-    harness.sync().await.unwrap();
-    let events = harness.drain();
-    assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(_))));
-    assert_eq!(harness.adapter.in_flight(), 1);
-}
+    for has_landed in [false, true] {
+        let harness = Harness::sent_with(Setup::on(&DEEP_ETHEREUM).one_window()).await;
+        let txid = harness.stored_txids().await.remove(0);
+        harness.node.quiet(&sheet(5 * ETH));
+        known(&harness);
+        let landed = receipt_for(&txid, TIP);
+        let receipt = if has_landed { &landed } else { "null" };
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok(receipt));
+        harness.sync().await.unwrap();
+        harness.drain();
 
-#[tokio::test]
-async fn a_receipt_one_host_pruned_is_asked_of_the_others() {
-    let harness = Harness::sent().await;
-    let txid = harness.stored_txids().await.remove(0);
-    harness.node.quiet(&sheet(4 * ETH));
-    let mined = format!(r#"{{"blockNumber":"{:#x}"}}"#, TIP - 20_000);
-    harness.node.always(Method::GetTransactionByHash, Answer::ok(&mined));
-    for _ in 0..2 {
-        harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+        harness.node.quiet(&sheet(4 * ETH - 21_000 * 20 * GWEI));
+        let pass = harness.sync().await;
+        assert!(pass.is_ok(), "landed {has_landed}: {pass:?}");
+        let events = harness.drain();
+        assert!(
+            events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(_))),
+            "landed {has_landed}: {events:?}"
+        );
+        assert!(
+            records(&events).is_empty()
+                && !events.iter().any(|event| matches!(event, WalletEvent::TxDropped(_))),
+            "landed {has_landed}: nothing was learned of the send: {events:?}"
+        );
+        assert_eq!(harness.adapter.in_flight(), 1);
     }
-    let receipt = Answer::ok(&receipt_for(&txid, TIP - 20_000));
-    harness.node.always(Method::GetTransactionReceipt, receipt);
-    harness.sync().await.unwrap();
-    assert_eq!(harness.records()[0].outcome, TxOutcome::Success);
 }
 
 #[tokio::test]
@@ -1160,4 +1242,184 @@ async fn bug_a_mined_nonce_is_not_used_again_after_a_restart() {
         let next = harness.adapter.build_tx(&request).await.expect("the send builds");
         assert_eq!(detail(&next.preview.details, "Nonce"), "13", "{reason}");
     }
+}
+
+#[tokio::test]
+async fn a_pending_token_send_holds_the_token_and_the_fee_and_one_to_oneself_only_the_fee() {
+    const HELD_USDT: u128 = 9_000_000;
+    let (native, usdt) = (ETHEREUM.native(), AssetId::Token(TokenId::UsdtErc20.into()));
+    for (to, moved) in [(PEER, 2_000_000), (SIGNER, 0)] {
+        let harness = Harness::signer(Setup::default().one_window(), 12).await;
+        known(&harness);
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::Call, Answer::ok(&word(HELD_USDT)));
+        harness.send(&pinned(to, usdt, 2_000_000, 30 * GWEI, GWEI, 65_000)).await;
+        let mut balances = sheet(5 * ETH);
+        balances[sheet_index(ETHEREUM, TokenId::UsdtErc20)] = Some(HELD_USDT);
+        harness.node.quiet(&balances);
+
+        let told_usdt = told(&harness, usdt).await.unwrap();
+        let token = BalanceUpdate::new(7, usdt, Amount::from_base_units(HELD_USDT));
+        let expected = token.holding(HeldReason::Sending, Amount::from_base_units(moved));
+        assert_eq!(told_usdt, expected, "{to}");
+        let told_native = told(&harness, native).await.unwrap();
+        let fee_wei = told_native.held[&HeldReason::Sending].base_units();
+        assert_eq!(fee_wei, 65_000 * 30 * GWEI, "{to}: the most it can cost");
+    }
+}
+
+/// A gateway such as Pocket Network's gives each call of a batch to a node of its own, and one that
+/// trails has yet to see the payment that took the nonce.
+#[tokio::test]
+async fn bug_a_mined_payment_is_never_called_replaced_by_nodes_that_trail_the_one_counting_it() {
+    for unseen in ["null", r#"{"blockNumber":null}"#] {
+        let harness = Harness::sent().await;
+        let txid = harness.stored_txids().await.remove(0);
+        harness.node.quiet(&sheet(4 * ETH - 21_000 * 20 * GWEI));
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::GetTransactionByHash, Answer::ok(unseen));
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), 1, "{unseen}: the payment is still followed");
+
+        let landed = Answer::ok(&receipt_for(&txid, TIP - 100));
+        harness.node.always(Method::GetTransactionReceipt, landed);
+        harness.sync().await.unwrap();
+        let records = harness.records();
+        assert!(records.iter().any(|record| record.outcome == TxOutcome::Success), "{records:?}");
+        assert!(
+            records.iter().all(|record| record.outcome != TxOutcome::Replaced
+                && record.detection == TxDetection::Full),
+            "{unseen}: a user told that it moved nothing pays again: {records:?}"
+        );
+    }
+}
+
+/// Another wallet with the same key replaced it.
+#[tokio::test]
+async fn bug_a_send_replaced_while_the_wallet_was_closed_ends() {
+    let harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
+    harness.clock.advance(Duration::from_hours(5));
+    let tip = TIP + 5 * 3_600_000 / ETHEREUM.block_millis;
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    settle(&harness).await;
+    let records = harness.records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.txid.value() == txid && record.outcome == TxOutcome::Replaced),
+        "no node has it and its nonce is spent, but it stays pending: {records:?}"
+    );
+    assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_recheck_neither_ends_nor_restarts_the_wait_for_a_replaced_send() {
+    let harness = sent_and_replaced().await;
+    harness.sync().await.unwrap();
+    harness.clock.advance(REPLACED_AFTER);
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1, "nothing was learned in this pass");
+
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_send_seen_in_a_block_waits_in_full_before_it_counts_as_replaced() {
+    for has_receipt in [true, false] {
+        let harness = sent_and_replaced().await;
+        let txid = harness.stored_txids().await.remove(0);
+        harness.sync().await.unwrap();
+
+        harness.clock.advance(REPLACED_AFTER);
+        if has_receipt {
+            let landed = Answer::ok(&receipt_for(&txid, TIP));
+            harness.node.always(Method::GetTransactionReceipt, landed);
+        }
+        let mined = format!(r#"{{"blockNumber":"{TIP:#x}"}}"#);
+        harness.node.always(Method::GetTransactionByHash, Answer::ok(&mined));
+        harness.sync().await.unwrap();
+
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), 1, "a node had it in a block a moment ago");
+        settle(&harness).await;
+        assert_eq!(harness.adapter.in_flight(), 0);
+    }
+}
+
+/// A rollup's replica keeps a copy of what it passed on, even when its sequencer lost it.
+#[tokio::test]
+async fn bug_a_send_a_node_only_lists_as_pending_goes_out_again_after_a_while() {
+    let harness = Harness::sent().await;
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::SendRawTransaction, Answer::refused("already known"));
+    known(&harness);
+    let resent_after = |minutes: u64| {
+        let resent = harness.node.calls_to(Method::SendRawTransaction).len();
+        (minutes, resent)
+    };
+    let mut resent = Vec::new();
+    for minutes in 0..=31 {
+        let tip = TIP + minutes * 60_000 / ETHEREUM.block_millis;
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+        harness.sync().await.unwrap();
+        resent.push(resent_after(minutes));
+    }
+    resent.dedup_by_key(|(_, resent)| *resent);
+    assert_eq!(resent, [(0, 0), (15, 1), (30, 2)], "once every quarter of an hour");
+}
+
+/// Version 0.5.0 let custom data go to a token's contract and named the typed recipient.
+#[tokio::test]
+async fn an_approval_an_older_version_sent_as_a_token_payment_moves_no_tokens() {
+    let harness = Harness::signer(Setup::default().one_window(), 12).await;
+    let approve = format!("0x095ea7b3{:0>64}{:064x}", PEER.trim_start_matches("0x"), 1);
+    let mut approval = pinned(USDT, ETHEREUM.native(), 0, 30 * GWEI, GWEI, 65_000);
+    approval.data = Some(approve);
+    let signed = harness.send(&approval).await;
+    let stored = harness.stored_sent_set().await.expect("a stored set");
+    let mut stored: serde_json::Value =
+        stored.with_bytes(|bytes| serde_json::from_slice(bytes)).expect("a json sent set");
+    let entry = &mut stored["entries"][0];
+    assert_eq!(entry["amount"], "0", "a call named no amount");
+    entry["asset"] = serde_json::to_value(usdt()).expect("an asset is json");
+    entry["to"] = PEER.into();
+
+    let harness = harness.carrying(&[]);
+    harness.seed_sent_set(CursorBytes::new(stored.to_string().into_bytes())).await;
+    harness.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    let bump = harness.adapter.fee_bump().expect("ethereum can replace a transaction");
+    let refused = bump.quote_bump(&signed.txid, &FeeSelection::NORMAL).await;
+    assert!(
+        matches!(refused, Err(ChainError::InvalidInput { .. })),
+        "a rebuild would pay the recipient named beside the call: {refused:?}"
+    );
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
+    let cancel = harness.adapter.tx_cancel().expect("ethereum can cancel");
+    cancel.quote_cancel(&signed.txid, &FeeSelection::NORMAL).await.expect("a cancel is safe");
+
+    harness.node.quiet(&sheet(5 * ETH));
+    let landed = receipt_for(signed.txid.value(), TIP - 100);
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    let landed = records.iter().find(|record| record.txid == signed.txid).expect("a record");
+    assert_eq!(landed.call, Some(TxCall::Approval), "{records:?}");
+    let moved: u128 = records
+        .iter()
+        .filter(|record| record.asset == usdt())
+        .map(|record| record.amount.base_units())
+        .sum();
+    assert_eq!(moved, 0, "an approval moves no tokens");
 }

@@ -96,22 +96,28 @@ async fn only_the_first_sighting_of_a_transaction_is_announced_as_detected() {
     let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
 
-    let mut mined = record(added.id, "seen");
-    mined.height = Some(100);
+    let seen = |height: u64| {
+        let mut seen = record(added.id, "seen");
+        seen.height = Some(height);
+        WalletEvent::TxDetected(seen)
+    };
     sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
-    sink.emit(WalletEvent::TxDetected(mined.clone())).await;
+    sink.emit(seen(100)).await;
     assert_eq!(
         next_sightings(&mut events, 2).await,
         vec![("detected", String::from("seen")), ("updated", String::from("seen"))]
     );
 
-    sink.emit(WalletEvent::TxDetected(mined)).await;
+    sink.emit(seen(100)).await;
+    sink.emit(seen(101)).await;
     sink.emit(WalletEvent::TxDetected(record(added.id, "new"))).await;
     assert_eq!(
-        next_sightings(&mut events, 1).await,
-        vec![("detected", String::from("new"))],
+        next_sightings(&mut events, 2).await,
+        vec![("updated", String::from("seen")), ("detected", String::from("new"))],
         "a repeat that says nothing new is not announced"
     );
+    test_util::settled(&harness.engine).await;
+    events.try_recv().unwrap_err();
 }
 
 #[tokio::test]
@@ -302,4 +308,22 @@ async fn a_row_the_database_never_takes_discards_no_result_of_another_chain() {
     let balances = harness.engine.list_balances().await.unwrap();
     assert_eq!(balances.iter().map(|row| row.address_id).collect::<Vec<_>>(), [honest.id]);
     assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
+}
+
+#[tokio::test]
+async fn bug_a_balance_stated_again_is_not_announced() {
+    let harness = harness().await;
+    harness.seed_wallet("restated").await;
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let mut events = harness.engine.subscribe();
+    let sink = test_util::event_sink(&harness.engine);
+    for (units, is_news) in [(5, true), (5, false), (6, true), (6, false)] {
+        let balance = Amount::from_base_units(units);
+        let update = BalanceUpdate::new(added.id, asset(), balance);
+        sink.emit(WalletEvent::BalanceChanged(update.clone())).await;
+        test_util::settled(&harness.engine).await;
+        let announced = common::drain(&mut events);
+        let expected = is_news.then_some(WalletEvent::BalanceChanged(update));
+        assert_eq!(announced, Vec::from_iter(expected), "{units}");
+    }
 }

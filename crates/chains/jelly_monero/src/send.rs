@@ -129,10 +129,14 @@ pub(crate) async fn build(
         if held + plan.left_out.base_units() >= with_fee {
             return Err(MoneroError::TooManyInputs { maximum: config.max_inputs });
         }
+        let spendable = plan.balance.spendable().base_units();
+        let needed = if spendable < target { target } else { with_fee };
+        // Coins that cost more to spend than they hold can add up to more than is needed.
+        let is_short = plan.target_piconero.is_some() && spendable < needed;
         return Err(MoneroError::InsufficientFunds {
             asset: ASSET,
-            needed: Amount::from_base_units(if held < target { target } else { with_fee }),
-            available: Amount::from_base_units(held),
+            needed: Amount::from_base_units(needed),
+            available: Amount::from_base_units(if is_short { spendable } else { held }),
         });
     }
 
@@ -243,4 +247,36 @@ fn total_of(candidates: &[Candidate], count: usize) -> u128 {
         .take(count)
         .map(|candidate| u128::from(candidate.output.commitment().amount))
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{account, recorded_outputs};
+
+    /// wallet2's `one_out_of_N` test, in `tests/unit_tests/output_selection.cpp`, and the first
+    /// picks of its `order` test.
+    #[test]
+    fn coins_unlikely_to_share_a_past_are_taken_first() {
+        let request = Request {
+            recipient: parse_recipient(&account().address(0, 0)).expect("an address"),
+            subaddress: Subaddress::PRIMARY,
+            fee: Chosen::Rate(1),
+            target_piconero: Some(12_000),
+        };
+        let rate = FeeRate::new(1, 1).expect("a rate");
+        let coin = recorded_outputs().swap_remove(0);
+        let one_out_of_n = [1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 700, 1_000, 1_000, 1_000];
+        for (heights, expected) in
+            [(&one_out_of_n[..], [1_000, 700]), (&[700, 700, 704, 716, 701], [700, 716])]
+        {
+            let at = |&height| {
+                OwnedOutput::new(coin.output().clone(), height, 0, coin.key_image(), None)
+            };
+            let coins: Vec<OwnedOutput> = heights.iter().map(at).collect();
+            let chosen = request.coins(coins.iter().collect(), rate, 140);
+            let first: Vec<u64> = chosen.iter().take(2).map(|coin| coin.height()).collect();
+            assert_eq!(first, expected);
+        }
+    }
 }

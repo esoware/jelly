@@ -376,10 +376,17 @@ impl Cursor {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use jelly_core::{ChainId, TokenId};
+    use proptest::prelude::*;
+    use proptest::sample::Index;
+    use proptest::test_runner::RngSeed;
     use serde_json::{Value, json};
 
     use super::*;
+
+    const PROPERTY_SEED: u64 = 20_261_021;
 
     #[test]
     fn a_cursor_round_trips_and_one_of_another_or_no_version_is_refused() {
@@ -496,5 +503,110 @@ mod tests {
         let mut idle = Walk { latest_lt: 900, ..Walk::default() };
         idle.begin(&head, None);
         assert!(idle.is_at(900));
+    }
+
+    /// One pass over an account that got new transactions.
+    #[derive(Debug, Clone)]
+    struct Pass {
+        /// The gaps between their logical times.
+        new_rows: Vec<u64>,
+        /// A head the account never had, which no node can serve a page under.
+        has_false_head: bool,
+        /// The rows of each page, or a page no node serves.
+        pages: Vec<Option<usize>>,
+        /// Reads down to a payment again, as after it went out, by how many rows it is down.
+        floor: Option<Index>,
+    }
+
+    fn passes() -> impl Strategy<Value = Vec<Pass>> {
+        let pass = (
+            prop::collection::vec(1..50u64, 0..8),
+            prop::bool::weighted(0.15),
+            prop::collection::vec(
+                prop_oneof![3 => (1..5usize).prop_map(Some), 1 => Just(None)],
+                0..4,
+            ),
+            prop::option::weighted(0.3, any::<Index>()),
+        )
+            .prop_map(|(new_rows, has_false_head, pages, floor)| Pass {
+                new_rows,
+                has_false_head,
+                pages,
+                floor,
+            });
+        prop::collection::vec(pass, 1..14)
+    }
+
+    fn position(lt: u64) -> Position {
+        Position { lt, hash: [1; 32] }
+    }
+
+    /// The way `sync` walks a stream. `history` is oldest first.
+    fn run(
+        walk: &mut Walk,
+        head_lt: u64,
+        floor: Option<u64>,
+        pages: &[Option<usize>],
+        history: &[u64],
+        recorded: &mut HashSet<u64>,
+    ) {
+        let head = position(head_lt);
+        walk.begin(&head, floor);
+        for page in pages {
+            walk.mark_head(head.lt, 1);
+            let Some((from, stop_lt)) = walk.unread() else { break };
+            let served = page.filter(|_| history.contains(&from.lt));
+            let Some(limit) = served else {
+                if walk.pass_over(&head, floor) {
+                    continue;
+                }
+                break;
+            };
+            let mut below = history.iter().rev().copied().skip_while(|lt| *lt > from.lt);
+            recorded.extend(below.by_ref().take(limit).filter(|lt| *lt > stop_lt));
+            let previous = below.next().unwrap_or(0);
+            walk.mark_read(position(previous), 1);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 512,
+            rng_seed: RngSeed::Fixed(PROPERTY_SEED),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn a_walk_over_any_history_records_every_row(passes in passes()) {
+            let mut walk = Walk::default();
+            let mut history: Vec<u64> = Vec::new();
+            let mut recorded = HashSet::new();
+            for pass in &passes {
+                for gap in &pass.new_rows {
+                    history.push(history.last().map_or(100, |last| last + gap));
+                }
+                let Some(&newest) = history.last() else { continue };
+                let head_lt = if pass.has_false_head { newest + 1_000 } else { newest };
+                let floor = pass.floor.map(|index| *index.get(&history));
+                run(&mut walk, head_lt, floor, &pass.pages, &history, &mut recorded);
+                if let Some(unread_lt) = walk.unread_below(newest) {
+                    let is_claimed_and_lost =
+                        |lt: &&u64| **lt > unread_lt && !recorded.contains(*lt);
+                    prop_assert_eq!(history.iter().find(is_claimed_and_lost), None);
+                }
+                walk = serde_json::from_value(serde_json::to_value(&walk).expect("it encodes"))
+                    .expect("what it stored reads back");
+            }
+
+            let newest = history.last().copied().unwrap_or_default();
+            let most_passes = 2 + history.len();
+            for _ in 0..most_passes {
+                run(&mut walk, newest, None, &[Some(3); 3], &history, &mut recorded);
+            }
+            prop_assert!(walk.is_at(newest), "{:?}", walk);
+            let lost: Vec<&u64> = history.iter().filter(|lt| !recorded.contains(lt)).collect();
+            prop_assert!(lost.is_empty(), "{:?} of {:?}", lost, history);
+        }
     }
 }

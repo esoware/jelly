@@ -231,14 +231,18 @@ mod tests {
     use std::time::Duration;
 
     use jelly_core::{
-        ChainId, Clock as _, DerivationPath, KeySource, PassphrasePolicy, WalletColor,
-        test_util::FakeClock,
+        Amount, AssetId, BalanceUpdate, ChainId, Clock as _, CoreError, CursorBytes, CursorScope,
+        DerivationPath, ErrorCode, KeySource, PassphrasePolicy, ReservationSlot, ScanAdvance,
+        ScanStream, TxDirection, TxId, TxRecord, WalletColor, test_util::FakeClock,
     };
+    use rusqlite::ffi;
     use tempfile::TempDir;
 
     use super::Store;
     use crate::address::NewAddress;
+    use crate::batch::SyncBatch;
     use crate::error::StoreError;
+    use crate::history::TxFilter;
     use crate::wallet::{ChainStatePatch, NewWallet};
 
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -259,6 +263,18 @@ mod tests {
         }
     }
 
+    fn new_address(wallet_id: i64) -> NewAddress {
+        NewAddress {
+            wallet_id,
+            chain: ChainId::Bitcoin,
+            address: String::from("bc1qunit"),
+            source: KeySource::Derived { path: DerivationPath::new("m/84'/0'/0'/0/0") },
+            script_kind: None,
+            derivation_index: Some(0),
+            label: None,
+        }
+    }
+
     #[tokio::test]
     async fn one_transaction_creates_a_wallet_and_its_first_address_under_one_timestamp() {
         let clock = Arc::new(FakeClock::default());
@@ -270,15 +286,7 @@ mod tests {
             .transact(move |writer| {
                 let wallet = writer.insert_wallet(None, &new_wallet("first run"))?;
                 ticking.advance(Duration::from_secs(60));
-                let address = writer.insert_address(&NewAddress {
-                    wallet_id: wallet.id,
-                    chain: ChainId::Bitcoin,
-                    address: String::from("bc1qunit"),
-                    source: KeySource::Derived { path: DerivationPath::new("m/84'/0'/0'/0/0") },
-                    script_kind: None,
-                    derivation_index: Some(0),
-                    label: None,
-                })?;
+                let address = writer.insert_address(&new_address(wallet.id))?;
                 Ok((wallet, address))
             })
             .await
@@ -310,5 +318,58 @@ mod tests {
             .await;
         assert!(matches!(outcome, Err(StoreError::Internal { .. })), "{outcome:?}");
         assert!(store.list_wallets().await.unwrap().is_empty());
+    }
+
+    async fn limit_pages(store: &Store, pages: i64) {
+        let limited = store.transact(move |writer| {
+            let sql = format!("PRAGMA max_page_count = {pages}");
+            Ok(writer.connection.query_row(&sql, [], |row| row.get::<_, i64>(0))?)
+        });
+        limited.await.expect("the limit is set");
+    }
+
+    fn assert_is_full(error: StoreError) {
+        let StoreError::Sqlite { source, .. } = &error else { panic!("{error:?}") };
+        assert_eq!(source.sqlite_extended_error_code(), Some(ffi::SQLITE_FULL));
+        assert_eq!(CoreError::from(error).code(), ErrorCode::Storage);
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_refuses_a_batch_whole_and_a_reservation_until_there_is_room() {
+        let (_scratch, store) = opened(&Arc::new(FakeClock::default())).await;
+        let wallet = store.insert_wallet(new_wallet("full")).await.unwrap();
+        let address = store.insert_address(new_address(wallet.id)).await.unwrap();
+        let scope = CursorScope::Address(address.id);
+        let native = AssetId::Native(ChainId::Bitcoin);
+        let received = |n: usize| {
+            let txid = TxId::new(ChainId::Bitcoin, format!("{n:064}"));
+            let amount = Amount::from_base_units(1);
+            TxRecord::builder(native, address.id, txid, TxDirection::Incoming, amount).build()
+        };
+        let batch = SyncBatch {
+            txs: (0..500).map(received).collect(),
+            balances: vec![BalanceUpdate::new(address.id, native, Amount::from_base_units(500))],
+            scans: vec![ScanAdvance {
+                scope,
+                stream: ScanStream::BitcoinElectrumStatus,
+                cursor: CursorBytes::copied(b"past them"),
+            }],
+        };
+        let signed = || CursorBytes::new(vec![7; 1 << 16]);
+
+        // SQLite rounds the limit up to the pages the file has.
+        limit_pages(&store, 1).await;
+        assert_is_full(store.apply_sync_batch(batch.clone()).await.unwrap_err());
+        assert_is_full(
+            store.reserve(scope, ReservationSlot::EvmNonces, signed()).await.unwrap_err(),
+        );
+        assert!(store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.is_empty());
+        assert!(store.list_balances(wallet.id).await.unwrap().is_empty());
+        let streams = vec![ScanStream::BitcoinElectrumStatus];
+        assert!(store.load_scans(vec![scope], streams).await.unwrap().is_empty());
+
+        limit_pages(&store, 4_294_967_294).await;
+        assert_eq!(store.apply_sync_batch(batch).await.unwrap().txs.len(), 500);
+        store.reserve(scope, ReservationSlot::EvmNonces, signed()).await.unwrap();
     }
 }

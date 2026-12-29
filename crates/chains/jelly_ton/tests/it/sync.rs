@@ -1,20 +1,27 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem::take;
+use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, CustomToken, Deadline, ScanStream, ScriptKind, Token, TokenId, TxDirection,
-    TxRecord, WalletEvent, WatchedAddress,
-    test_util::{FakeEventSink, assert_refused, balances},
+    TxRecord, UnsignedTx, WalletEvent, WatchedAddress,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, assert_refused, balances},
 };
-use jelly_net::NetError;
-use jelly_ton::{Method, TonError};
+use jelly_net::{NetError, PublicLink};
+use jelly_ton::{Method, TonAdapter, TonError, TonNode};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tonlib_core::cell::Cell;
+use tonlib_core::tlb_types::block::message::CommonMsgInfo;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    ADDED_SEED, FakeJetton, Node, USDT_OWNER, USDT_SECRET, ZERO_HASH, history_watched, key,
-    replay_usdt, request, three_passes, watched, watched_as,
+    ADDED_SEED, Ending, FakeJetton, NOT_CONTENT, Node, RECIPIENT, USDT_OWNER, USDT_SECRET,
+    ZERO_HASH, history_watched, jetton_request, key, outbound, replay_usdt, request, row,
+    three_passes, v5_message, watched, watched_as,
 };
 
 fn balances_of(events: &FakeEventSink, token: impl Into<Token>) -> Vec<u128> {
@@ -152,22 +159,65 @@ async fn bug_every_balance_is_read_before_a_history_and_what_a_pass_left_out_goe
 
 #[tokio::test]
 async fn bug_an_account_the_node_cannot_read_leaves_the_other_addresses_alone() {
+    let mut owner = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    owner.id = 2;
+    for watch_set in [[watched(), owner.clone()], [owner, watched()]] {
+        let node = Node::new();
+        let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+        replay_usdt(&node, TokenId::UsdtJetton);
+        let unread = TonAddress::from_base64_url(watched().address.value()).unwrap();
+        node.state.lock().failures = vec![(unread, || TonError::Protocol)];
+        adapter.set_watch_set(&watch_set).await.unwrap();
+        for pass in 0..2 {
+            let events = FakeEventSink::new();
+            adapter.sync(Deadline::NEVER, &events).await.expect_err("one address is unread");
+            let records = events.records().len();
+            assert_eq!(records > 0, pass == 0, "its history is read once");
+        }
+        let events = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &events).await.unwrap_err();
+        assert_eq!(gram_address_ids(&events), [2]);
+    }
+}
+
+#[tokio::test]
+async fn bug_a_pass_ends_at_an_address_nobody_answers_about_and_the_next_begins_with_the_others() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let other = WatchedAddress { id: 2, ..watched_as(USDT_SECRET, ScriptKind::TonV5r1) };
     adapter.set_watch_set(&[watched(), other]).await.unwrap();
-    let unread = TonAddress::from_base64_url(watched().address.value()).unwrap();
+    let silent = TonAddress::from_base64_url(watched().address.value()).unwrap();
     let down = || NetError::NoneReady { chain: ChainId::Ton, operation: "call" }.into();
-    // Without an answer the pass ends there, and the next one begins with the other address. Four
-    // are its Gram and the listed jettons.
-    for (failure, balance_count) in
-        [(down as fn() -> TonError, 0), (down, 4), (|| TonError::Protocol, 4)]
-    {
-        node.state.lock().failures = vec![(unread.clone(), failure)];
+    node.state.lock().failures = vec![(silent, down)];
+    for reached in [&[][..], &[2]] {
         let events = FakeEventSink::new();
         adapter.sync(Deadline::NEVER, &events).await.expect_err("one address is unread");
-        assert_eq!(balances(&events.drain()).len(), balance_count);
+        assert_eq!(gram_address_ids(&events), reached);
     }
+}
+
+#[tokio::test]
+async fn bug_a_silent_address_with_a_payment_on_its_way_starves_no_other() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let other = WatchedAddress { id: 2, ..watched_as(USDT_SECRET, ScriptKind::TonV5r1) };
+    adapter.set_watch_set(&[watched(), other]).await.unwrap();
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let silent = TonAddress::from_base64_url(watched().address.value()).unwrap();
+    let down = || NetError::NoneReady { chain: ChainId::Ton, operation: "call" }.into();
+    {
+        let mut state = node.state.lock();
+        state.failures = vec![(silent, down)];
+        state.calls.clear();
+    }
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.expect_err("one address is unread");
+    assert_eq!(gram_address_ids(&events), [2]);
+    let calls = take(&mut node.state.lock().calls);
+    let asked = calls.iter().filter(|(_, params)| params["address"] == *watched().address.value());
+    assert_eq!(asked.count(), 1, "each try can take a minute");
 }
 
 #[tokio::test]
@@ -338,22 +388,32 @@ async fn history_no_endpoint_could_serve_is_read_once_one_can_and_adds_up() {
 }
 
 #[tokio::test]
-async fn the_wallet_of_an_added_jetton_is_asked_for_again_after_a_restart() {
+async fn the_wallet_of_an_added_jetton_is_asked_for_again_by_a_payment_and_after_a_restart() {
+    let right = TonAddress::new(0, [ADDED_SEED; 32].into());
     // One node made up the active one.
-    for status in ["uninitialized", "active"] {
+    for (status, first_balance) in [("uninitialized", 0), ("active", 10_000)] {
         let node = Node::new();
-        node.state.lock().jettons.push(FakeJetton::new(added().into(), 7));
-        node.state.lock().jetton(added()).status = String::from(status);
+        {
+            let mut state = node.state.lock();
+            state.content = Some(NOT_CONTENT.to_owned());
+            state.jettons.push(FakeJetton::new(added().into(), 7));
+            state.jetton(added()).status = String::from(status);
+            state.jetton(added()).balance = first_balance;
+        }
+        let events = FakeEventSink::new();
         let adapter = node.adapter_carrying(&[added()], watched()).await;
-        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        adapter.sync(Deadline::NEVER, &events).await.unwrap();
+        assert_eq!(balances_of(&events, added()), [first_balance]);
         {
             let mut state = node.state.lock();
             let jetton = state.jetton(added());
-            jetton.wallet = TonAddress::new(0, [ADDED_SEED; 32].into());
+            jetton.wallet = right.clone();
             jetton.status = String::from("active");
             jetton.balance = 42;
         }
-        let events = FakeEventSink::new();
+        let tx = adapter.build_tx(&jetton_request(added(), 10)).await.unwrap();
+        assert_eq!(called(&adapter, &tx), right);
+
         let adapter = node.adapter_carrying(&[added()], watched()).await;
         adapter.sync(Deadline::NEVER, &events).await.unwrap();
         assert_eq!(balances_of(&events, added()), [42]);
@@ -450,4 +510,290 @@ async fn bug_a_wrong_jetton_wallet_from_one_node_does_not_hide_the_balance_for_g
         balances_of(&events, added()).contains(&42),
         "every node now names the right wallet, but nobody asks again: {outcomes:?}"
     );
+}
+
+#[tokio::test]
+async fn bug_an_account_the_server_reports_with_the_number_0_is_an_empty_account() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.has_number_for_zero = true;
+        state.recipient_status = String::from("uninitialized");
+    }
+    let adapter = node.adapter().await;
+    let mut unused = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    unused.id = 2;
+    adapter.set_watch_set(&[watched(), unused]).await.unwrap();
+    let events = FakeEventSink::new();
+    assert!(adapter.sync(Deadline::NEVER, &events).await.unwrap().is_history_complete);
+    let read = balances(&events.drain());
+    assert_eq!(read.len(), 8, "Gram and three jettons for each address: {read:?}");
+    assert!(read.iter().filter(|(id, ..)| *id == 2).all(|(_, _, balance)| balance.is_zero()));
+
+    let mut request = request();
+    request.to = TonAddress::from_base64_url(RECIPIENT).unwrap().to_hex();
+    let tx = adapter.build_tx(&request).await.unwrap();
+    let friendly = TonAddress::from_base64_url(RECIPIENT).unwrap().to_base64_url_flags(true, false);
+    assert_eq!(tx.preview.to, friendly, "the raw address belongs to no contract yet");
+}
+
+/// Names another wallet for the master of a listed jetton, which says what the caller sets.
+fn lie_about(node: &Node, token: TokenId, wallet: TonAddress, balance: u128) {
+    let master = CustomToken::new(ChainId::Ton, token.contract(), 6).expect("a spelled master");
+    let mut wrong = FakeJetton::new(master.into(), 8);
+    wrong.wallet = wallet;
+    wrong.status = String::from("active");
+    wrong.balance = balance;
+    node.state.lock().jettons.insert(0, wrong);
+}
+
+/// The contract that the signed transfer goes to.
+fn called(adapter: &TonAdapter, tx: &UnsignedTx) -> TonAddress {
+    let signed = adapter.sign_tx(tx, &[key()]).expect("the payment signs");
+    let (message, _) = v5_message(signed.raw.as_bytes());
+    let CommonMsgInfo::Int(info) = message.info else {
+        panic!("expected an internal message");
+    };
+    TonAddress::from_msg_address(info.dest).expect("a contract")
+}
+
+#[tokio::test]
+async fn bug_a_jetton_wallet_one_node_made_up_is_neither_read_nor_paid_from() {
+    let node = Node::new();
+    let made_up = TonAddress::new(0, [8; 32].into());
+    let own_wallet = {
+        let mut state = node.state.lock();
+        let usdt = state.jetton(TokenId::UsdtJetton);
+        usdt.status = String::from("active");
+        usdt.balance = 42;
+        usdt.wallet.clone()
+    };
+    // It names the right owner and master.
+    lie_about(&node, TokenId::UsdtJetton, made_up.clone(), 10_000_000_000);
+    let adapter = node.adapter().await;
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    assert_eq!(usdt_balances(&events), [42]);
+    let tx = adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 10)).await.unwrap();
+    assert_eq!(called(&adapter, &tx), own_wallet);
+
+    node.state.lock().jettons.remove(0);
+    // What Jelly 0.5.0 stored after it believed such a node.
+    let walk = json!({"latest_lt":0,"head_lt":0,"stop_lt":0,"next":null});
+    let cursor = json!({"version":2,"wallet":walk,"returns":{"sends":[],"orphans":[]},
+        "jettons":[{"token":"usdt_jetton","wallet":made_up.to_hex(),"is_confirmed":true,
+            "balance":"10000000000","balance_lt":7,"walk":walk}]});
+    let bytes = CursorBytes::new(serde_json::to_vec(&cursor).unwrap());
+    node.cursors
+        .advance(CursorScope::Address(1), ScanStream::TonTransactions, bytes)
+        .await
+        .unwrap();
+    node.adapter().await.sync(Deadline::NEVER, &events).await.unwrap();
+    assert_eq!(usdt_balances(&events), [42], "the stored lie is replaced");
+}
+
+/// A well-formed transaction of `owner` that no chain has.
+fn made_up_row(node: &Node, owner: &TonAddress) -> Value {
+    let unix_secs = u32::try_from(node.clock.now_secs().expect("the clock reads"));
+    let at = (1 << 63, unix_secs.expect("the time fits"));
+    let payer = TonAddress::from_base64_url(RECIPIENT).expect("the payer parses");
+    let paid =
+        outbound(&payer, owner, 5, Cell::default().to_arc(), at).expect("the message serializes");
+    let first = json!({"lt": "0", "hash": ZERO_HASH});
+    row(owner, &paid, Vec::new(), &first, at, Ending::Done).expect("the row serializes")
+}
+
+#[tokio::test]
+async fn bug_one_wrong_transaction_does_not_end_the_history() {
+    for is_jetton_wallet in [false, true] {
+        let node = Node::new();
+        let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+        {
+            let mut state = node.state.lock();
+            let owner = if is_jetton_wallet {
+                state.jetton(TokenId::UsdtJetton).wallet.clone()
+            } else {
+                state.sender.clone()
+            };
+            let lie = made_up_row(&node, &owner);
+            let position = lie["transaction_id"].clone();
+            if is_jetton_wallet {
+                let jetton = state.jetton(TokenId::UsdtJetton);
+                jetton.status = String::from("active");
+                jetton.position = position;
+                jetton.pages = [json!([lie])].into();
+            } else {
+                state.position = position;
+                state.pages = [json!([lie])].into();
+            }
+        }
+        let events = FakeEventSink::new();
+        assert!(adapter.sync(Deadline::NEVER, &events).await.unwrap().is_history_complete);
+        events.drain();
+
+        replay_usdt(&node, TokenId::UsdtJetton);
+        {
+            // The pass that finds the jetton wallet's lie has read the other history already.
+            let mut state = node.state.lock();
+            let page = state.pages[0].clone();
+            state.pages.push_back(page);
+        }
+        node.clock.advance(Duration::from_secs(10));
+        node.state.lock().tip += 2;
+        three_passes(&adapter, &events).await.pop().unwrap().unwrap();
+        let records = events.records();
+        let received = |asset: AssetId, units: u128| {
+            records.iter().any(|record| {
+                (record.asset, record.direction) == (asset, TxDirection::Incoming)
+                    && record.amount.base_units() == units
+            })
+        };
+        assert!(received(AssetId::Native(ChainId::Ton), 220_000_000), "{is_jetton_wallet}");
+        assert!(
+            received(AssetId::Token(TokenId::UsdtJetton.into()), 230_000),
+            "{is_jetton_wallet}"
+        );
+    }
+}
+
+/// Twenty wallets with a transaction each, on a node that takes a second for every request.
+#[derive(Debug)]
+struct Crowd {
+    clock: Arc<FakeClock>,
+    /// The newest transaction of each wallet.
+    rows: BTreeMap<String, Value>,
+    calls: Mutex<Vec<(Method, String)>>,
+}
+
+impl Crowd {
+    fn watched() -> Vec<WatchedAddress> {
+        let one = |id: u8| {
+            let mut entry = watched_as(&hex::encode([id; 32]), ScriptKind::TonV5r1);
+            entry.id = id.into();
+            entry
+        };
+        (1..=20).map(one).collect()
+    }
+
+    fn new() -> Self {
+        let clock = Arc::new(FakeClock::default());
+        let unix_secs = u32::try_from(clock.now_secs().expect("the clock reads"));
+        let at = (7, unix_secs.expect("the time fits") - 60);
+        let payer = TonAddress::from_base64_url(RECIPIENT).expect("the payer parses");
+        let first = json!({"lt": "0", "hash": ZERO_HASH});
+        let received = |entry: &WatchedAddress| {
+            let owner = TonAddress::from_base64_url(entry.address.value()).expect("it parses");
+            let paid = outbound(&payer, &owner, 5, Cell::default().to_arc(), at)
+                .expect("the message serializes");
+            let row = row(&owner, &paid, Vec::new(), &first, at, Ending::Done);
+            (entry.address.value().to_owned(), row.expect("the row serializes"))
+        };
+        let rows = Self::watched().iter().map(received).collect();
+        Self { clock, rows, calls: Mutex::default() }
+    }
+}
+
+#[async_trait]
+impl TonNode for Crowd {
+    async fn call(&self, method: Method, params: Value) -> Result<Value, TonError> {
+        self.clock.advance(Duration::from_secs(1));
+        let address = params["address"].as_str().unwrap_or_default().to_owned();
+        self.calls.lock().push((method, address.clone()));
+        let row = self.rows.get(&address);
+        match method {
+            Method::GetAddressInformation => {
+                let position = row.map_or_else(
+                    || json!({"lt": "0", "hash": ZERO_HASH}),
+                    |row| row["transaction_id"].clone(),
+                );
+                // A block every five seconds.
+                let newest = 100 + self.clock.elapsed_millis() / 5_000;
+                let block = params["seqno"].as_u64().unwrap_or(newest);
+                Ok(json!({"balance": if row.is_some() { "5" } else { "0" }, "code": "", "data": "",
+                    "state": "uninitialized", "block_id": {"seqno": block},
+                    "sync_utime": self.clock.now_secs()?, "last_transaction_id": position}))
+            }
+            Method::GetTransactions => Ok(json!([row.expect("only a wallet has a history")])),
+            Method::GetMasterchainInfo | Method::RunGet | Method::EstimateFee | Method::SendBoc => {
+                panic!("a sync of new wallets sends no {method} call")
+            }
+        }
+    }
+
+    async fn broadcast(&self, _boc: &str) -> Result<(), TonError> {
+        panic!("a sync sends nothing")
+    }
+
+    async fn metadata(&self, _link: &PublicLink) -> Result<Vec<u8>, TonError> {
+        panic!("a sync reads no metadata")
+    }
+}
+
+#[tokio::test]
+async fn bug_every_balance_of_a_large_wallet_shows_before_any_history_is_read() {
+    let crowd = Arc::new(Crowd::new());
+    let adapter = TonAdapter::new(
+        Arc::<Crowd>::clone(&crowd),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&crowd.clock),
+        Vec::new(),
+    );
+    adapter.set_watch_set(&Crowd::watched()).await.unwrap();
+    let mut histories = Vec::new();
+    for pass in 1..=5 {
+        let events = FakeEventSink::new();
+        // The twenty accounts, and three jetton wallets and a page for each of five addresses.
+        let deadline = crowd.clock.deadline_in(Duration::from_secs(40));
+        let progress = adapter.sync(deadline, &events).await.unwrap();
+        assert_eq!(progress.is_history_complete, pass >= 4, "pass {pass}");
+        let mut shown = gram_address_ids(&events);
+        shown.sort_unstable();
+        assert_eq!(shown, (1..=20).collect::<Vec<i64>>(), "pass {pass}");
+        let calls = take(&mut *crowd.calls.lock());
+        assert!(calls[..20].iter().all(|(method, _)| *method == Method::GetAddressInformation));
+        let read = calls.into_iter().filter(|(method, _)| *method == Method::GetTransactions);
+        histories.extend(read.map(|(_, address)| address));
+    }
+    let every: Vec<String> =
+        Crowd::watched().iter().map(|entry| entry.address.value().to_owned()).collect();
+    assert_eq!(histories, every, "each history is read once, from where the last pass stopped");
+}
+
+#[tokio::test]
+async fn bug_a_pass_too_short_for_every_balance_still_reads_them_all_and_every_history() {
+    // An address takes up to five requests, which don't fit in the shortest pass.
+    for (budget_secs, least_complete) in [(4, 0), (7, 30), (19, 75), (21, 75), (90, 85)] {
+        let crowd = Arc::new(Crowd::new());
+        let adapter = TonAdapter::new(
+            Arc::<Crowd>::clone(&crowd),
+            Arc::new(MemoryCursorStore::new()),
+            Arc::<FakeClock>::clone(&crowd.clock),
+            Vec::new(),
+        );
+        adapter.set_watch_set(&Crowd::watched()).await.unwrap();
+        let events = FakeEventSink::new();
+        let mut read = BTreeSet::new();
+        let mut complete_count = 0;
+        for _ in 0..90 {
+            let deadline = crowd.clock.deadline_in(Duration::from_secs(budget_secs));
+            let progress = adapter.sync(deadline, &events).await.unwrap();
+            let calls = take(&mut *crowd.calls.lock());
+            read.extend(
+                calls
+                    .iter()
+                    .filter(|(method, _)| *method == Method::GetTransactions)
+                    .map(|(_, address)| address.clone()),
+            );
+            if progress.is_history_complete {
+                complete_count += 1;
+                assert_eq!(read.len(), 20, "{budget_secs} s");
+            }
+        }
+        let shown: BTreeSet<i64> = gram_address_ids(&events).into_iter().collect();
+        assert_eq!((shown.len(), read.len()), (20, 20), "balances and histories, {budget_secs} s");
+        assert!(
+            complete_count >= least_complete,
+            "{budget_secs} s: complete after {complete_count} of 90 passes"
+        );
+    }
 }

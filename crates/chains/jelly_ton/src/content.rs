@@ -90,3 +90,26 @@ fn read_text(value: &Cell) -> String {
     let bytes = val_reader_snake_formatted_string(&mut value.parser()).unwrap_or_default();
     String::from_utf8(bytes).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use jelly_core::test_util::assert_reads_any;
+
+    use super::*;
+    use crate::boc;
+    use crate::fixtures::changed_cells;
+
+    #[test]
+    fn a_changed_content_is_read_or_refused_but_never_panics() {
+        let contents = [
+            include_str!("../tests/fixtures/hydra_content.txt"),
+            include_str!("../tests/fixtures/not_content.txt"),
+        ]
+        .map(|boc| boc::root(&STANDARD.decode(boc).unwrap()).unwrap());
+        assert!(contents.iter().all(|cell| Content::read(cell).is_some()), "each reads unchanged");
+        assert_reads_any(2_048, changed_cells(contents.to_vec()), |cell| {
+            let _ = Content::read(&cell).and_then(|content| content.decimals());
+        });
+    }
+}

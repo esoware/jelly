@@ -84,6 +84,8 @@ pub(crate) struct Carried {
     deltas: HashMap<i64, u64>,
     expected: HashMap<B256, Expected>,
     outdated_until: HashMap<i64, Deadline>,
+    /// When passes stop waiting for an endpoint that has the balances of the tip.
+    missing_until: Option<Deadline>,
     /// The height no reported sheet of each address is older than.
     reported_since: HashMap<i64, u64>,
     /// When a send whose nonce counts as taken is given up.
@@ -100,6 +102,7 @@ impl Carried {
             deltas: HashMap::new(),
             expected: HashMap::new(),
             outdated_until: HashMap::new(),
+            missing_until: None,
             reported_since: HashMap::new(),
             replaced_at: HashMap::new(),
         }
@@ -145,7 +148,7 @@ pub(crate) async fn run(
     let Polled { spends, credits } =
         poll_sends(inputs, watched, tip, &mut cursors, carried).await?;
     expect_credits(&mut carried.expected, credits, inputs.clock);
-    let sheets = read_sheets(inputs, watched, tip).await?;
+    let sheets = read_sheets(inputs, watched, tip, &mut carried.missing_until).await?;
     for (entry, _) in watched.iter().zip(&sheets.rows).filter(|(_, sheet)| sheet.is_unused()) {
         cursors.entry(entry.address_id).or_default().has_been_unused = true;
     }

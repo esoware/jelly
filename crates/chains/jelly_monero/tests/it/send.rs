@@ -6,12 +6,17 @@ use jelly_core::{
     FeeSelection, SendAmount, TokenId, TxRequest,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder},
 };
-use jelly_monero::{MoneroConfig, test_util::account_balance};
+use jelly_monero::{
+    MoneroConfig,
+    test_util::{account_balance, estimated_fee},
+};
 use monero_address::{MoneroAddress, Network, SubaddressIndex};
+use monero_interface::{FeeRate, ScannableBlock};
 
 use crate::common::{
     ChainBuilder, FakeNode, Harness, PRIMARY_ID, account, base_chain, config, fixture_adapter,
-    owned_in, payment, recorded, recorded_block, recorded_height, row, stranger, watched,
+    owned_in, payment, recorded, recorded_block, recorded_height, row, stored_sends, stranger,
+    watched,
 };
 
 #[tokio::test]
@@ -261,31 +266,41 @@ async fn a_retry_after_the_ring_node_dropped_chooses_its_ring_from_a_node_that_a
     );
 }
 
-#[tokio::test]
-async fn bug_a_send_from_a_subaddress_spends_the_coins_of_that_subaddress() {
-    const SUBADDRESS_ID: i64 = 8;
+const SUBADDRESS_ID: i64 = 8;
+
+fn slow(mut request: TxRequest) -> TxRequest {
+    request.fee = FeeSelection::Level { level: FeeLevel::Slow };
+    request
+}
+
+/// The primary address holds coins of 10,000 and about 3,500, and (0, 1) one of 5,000.
+async fn two_funded_addresses() -> Harness {
     let harness = Harness::new().await;
     let subaddress = harness.account.address(0, 1);
     let rows =
         [watched(PRIMARY_ID, 0, 0, &harness.primary), watched(SUBADDRESS_ID, 0, 1, &subaddress)];
-    harness.adapter.set_watch_set(&rows).await.unwrap();
-    let slow = |mut request: TxRequest| {
-        request.fee = FeeSelection::Level { level: FeeLevel::Slow };
-        request
-    };
-    let unsigned = harness.adapter.build_tx(&slow(payment(&subaddress, 5_000))).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    harness.adapter.set_watch_set(&rows).await.expect("the watch set is taken");
+    let request = slow(payment(&subaddress, 5_000));
+    let unsigned = harness.adapter.build_tx(&request).await.expect("it builds");
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).expect("it signs");
     let paid = harness.tip + 1;
     let blocks = base_chain(harness.height).landed(paid, 1, &signed).run(paid + 1, 10, 1).finish();
-    let mined = blocks.iter().find(|block| block.block.number() as u64 == paid).unwrap().clone();
-    for output in owned_in(&harness.recorded, mined, &[SubaddressIndex::new(0, 1).unwrap()]) {
+    let is_paying = |block: &&ScannableBlock| block.block.number() as u64 == paid;
+    let mined = blocks.iter().find(is_paying).expect("the paying block").clone();
+    let index = SubaddressIndex::new(0, 1).expect("a subaddress");
+    for output in owned_in(&harness.recorded, mined, &[index]) {
         harness.node.register_real(&output);
     }
     harness.node.serve(blocks);
     harness.node.set_tip(paid + 10);
     harness.sync().await;
     harness.clock.advance(Duration::from_secs(601));
+    harness
+}
 
+#[tokio::test]
+async fn bug_a_send_from_a_subaddress_spends_the_coins_of_that_subaddress() {
+    let harness = two_funded_addresses().await;
     let from_subaddress = |amount| {
         let mut request = slow(payment(&stranger().address(0, 0), amount));
         request.from_address_ids = vec![SUBADDRESS_ID];
@@ -310,6 +325,32 @@ async fn bug_a_send_from_a_subaddress_spends_the_coins_of_that_subaddress() {
 }
 
 #[tokio::test]
+async fn bug_a_payment_leaves_out_coins_worth_less_than_they_cost_to_spend() {
+    let harness = two_funded_addresses().await;
+    // At the fast rate an input costs 10,864, which no coin holds.
+    let mut request = payment(&stranger().address(0, 0), 100);
+    request.fee = FeeSelection::Level { level: FeeLevel::Fast };
+    let asked = harness.node.ring_requests().len();
+    let error = harness.adapter.build_tx(&request).await.expect_err("no coin is worth it");
+    let ChainError::InsufficientFunds { needed, available, .. } = error else {
+        panic!("expected a shortfall, got {error}");
+    };
+    let held = account_balance(&harness.adapter, 0).spendable();
+    assert_eq!((needed, available), (Amount::from_base_units(100 + 24_576), held));
+
+    // At 6 piconero an input costs 4,074, more than the change of 3,500 holds.
+    request.amount = SendAmount::Exact { value: Amount::from_base_units(14_000) };
+    request.fee = FeeSelection::Rate { rate: "6".to_owned() };
+    let error = harness.adapter.build_tx(&request).await.expect_err("two coins fall short");
+    let ChainError::InsufficientFunds { needed, .. } = error else {
+        panic!("expected a shortfall, got {error}");
+    };
+    let two_inputs = estimated_fee(FeeRate::new(6, 1).unwrap(), 2);
+    assert_eq!(needed, Amount::from_base_units(14_000).checked_add(two_inputs).unwrap());
+    assert_eq!(harness.node.ring_requests().len(), asked, "a ring was asked for");
+}
+
+#[tokio::test]
 async fn bug_a_payment_that_cannot_cover_its_fee_asks_no_node_for_a_ring() {
     let harness = Harness::new().await;
     let error =
@@ -320,6 +361,7 @@ async fn bug_a_payment_that_cannot_cover_its_fee_asks_no_node_for_a_ring() {
     // Two inputs weigh 2,215 at four piconero each.
     assert_eq!((needed, available), (Amount::from_base_units(27_860), Amount::from(20_000)));
     assert!(harness.node.ring_requests().is_empty(), "a ring was asked for");
+    assert!(stored_sends(&*harness.cursors).await.unwrap().is_none(), "a ring was stored");
 }
 
 #[tokio::test]

@@ -279,11 +279,33 @@ mod tests {
             ("L1NK", Some(Coin::Link)),
             ("L|NK", Some(Coin::Link)),
             ("\u{ff2c}\u{ff11}\u{ff2e}\u{ff2b}", Some(Coin::Link)),
-            // Bold, circled, and Armenian letters, and a small Cyrillic one.
+            // Mathematical bold, circled, and accented letters.
             ("\u{1d414}\u{1d412}\u{1d403}\u{1d413}", Some(Coin::Usdt)),
             ("\u{24ca}\u{24c8}\u{24b9}\u{24c9}", Some(Coin::Usdt)),
+            ("USD\u{1e6c}", Some(Coin::Usdt)),
+            // Armenian, Lisu, Cherokee, small capitals, and Canadian syllabics.
             ("\u{54d}\u{54f}DT", Some(Coin::Usdt)),
+            ("\u{a4f4}\u{a4e2}\u{a4d3}\u{a4d4}", Some(Coin::Usdt)),
+            ("USD\u{13df}", Some(Coin::Usdc)),
+            ("\u{1d1c}s\u{1d05}\u{1d1b}", Some(Coin::Usdt)),
+            ("\u{144c}SDT", Some(Coin::Usdt)),
+            ("\u{a4f3}\u{a4e0}\u{a4d3}\u{a4f3}", Some(Coin::Ondo)),
+            // A small letter that Unicode draws like another small capital or like none.
             ("usd\u{442}", Some(Coin::Usdt)),
+            ("usd\u{3c4}", Some(Coin::Usdt)),
+            ("lin\u{43a}", Some(Coin::Link)),
+            ("lin\u{3ba}", Some(Coin::Link)),
+            ("\u{3c7}rp", Some(Coin::Xrp)),
+            // The lunate sigma, drawn like a C though it is a sigma.
+            ("USD\u{3f9}", Some(Coin::Usdc)),
+            ("usd\u{3f2}", Some(Coin::Usdc)),
+            // Unicode draws a small m, but not a capital one, like rn.
+            ("xmr", Some(Coin::Xmr)),
+            ("Xmr", Some(Coin::Xmr)),
+            ("pump", Some(Coin::Pump)),
+            ("ETHEREUM", Some(Coin::Eth)),
+            ("monero", Some(Coin::Xmr)),
+            ("\u{6cf0}\u{8fbe}\u{5e01}", None),
             // Cyrillic De looks like no Latin letter.
             ("US\u{414}T", None),
             ("APE", None),

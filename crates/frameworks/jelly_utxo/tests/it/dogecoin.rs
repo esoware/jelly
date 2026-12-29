@@ -2,11 +2,12 @@ use std::slice::from_ref;
 
 use bitcoin::transaction::Version;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, FeeSelection, ScriptKind, TxWarningKind,
-    test_util::{TxRequestBuilder, records},
+    Amount, AssetId, ChainAdapter as _, CursorScope, CursorStore as _, FeeSelection, ScriptKind,
+    TxWarningKind,
+    test_util::{TxRequestBuilder, balances, records},
 };
 use jelly_electrum::Method;
-use jelly_utxo::test_util::{TIP, units};
+use jelly_utxo::test_util::{TIP, cursor_summary, units};
 
 use crate::common::{
     CHANGE_VOUT, DOGECOIN, Harness, Ledger, Setup, Wallet, coinbase_paying, decode, header_vector,
@@ -217,5 +218,31 @@ async fn a_coinbase_output_waits_two_hundred_forty_blocks() {
                 assert!(error.to_string().contains("more block"), "{error}");
             }
         }
+    }
+}
+
+/// A float holds no odd number of koinu above 2^53, about 90 million DOGE.
+#[tokio::test]
+async fn an_amount_above_what_a_float_holds_stays_exact() {
+    for funded in [9_007_199_254_740_993, 999_999_999_999_999_999] {
+        let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[funded]).await;
+        harness.sync().await.unwrap();
+        let reported = balances(&harness.drain()).last().map(|(_, _, balance)| *balance);
+        assert_eq!(reported, Some(units(funded)));
+        let scope = CursorScope::Address(7);
+        let cursor = harness.cursors.load_scan(scope, DOGECOIN.scan_stream).await.unwrap().unwrap();
+        assert_eq!(cursor.with_bytes(cursor_summary), Some((units(funded), 1)));
+
+        let paid = funded - 500_000_001;
+        let unsigned = harness
+            .adapter
+            .build_tx(&harness.request(wallet.theirs.address(), paid, "1000"))
+            .await
+            .unwrap();
+        assert_eq!(unsigned.preview.amount, units(paid));
+        let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
+        let outputs: Vec<u64> =
+            decode(signed.raw.as_bytes()).output.iter().map(|txout| txout.value.to_sat()).collect();
+        assert_eq!(outputs, [paid, 500_000_001 - FEE_KOINU]);
     }
 }

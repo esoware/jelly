@@ -453,4 +453,18 @@ mod tests {
             "{loaded:?}"
         );
     }
+
+    #[tokio::test]
+    async fn bug_a_shown_token_the_user_added_stays_shown_once_jelly_lists_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut stored = StoredSettings::default();
+        let contract = TokenId::UsdtTrc20.contract();
+        let custom = CustomToken::new(ChainId::Tron, contract, 6).unwrap();
+        stored.show_asset(AssetId::Token(custom.into()));
+        let saved = serde_json::to_vec(&stored).unwrap();
+        fs::write(directory.path().join(SETTINGS_FILE), saved).unwrap();
+        let settings = Settings::load(directory.path()).unwrap();
+        let shown = settings.read(|stored| stored.shown_tokens.clone()).await;
+        assert_eq!(shown, BTreeSet::from([Token::Listed(TokenId::UsdtTrc20)]));
+    }
 }

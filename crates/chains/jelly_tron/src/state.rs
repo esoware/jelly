@@ -123,7 +123,8 @@ pub(crate) struct States {
     pub(crate) sends: SendBook<Tracked>,
     /// Counts on by one for each pass, or to where the last one ran out of time, so the same
     /// addresses aren't always left out.
-    pub(crate) next_start: AtomicUsize,
+    pub(crate) next_balance: AtomicUsize,
+    pub(crate) next_history: AtomicUsize,
     cursors: Arc<dyn CursorStore>,
     streams: Mutex<BTreeMap<i64, StreamCursors>>,
     custom_tokens: Vec<String>,
@@ -134,7 +135,8 @@ impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>, tokens: &TokenTable) -> Self {
         Self {
             sends: SendBook::new(Arc::clone(&cursors)),
-            next_start: AtomicUsize::new(0),
+            next_balance: AtomicUsize::new(0),
+            next_history: AtomicUsize::new(0),
             cursors,
             streams: Mutex::default(),
             custom_tokens: tokens.custom_keys(),
@@ -257,13 +259,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_scan_version_0_5_0_stored_is_walked_again() {
-        let stream =
-            r#"{"newest":"aa","newestMs":7,"resume":null,"backfill":"Fp1/9","complete":true}"#;
-        let stored =
-            format!(r#"{{"version":1,"native":{stream},"token":{stream},"internal":{stream}}}"#);
-        assert_eq!(StreamCursors::decode(stored.as_bytes()), None);
+    #[tokio::test]
+    async fn a_scan_version_0_5_0_walked_downward_starts_over() {
+        let custom = CustomToken::new(CHAIN, "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz", 18).unwrap();
+        let tokens = TokenTable::new(&[custom]);
+        let [key] = tokens.custom_keys().try_into().unwrap();
+        let downward = r#"{"newest":"aa","newestMs":7,"resume":null,"backfill":"Fp1/9",
+            "complete":true}"#;
+        let upward = r#"{"fromMs":7,"complete":true}"#;
+        let known =
+            StreamCursor { from_millis: Some(7), is_complete: true, ..StreamCursor::default() };
+        for (version, stored, read, advances) in [
+            (1, downward, StreamCursor::default(), 2),
+            (2, upward, known, 1),
+            (3, upward, StreamCursor::default(), 2),
+        ] {
+            let store = Arc::new(MemoryCursorStore::new());
+            let bytes = format!(
+                r#"{{"version":{version},"native":{stored},"token":{stored},"internal":{stored},
+                    "customTokens":["{key}"]}}"#
+            );
+            let bytes = CursorBytes::copied(bytes.as_bytes());
+            store.advance(CursorScope::Address(7), SCAN_STREAM, bytes).await.unwrap();
+            let states = States::new(Arc::<MemoryCursorStore>::clone(&store), &tokens);
+            states.load(&[7]).await.unwrap();
+            for stream in Stream::ALL {
+                assert_eq!(states.cursor(7, stream), read, "version {version}");
+            }
+            assert_eq!(states.is_complete(7), version == 2);
+            assert_eq!(store.advance_count(), advances, "an unread version forgets the tokens");
+        }
     }
 
     #[tokio::test]

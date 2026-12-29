@@ -257,4 +257,13 @@ mod tests {
             assert!(backoff(base, failures) <= SYNC_BACKOFF_MAX);
         }
     }
+
+    #[test]
+    fn bug_a_failed_pass_never_runs_again_sooner_than_a_normal_one() {
+        for base in [Duration::from_secs(30), Duration::from_secs(600)] {
+            for failures in (1..=20).cycle().take(1_000) {
+                assert!(backoff(base, failures) >= base, "{base:?} after {failures} failures");
+            }
+        }
+    }
 }

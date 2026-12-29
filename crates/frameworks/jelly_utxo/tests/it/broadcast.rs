@@ -342,20 +342,92 @@ fn refusal(message: &str) -> Answer {
 #[tokio::test(start_paused = true)]
 async fn bug_a_payment_one_server_left_unclear_is_settled_by_the_next() {
     for first in [Answer::Silence, Answer::HangUp, refusal("a bad day"), refusal("non-final")] {
-        let known = refusal("txn-already-in-mempool");
-        let (sent, asked) = offered(|_| [first.clone(), known.clone(), known.clone()]).await;
-        sent.unwrap_or_else(|error| panic!("{first:?}: the second has it: {error}"));
+        for known in ["txn-already-in-mempool", "txn-already-known"].map(refusal) {
+            let (sent, asked) = offered(|_| [first.clone(), known.clone(), known.clone()]).await;
+            sent.unwrap_or_else(|error| panic!("{first:?}: the second has it: {error}"));
+            assert_eq!(asked, 2, "{first:?}");
+        }
+        let taken = |tx: &SignedTx| Answer::Result(quoted(tx.txid.value()));
+        let (sent, asked) = offered(|tx| [first.clone(), taken(tx), taken(tx)]).await;
+        sent.unwrap_or_else(|error| panic!("{first:?}: the second takes it: {error}"));
         assert_eq!(asked, 2, "{first:?}");
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_refusal_after_a_server_that_never_answered_settles_nothing() {
-    let refused = refusal("min relay fee not met, 100 < 141");
-    let (sent, asked) = offered(|_| [Answer::Silence, refused.clone(), refused.clone()]).await;
-    assert!(matches!(sent, Err(ChainError::Unresolved(_))), "the first may have it: {sent:?}");
-    assert_eq!(asked, 2);
+    for message in ["min relay fee not met, 100 < 141", "bad-txns-inputs-missingorspent"] {
+        let refused = refusal(message);
+        let (sent, asked) = offered(|_| [Answer::Silence, refused.clone(), refused.clone()]).await;
+        let Err(ChainError::Unresolved(ref source)) = sent else {
+            panic!("the first may have it: {sent:?}")
+        };
+        assert!(matches!(**source, ChainError::Rejected(_)), "{source}");
+        assert_eq!(asked, 2);
+    }
     let (sent, asked) = offered(|_| [const { Answer::Silence }; 3]).await;
     assert!(matches!(sent, Err(ChainError::Unresolved(_))), "{sent:?}");
     assert_eq!(asked, 3);
+}
+
+/// None of the others was offered the payment, which says nothing about the first.
+#[tokio::test(start_paused = true)]
+async fn a_payment_stays_unresolved_when_no_other_server_can_be_reached() {
+    for other_servers in [0, 2] {
+        let setup = Setup { other_servers, ..Setup::on(&BITCOIN) };
+        let (harness, wallet) = synced(setup, kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+        let (_, tx) = pay(&harness, &wallet).await;
+        harness.chain.server.always(Method::Broadcast, Answer::Silence);
+        for other in &harness.others {
+            other.server.always(Method::ServerVersion, Answer::HangUp);
+        }
+        let error = harness.adapter.broadcast(&tx).await.unwrap_err();
+        let ChainError::Unresolved(ref source) = error else { panic!("{error}") };
+        let ChainError::EndpointsDown { ref attempts, .. } = **source else { panic!("{source}") };
+        let kinds: Vec<FailureKind> = attempts.iter().map(|attempt| attempt.kind).collect();
+        assert_eq!(kinds, [FailureKind::Timeout], "it names the server that never answered");
+    }
+}
+
+/// The second server may have taken it, so the first one's refusal settles nothing.
+#[tokio::test(start_paused = true)]
+async fn a_send_a_second_server_never_answered_stays_unresolved() {
+    let setup = Setup { other_servers: 1, ..Setup::on(&BITCOIN) };
+    let (harness, wallet) = synced(setup, kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    let (_, tx) = pay(&harness, &wallet).await;
+    refuse(&harness, "non-final");
+    harness.others[0].server.always(Method::Broadcast, Answer::Silence);
+    let error = harness.adapter.broadcast(&tx).await.unwrap_err();
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
+}
+
+/// A locktime at the tip is final only for a node that has that block.
+#[tokio::test]
+async fn bug_a_server_a_block_behind_leaves_the_send_to_the_next() {
+    for behind in [1, 2, 5] {
+        let setup = Setup { other_servers: 4, ..Setup::on(&BITCOIN) };
+        let (harness, wallet) = synced(setup, kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+        let (_, tx) = pay(&harness, &wallet).await;
+        for (index, chain) in harness.servers().enumerate() {
+            let message = "the transaction was rejected by network rules.\n\nnon-final".to_owned();
+            let answer = if index < behind {
+                Answer::Error { code: 1, message }
+            } else {
+                Answer::Result(quoted(tx.txid.value()))
+            };
+            chain.server.always(Method::Broadcast, answer);
+        }
+
+        let sent = harness.adapter.broadcast(&tx).await;
+        let calls = harness.servers().map(|chain| chain.server.calls_to(Method::Broadcast).len());
+        if behind < 3 {
+            sent.expect("the next server is current");
+            assert_eq!(calls.sum::<usize>(), behind + 1);
+            continue;
+        }
+        let Err(ChainError::Rejected(rejection)) = sent else { panic!("{sent:?}") };
+        let verdict = (rejection.kind, rejection.retry);
+        assert_eq!(verdict, (RejectionKind::NotYetFinal, RetryPolicy::DidNotLand));
+        assert_eq!(calls.sum::<usize>(), 3, "three servers are enough to ask");
+    }
 }

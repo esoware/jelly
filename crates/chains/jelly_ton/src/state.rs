@@ -73,7 +73,8 @@ pub(crate) struct States {
     pub(crate) sends: SendBook<Payment>,
     cursors: Arc<dyn CursorStore>,
     custom: Vec<CustomToken>,
-    /// The engine takes a read of the stored cursor for the start of a pass, so a payment reads this.
+    /// The engine takes a read of the stored cursor for the start of a pass, so a payment reads this
+    /// once there is one.
     known: Mutex<BTreeMap<i64, (Seen, Vec<JettonWallet>)>>,
     /// The added jettons whose decimals a payment has compared.
     pub(crate) checked: Mutex<BTreeSet<Token>>,
@@ -138,12 +139,14 @@ impl States {
         }
     }
 
-    pub(crate) fn seen(&self, address_id: i64) -> Seen {
-        self.known.lock().get(&address_id).map_or_default(|(seen, _)| *seen)
-    }
-
-    pub(crate) fn jetton_wallets(&self, address_id: i64) -> Vec<JettonWallet> {
-        self.known.lock().get(&address_id).map_or_default(|(_, wallets)| wallets.clone())
+    pub(crate) async fn known(
+        &self,
+        address_id: i64,
+    ) -> Result<(Seen, Vec<JettonWallet>), TonError> {
+        if !self.known.lock().contains_key(&address_id) {
+            self.cursor(address_id).await?;
+        }
+        Ok(self.known.lock().get(&address_id).cloned().unwrap_or_default())
     }
 
     pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, TonError> {
@@ -160,6 +163,8 @@ impl States {
             None => Cursor::default(),
         };
         cursor.keep(&self.custom);
+        let known = (cursor.seen(), cursor.jetton_wallets()?);
+        self.known.lock().entry(address_id).or_insert(known);
         Ok(cursor)
     }
 

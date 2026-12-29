@@ -373,7 +373,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                         if is_lone_read {
                             attempts.clear();
                         }
-                        attempts.push(self.penalize(endpoint, operation, &error));
+                        attempts.push(self.penalize(endpoint, operation, started_millis, &error));
                         // A timeout has already used up the user's patience.
                         let can_pass = matches!(
                             error.kind(),
@@ -513,9 +513,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     "endpoint identity confirmed"
                 );
                 // The check was a request too, and the permit is for one.
-                if let Some(interval) = self.runtime.pacer().min_interval(endpoint.url()) {
-                    sleep(interval).await;
-                }
+                sleep(self.runtime.pacer().take_turn(endpoint.url())).await;
                 Ok(())
             }
             Identity::Unchecked => Ok(()),
@@ -524,7 +522,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
 
     fn credit(&self, endpoint: &Endpoint, started_millis: u64) {
         let latency_millis = self.clock().elapsed_millis() - started_millis;
-        self.runtime.pacer().record_success(endpoint.url());
+        self.runtime.pacer().record_success(endpoint.url(), started_millis);
         self.runtime.health().record_success(endpoint, Duration::from_millis(latency_millis));
     }
 
@@ -532,6 +530,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
         &self,
         endpoint: &Endpoint,
         operation: &'static str,
+        started_millis: u64,
         error: &NetError,
     ) -> EndpointAttempt {
         tracing::debug!(
@@ -545,7 +544,11 @@ impl<C: Send + Sync + 'static> Pool<C> {
         if error.kind().is_unreachable() {
             self.drop_connection(endpoint);
         }
-        let is_counted = self.runtime.pacer().record_failure(endpoint.url(), error.retry_after());
+        let is_counted = self.runtime.pacer().record_failure(
+            endpoint.url(),
+            started_millis,
+            error.retry_after(),
+        );
         // A rate limit says how often to ask, not whether the endpoint is any good.
         if is_counted && error.kind() != FailureKind::RateLimited {
             self.runtime.health().record_failure(endpoint, error);
@@ -630,4 +633,50 @@ fn reason(error: &NetError) -> String {
         cause = source.source();
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use jelly_core::test_util::FakeClock;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::pacer::PacerPolicy;
+
+    #[derive(Debug)]
+    struct Checked;
+
+    #[async_trait]
+    impl Connect<()> for Checked {
+        async fn connect(&self, _endpoint: &Endpoint) -> Result<Arc<()>, NetError> {
+            Ok(Arc::new(()))
+        }
+
+        async fn identify(
+            &self,
+            _endpoint: &Endpoint,
+            _connection: &(),
+        ) -> Result<Identity, NetError> {
+            Ok(Identity::confirmed("chain id 1"))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_request_after_an_identity_check_waits_for_a_turn_of_its_own() {
+        const INTERVAL: Duration = Duration::from_millis(1_100);
+        for (min_interval, budget_millis, is_enough) in
+            [(None, 1, true), (Some(INTERVAL), 1_099, false), (Some(INTERVAL), 1_101, true)]
+        {
+            let clock = Arc::new(FakeClock::default());
+            let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
+            let (chain, transport) = (ChainId::Ethereum, Transport::HttpJsonrpc);
+            let endpoint = Endpoint::parse(chain, transport, "https://a.example").expect("a url");
+            runtime.pacer().set_min_interval(endpoint.url(), min_interval);
+            let pool = runtime.pool(chain, transport, Arc::new(Checked), vec![endpoint]);
+            let asked = pool.call("head", |_| Outcome::Rotate, async |_connection| Ok(()));
+            let answered = timeout(Duration::from_millis(budget_millis), asked).await;
+            assert_eq!(answered.is_ok(), is_enough, "{budget_millis}");
+        }
+    }
 }

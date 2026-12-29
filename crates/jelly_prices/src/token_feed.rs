@@ -108,6 +108,7 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
+    use crate::book::DISCARD_AFTER;
     use crate::candle::CandleRequest;
     use crate::error::PriceError;
     use crate::fixtures::{rate_limited, settle};
@@ -122,6 +123,7 @@ mod tests {
     struct TokenFetch {
         asked: Mutex<Vec<String>>,
         is_failing: Mutex<bool>,
+        is_naming_nothing: Mutex<bool>,
         retry_after: Mutex<Option<Duration>>,
         /// How long ago the provider last saw the tokens trade.
         price_age_secs: Mutex<i64>,
@@ -157,6 +159,9 @@ mod tests {
             let asked = *self.retry_after.lock();
             if let Some(wait) = asked {
                 return Err(rate_limited(wait));
+            }
+            if *self.is_naming_nothing.lock() {
+                return Ok(r#"{"coins":{}}"#.to_owned());
             }
             let timestamp = now_unix_secs() - *self.price_age_secs.lock();
             let keys = request.url().rsplit_once('/').unwrap().1;
@@ -270,6 +275,29 @@ mod tests {
         advance(Duration::from_mins(15)).await;
         settle().await;
         assert!(fetch.asked() > 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_left_out_of_an_answer_keeps_its_dated_price_for_a_day() {
+        let clock = Arc::new(FakeClock::default());
+        let (prices, tokens, fetch) = started_at(true, Arc::clone(&clock));
+        tokens.send_replace([token(1)].into());
+        settle().await;
+        let pass = async |elapsed: Duration| {
+            clock.advance(elapsed);
+            advance(elapsed).await;
+            settle().await;
+        };
+
+        *fetch.is_naming_nothing.lock() = true;
+        pass(Duration::from_mins(16)).await;
+        assert_eq!(fetch.asked(), 2);
+        let snapshot = prices.snapshot();
+        let record = snapshot.get(AssetId::Token(token(1).into())).expect("the last price stands");
+        assert_eq!(record.as_of_unix_secs, now_unix_secs(), "it is as old as it was");
+
+        pass(DISCARD_AFTER).await;
+        assert!(prices.snapshot().is_empty(), "a price older than a day is dropped");
     }
 
     #[tokio::test(start_paused = true)]

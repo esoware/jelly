@@ -1,11 +1,15 @@
+use std::future::pending;
 use std::io;
+use std::slice::from_ref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use jelly_core::{FailureKind, ProxySetting};
+use jelly_core::{ChainId, FailureKind, ProxySetting, Transport, test_util::FakeClock};
 use jelly_net::{
-    HttpClient, HttpEndpoint, HttpRequest, JsonRpcRequest, NetError, RetryAfter, UrlRejection,
-    test_util::{LoopbackHttp, read_head},
+    HttpClient, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError, Outcome,
+    RetryAfter, UrlRejection,
+    test_util::{LoopbackHttp, http_pool, read_head},
 };
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt as _;
@@ -97,6 +101,38 @@ async fn a_503_keeps_the_wait_it_names_without_being_a_rate_limit() {
 }
 
 #[tokio::test]
+async fn a_connection_the_server_gave_up_on_is_replaced() {
+    let connections = Arc::new(AtomicU32::new(0));
+    let (address, server) = loopback_server({
+        let connections = Arc::clone(&connections);
+        move |mut stream| {
+            connections.fetch_add(1, Ordering::SeqCst);
+            async move {
+                read_head(&mut stream).await?;
+                stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await?;
+                read_head(&mut stream).await?;
+                pending::<io::Result<()>>().await
+            }
+        }
+    })
+    .await
+    .expect("a loopback server");
+    let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
+    let http = HttpClient::new(None).expect("the client builds");
+    let ask = async |budget: Duration| {
+        http.send(&endpoint, "", HttpRequest::get().with_timeout(budget)).await
+    };
+
+    ask(Duration::from_secs(5)).await.expect("the first answer");
+    let ignored = ask(Duration::from_millis(200)).await.expect_err("the server went silent");
+    assert_eq!(ignored.kind(), FailureKind::Timeout);
+    assert_eq!(connections.load(Ordering::SeqCst), 1, "the connection was reused");
+    ask(Duration::from_secs(5)).await.expect("a new connection answers");
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
 async fn bug_a_connection_cut_in_the_middle_of_an_answer_is_dropped_and_not_unreadable() {
     let (address, server) = loopback_server(async |mut stream| {
         read_head(&mut stream).await?;
@@ -112,25 +148,59 @@ async fn bug_a_connection_cut_in_the_middle_of_an_answer_is_dropped_and_not_unre
     assert_eq!(cut.expect_err("half an answer").kind(), FailureKind::Transport);
 }
 
+/// The statuses are the ones Pocket Network's API documents for each code.
 #[tokio::test]
-async fn a_json_rpc_error_keeps_its_code_and_message_under_an_http_error_status() {
-    let refusal = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}"#;
-    let ask = async |status: &'static str, body: &'static str| {
-        let server = LoopbackHttp::start(move |_| (status, body)).await.expect("a loopback server");
-        let http = HttpClient::new(None).expect("the client builds");
-        let node = HttpEndpoint::new(http, endpoint(server.url()).expect("a loopback endpoint"));
-        let request = JsonRpcRequest::new(1, "eth_chainId", &[(); 0]).expect("a request");
-        node.rpc::<u64>(&request, None).await.expect_err("a refusal")
+async fn a_json_rpc_error_keeps_its_code_and_message_under_any_http_status() {
+    let error = |code: i64, message: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"{message}"}}}}"#)
     };
-    let kept = ask("500 Internal Server Error", refusal).await;
-    assert!(
-        matches!(kept, NetError::Rpc { code: -32000, ref message, .. } if message == "nonce too low"),
-        "{kept}"
+    for (status, code, message) in [
+        ("500 Internal Server Error", -32000, "nonce too low"),
+        ("500 Internal Server Error", -32000, "already known"),
+        ("400 Bad Request", 3, "execution reverted"),
+        ("404 Not Found", -32601, "the method does not exist"),
+    ] {
+        for (single, batched) in answers(status, &error(code, message)).await {
+            let is_kept = matches!(single, NetError::Rpc { code: found, message: ref text, .. }
+                if found == code && text == message);
+            assert!(is_kept, "{status}, batched {batched}: {single}");
+        }
+    }
+    for (refused, batched) in
+        answers("429 Too Many Requests", &error(-32097, "too many requests")).await
+    {
+        assert!(matches!(refused, NetError::RateLimited { .. }), "batched {batched}: {refused}");
+    }
+    for body in ["<html>bad gateway</html>", r#"{"error":"bad gateway"}"#, ""] {
+        for (refused, batched) in answers("502 Bad Gateway", body).await {
+            assert!(
+                matches!(refused, NetError::Status { status: 502, .. }),
+                "{body}, batched {batched}: {refused}"
+            );
+        }
+    }
+}
+
+/// Both to a single request and to a batch.
+async fn answers(status: &'static str, body: &str) -> [(NetError, bool); 2] {
+    let body = body.to_owned();
+    let service = LoopbackHttp::start(move |_| (status, body.clone())).await.expect("a loopback");
+    let pool = http_pool(
+        ChainId::Ethereum,
+        Transport::HttpJsonrpc,
+        Arc::new(FakeClock::default()),
+        &[service.url()],
     );
-    let limited = ask("429 Too Many Requests", refusal).await;
-    assert!(matches!(limited, NetError::RateLimited { .. }), "{limited}");
-    let gateway = ask("502 Bad Gateway", r#"{"error":"bad gateway"}"#).await;
-    assert!(matches!(gateway, NetError::Status { status: 502, .. }), "{gateway}");
+    let budget = Duration::from_secs(5);
+    let request = JsonRpcRequest::new(1, "eth_chainId", &[(); 0]).expect("a request");
+    let batch = JsonRpcBatch::new(from_ref(&request));
+    let connection = pool
+        .call("connect", |_| Outcome::Rotate, async |connection: Arc<HttpEndpoint>| Ok(connection))
+        .await
+        .expect("a connection sends nothing yet");
+    let single = connection.rpc::<u64>(&request, budget).await.expect_err("a refusal");
+    let batched = connection.rpc_batch(&batch, budget).await.expect_err("a refusal");
+    [(single, false), (batched, true)]
 }
 
 const ENDLESS_CHUNK_BYTES: usize = 65_536;

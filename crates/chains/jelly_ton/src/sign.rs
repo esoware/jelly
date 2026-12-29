@@ -233,7 +233,7 @@ mod tests {
             assert_eq!(signed.txid.value(), vector.normalized_hash, "{}", vector.name);
             signed_count += 1;
         }
-        assert_eq!(signed_count, 26, "the vectors that pay from the wallet of their key");
+        assert_eq!(signed_count, 30, "the vectors that pay from the wallet of their key");
     }
 
     #[test]

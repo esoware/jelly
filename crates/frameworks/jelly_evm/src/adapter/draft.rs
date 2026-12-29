@@ -102,7 +102,11 @@ impl EvmAdapter {
                 ledger.outgoing(from, draft.asset, mined_nonce, nonce)?
             };
             let replaces = ledger.replacement_floor(from, nonce)?;
-            if replaces.is_some() && nonce < mined_nonce {
+            // The node asked can trail the one that gave the receipt of another send at this nonce.
+            let has_landed = ledger
+                .outbound(from, None)
+                .any(|(entry, _)| entry.nonce == nonce && entry.landing.is_some());
+            if replaces.is_some() && (nonce < mined_nonce || has_landed) {
                 return Err(EvmError::NonceUsed { nonce });
             }
             let waits_for = replaces.and_then(|_| ledger.waits_for(from, nonce, mined_nonce));

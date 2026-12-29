@@ -239,7 +239,80 @@ fn with_ring(output: &WalletOutput, ring: Vec<(u64, [Point; 2])>) -> OutputWithD
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use jelly_core::test_util::MemoryCursorStore;
+
     use super::*;
+    use crate::fixtures::{PUBLIC_SPEND, pooled, recorded_outputs};
+
+    /// Drawn anew around the recorded coin, the first output of the chain.
+    async fn decoys_picked(cumulative_outputs: Vec<u64>, count: usize) -> Vec<u64> {
+        const AT_ONCE: usize = 150;
+        let height = cumulative_outputs.len() as u64 - 1;
+        let distribution = Distribution::new(cumulative_outputs, height, "https://node.invalid");
+        let (_runtime, node) = pooled(&[]);
+        let maker = RingMaker {
+            node: &node,
+            distribution: &distribution,
+            state: &Mutex::new(ScanState::new(PUBLIC_SPEND, 0, (1, 1))),
+            blobs: &Blobs::new(Arc::new(MemoryCursorStore::new())),
+        };
+        let owned = recorded_outputs().swap_remove(0);
+        let coin = Candidate {
+            output: owned.output().clone(),
+            height: 0,
+            key_image: owned.key_image(),
+            subaddress: Subaddress::PRIMARY,
+        };
+        let mut decoys = Vec::new();
+        while decoys.len() < count {
+            let picked = maker.pick(&coin, AT_ONCE).await.expect("the chain has enough");
+            assert_eq!(picked.len(), AT_ONCE + 1);
+            decoys.extend(picked.into_iter().filter(|&position| position != 0));
+        }
+        decoys
+    }
+
+    /// wallet2's `gamma` test wants a median from 1.3 to 1.4 days over 100,000 picks. Over
+    /// 3,000 the median strays from 1.35 by 0.09, so this takes five times that each way.
+    #[tokio::test]
+    async fn decoys_are_as_old_as_wallet2_picks_them() {
+        const BLOCKS: u64 = 300_000;
+        const BLOCKS_A_DAY: u64 = 720;
+        let newest = BLOCKS - 10;
+        let mut ages: Vec<u64> = decoys_picked((1..=BLOCKS).collect(), 3_000)
+            .await
+            .into_iter()
+            .map(|position| newest.checked_sub(position).expect("no decoy is still locked"))
+            .collect();
+        ages.sort_unstable();
+        let median = ages[ages.len() / 2];
+        assert!(
+            (BLOCKS_A_DAY * 9 / 10..=BLOCKS_A_DAY * 19 / 10).contains(&median),
+            "a median decoy is {median} blocks old"
+        );
+    }
+
+    #[tokio::test]
+    async fn decoys_come_from_the_block_that_just_unlocked_and_from_none_after_it() {
+        const BLOCKS: u64 = 3_000;
+        const CROWD: u64 = 5_000;
+        let height = BLOCKS - 1;
+        let unlocked = height - 9;
+        let cumulative = (0..BLOCKS)
+            .map(|block| {
+                block
+                    + 1
+                    + CROWD * u64::from(block >= unlocked)
+                    + CROWD * u64::from(block > unlocked)
+            })
+            .collect::<Vec<_>>();
+        let (first, past) = (unlocked, unlocked + 1 + CROWD);
+        let decoys = decoys_picked(cumulative, 3_000).await;
+        assert!(decoys.iter().all(|&position| position < past), "a decoy is still locked");
+        assert!(decoys.iter().any(|&position| position >= first), "none is as new as it may be");
+    }
 
     #[test]
     fn a_distribution_never_prints_the_url_it_came_from() {

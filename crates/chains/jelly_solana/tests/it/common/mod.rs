@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,8 +11,8 @@ use jelly_core::{
     SignedTx, Token, TokenId, TxDetail, TxRecord, TxRequest, TxWarning, TxWarningKind, WalletEvent,
     WatchedAddress,
     test_util::{
-        FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-        balances, endpoint, key_material,
+        FakeClock, FakeEventSink, JsonChange, MemoryCursorStore, TxRequestBuilder,
+        WatchedAddressBuilder, balances, endpoint, key_material,
     },
 };
 use jelly_net::NetError;
@@ -158,6 +158,7 @@ struct Ledger {
     rows: Vec<(String, u64)>,
     is_pruned: bool,
     is_limited_to_one_page: bool,
+    unknown_anchors: HashSet<String>,
 }
 
 impl Ledger {
@@ -184,14 +185,13 @@ impl Ledger {
                 has_sent: false,
             });
         }
-        for signature in before.into_iter().chain(until) {
-            if !self.rows.iter().any(|(known, _)| known == signature) {
-                return Err(NetError::Rpc {
-                    endpoint: endpoint(),
-                    code: -32020,
-                    message: format!("Transaction {signature} not found"),
-                });
-            }
+        let is_known = |signature: &str| {
+            !self.unknown_anchors.contains(signature)
+                && self.rows.iter().any(|(known, _)| known == signature)
+        };
+        if before.is_some_and(|before| !is_known(before)) {
+            // What `PooledNode` makes of Agave's -32020.
+            return Ok(Value::Null);
         }
         let start = before.map_or(0, |marker| {
             let at = self.rows.iter().position(|(signature, _)| signature == marker);
@@ -221,6 +221,10 @@ pub(crate) struct FakeNode {
     archived: Mutex<Option<Answer>>,
     archive_documents: Mutex<Vec<Vec<Method>>>,
     archive_listed: Mutex<Vec<String>>,
+    archive_lacks: Mutex<HashSet<String>>,
+    /// Up to where the nodes that list signatures have their history, if not up to the tip.
+    history_slot: Mutex<Option<u64>>,
+    change: Mutex<Option<JsonChange>>,
 }
 
 impl FakeNode {
@@ -268,6 +272,14 @@ impl FakeNode {
         self.always(Method::GetEpochInfo, Answer::ok(&info))
     }
 
+    pub(crate) fn change_answer(&self, change: JsonChange) {
+        *self.change.lock() = Some(change);
+    }
+
+    pub(crate) fn reach(&self, history_slot: u64) {
+        *self.history_slot.lock() = Some(history_slot);
+    }
+
     pub(crate) fn always(&self, method: Method, answer: Answer) -> &Self {
         self.standing.lock().insert(method, answer);
         self
@@ -306,6 +318,28 @@ impl FakeNode {
         self.ledgers.lock().entry(address.to_owned()).or_default().is_pruned = true;
         self.archive_answers(transaction);
         self.always(Method::GetTransaction, Answer::ok(&Value::Null))
+    }
+
+    /// Makes the archive answer `null` for one transaction it lists, as Agave does when its long-term
+    /// storage fails to look one up.
+    pub(crate) fn archive_lacks(&self, signature: &str, is_lacking: bool) {
+        let mut lacking = self.archive_lacks.lock();
+        if is_lacking {
+            lacking.insert(signature.to_owned());
+        } else {
+            lacking.remove(signature);
+        }
+    }
+
+    /// Makes every node answer as if it had never seen the signature a page is to start below.
+    pub(crate) fn lose_anchor(&self, address: &str, signature: &str, is_lost: bool) {
+        let mut ledgers = self.ledgers.lock();
+        let unknown = &mut ledgers.entry(address.to_owned()).or_default().unknown_anchors;
+        if is_lost {
+            unknown.insert(signature.to_owned());
+        } else {
+            unknown.remove(signature);
+        }
     }
 
     pub(crate) fn limit_to_one_page(&self, address: &str) -> &Self {
@@ -382,6 +416,16 @@ impl FakeNode {
     }
 
     fn answer(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, NetError> {
+        let answer = self.scripted(call, is_archive)?;
+        let mut change = self.change.lock();
+        if change.is_none() {
+            return Ok(answer);
+        }
+        let answer = serde_json::from_str(answer.get()).expect("a scripted answer is json");
+        Ok(raw(&JsonChange::answer(&mut change, answer).to_string()))
+    }
+
+    fn scripted(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, NetError> {
         if call.method() == Method::GetFirstAvailableBlock {
             let is_pruned = !is_archive && self.archived.lock().is_some();
             let first_slot = if is_pruned { SLOT - 568_000 } else { 0 };
@@ -391,6 +435,17 @@ impl FakeNode {
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
 
+        if let Some(reached) = *self.history_slot.lock()
+            && call.method() == Method::GetSignaturesForAddress
+            && let Ok(Value::Array(params)) = serde_json::from_str(call.params().get())
+            && params[1]["minContextSlot"].as_u64().is_some_and(|wanted| wanted > reached)
+        {
+            return Err(NetError::Rpc {
+                endpoint: endpoint(),
+                code: -32016,
+                message: String::from("Minimum context slot has not been reached"),
+            });
+        }
         if call.method() == Method::GetSignaturesForAddress
             && let Some(address) = Self::selector(call)
             && let Some(ledger) = self.ledgers.lock().get(&address).cloned()
@@ -411,7 +466,12 @@ impl FakeNode {
             .archived
             .lock()
             .clone()
-            .filter(|_| is_archive && call.method() == Method::GetTransaction);
+            .filter(|_| is_archive && call.method() == Method::GetTransaction)
+            .map(|answer| {
+                let selector = Self::selector(call).unwrap_or_default();
+                let is_lacking = self.archive_lacks.lock().contains(&selector);
+                if is_lacking { Answer::ok(&Value::Null) } else { answer }
+            });
         match archived.unwrap_or_else(|| self.take(call)) {
             Answer::Result(json) => match Self::unsupported_version(call, &json) {
                 None => Ok(raw(&json)),

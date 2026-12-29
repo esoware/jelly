@@ -445,6 +445,9 @@ fn refreshed(
         if entry.has_read(item) {
             remembered.extend(known().filter(|tx| tx.txid == item.txid).cloned());
         } else if let Some(spends) = spends.get(&item.txid) {
+            // A txid doesn't cover the witness, so a damaged copy takes nothing back.
+            let before = known().find(|tx| tx.txid == item.txid && !tx.spends.is_empty());
+            let spends = before.map_or(spends, |tx| &tx.spends);
             let tx = &funding.txs[&item.txid];
             let confirmed = item.height.map(|height| Confirmed {
                 height,

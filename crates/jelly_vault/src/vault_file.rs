@@ -231,6 +231,8 @@ fn associated_data(wallet_id: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::{assert_reads_any, changed_bytes, changed_json};
+
     use super::*;
 
     const MAC_KEY: [u8; KEY_LEN] = [0x8a; KEY_LEN];
@@ -391,5 +393,19 @@ mod tests {
         assert_eq!(u32::from(ARGON2_VERSION), 19);
         assert_eq!((KDF_SALT_LEN, HKDF_SALT_LEN, NONCE_LEN), (16, 32, 24));
         assert_eq!((MAC_LEN, COMMITMENT_LEN, TAG_LEN), (32, 32, 16));
+    }
+
+    #[test]
+    fn a_changed_file_is_read_or_refused_but_never_panics() {
+        let file = sample();
+        assert_reads_any(2_048, changed_bytes(vec![file.to_bytes()]), |bytes| {
+            drop(VaultFile::parse(&bytes));
+        });
+        let document = serde_json::to_value(&file).unwrap();
+        assert_reads_any(2_048, changed_json(vec![document]), |document| {
+            if let Ok(file) = VaultFile::parse(document.to_string().as_bytes()) {
+                drop(file.verify_integrity(&MAC_KEY));
+            }
+        });
     }
 }

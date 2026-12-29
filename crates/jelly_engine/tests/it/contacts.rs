@@ -165,3 +165,28 @@ async fn a_request_that_only_suggests_an_amount_is_saved_as_its_address() {
         harness.engine.add_contact(ChainId::Ton, &request, None, "Friend", None).await.unwrap();
     assert_eq!(saved.address, ADDRESS);
 }
+
+#[tokio::test]
+async fn an_xrp_contact_keeps_its_tag_in_every_form() {
+    const XRP: &str = "rPEPPER7kfTD9w2To4CQk6UCfuHM9c6GDY";
+    let harness = harness().await;
+    harness.seed_wallet("book").await;
+    let engine = &harness.engine;
+    let link = format!("xrpl:{XRP}?dt=123&amount=5");
+    for (address, reference, tag) in
+        [(link.as_str(), None, Some("123")), (XRP, Some("0"), Some("0")), (XRP, None, None)]
+    {
+        let saved = engine.add_contact(ChainId::Xrp, address, reference, "Shop", None).await;
+        let saved = saved.unwrap();
+        assert_eq!((saved.address.as_str(), saved.reference.as_deref()), (XRP, tag));
+    }
+    for tag in ["seven", "-1", "4294967296"] {
+        let refused = engine.add_contact(ChainId::Xrp, XRP, Some(tag), "Shop", None).await;
+        assert!(is_invalid(&refused, "Enter the tag as a whole number."), "{tag}: {refused:?}");
+    }
+    let listed = engine.list_contacts().await.unwrap();
+    assert_eq!(listed.len(), 3);
+    let edited = listed.iter().find(|contact| contact.reference.as_deref() == Some("123"));
+    let edited = engine.update_contact(edited.unwrap().id, XRP, Some("124"), "Shop", None).await;
+    assert_eq!(edited.unwrap().reference.as_deref(), Some("124"));
+}

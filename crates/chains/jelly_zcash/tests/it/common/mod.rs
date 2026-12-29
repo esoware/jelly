@@ -30,6 +30,12 @@ pub(crate) const CHAIN: ChainId = ChainId::Zcash;
 pub(crate) const SECRET: &str = "2d8f68944bdbfbc0769542fba8fc2d2a3de67393334471624364c7006da2aa54";
 pub(crate) const OWNER: &str = "t1Wg9uPPAfwhBWeRjtDPa5ZHNzyBx9rJVKY";
 pub(crate) const RECIPIENT: &str = "t1VmmGiyjVNeCjxDZzg7vZmd99WyzVby9yC";
+/// The TEX address of the same key hash as `RECIPIENT`.
+pub(crate) const TEX: &str = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
+/// Published in librustzcash's `test_vectors.rs`, with P2PKH and Sapling receivers.
+pub(crate) const UNIFIED: &str = "u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2\
+                                  su5lqfh23sp7fkf3kt27ve5948mzpfdvckzaect2jtte308mkwlycj2u0eac077wu\
+                                  70vqcetkxf";
 pub(crate) const SCRIPT_HASH: &str = "t3RD6RFKhWSotNbPEY4Vw7Ku9QCfKkzrbBL";
 pub(crate) const HEIGHT: u32 = 3_514_158;
 

@@ -194,13 +194,17 @@ pub(crate) fn sign(
 
 #[cfg(test)]
 mod tests {
+    use std::{iter, slice};
+
     use jelly_keypair::verification_context;
     use secp256k1::{Message, PublicKey, ecdsa::Signature};
     use serde::Deserialize;
+    use zcash_primitives::transaction::coinbase::is_coinbase;
     use zcash_script::script::Code;
 
     use super::*;
     use crate::config::expiry_at;
+    use crate::entry::ENTRY;
     use crate::fixtures::{RECIPIENT, key, key_address};
     use crate::payload::{Source, Utxo};
 
@@ -308,6 +312,130 @@ mod tests {
         let missing = [first.key_material()];
         let refused = sign(&payment, &approved, &missing);
         assert!(matches!(refused, Err(ZcashError::Invalid(FOREIGN_KEY))), "{refused:?}");
+    }
+
+    #[derive(Deserialize)]
+    struct Mined {
+        secret: String,
+        from: String,
+        to: String,
+        signed: Vec<MinedPayment>,
+        version_4: Vec<MinedTx>,
+    }
+
+    #[derive(Deserialize)]
+    struct MinedPayment {
+        input: MinedCoin,
+        target_height: u32,
+        expiry_height: u32,
+        amount_zat: u64,
+        change_zat: u64,
+        fee_zat: u64,
+        tx: String,
+        txid: String,
+    }
+
+    #[derive(Deserialize)]
+    struct MinedCoin {
+        txid: String,
+        index: u32,
+        value_zat: u64,
+    }
+
+    #[derive(Deserialize)]
+    struct MinedTx {
+        tx: String,
+        txid: String,
+        output_zats: Vec<u64>,
+    }
+
+    fn mined() -> Mined {
+        serde_json::from_str(include_str!("../tests/vectors/mainnet.json")).unwrap()
+    }
+
+    #[test]
+    fn payments_the_network_mined_are_signed_byte_for_byte() {
+        let Mined { secret, from, to, signed, .. } = mined();
+        let key = ENTRY.import_key(&secret, None).unwrap().material;
+        assert_eq!(signed.len(), 2);
+        for expected in signed {
+            let payment = Payment {
+                sources: vec![Source { address_id: 1, address: from.clone() }],
+                to: to.clone(),
+                target_height: expected.target_height,
+                expiry_height: expected.expiry_height,
+                inputs: vec![Utxo {
+                    txid: expected.input.txid,
+                    index: expected.input.index,
+                    value_zat: expected.input.value_zat,
+                    address: from.clone(),
+                }],
+                amount_zat: expected.amount_zat,
+                change_zat: expected.change_zat,
+                fee_zat: expected.fee_zat,
+                dropped_change_zat: 0,
+                left_out: Vec::new(),
+            };
+            let signed = sign(&payment, &preview::of(&payment), slice::from_ref(&key)).unwrap();
+            assert_eq!(hex::encode(signed.raw.as_bytes()), expected.tx);
+            assert_eq!(signed.txid.value(), expected.txid);
+        }
+    }
+
+    #[test]
+    fn a_version_4_transaction_decodes_to_its_own_id_and_outputs() {
+        let transactions = mined().version_4;
+        assert_eq!(transactions.len(), 3);
+        for expected in transactions {
+            let tx = decode(&hex::decode(&expected.tx).unwrap()).unwrap();
+            assert_eq!(tx.txid().to_string(), expected.txid);
+            let bundle = tx.transparent_bundle().unwrap();
+            let values: Vec<u64> =
+                bundle.vout().iter().map(|output| u64::from(output.value())).collect();
+            assert_eq!(values, expected.output_zats, "{}", expected.txid);
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct Version7 {
+        vectors: Vec<Version7Vector>,
+    }
+
+    #[derive(Deserialize)]
+    struct Version7Vector {
+        name: String,
+        tx: String,
+        txid: String,
+        legacy_output_zats: Vec<u64>,
+        post_quantum_outputs: usize,
+    }
+
+    #[test]
+    fn a_version_7_transaction_lists_its_legacy_outputs_before_its_post_quantum_ones() {
+        let Version7 { vectors } =
+            serde_json::from_str(include_str!("../tests/vectors/zip248.json")).unwrap();
+        assert_eq!(vectors.len(), 5);
+        for vector in vectors {
+            let tx = decode(&hex::decode(&vector.tx).unwrap()).unwrap();
+            assert_eq!(hex::encode(tx.txid().as_ref()), vector.txid, "{}", vector.name);
+            assert_eq!(is_coinbase(&tx), vector.name == "COINBASE", "{}", vector.name);
+            let bundle = tx.transparent_bundle().unwrap();
+            let output_count = vector.legacy_output_zats.len() + vector.post_quantum_outputs;
+            let outputs: Vec<Option<u64>> = (0..u32::try_from(output_count).unwrap())
+                .map(|index| {
+                    let output = bundle.output(index).expect("the index names an output");
+                    output.legacy().map(|output| u64::from(output.value()))
+                })
+                .collect();
+            let expected: Vec<Option<u64>> = vector
+                .legacy_output_zats
+                .into_iter()
+                .map(Some)
+                .chain(iter::repeat_n(None, vector.post_quantum_outputs))
+                .collect();
+            assert_eq!(outputs, expected, "{}", vector.name);
+            assert!(bundle.output(u32::try_from(output_count).unwrap()).is_none());
+        }
     }
 
     #[test]

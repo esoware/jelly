@@ -74,15 +74,26 @@ async fn a_wallet_that_only_ever_received_jettons_is_found_in_use() {
 }
 
 #[tokio::test]
-async fn bug_a_failed_read_hides_no_version_that_shows_use() {
+async fn bug_a_version_found_before_the_probe_fails_is_still_found() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let candidates = other_versions();
-    let owner = TonAddress::from_base64_url(candidates[0].value()).unwrap();
+    let owners: Vec<TonAddress> = candidates
+        .iter()
+        .map(|candidate| TonAddress::from_base64_url(candidate.value()).unwrap())
+        .collect();
     let probe = adapter.script_probe().unwrap();
-    node.state.lock().used = vec![jetton_wallet_of(TokenId::EnaJetton, &owner)];
-    node.state.lock().failures = vec![(owner, || TonError::Protocol)];
+    {
+        let mut state = node.state.lock();
+        state.used = vec![owners[0].clone()];
+        state.failures = vec![(owners[1].clone(), || TonError::Protocol)];
+    }
     assert_eq!(probe.used(&candidates).await.unwrap(), candidates[..1]);
+
+    // What fails is not the last word on an address either.
+    node.state.lock().used = vec![jetton_wallet_of(TokenId::EnaJetton, &owners[1])];
+    assert_eq!(probe.used(&candidates).await.unwrap(), candidates[1..]);
+
     node.state.lock().used.clear();
-    probe.used(&candidates).await.expect_err("a version it could not check may be in use");
+    probe.used(&candidates).await.expect_err("an address it could not check may be in use");
 }

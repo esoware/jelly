@@ -435,14 +435,14 @@ pub(crate) async fn run(
         if carry.is_empty() {
             let received = tokio::select! {
                 biased;
-                () = cancel.cancelled() => break,
-                received = receiver.recv_many(&mut buffer, capacity) => received,
+                () = cancel.cancelled() => None,
+                received = receiver.recv_many(&mut buffer, capacity) => Some(received),
             };
-            if received == 0 {
+            if received == Some(0) {
                 break;
             }
             // A settle has a read waiting on it, so it ends the window early. The window still
-            // flushes on cancellation, and the next iteration ends the task.
+            // flushes on cancellation, and the task ends once nothing is queued.
             let window = sleep(config.event_flush);
             tokio::pin!(window);
             let mut checked = 0;
@@ -464,7 +464,7 @@ pub(crate) async fn run(
             // Pace the retry so an unusable database isn't hammered.
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => break,
+                () = cancel.cancelled() => {}
                 () = sleep(config.retry_delay) => {}
             }
         }
@@ -473,6 +473,9 @@ pub(crate) async fn run(
             if buffer.len() >= capacity {
                 break;
             }
+        }
+        if cancel.is_cancelled() && buffer.is_empty() && carry.is_empty() {
+            break;
         }
 
         let Some(inner) = weak.upgrade() else {
@@ -501,6 +504,9 @@ pub(crate) async fn run(
 
         if carry.is_empty() {
             failures = 0;
+        } else if cancel.is_cancelled() {
+            // The next start reads it again, and a locked database could hold up the exit.
+            break;
         } else {
             failures += 1;
             if failures >= attempts {

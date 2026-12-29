@@ -27,17 +27,59 @@ fn the_litecoin_wif_round_trips() {
 #[test]
 fn bug_electrum_ltc_3_version_bytes_name_the_address_type() {
     let key = [7u8; 32];
-    for (version, script) in [(0x81, ScriptKind::P2wpkh), (0x82, ScriptKind::P2shP2wpkh)] {
-        let wif = wif_encode(&key, version);
-        let imported = ENTRY.import_key(&wif, None).unwrap();
-        assert_eq!(imported.named_script, Some(script), "{version:#x}");
+    for (version, wif, script) in [
+        (0x81, "L6314ZW5F6SceJU1eiQ8CvYmZNoeUfYH8kjWCGB4PnV7qFc11AkS", Some(ScriptKind::P2wpkh)),
+        (
+            0x82,
+            "LEcddiryRFMkcpUnCno216eFop1JK5p1JCMdkiX9tGEq7asQjaZM",
+            Some(ScriptKind::P2shP2wpkh),
+        ),
+        (0xb0, "T3Hdw9SMUKW5Sd67eGx6d6zfFoFJiLHSnX1dVcTWUGua4ovrd9tx", None),
+    ] {
+        assert_eq!(wif_encode(&key, version).as_str(), wif);
+        let imported = ENTRY.import_key(wif, None).unwrap();
+        assert_eq!(imported.named_script, script, "{version:#x}");
+        imported.material.with_bytes(|bytes| assert_eq!(bytes, key, "{version:#x}"));
         // Electrum refuses a prefix on a key whose version byte already names a type.
-        let prefixed = format!("p2wpkh:{}", wif.as_str());
-        assert!(matches!(ENTRY.import_key(&prefixed, None), Err(KeyError::UnknownFormat)));
-        assert_eq!(ENTRY.recognize_key(&prefixed), None);
+        let prefixed = format!("p2wpkh:{wif}");
+        assert_eq!(ENTRY.import_key(&prefixed, None).is_ok(), script.is_none(), "{version:#x}");
+        assert_eq!(ENTRY.recognize_key(&prefixed).is_some(), script.is_none(), "{version:#x}");
     }
-    let bitcoins = ENTRY.import_key(&wif_encode(&key, 0x80), None);
-    assert!(matches!(bitcoins, Err(KeyError::UnknownFormat)));
-    let bip38 = "6PRVWUbkzzsbcVac2qwfssoUJAN1Xhrg6bNk8J7Nzm5H7kxEbn2Nh2ZoGg";
-    assert!(matches!(ENTRY.import_key(bip38, None), Err(KeyError::Bip38Key)));
+    for version in [0x80, 0xb1, 0xb2] {
+        let refused = ENTRY.import_key(&wif_encode(&key, version), None);
+        assert!(matches!(refused, Err(KeyError::UnknownFormat)), "{version:#x}");
+    }
+}
+
+/// From `Test_keyImport` in Electrum-LTC's `electrum_ltc/tests/test_bitcoin.py`.
+#[test]
+fn keys_electrum_ltc_exported_give_their_published_addresses() {
+    for (key, script, address) in [
+        (
+            "L8g5V8kFFeg2WbecahRSdobARbHz2w2STH9S8ePHVSY4fmia7Rsj",
+            ScriptKind::P2wpkh,
+            "ltc1qqmpt7u5e9hfznljta5gnvhyvfd2kdd0rpnd2yf",
+        ),
+        (
+            "LHJnnvRzsdrTX2j5QeWVsaBkabK7gfMNqNNqxnbBVRaJYfk24iJz",
+            ScriptKind::P2shP2wpkh,
+            "MNrdc4TmGxyFgBbKC4SsGbaHqBM7uzsjTf",
+        ),
+        (
+            "p2wpkh:T53nQpon8i8fuQHkEejzyQMYA8Gc813w2XeKcvKfkBG9jCjWvCGN",
+            ScriptKind::P2wpkh,
+            "ltc1qpakeeg4d9ydyjxd8paqrw4xy9htsg532z7uhvl",
+        ),
+        (
+            "p2wpkh-p2sh:T92pim7wXVVfNRryK5Dnn8hvxBFZHWpf17XjcfNiq5QjD7Qkyitu",
+            ScriptKind::P2shP2wpkh,
+            "MJKHzgmuQEqsGEogVgC1v8VfVV5GVjm822",
+        ),
+    ] {
+        let imported = ENTRY.import_key(key, None).unwrap();
+        assert_eq!(imported.named_script, Some(script), "{key}");
+        assert_eq!(ENTRY.address(&imported.material, Some(script)).unwrap(), address, "{key}");
+    }
+    let uncompressed = "p2wpkh-p2sh:6udGRabU4ykVSyC14CYs5JdKtHTa7hcpaXaerM9xDQayw9V3r76";
+    ENTRY.import_key(uncompressed, None).unwrap_err();
 }

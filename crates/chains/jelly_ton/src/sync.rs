@@ -37,7 +37,8 @@ pub(crate) async fn run(
     let mut order: Vec<&Watched> = watched.iter().collect();
     let turns = states.turns.lock().clone();
     order.sort_by_key(|entry| {
-        (states.sends.at(entry.address_id).is_empty(), turns.get(&entry.address_id).copied())
+        let turn = turns.get(&entry.address_id).copied().unwrap_or(0);
+        (states.sends.at(entry.address_id).is_empty(), turn)
     });
     let mut tip = None;
     let mut failure = None;
@@ -61,8 +62,9 @@ pub(crate) async fn run(
             Err(error) => {
                 let is_down = !is_answer(&error);
                 failure.get_or_insert(error);
-                if is_down {
-                    // Another address can only take as long again, so the next pass begins with those.
+                // Another address can only take as long again, so the next pass begins with those. One
+                // with a payment on its way goes first in every pass, so it ends none.
+                if is_down && states.sends.at(entry.address_id).is_empty() {
                     states.next_turn(entry.address_id);
                     break;
                 }
@@ -81,14 +83,20 @@ pub(crate) async fn run(
         )));
         accounts.push((entry, cursor, height, account));
     }
-    for (entry, cursor, height, account) in accounts {
+    for (place, (entry, cursor, height, account)) in accounts.into_iter().enumerate() {
         if deadline.is_expired(clock) {
             break;
         }
         let number = states.next_turn(entry.address_id);
         let pass = Pass { client, states, entry, clock, deadline, events, number };
         match pass.sync_address(cursor, height, &account).await {
-            Ok(is_read) => states.mark_read(entry.address_id, is_read),
+            Ok(is_read) => {
+                states.mark_read(entry.address_id, is_read);
+                // Paced requests can end every pass at the same address, so it begins the next one.
+                if !is_read && place > 0 && deadline.is_expired(clock) {
+                    states.turns.lock().insert(entry.address_id, number - 1);
+                }
+            }
             Err(error) if is_answer(&error) => {
                 failure.get_or_insert(error);
             }
@@ -170,7 +178,7 @@ impl Pass<'_> {
         let wallet_head_lt = is_resolved.then_some(head.lt);
         for index in turns(cursor.jettons.len(), self.number) {
             if self.deadline.is_expired(self.clock) {
-                is_read = false;
+                is_read &= self.states.is_read(entry.address_id);
                 break;
             }
             let token = cursor.jettons[index].token;

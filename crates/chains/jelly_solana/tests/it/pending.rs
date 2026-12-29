@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, Clock as _, CursorBytes, CursorScope, CursorStore as _, Deadline,
@@ -202,6 +203,35 @@ async fn bug_a_missing_status_from_a_node_that_is_behind_proves_nothing() {
 }
 
 #[tokio::test]
+async fn bug_a_listing_from_a_node_that_is_behind_proves_nothing() {
+    let harness = Harness::priced().await;
+    in_flight(&harness).await;
+    harness.node.set_tip(common::SLOT + 400, common::EXPIRY_HEIGHT + 390);
+    let silent = json!({ "context": { "slot": common::SLOT + 400 }, "value": [null] });
+    harness.node.always(Method::GetSignatureStatuses, Answer::ok(&silent));
+    harness.node.reach(common::SLOT + 399);
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1, "the listing may miss the window's last blocks");
+
+    harness.node.reach(common::SLOT + 400);
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_tip_far_behind_shortens_no_send() {
+    let harness = Harness::priced().await;
+    in_flight(&harness).await;
+    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    harness.node.set_tip(common::SLOT, common::BLOCK_HEIGHT - 1_000);
+    harness.sync().await.unwrap();
+    harness.node.set_tip(common::SLOT, common::EXPIRY_HEIGHT);
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1, "its window is still open");
+    assert!(harness.records().is_empty());
+}
+
+#[tokio::test]
 async fn bug_a_window_an_endpoint_cuts_short_ends_no_payment_that_can_still_land() {
     let harness = Harness::priced().await;
     harness.sync().await.unwrap();
@@ -221,12 +251,26 @@ async fn bug_a_window_an_endpoint_cuts_short_ends_no_payment_that_can_still_land
 
 /// The app can close between a broadcast and the record of it.
 #[tokio::test]
-async fn bug_a_pass_lists_a_payment_it_still_follows() {
-    let harness = Harness::priced().await;
-    let signed = in_flight(&harness).await;
-    harness.sync().await.unwrap();
-    let [pending] = detected(&harness.drain()).try_into().expect("the payment");
-    assert_eq!((pending.txid, pending.outcome), (signed.txid, TxOutcome::Unknown));
+async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
+    let original = Harness::priced().await;
+    let signed = in_flight(&original).await;
+    let restarted = Harness::over(SolanaConfig::default(), Arc::clone(&original.cursors));
+    restarted.node.priced();
+    restarted.watch_owner().await.unwrap();
+    for harness in [&original, &restarted] {
+        harness.node.always(Method::SendTransaction, Answer::Unreachable);
+        harness.sync().await.unwrap();
+        let [row] = detected(&harness.drain()).try_into().expect("the payment");
+        assert!(row.is_only_broadcast(), "{row:?}");
+        assert_eq!(
+            (row.txid, row.outcome, row.direction, row.timestamp, row.fee),
+            (signed.txid.clone(), TxOutcome::Unknown, TxDirection::Outgoing, None, None)
+        );
+        assert_eq!(
+            (row.asset, row.amount, row.counterparty.as_deref()),
+            (native(), Amount::from_base_units(1_000), Some(PEER))
+        );
+    }
 }
 
 #[tokio::test]
@@ -313,6 +357,42 @@ async fn the_window_is_judged_on_the_block_height_and_not_the_slot() {
     harness.sync().await.unwrap();
     assert!(harness.records().is_empty(), "still in flight at exactly the last valid height");
     assert_eq!(harness.adapter.in_flight(), 1);
+}
+
+/// The store refuses to drop a payment whose last row it lost.
+#[tokio::test]
+async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
+    let reverted = Some((common::SLOT, "finalized", true));
+    for (asset, status, ended) in [(native(), None, 1), (usdc(), reverted, 2)] {
+        for has_restarted in [false, true] {
+            let answer_the_end = |harness: &Harness| {
+                stock_usdc(&harness.node, 50_000_000, false);
+                harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[status])));
+                harness.node.set_tip(common::SLOT, common::EXPIRY_HEIGHT + 1);
+            };
+            let mut harness = Harness::priced().await;
+            stock_usdc(&harness.node, 50_000_000, false);
+            sent(&harness, &request(PEER, asset, 1_000)).await;
+            answer_the_end(&harness);
+            harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+            harness.sync().await.expect_err("the store refuses the end");
+            harness.drain();
+
+            harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+            if has_restarted {
+                harness = Harness::over(SolanaConfig::default(), Arc::clone(&harness.cursors));
+                harness.node.priced();
+                answer_the_end(&harness);
+                harness.watch_owner().await.unwrap();
+            }
+            for rows in [ended, 0] {
+                harness.sync().await.unwrap();
+                let records = harness.records();
+                assert_eq!(records.len(), rows, "{asset:?}, restarted: {has_restarted}");
+                assert!(records.iter().all(|record| record.outcome == TxOutcome::Failed));
+            }
+        }
+    }
 }
 
 #[tokio::test]

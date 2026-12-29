@@ -30,6 +30,8 @@ async fn a_native_transfer_carries_the_pinned_layouts() {
         rows[1],
         (COMPUTE_BUDGET_PROGRAM.to_owned(), vector(&["setComputeUnitPrice", "data"]))
     );
+    // SetLoadedAccountsDataSizeLimit is instruction 4, with a little-endian u32 of 8 MiB.
+    assert_eq!(rows[2], (COMPUTE_BUDGET_PROGRAM.to_owned(), "0400008000".to_owned()));
     assert_eq!(rows[3], (SYSTEM_PROGRAM.to_owned(), vector(&["systemTransfer", "data"])));
     assert_eq!(accounts_of(&transaction, 3), vec![OWNER.to_owned(), PEER.to_owned()]);
 }

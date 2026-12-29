@@ -129,7 +129,10 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         market,
         blockhash: reads.blockhash.blockhash,
         // One endpoint's word, and too low a height calls a payment dead that can still land.
-        expiry_height: reads.blockhash.last_valid_block_height.max(block_height + BLOCKHASH_BLOCKS),
+        expiry_height: reads
+            .blockhash
+            .last_valid_block_height
+            .max(block_height.saturating_add(BLOCKHASH_BLOCKS)),
         lamports: reads.lamports,
         available: reads.available,
         account_rent,

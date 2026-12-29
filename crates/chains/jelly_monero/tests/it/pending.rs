@@ -271,16 +271,17 @@ async fn a_send_that_lands_stops_being_in_flight_and_is_reported_once() {
     let txid = bytes32(signed.txid.value());
 
     let landed = harness.tip + 1;
-    harness.node.serve(
+    let chain = |on_top: u64| {
         base_chain(harness.height)
             .spending(landed, 1, txid, &images, 6_000)
-            .run(landed + 1, REORG_WINDOW, 1)
-            .finish(),
-    );
-    harness.node.set_tip(landed + REORG_WINDOW);
+            .run(landed + 1, on_top, 1)
+            .finish()
+    };
+    harness.node.serve(chain(3));
+    harness.node.set_tip(landed + 3);
 
     let (_, events) = harness.sync().await;
-    assert_eq!(in_flight(&harness.adapter), 0, "the chain settled it");
+    assert_eq!(account_balance(&harness.adapter, 0).reserved(), Amount::ZERO, "it landed");
     let reported = records(&events);
     let spends: Vec<&TxRecord> =
         reported.iter().filter(|record| record.txid == signed.txid).collect();
@@ -289,8 +290,17 @@ async fn a_send_that_lands_stops_being_in_flight_and_is_reported_once() {
     assert_eq!(spend.outcome, TxOutcome::Success);
     assert_eq!(spend.fee, Some(Amount::from_base_units(6_000)));
     assert!(failed(&reported).is_none(), "a landed send is not a failure");
-    assert_eq!(u64::from(spend.confirmations), REORG_WINDOW + 1);
+    assert_eq!(spend.confirmations, 4);
 
+    for (on_top, expected) in [(REORG_WINDOW - 1, 1), (REORG_WINDOW, 0)] {
+        harness.node.serve(chain(on_top));
+        harness.node.set_tip(landed + on_top);
+        let asked = harness.node.known_endpoints().len();
+        let (_, events) = harness.sync().await;
+        assert!(records(&events).is_empty(), "it is not reported again: {events:?}");
+        assert_eq!(in_flight(&harness.adapter), expected, "under {on_top} blocks");
+        assert_eq!(harness.node.known_endpoints().len(), asked, "no node is asked about it");
+    }
     let raw = signed.raw.as_bytes();
     let blob = stored_sends(&*harness.cursors).await.unwrap().expect("the build stored its ring");
     assert!(
@@ -780,4 +790,59 @@ async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
     assert_eq!(record.txid, signed.txid);
     assert_eq!((record.outcome, record.direction), (TxOutcome::Unknown, TxDirection::SelfTransfer));
     assert_eq!((record.address_id, record.amount), (PRIMARY_ID, unsigned.preview.amount));
+}
+
+#[tokio::test]
+async fn bug_a_send_a_reorganization_removed_for_good_ends_as_failed() {
+    let harness = Harness::with(MoneroConfig { abandon_after_blocks: 5, ..config() }).await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    harness.node.set_tip(landed);
+    harness.sync().await;
+
+    // The new branch lacks the send, and no pool holds it, as when one of its decoys went too.
+    harness.node.forget(&bytes32(signed.txid.value()));
+    harness.node.refuse_with(Some(refusal("invalid input")));
+    let coin = Amount::from(harness.recorded.output_amount);
+    // monerod keeps what a reorganization put back in its pool for a week of 5040 blocks.
+    harness.node.serve(base_chain(harness.height).run(landed, 5_041, 9).finish());
+    for (tip, is_failed) in [(landed + 9, false), (landed + 5_039, false), (landed + 5_040, true)] {
+        harness.node.set_tip(tip);
+        let mut events = harness.sync().await.1;
+        events.extend(harness.sync().await.1);
+        assert_eq!(failed(&records(&events)).is_some(), is_failed, "at {tip}: {events:?}");
+        let reserved = account_balance(&harness.adapter, 0).reserved();
+        assert_eq!(reserved, if is_failed { Amount::ZERO } else { coin }, "at {tip}");
+    }
+    let released = account_balance(&harness.adapter, 0).spendable();
+    assert_eq!(released, coin.checked_add(coin).unwrap());
+}
+
+#[tokio::test]
+async fn a_displaced_sweep_gives_back_only_the_coin_nothing_else_spent() {
+    const OTHER: [u8; 32] = [0xee; 32];
+    let harness = Harness::new().await;
+    let (_, sweep) = harness.send(None).await;
+    let spent = harness.own_key_images()[0];
+    assert!(key_images(&sweep).contains(&spent), "the sweep spends both coins");
+    let landed = harness.tip + 1;
+    let chain = base_chain(harness.height).spending(landed, 1, OTHER, &[spent], 900);
+    harness.node.serve(chain.run(landed + 1, TRUSTED_REORG_BLOCKS, 1).finish());
+    harness.node.set_tip(landed + TRUSTED_REORG_BLOCKS);
+    harness.node.know(OTHER);
+    let (_, events) = harness.sync().await;
+    assert_eq!(terminal_record(&events, &sweep).outcome, TxOutcome::Failed);
+
+    let one_coin = Amount::from(harness.recorded.output_amount);
+    let held = || {
+        let balance = account_balance(&harness.adapter, 0);
+        (balance.total(), balance.spendable())
+    };
+    assert_eq!(held(), (one_coin, one_coin));
+
+    let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
+    subaddresses.register_window(9, 9).await.unwrap();
+    harness.sync().await;
+    assert_eq!(held(), (one_coin, one_coin), "and after reading the chain again");
 }

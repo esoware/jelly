@@ -109,3 +109,13 @@ fn descriptor_checksum(descriptor: &str) -> String {
     }) ^ 1;
     (0..8).rev().map(|index| char::from(OUTPUT[(state >> (5 * index)) & 31])).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_checksum_is_the_one_bip_380_publishes() {
+        assert_eq!(descriptor_checksum("raw(deadbeef)"), "89f8spxm");
+    }
+}

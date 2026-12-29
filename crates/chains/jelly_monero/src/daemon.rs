@@ -535,8 +535,11 @@ impl Connect<DaemonEndpoint> for MoneroConnector {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use jelly_core::Transport;
     use jelly_net::test_util::LoopbackHttp;
+    use serde::Deserialize;
 
     use super::*;
     use crate::params::CHAIN;
@@ -553,65 +556,323 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bug_blocks_without_prunable_hashes_take_two_requests() {
-        const FIRST_BLOCK: usize = 3_837_116;
-        let recorded: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/mainnet_blocks.json"))
+    async fn the_binary_answers_of_a_mainnet_node_are_read_and_a_cut_one_is_refused() {
+        const FIRST_BLOCK: u64 = 3_837_116;
+        const FIRST_OUTPUT: u64 = 171_038_365;
+        const LOCKED_OUTPUT: u64 = 171_078_259;
+        const COUNTED_HEIGHT: u64 = 1_220_516 + 19;
+        #[derive(Deserialize)]
+        struct Recorded {
+            blocks: String,
+            outputs: String,
+            distribution: String,
+        }
+        let recorded: Recorded =
+            serde_json::from_str(include_str!("../tests/fixtures/mainnet_binary_answers.json"))
                 .expect("the fixture parses");
-        let whole = hex::decode(recorded["blocks"].as_str().expect("the blocks")).expect("hex");
-        let mut without_hashes = whole.clone();
-        let mut hashes = Vec::new();
-        for at in ends_of(&whole, b"\x0dprunable_hash\x0a\x80") {
-            hashes.push(hex::encode(&whole[at..at + 32]));
-            without_hashes[at..at + 32].fill(0);
-        }
-        assert_eq!(hashes.len(), 5);
-        let mut read = Vec::new();
-        for (answer, expected) in [(whole, 1), (without_hashes, 2)] {
-            let hashes = hashes.clone();
-            let server = LoopbackHttp::start(move |request| {
-                let body = match request.path() {
-                    "/get_blocks.bin" => answer.clone(),
-                    "/get_transactions" => {
-                        let call: Value = serde_json::from_str(&request.body).expect("json");
-                        let txids = call["txs_hashes"].as_array().expect("transaction ids");
-                        let held = txids.iter().zip(&hashes);
-                        let held =
-                            held.map(|(id, hash)| json!({"tx_hash": id, "prunable_hash": hash}));
-                        let held: Vec<Value> = held.collect();
-                        json!({"status": "OK", "txs": held}).to_string().into_bytes()
-                    }
-                    _ => NO_BATCHES.into(),
-                };
-                ("200 OK", body)
+        let Recorded { blocks, outputs, distribution } = recorded;
+        let [blocks, outputs, distribution] =
+            [blocks, outputs, distribution].map(|answer| hex::decode(answer).expect("hex"));
+        // Within the blocks, the outputs, and the counts. An answer that only loses its last
+        // bytes still reads.
+        let cut_at = |answer: &[u8], within: &[u8]| {
+            answer.windows(within.len()).position(|bytes| bytes == within).unwrap() + 40
+        };
+        let cuts = [
+            cut_at(&blocks, b"blocks"),
+            cut_at(&outputs, b"outs"),
+            cut_at(&distribution, b"distributions"),
+        ];
+        let is_cut = Arc::new(AtomicBool::new(false));
+        let cuts_answers = Arc::clone(&is_cut);
+        let server = LoopbackHttp::start(move |request| {
+            let (answer, cut) = match request.path() {
+                "/get_blocks.bin" => (&blocks, cuts[0]),
+                "/get_outs.bin" => (&outputs, cuts[1]),
+                "/get_output_distribution.bin" => (&distribution, cuts[2]),
+                _ => {
+                    let info = json!({"status": "OK", "height": 3_837_552, "synchronized": true});
+                    let answer = json!({"jsonrpc": "2.0", "id": 0, "result": info});
+                    return ("200 OK", answer.to_string().into_bytes());
+                }
+            };
+            let end = if cuts_answers.load(Ordering::Relaxed) { cut } else { answer.len() };
+            ("200 OK", answer[..end].to_vec())
+        })
+        .await
+        .expect("a loopback server");
+        let daemon = open(&server).await;
+        let first = usize::try_from(FIRST_BLOCK).unwrap();
+        let mut indexes: Vec<u64> = (FIRST_OUTPUT..FIRST_OUTPUT + 15).collect();
+        indexes.push(LOCKED_OUTPUT);
+
+        let blocks = daemon.scannable_blocks(first..=first + 1).await.unwrap();
+        let read: Vec<_> = blocks
+            .iter()
+            .map(|block| {
+                let first_output = block.output_index_for_first_ringct_output;
+                (hex::encode(block.block.hash()), block.transactions.len(), first_output)
             })
-            .await
-            .expect("a loopback server");
-            let daemon = open(&server).await;
-            let opened = server.requests().len();
-            read.push(
-                daemon.scannable_blocks(FIRST_BLOCK..=FIRST_BLOCK + 1).await.expect("blocks"),
-            );
-            assert_eq!(server.requests().len() - opened, expected);
+            .collect();
+        let ids = [
+            "a0d2b0ab171683e6cd28af63c22571266a278386e8ba09ac446e7fbc68be6584",
+            "a9bb3f0aaf218783059b1c3fa0bd62ec2f9b4a2f0dde2f9d66a1704b075543de",
+        ];
+        assert_eq!(
+            read,
+            [
+                (ids[0].to_owned(), 5, Some(FIRST_OUTPUT)),
+                (ids[1].to_owned(), 0, Some(FIRST_OUTPUT + 11)),
+            ]
+        );
+        let members = daemon.ring_members(&indexes).await.unwrap();
+        let locked: Vec<bool> = members.iter().map(Option::is_none).collect();
+        assert_eq!(locked, [[false; 15].as_slice(), &[true]].concat(), "only the last is locked");
+        let counts = daemon.output_distribution(COUNTED_HEIGHT).await.unwrap();
+        assert_eq!((counts.len(), counts[..5].to_vec()), (20, vec![1, 12, 12, 23, 23]));
+        assert_eq!(counts.last(), Some(&148));
+
+        is_cut.store(true, Ordering::Relaxed);
+        let refusals = [
+            daemon.scannable_blocks(first..=first + 1).await.map(drop),
+            daemon.ring_members(&indexes).await.map(drop),
+            daemon.output_distribution(COUNTED_HEIGHT).await.map(drop),
+        ];
+        for (route, refused) in ["blocks", "outputs", "distribution"].iter().zip(refusals) {
+            assert!(matches!(refused, Err(NetError::Protocol { .. })), "{route}: {refused:?}");
         }
-        assert!(read[0] == read[1], "the library checks both against the ids of the transactions");
     }
 
-    #[test]
-    fn a_compressed_distribution_adds_up_and_has_to_reach_the_height() {
-        let answer = [
+    /// Answers with `blocks`, and with `hashes` in turn for the transactions it's asked for.
+    async fn serving_blocks(blocks: Vec<u8>, hashes: Vec<[u8; 32]>) -> LoopbackHttp {
+        let served = AtomicUsize::new(0);
+        LoopbackHttp::start(move |request| {
+            let body = match request.path() {
+                "/get_blocks.bin" => blocks.clone(),
+                "/get_transactions" => {
+                    let txids = asked_in(&request.body);
+                    assert!(txids.len() <= 100, "a restricted node refuses {}", txids.len());
+                    let first = served.fetch_add(txids.len(), Ordering::Relaxed);
+                    let held = txids.iter().zip(hashes.iter().skip(first)).map(
+                        |(txid, hash)| json!({"tx_hash": txid, "prunable_hash": hex::encode(hash)}),
+                    );
+                    let held: Vec<Value> = held.collect();
+                    json!({"status": "OK", "txs": held}).to_string().into_bytes()
+                }
+                _ => NO_BATCHES.into(),
+            };
+            ("200 OK", body)
+        })
+        .await
+        .expect("a loopback server")
+    }
+
+    fn asked_in(body: &str) -> Vec<String> {
+        let call: Value = serde_json::from_str(body).expect("json");
+        serde_json::from_value(call["txs_hashes"].clone()).expect("transaction ids")
+    }
+
+    #[tokio::test]
+    async fn bug_a_hundred_blocks_without_prunable_hashes_take_five_requests() {
+        // A restricted mainnet node answered this on 2026-12-28. All 353 prunable hashes are
+        // zeros, and the ones from `get_transactions` are in a second file.
+        const FIRST_BLOCK: usize = 1_790_151;
+        const LAST_BLOCK: usize = 1_790_250;
+        let without_hashes =
+            include_bytes!("../tests/fixtures/mainnet_blocks_without_hashes.bin").to_vec();
+        let hashes = include_bytes!("../tests/fixtures/mainnet_prunable_hashes.bin");
+        let (hashes, []) = hashes.as_chunks::<32>() else { panic!("a hash is 32 bytes") };
+        let places = ends_of(&without_hashes, b"\x0dprunable_hash\x0a\x80");
+        assert_eq!((places.len(), hashes.len()), (353, 353));
+        let mut with_hashes = without_hashes.clone();
+        for (at, hash) in places.into_iter().zip(hashes) {
+            with_hashes[at..at + 32].copy_from_slice(hash);
+        }
+
+        let mut read = Vec::new();
+        for (answer, expected) in
+            [(with_hashes, vec![]), (without_hashes.clone(), vec![100, 100, 100, 53])]
+        {
+            let server = serving_blocks(answer, hashes.to_vec()).await;
+            let daemon = open(&server).await;
+            let opened = server.requests().len();
+            let blocks = daemon.scannable_blocks(FIRST_BLOCK..=LAST_BLOCK).await.expect("blocks");
+            let requests = server.requests().split_off(opened);
+            assert_eq!(requests[0].path(), "/get_blocks.bin");
+            let asked: Vec<Vec<String>> =
+                requests[1..].iter().map(|request| asked_in(&request.body)).collect();
+            assert_eq!(asked.iter().map(Vec::len).collect::<Vec<_>>(), expected);
+            // Leaving any out would tell the node something about the wallet.
+            let txids = blocks.iter().flat_map(|block| &block.block.transactions).map(hex::encode);
+            assert!(expected.is_empty() || asked.concat() == txids.collect::<Vec<_>>());
+            read.push(blocks);
+        }
+        assert_eq!(read[0].len(), 100);
+        assert!(read[0] == read[1], "both read the same blocks");
+
+        // An old node sends as many blocks as fit, however few were asked for.
+        let server = serving_blocks(without_hashes.clone(), hashes.to_vec()).await;
+        let daemon = open(&server).await;
+        let fewer = daemon.scannable_blocks(FIRST_BLOCK..=FIRST_BLOCK + 39).await.expect("blocks");
+        assert!(fewer == read[0][..40], "the rest is ignored");
+
+        let mut other_hash = hashes.to_vec();
+        other_hash[0] = [1; 32];
+        // A transaction ends with a commitment, right before the name of the next field.
+        let mut other_commitment = without_hashes.clone();
+        let hash_at = ends_of(&without_hashes, b"\x0dprunable_hash")[0];
+        other_commitment[hash_at - b"\x0dprunable_hash".len() - 1] ^= 1;
+        for (case, answer, hashes, first) in [
+            ("a hash of nothing", without_hashes.clone(), other_hash, FIRST_BLOCK),
+            ("another commitment", other_commitment, hashes.to_vec(), FIRST_BLOCK),
+            ("blocks of other heights", without_hashes, hashes.to_vec(), FIRST_BLOCK + 1),
+        ] {
+            let server = serving_blocks(answer, hashes).await;
+            let daemon = open(&server).await;
+            let refused = daemon.scannable_blocks(first..=first + 98).await.map(drop);
+            assert!(matches!(refused, Err(NetError::Protocol { .. })), "{case}: {refused:?}");
+        }
+    }
+
+    /// monerod's answer, with the fields in the order it writes them.
+    fn distribution_answer(base: u64, start_height: u64, compressed: &[u8]) -> Vec<u8> {
+        let length = u8::try_from(compressed.len()).expect("a short answer") << 2;
+        [
             HEADER.as_slice(),
             &[VERSION, 1 << 2],
             b"\x0ddistributions\x8c\x04",
-            &[3 << 2],
-            b"\x04base\x05\x14\0\0\0\0\0\0\0",
-            b"\x0fcompressed_data\x0a\x10\x01\x80\x01\x05",
-            b"\x0cstart_height\x05\x64\0\0\0\0\0\0\0",
+            &[6 << 2],
+            b"\x06amount\x05\0\0\0\0\0\0\0\0",
+            b"\x04base\x05",
+            &base.to_le_bytes(),
+            b"\x06binary\x0b\x01",
+            b"\x08compress\x0b\x01",
+            b"\x0fcompressed_data\x0a",
+            &[length],
+            compressed,
+            b"\x0cstart_height\x05",
+            &start_height.to_le_bytes(),
         ]
-        .concat();
-        assert_eq!(output_counts(&answer, 102), Some(vec![21, 149, 154]));
-        assert_eq!(output_counts(&answer, 103), None, "one block short");
-        assert_eq!(output_counts(&answer[..60], 102), None, "cut");
+        .concat()
+    }
+
+    fn compressed(counts: &[u64]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        for count in counts {
+            VarInt::write(count, &mut encoded).expect("writing to a Vec cannot fail");
+        }
+        encoded
+    }
+
+    #[test]
+    fn a_compressed_distribution_adds_up_to_the_same_counts() {
+        // monero's `tests/unit_tests/output_distribution.cpp`.
+        for (counts, base, cumulative) in [
+            (vec![0, 1, 5, 1, 4], 0, vec![0, 1, 6, 7, 11]),
+            (vec![0, 1, 5, 1, 4], 20, vec![20, 21, 26, 27, 31]),
+            (vec![127, 128, 16_383, 16_384], 0, vec![127, 255, 16_638, 33_022]),
+            (vec![u64::MAX - 1, 1], 0, vec![u64::MAX - 1, u64::MAX]),
+        ] {
+            let height = 99 + counts.len() as u64;
+            let answer = distribution_answer(base, 100, &compressed(&counts));
+            assert_eq!(output_counts(&answer, height), Some(cumulative), "{counts:?} from {base}");
+        }
+    }
+
+    #[test]
+    fn a_distribution_that_does_not_hold_what_was_asked_for_is_refused() {
+        let five = compressed(&[0, 1, 5, 1, 4]);
+        let whole = distribution_answer(0, 100, &five);
+        assert_eq!(output_counts(&whole, 104), Some(vec![0, 1, 6, 7, 11]));
+        let holding = |distributions: u8| {
+            let mut answer = whole.clone();
+            let count_at = ends_of(&answer, b"distributions\x8c")[0];
+            answer[count_at] = distributions << 2;
+            answer
+        };
+        let mut plain = whole.clone();
+        let name_ends = ends_of(&plain, b"compressed_data")[0];
+        plain[name_ends - 1] = b'x';
+        for (case, answer) in [
+            ("one block short", distribution_answer(0, 99, &five)),
+            ("one block over", distribution_answer(0, 101, &five)),
+            ("cut inside a count", distribution_answer(0, 100, &[0, 1, 5, 1, 0x84])),
+            (
+                "a count padded with a zero byte",
+                distribution_answer(0, 100, &[0, 1, 5, 1, 0x84, 0]),
+            ),
+            (
+                "a sum past the end of a u64",
+                distribution_answer(0, 100, &compressed(&[u64::MAX, 1, 0, 0, 0])),
+            ),
+            ("a start past the height", distribution_answer(0, 105, &[])),
+            ("no distribution", holding(0)),
+            ("two distributions", holding(2)),
+            ("not compressed", plain),
+        ] {
+            assert_eq!(output_counts(&answer, 104), None, "{case}");
+        }
+        let counts_at = ends_of(&whole, &five)[0] - five.len();
+        for end in [12, counts_at, counts_at + 3] {
+            assert_eq!(output_counts(&whole[..end], 104), None, "cut at byte {end}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_request_is_the_one_wallet2_sends() {
+        const ARRAY_OF_BYTES: u8 = 0x88;
+        let server = LoopbackHttp::start(|_| ("200 OK", NO_BATCHES)).await.expect("a server");
+        let _refused = open(&server).await.output_distribution(0x0102).await;
+        let requests = server.requests();
+        let request = requests
+            .iter()
+            .find(|request| request.path() == "/get_output_distribution.bin")
+            .expect("the counts are asked for");
+        // The server keeps text, and every other byte is ASCII.
+        let request: Vec<u8> =
+            request.body.chars().map(|read| u8::try_from(read).unwrap_or(ARRAY_OF_BYTES)).collect();
+        let mut epee = Epee::new(request.as_slice()).unwrap();
+        let mut fields = epee.entry().unwrap().fields().unwrap();
+        let mut names = Vec::new();
+        while let Some(field) = fields.next() {
+            let (name, value) = field.unwrap();
+            let name = String::from_utf8(name.consume().to_vec()).unwrap();
+            match name.as_str() {
+                "amounts" => assert_eq!(value.to_u8().unwrap(), 0),
+                "compress" => assert!(value.to_bool().unwrap()),
+                "cumulative" => assert!(!value.to_bool().unwrap()),
+                "from_height" => assert_eq!(value.to_u64().unwrap(), 0),
+                "to_height" => assert_eq!(value.to_u64().unwrap(), 0x0102),
+                other => panic!("nothing asks for {other}"),
+            }
+            names.push(name);
+        }
+        assert_eq!(names, ["amounts", "compress", "cumulative", "from_height", "to_height"]);
+    }
+
+    #[tokio::test]
+    async fn a_nodes_pool_is_read_without_the_transactions_it_lost() {
+        // What a restricted mainnet node answered on 2026-12-28.
+        let recorded: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/mainnet_pool.json"))
+                .expect("the fixture parses");
+        let server = LoopbackHttp::start(move |request| {
+            let body = match request.path() {
+                "/get_transaction_pool_hashes" => recorded["hashes"].to_string(),
+                "/get_transactions" => recorded["transactions"].to_string(),
+                _ => NO_BATCHES.to_owned(),
+            };
+            ("200 OK", body)
+        })
+        .await
+        .expect("a loopback server");
+        let daemon = open(&server).await;
+        let (txids, held) = daemon.pool(&HashSet::new()).await.unwrap();
+        let [(read, transaction)] = &held[..] else { panic!("one of the two was there") };
+        assert_eq!(txids, HashSet::from([*read]));
+        assert_eq!((transaction.prefix().inputs.len(), transaction.prefix().outputs.len()), (1, 3));
+        let (_, held) = daemon.pool(&txids).await.unwrap();
+        assert!(held.is_empty(), "it is known already");
     }
 
     #[tokio::test]

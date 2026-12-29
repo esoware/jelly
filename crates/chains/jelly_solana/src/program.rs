@@ -233,6 +233,17 @@ mod tests {
     }
 
     #[test]
+    fn a_memo_reads_back_with_nothing_hidden_in_it() {
+        for (memo, read) in [
+            ("Order 7, \u{e9}t\u{e9}", "\"Order 7, \u{e9}t\u{e9}\""),
+            ("a\n\u{202e}b", "\"a\\n\\u{202e}b\""),
+        ] {
+            let instruction = Instruction::new_with_bytes(MEMO_PROGRAM, memo.as_bytes(), vec![]);
+            assert_eq!(summaries(&[instruction]), [("Memo", read.to_owned())]);
+        }
+    }
+
+    #[test]
     fn a_token_2022_instruction_is_read_with_the_classic_layout_and_labeled_apart() {
         let keys = [OWNER, MINT, PEER, TOKEN_2022_PROGRAM];
         let instruction = CompiledInstruction {

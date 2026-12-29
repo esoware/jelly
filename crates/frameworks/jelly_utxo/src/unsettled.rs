@@ -93,3 +93,28 @@ impl Unsettled {
         Ok(Eviction { txids, descendant_fee: sum(fees) })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::fixture_txid;
+
+    #[test]
+    fn a_send_that_one_address_only_got_change_from_is_no_incoming_payment() {
+        let sent = CursorPending {
+            txid: fixture_txid(1),
+            direction: TxDirection::Outgoing,
+            spends: vec![OutPoint { txid: fixture_txid(9), vout: 0 }],
+            fee: None,
+            height: None,
+            unlisted_since: None,
+        };
+        let change = CursorPending { direction: TxDirection::Incoming, ..sent.clone() };
+        for order in [[&sent, &change], [&change, &sent]] {
+            let mut unsettled = Unsettled::default();
+            unsettled.extend(order);
+            let known: Vec<TxDirection> = unsettled.iter().map(|tx| tx.direction).collect();
+            assert_eq!(known, [TxDirection::Outgoing]);
+        }
+    }
+}

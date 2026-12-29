@@ -36,28 +36,52 @@ fn compact_size(bytes: &[u8]) -> Option<(u64, &[u8])> {
 
 #[cfg(test)]
 mod tests {
-    use bitcoin::Transaction;
     use bitcoin::consensus::deserialize;
+    use bitcoin::{Script, Transaction};
     use serde::Deserialize;
 
     use super::*;
+    use crate::fixtures::BITCOIN_CASH;
 
     const VECTORS: &str = include_str!("../tests/vectors/bitcoin_cash/token_prefixes.json");
 
     #[derive(Deserialize)]
     struct File {
         valid: Vec<String>,
+        invalid: Vec<Invalid>,
+    }
+
+    #[derive(Deserialize)]
+    struct Invalid {
+        prefix: String,
+        why: String,
     }
 
     #[test]
     fn every_published_prefix_is_stepped_over_to_the_script_behind_it() {
         let file: File = serde_json::from_str(VECTORS).unwrap();
-        assert!(file.valid.len() >= 20, "{}", file.valid.len());
+        assert_eq!(file.valid.len(), 63);
         let script = hex::decode("76a914751e76e8199196d454941c45d1b3a323f1433bd688ac").unwrap();
         for prefix in &file.valid {
             let mut bytes = hex::decode(prefix).unwrap();
             bytes.extend_from_slice(&script);
             assert_eq!(locking_script(&bytes), Some(script.as_slice()), "{prefix}");
+        }
+    }
+
+    /// No node mines such an output, so reading some of these as tokens only errs on the side of
+    /// holding a coin back.
+    #[test]
+    fn an_invalid_prefix_never_leaves_a_plain_coin_of_the_script_behind_it() {
+        let file: File = serde_json::from_str(VECTORS).unwrap();
+        assert_eq!(file.invalid.len(), 55);
+        let script = hex::decode("76a914751e76e8199196d454941c45d1b3a323f1433bd688ac").unwrap();
+        for case in &file.invalid {
+            let mut bytes = hex::decode(&case.prefix).unwrap();
+            bytes.extend_from_slice(&script);
+            let locking = BITCOIN_CASH.locking(Script::from_bytes(&bytes));
+            let is_plain = locking.script.as_bytes() == script && !locking.has_tokens;
+            assert!(!is_plain, "{}: {}", case.prefix, case.why);
         }
     }
 

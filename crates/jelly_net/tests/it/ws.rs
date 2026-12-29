@@ -251,6 +251,9 @@ async fn bug_a_websocket_handshake_refused_with_429_is_a_rate_limit() {
     );
 }
 
+/// Two keepalive intervals.
+const SILENCE_LIMIT: Duration = Duration::from_secs(60);
+
 #[tokio::test(start_paused = true)]
 async fn bug_a_websocket_that_stops_answering_is_closed() {
     let fake = subscribing_fake();
@@ -258,11 +261,14 @@ async fn bug_a_websocket_that_stops_answering_is_closed() {
     client.register(&[heads()]).await.expect("the registration goes out");
     client.wait_notice(NO_FLOOR).await.expect("the gap cover");
 
-    let quiet = timeout(Duration::from_mins(10), client.wait_notice(NO_FLOOR)).await;
+    let quiet = timeout(SILENCE_LIMIT * 10, client.wait_notice(NO_FLOOR)).await;
     assert!(quiet.is_err(), "a peer that answers pings stays connected: {quiet:?}");
+
     fake.stall_sockets();
-    let silent = timeout(Duration::from_secs(61), client.wait_notice(NO_FLOOR)).await;
-    silent.expect("two keepalives").expect_err("the peer went silent");
+    let silent = timeout(SILENCE_LIMIT + Duration::from_secs(1), client.wait_notice(NO_FLOOR));
+    silent.await.expect("two keepalives").expect_err("the peer went silent");
+    client.register(&[heads()]).await.expect("a new socket");
+    assert_eq!(fake.sockets_opened(), 2);
 }
 
 #[tokio::test(start_paused = true)]

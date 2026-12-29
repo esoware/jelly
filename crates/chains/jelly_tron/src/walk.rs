@@ -314,6 +314,8 @@ impl AddressWalk<'_> {
     ) -> Result<(), TronError> {
         let tip = self.head.block;
         let (height, is_stand_in) = self.height(row).await?;
+        let recent_millis = tip.timestamp_millis.saturating_sub(INDEXER_LAG_MILLIS);
+        let is_recent = row.timestamp_millis().is_none_or(|millis| millis >= recent_millis);
         if let Some(height) = height
             && let Some(timestamp_millis) = row.timestamp_millis()
         {
@@ -326,7 +328,10 @@ impl AddressWalk<'_> {
         for record in records {
             let record = if is_stand_in { record.stand_in_height() } else { record };
             let record = place(record, height, row.timestamp_millis(), tip.number);
-            self.explained.add(stream, &record);
+            // A first sync reads an old row long after its balance was seen.
+            if is_recent {
+                self.explained.add(stream, &record);
+            }
             // The follow-up says so once a second endpoint does.
             if record.outcome == TxOutcome::Failed
                 && self.inputs.states.sends.find(&record.txid).is_some()

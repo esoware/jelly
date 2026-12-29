@@ -468,20 +468,27 @@ fn should_retry_singly(error: &NetError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use jelly_core::{
-        ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _, EndpointAttempt,
-        RawTx, ScanStream, SignedTx, SystemClock, Transport, TxId, TxOutcome,
-        test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, endpoint},
+        Amount, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _,
+        EndpointAttempt, KeyKind, RawTx, RejectionKind, ScanStream, SignedTx, SystemClock,
+        Transport, TxId, TxOutcome,
+        test_util::{
+            FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
+            balances, endpoint, key_material,
+        },
     };
-    use jelly_net::test_util::{LoopbackHttp, http_pool};
+    use jelly_net::test_util::{LoopbackHttp, http_pool, http_pool_over};
     use serde_json::{Value, json};
 
     use super::*;
     use crate::adapter::SolanaAdapter;
-    use crate::client::{SolanaClient, Source};
-    use crate::config::SolanaConfig;
+    use crate::client::{SolanaClient, Source, Tip};
+    use crate::config::{NATIVE, SolanaConfig};
     use crate::cursor::{SignatureCursor, Walk};
-    use crate::fixtures::{OWNER, tracked};
+    use crate::error::PREFLIGHT_FAILED;
+    use crate::fixtures::{OWNER, PEER, tracked};
     use crate::route::Route;
     use crate::state::States;
     use crate::sync::{self, PassInputs};
@@ -601,6 +608,81 @@ mod tests {
         let node = node(&[busy.url()]);
         node.batch(&[rent_call(), rent_call()]).await.unwrap_err();
         assert!(node.singles.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_refuses_batches_is_offered_one_again_later() {
+        for status in ["429 Too Many Requests", "413 Payload Too Large"] {
+            let server =
+                refusing_batches(status, &[(Method::GetMinimumBalanceForRentExemption, "7")]).await;
+            let clock = Arc::new(FakeClock::default());
+            let node = PooledNode::new(pool(&[server.url()]), Arc::<FakeClock>::clone(&clock));
+            let calls = [rent_call(), rent_call()];
+            for asked in [3, 5] {
+                node.batch(&calls).await.unwrap();
+                assert_eq!(server.requests().len(), asked, "{status}");
+            }
+            clock.advance(SINGLES_RECHECK);
+            node.batch(&calls).await.unwrap();
+            assert_eq!(server.requests().len(), 8, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_refused_as_a_document_is_sent_one_call_at_a_time() {
+        for (code, is_for_each_call) in
+            [(-32700, false), (-32600, false), (-32700, true), (-32600, true)]
+        {
+            let server = LoopbackHttp::start(move |request| {
+                let asked: Value = serde_json::from_str(&request.body).expect("a json request");
+                let refuse = |id: &Value| {
+                    let error = json!({ "code": code, "message": "no batches" });
+                    json!({ "jsonrpc": "2.0", "id": id, "error": error })
+                };
+                let body = match asked.as_array() {
+                    Some(calls) if is_for_each_call => {
+                        calls.iter().map(|call| refuse(&call["id"])).collect()
+                    }
+                    Some(_) => refuse(&Value::Null),
+                    None => json!({ "jsonrpc": "2.0", "id": asked["id"], "result": 7 }),
+                };
+                ("200 OK", body.to_string())
+            })
+            .await
+            .expect("a loopback server");
+            let node = node(&[server.url()]);
+            for asked in [3, 5] {
+                let answered = node.batch(&[rent_call(), rent_call()]).await.unwrap();
+                assert_eq!(answered.results.len(), 2, "{code}, each: {is_for_each_call}");
+                if !is_for_each_call {
+                    assert_eq!(server.requests().len(), asked, "{code}");
+                }
+            }
+        }
+    }
+
+    /// Hosts answer this for a missing key, which says nothing about the request.
+    #[tokio::test]
+    async fn bug_a_host_that_calls_a_valid_request_invalid_is_passed_over_for_the_next() {
+        for status in ["200 OK", "401 Unauthorized", "403 Forbidden"] {
+            for code in [-32600, -32700] {
+                let refusing = LoopbackHttp::start(move |_| {
+                    let error = json!({ "code": code, "message": "Must be authenticated!" });
+                    (status, json!({ "jsonrpc": "2.0", "id": 1, "error": error }).to_string())
+                })
+                .await
+                .expect("a loopback server");
+                let working = serving(&[(Method::GetMinimumBalanceForRentExemption, "7")]).await;
+                let node = node(&[refusing.url(), working.url()]);
+                node.take_no_batches();
+                node.call(&rent_call()).await.expect("the second endpoint answers");
+                assert_eq!(refusing.requests().len(), 1, "{status}, {code}");
+                node.call(&rent_call()).await.expect("the second endpoint answers");
+                assert_eq!(refusing.requests().len(), 1, "{status}, {code}: it lost its place");
+                node.singles.lock().clear();
+                node.batch(&[rent_call(), rent_call()]).await.expect("one at a time");
+            }
+        }
     }
 
     impl PooledNode {
@@ -852,17 +934,131 @@ mod tests {
         assert_eq!(asked, ["getFirstAvailableBlock", "getTransaction", "getFirstAvailableBlock"]);
     }
 
-    /// Agave's code for a node that hasn't reached the slot a read is for.
     #[tokio::test]
-    async fn bug_a_node_behind_the_slot_a_read_is_for_is_passed_over_for_the_next() {
-        let behind = answering(|_, _| Err(-32016)).await;
-        let current = answering(|_, _| Ok(json!({ "context": { "slot": 9 }, "value": 7 }))).await;
-        let node = node(&[behind.url(), current.url()]);
+    async fn a_missing_status_is_judged_by_how_far_the_endpoint_that_reported_it_has_come() {
+        const NO_STATUS: &str = r#"{"context":{"slot":7},"value":[null]}"#;
+        let ahead = serving(&[]).await;
+        let behind = serving(&[(Method::GetSignatureStatuses, NO_STATUS)]).await;
+        let node = node(&[ahead.url(), behind.url()]);
         let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
-        let holdings = client.holdings(&[OWNER], &[], 9).await.unwrap();
-        assert_eq!(holdings[0].lamports, 7);
-        let asked = &behind.requests()[0].body;
-        assert!(asked.contains(r#""minContextSlot":9"#), "{asked}");
+        for (slot, block_height) in [(7, 300), (8, 0)] {
+            let tip = Tip { slot, block_height: 300 };
+            let readings = client.statuses(&["signature"], tip, None).await.unwrap();
+            assert_eq!((readings.len(), readings[0].block_height), (1, block_height), "{slot}");
+        }
+    }
+
+    /// Two nodes behind one name, and only the first keeps the whole ledger.
+    #[tokio::test]
+    async fn bug_a_first_slot_from_another_node_does_not_vouch_for_a_listing() {
+        let first_slot = AtomicU64::new(0);
+        let server = answering(move |method, _| match method {
+            "getFirstAvailableBlock" => Ok(json!(first_slot.fetch_add(500, Ordering::SeqCst))),
+            "getEpochInfo" => Ok(json!({ "absoluteSlot": 1_000, "blockHeight": 1_000 })),
+            _ => Ok(json!([])),
+        })
+        .await;
+        let node = node(&[server.url()]);
+        node.take_no_batches();
+        let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+        let tip = Tip { slot: 1_000, block_height: 1_000 };
+        let listing = client.listing(&tracked("sig", 7), tip, Source::Any, None).await.unwrap();
+        assert_eq!(listing.first_slot, Some(500));
+    }
+
+    /// Agave refuses such a read with -32016.
+    fn is_ahead_of(slot: u64, params: &Value) -> bool {
+        let query = params.as_array().and_then(|params| params.last());
+        let wanted = query.and_then(|query| query["minContextSlot"].as_u64());
+        wanted.is_some_and(|wanted| wanted > slot)
+    }
+
+    /// What one node knows, shared with the test that moves it on.
+    #[derive(Debug)]
+    struct View {
+        slot: AtomicU64,
+        lamports: AtomicU64,
+    }
+
+    impl View {
+        const fn new(slot: u64, lamports: u64) -> Self {
+            Self { slot: AtomicU64::new(slot), lamports: AtomicU64::new(lamports) }
+        }
+
+        /// Serves a wallet without history, and refuses a read for a slot past its own.
+        async fn serve(self: &Arc<Self>) -> LoopbackHttp {
+            let view = Arc::clone(self);
+            answering(move |method, params| {
+                let slot = view.slot.load(Ordering::SeqCst);
+                if is_ahead_of(slot, params) {
+                    return Err(-32016);
+                }
+                let value = |value: Value| json!({ "context": { "slot": slot }, "value": value });
+                Ok(match method {
+                    "getEpochInfo" => json!({ "absoluteSlot": slot, "blockHeight": slot / 2 }),
+                    "getFirstAvailableBlock" => json!(0),
+                    "getBalance" => value(json!(view.lamports.load(Ordering::SeqCst))),
+                    "getAccountInfo" => value(Value::Null),
+                    _ => json!([]),
+                })
+            })
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_balance_from_a_node_behind_the_tip_is_asked_of_the_next_endpoint() {
+        let (behind, current) = (Arc::new(View::new(900, 1)), Arc::new(View::new(1_000, 2)));
+        let servers = [behind.serve().await, current.serve().await];
+        let node = node(&servers.each_ref().map(LoopbackHttp::url));
+        let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+        for (least_slot, lamports) in [(900, 1), (901, 2)] {
+            let holdings = client.holdings(&[OWNER], &[], least_slot).await.unwrap();
+            assert_eq!(holdings[0].lamports, lamports, "a read for slot {least_slot}");
+        }
+        client.holdings(&[OWNER], &[], 1_001).await.unwrap_err();
+    }
+
+    fn adapter_over(
+        node: PooledNode,
+        clock: &Arc<FakeClock>,
+        cursors: Arc<MemoryCursorStore>,
+    ) -> SolanaAdapter {
+        let clock = Arc::<FakeClock>::clone(clock);
+        let config = SolanaConfig::default();
+        SolanaAdapter::new(Arc::new(node), cursors, clock, Vec::new(), None, config)
+    }
+
+    /// Runs a pass and gives the balance it reported.
+    async fn balance_of_a_pass(adapter: &SolanaAdapter) -> Amount {
+        let events = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &events).await.expect("a pass");
+        let balances = balances(&events.drain());
+        balances.iter().find(|(_, asset, _)| *asset == NATIVE).expect("a SOL balance").2
+    }
+
+    #[tokio::test]
+    async fn bug_a_node_that_stopped_is_passed_over_for_one_that_goes_on() {
+        let (stopped, current) = (Arc::new(View::new(10_000, 1)), Arc::new(View::new(10_000, 1)));
+        let clock = Arc::new(FakeClock::default());
+        let (first, second) = (stopped.serve().await, current.serve().await);
+        let pool_clock = Arc::<FakeClock>::clone(&clock);
+        let urls = [first.url(), second.url()];
+        let pool = http_pool(ChainId::Solana, Transport::HttpJsonrpc, pool_clock, &urls);
+        let node = PooledNode::new(pool, Arc::<FakeClock>::clone(&clock));
+        let adapter = adapter_over(node, &clock, Arc::default());
+        let owner = WatchedAddressBuilder::new(7, ChainId::Solana, &OWNER.to_string()).build();
+        adapter.set_watch_set(&[owner]).await.unwrap();
+        assert_eq!(balance_of_a_pass(&adapter).await, Amount::from(1_u64));
+
+        current.slot.store(10_300, Ordering::SeqCst);
+        current.lamports.store(2, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(30));
+        assert_eq!(balance_of_a_pass(&adapter).await, Amount::from(1_u64), "slots can be skipped");
+        clock.advance(Duration::from_secs(30));
+        for _ in 0..2 {
+            assert_eq!(balance_of_a_pass(&adapter).await, Amount::from(2_u64));
+        }
     }
 
     #[tokio::test]
@@ -876,6 +1072,331 @@ mod tests {
             assert!(matches!(reply, BroadcastReply::Accepted { .. }), "{reply:?}");
             assert_eq!(servers.each_ref().map(|server| server.requests().len()), asked);
         }
+    }
+
+    /// Both bodies are Agave's, from `test_rpc_send_transaction_preflight`.
+    #[tokio::test]
+    async fn bug_a_node_that_is_behind_passes_the_broadcast_on() {
+        const UNHEALTHY: &str = r#"{"jsonrpc":"2.0","error":{"code":-32005,"message":"Node is behind by 42 slots","data":{"numSlotsBehind":42}},"id":1}"#;
+        const STALE: &str = r#"{"jsonrpc":"2.0","error":{"code":-32002,"message":"Transaction simulation failed: Blockhash not found","data":{"accounts":null,"err":"BlockhashNotFound","fee":null,"innerInstructions":null,"loadedAccountsDataSize":0,"loadedAddresses":null,"logs":[],"postBalances":null,"postTokenBalances":null,"preBalances":null,"preTokenBalances":null,"replacementBlockhash":null,"returnData":null,"unitsConsumed":0}},"id":1}"#;
+        const ACCEPTED: &str = r#"{"jsonrpc":"2.0","result":"sig","id":1}"#;
+        let replying = async |body: &'static str| {
+            LoopbackHttp::start(move |_| ("200 OK", body.to_owned())).await.expect("a server")
+        };
+        let call = RpcCall::new(Method::SendTransaction, &("bytes",));
+
+        let (behind, current) = (replying(UNHEALTHY).await, replying(ACCEPTED).await);
+        let reply = node(&[behind.url(), current.url()]).broadcast(&call).await.unwrap();
+        assert!(matches!(reply, BroadcastReply::Accepted { .. }), "{reply:?}");
+        assert_eq!(current.requests()[0].body, behind.requests()[0].body, "the same bytes");
+
+        let error = node(&[behind.url()]).broadcast(&call).await.unwrap_err();
+        assert!(matches!(error, NetError::AllFailed { .. }), "{error:?}");
+
+        let stale = replying(STALE).await;
+        let reply = node(&[stale.url()]).broadcast(&call).await.unwrap();
+        let BroadcastReply::Refused(rejection) = reply else { panic!("{reply:?}") };
+        assert_eq!(rejection.kind, RejectionKind::StaleReference);
+    }
+
+    /// The first endpoint is the user's pin if `is_pinned`.
+    fn node_over(
+        servers: &[&LoopbackHttp],
+        is_pinned: bool,
+        pool_clock: Arc<dyn Clock>,
+        clock: Arc<dyn Clock>,
+    ) -> PooledNode {
+        let endpoint = |(index, server): (usize, &&LoopbackHttp)| {
+            let origin =
+                if is_pinned && index == 0 { EndpointOrigin::Pinned } else { EndpointOrigin::User };
+            Endpoint::parse(ChainId::Solana, Transport::HttpJsonrpc, server.url())
+                .expect("an endpoint url")
+                .with_origin(origin)
+        };
+        let endpoints = servers.iter().enumerate().map(endpoint).collect();
+        let pool = http_pool_over(ChainId::Solana, Transport::HttpJsonrpc, pool_clock, endpoints);
+        PooledNode::new(pool, clock)
+    }
+
+    #[tokio::test]
+    async fn a_resend_goes_to_an_endpoint_that_has_not_had_the_payment() {
+        for (is_pinned, asked) in [(false, [2, 1]), (true, [3, 0])] {
+            let servers = [
+                answering(|_, _| Ok(json!("sig"))).await,
+                answering(|_, _| Ok(json!("sig"))).await,
+            ];
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+            let node = node_over(&servers.each_ref(), is_pinned, Arc::clone(&clock), clock);
+            let call = RpcCall::new(Method::SendTransaction, &("bytes",));
+            for _ in 0..3 {
+                let reply = node.broadcast(&call).await.unwrap();
+                assert!(matches!(reply, BroadcastReply::Accepted { .. }), "{reply:?}");
+            }
+            let requests = servers.map(|server| server.requests().len());
+            assert_eq!(requests, asked, "pinned: {is_pinned}");
+        }
+    }
+
+    /// The owner whose key is 32 bytes of 7.
+    const SENDER: &str = "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reply {
+        Taken,
+        Refused,
+        Garbled,
+    }
+
+    /// What one endpoint says about a payment.
+    #[derive(Debug, Clone)]
+    struct Word {
+        reply: Reply,
+        block_height: u64,
+        status: Value,
+        listed: Value,
+        is_down: bool,
+    }
+
+    impl Word {
+        const HEIGHT: u64 = 100_000;
+
+        const fn new(reply: Reply) -> Self {
+            Self {
+                reply,
+                block_height: Self::HEIGHT,
+                status: Value::Null,
+                listed: Value::Null,
+                is_down: false,
+            }
+        }
+    }
+
+    async fn giving(word: &Arc<Mutex<Word>>) -> LoopbackHttp {
+        let word = Arc::clone(word);
+        answering(move |method, params| {
+            let word = word.lock().clone();
+            if word.is_down {
+                return Err(-32603);
+            }
+            let slot = word.block_height * 10;
+            if is_ahead_of(slot, params) {
+                return Err(-32016);
+            }
+            let value = |value: Value| json!({ "context": { "slot": slot }, "value": value });
+            Ok(match method {
+                "getEpochInfo" => {
+                    json!({ "absoluteSlot": slot, "blockHeight": word.block_height })
+                }
+                "getLatestBlockhash" => value(json!({
+                    "blockhash": "HezQLwwK3aecM7H2cRSqFhidamdAHUNXcUgiyP7FcTjA",
+                    "lastValidBlockHeight": word.block_height + 150,
+                })),
+                "getFirstAvailableBlock" => json!(0),
+                "getBalance" => value(json!(5_000_000_000_u64)),
+                "getAccountInfo" if params[0] == SENDER || params[0] == PEER.to_string() => {
+                    value(json!({
+                        "owner": "11111111111111111111111111111111",
+                        "data": ["", "base64"],
+                    }))
+                }
+                "getAccountInfo" => value(Value::Null),
+                "getMinimumBalanceForRentExemption" => json!(890_880),
+                "simulateTransaction" => value(json!({ "err": null, "unitsConsumed": 450 })),
+                "getSignatureStatuses" => value(json!([word.status])),
+                "getSignaturesForAddress" if params[0] == SENDER && word.listed.is_array() => {
+                    word.listed
+                }
+                "getTransaction" => json!({
+                    "slot": 1,
+                    "transaction": { "message": { "accountKeys": [{ "pubkey": SENDER }] } },
+                    "meta": { "err": "AccountInUse", "fee": 5_000 },
+                }),
+                "sendTransaction" => match word.reply {
+                    Reply::Taken => {
+                        let wire = params[0].as_str().expect("the bytes are text");
+                        let wire = BASE64.decode(wire).expect("the bytes are base64");
+                        json!(bs58::encode(&wire[1..65]).into_string())
+                    }
+                    Reply::Refused => return Err(PREFLIGHT_FAILED),
+                    Reply::Garbled => json!({}),
+                },
+                _ => json!([]),
+            })
+        })
+        .await
+    }
+
+    struct Payment {
+        adapter: SolanaAdapter,
+        clock: Arc<FakeClock>,
+        servers: Vec<LoopbackHttp>,
+        words: Vec<Arc<Mutex<Word>>>,
+        signature: String,
+        broadcast: Result<(), ChainError>,
+    }
+
+    impl Payment {
+        async fn make(replies: &[Reply], is_pinned: bool) -> Self {
+            let words: Vec<Arc<Mutex<Word>>> =
+                replies.iter().map(|reply| Arc::new(Mutex::new(Word::new(*reply)))).collect();
+            let mut servers = Vec::new();
+            for word in &words {
+                servers.push(giving(word).await);
+            }
+            let clock = Arc::new(FakeClock::default());
+            let refs: Vec<&LoopbackHttp> = servers.iter().collect();
+            // A cooldown has to end by itself, since the pool waits for it.
+            let pool_clock = Arc::new(SystemClock);
+            let node = node_over(&refs, is_pinned, pool_clock, Arc::<FakeClock>::clone(&clock));
+            let adapter = adapter_over(node, &clock, Arc::default());
+            let owner = WatchedAddressBuilder::new(7, ChainId::Solana, SENDER).build();
+            adapter.set_watch_set(&[owner]).await.expect("the sender is watched");
+            let amount = Amount::from(1_000_000_u64);
+            let request = TxRequestBuilder::new(7, &PEER.to_string(), NATIVE, amount).build();
+            let unsigned = adapter.build_tx(&request).await.expect("the payment builds");
+            let key = key_material(KeyKind::Ed25519Seed, 7);
+            let signed = adapter.sign_tx(&unsigned, &[key]).expect("the sender signs");
+            let broadcast = adapter.broadcast(&signed).await.map(drop);
+            let signature = signed.txid.value().to_owned();
+            Self { adapter, clock, servers, words, signature, broadcast }
+        }
+
+        fn sends_to(&self, index: usize) -> usize {
+            let requests = self.servers[index].requests();
+            requests.iter().filter(|request| request.body.contains("sendTransaction")).count()
+        }
+
+        fn change(&self, index: usize, change: impl FnOnce(&mut Word)) {
+            change(&mut self.words[index].lock());
+        }
+
+        /// The outcomes a pass records for the payment.
+        async fn outcomes(&self) -> Vec<TxOutcome> {
+            let events = FakeEventSink::new();
+            self.adapter.sync(Deadline::NEVER, &events).await.expect("a pass");
+            events.records().iter().map(|record| record.outcome).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_payment_is_refused_only_once_every_endpoint_asked_refuses_it() {
+        use Reply::{Garbled, Refused, Taken};
+        for (replies, is_pinned, asked) in [
+            (&[Refused, Taken][..], false, &[1, 1][..]),
+            (&[Refused, Refused], false, &[1, 1]),
+            (&[Refused], false, &[1]),
+            (&[Refused, Garbled], false, &[1, 1]),
+            (&[Garbled, Refused], false, &[1, 0]),
+            (&[Refused, Taken], true, &[1, 0]),
+        ] {
+            let payment = Payment::make(replies, is_pinned).await;
+            let case = format!("{replies:?}, pinned: {is_pinned}");
+            let sends: Vec<usize> = (0..replies.len()).map(|at| payment.sends_to(at)).collect();
+            assert_eq!(sends, asked, "{case}");
+            let is_followed = payment.adapter.in_flight() == 1;
+            match payment.broadcast {
+                Ok(()) => assert!(replies.contains(&Taken) && !is_pinned && is_followed, "{case}"),
+                Err(ChainError::Rejected(_)) => {
+                    assert!(!replies.contains(&Garbled) && !is_followed, "{case}");
+                }
+                Err(ChainError::Unresolved(_)) => {
+                    assert!(replies.contains(&Garbled) && is_followed, "{case}");
+                }
+                Err(error) => panic!("{case}: {error}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_payment_fails_only_once_a_second_endpoint_says_so() {
+        let failed = json!({ "slot": 5, "err": "AccountInUse", "confirmationStatus": "finalized" });
+        let landed = json!({ "slot": 5, "err": null, "confirmationStatus": "finalized" });
+        for (second, expected) in
+            [(failed.clone(), TxOutcome::Failed), (landed, TxOutcome::Success)]
+        {
+            let payment = Payment::make(&[Reply::Taken, Reply::Taken], false).await;
+            let listed = json!([{ "signature": payment.signature, "slot": 5 }]);
+            payment.change(0, |word| {
+                word.status = failed.clone();
+                word.listed = listed;
+            });
+            assert_eq!(payment.outcomes().await, [], "nobody else has it");
+            assert_eq!(payment.adapter.in_flight(), 1);
+
+            payment.change(1, |word| word.status = second);
+            assert_eq!(payment.outcomes().await.first(), Some(&expected));
+            assert_eq!(payment.adapter.in_flight(), 0);
+        }
+
+        for (replies, is_pinned) in [(&[Reply::Taken][..], false), (&[Reply::Taken; 2], true)] {
+            let payment = Payment::make(replies, is_pinned).await;
+            payment.change(0, |word| word.status = failed.clone());
+            assert_eq!(payment.outcomes().await, [TxOutcome::Failed], "pinned: {is_pinned}");
+            assert_eq!(payment.adapter.in_flight(), 0, "there is no other to ask");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_payment_expires_only_once_a_second_endpoint_is_past_its_window() {
+        let payment = Payment::make(&[Reply::Taken, Reply::Taken], false).await;
+        payment.change(0, |word| word.block_height = Word::HEIGHT + 151);
+        assert_eq!(payment.outcomes().await, [], "the other is still inside the window");
+        assert_eq!(payment.adapter.in_flight(), 1);
+
+        payment.change(1, |word| word.block_height = Word::HEIGHT + 151);
+        assert_eq!(payment.outcomes().await, [TxOutcome::Failed]);
+        assert_eq!(payment.adapter.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn bug_a_dead_payment_settles_once_no_other_endpoint_can_say_for_an_hour() {
+        const NOW: u64 = Word::HEIGHT + 150 + 9_000;
+        const INSIDE: u64 = Word::HEIGHT + 100;
+        const FAILED: Option<TxOutcome> = Some(TxOutcome::Failed);
+        const SUCCESS: Option<TxOutcome> = Some(TxOutcome::Success);
+        let status = |failure: Value| json!({ "slot": 5, "err": failure, "confirmationStatus": "finalized" });
+        let failed = status(json!("AccountInUse"));
+        let landed = status(Value::Null);
+        for (case, first, second, at_once, later) in [
+            ("expired", Value::Null, None, None, FAILED),
+            ("expired, it stopped", Value::Null, Some((Value::Null, INSIDE)), None, FAILED),
+            ("failed", failed.clone(), None, None, FAILED),
+            ("failed, it stopped", failed.clone(), Some((Value::Null, INSIDE)), None, FAILED),
+            ("failed, dead to it", failed.clone(), Some((Value::Null, NOW)), FAILED, None),
+            ("failed, it landed there", failed, Some((landed.clone(), NOW)), SUCCESS, None),
+            ("landed", landed, None, SUCCESS, None),
+        ] {
+            let payment = Payment::make(&[Reply::Taken; 2], false).await;
+            payment.change(0, |word| {
+                word.block_height = NOW;
+                word.status = first;
+            });
+            payment.change(1, |word| {
+                word.is_down = second.is_none();
+                (word.status, word.block_height) = second.unwrap_or_default();
+            });
+            let is_followed = |payment: &Payment| payment.adapter.in_flight() == 1;
+            assert_eq!(payment.outcomes().await.first().copied(), at_once, "{case}");
+            assert_eq!(is_followed(&payment), at_once.is_none(), "{case}");
+
+            payment.change(0, |word| word.block_height = NOW + 1);
+            assert_eq!(payment.outcomes().await.first().copied(), later, "{case}, a block later");
+            assert!(!is_followed(&payment), "{case}, a block later");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_an_endpoint_that_stopped_does_not_keep_an_expired_payment_pending() {
+        let payment = Payment::make(&[Reply::Taken; 2], false).await;
+        payment.change(0, |word| word.block_height = Word::HEIGHT + 100);
+        assert_eq!(payment.outcomes().await, [], "the first one stops inside the window");
+        payment.change(1, |word| word.block_height = Word::HEIGHT + 9_000);
+        payment.clock.advance(Duration::from_mins(5));
+        assert_eq!(payment.outcomes().await, []);
+        payment.change(1, |word| word.block_height = Word::HEIGHT + 18_000);
+        payment.clock.advance(Duration::from_mins(60));
+        assert_eq!(payment.outcomes().await, [TxOutcome::Failed]);
+        assert_eq!(payment.adapter.in_flight(), 0);
     }
 
     #[tokio::test]
@@ -1021,7 +1542,9 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.contains("node.invalid"), "{rendered}");
         assert!(!rendered.contains("nope"), "{rendered}");
-        batch.decode_at::<u64>(9).expect_err("out of range");
+
+        let missing = batch.decode_at::<u64>(9).expect_err("out of range");
+        assert!(matches!(missing, NetError::Protocol { .. }), "{missing:?}");
     }
 
     fn failed(kind: FailureKind) -> NetError {
@@ -1042,5 +1565,8 @@ mod tests {
     fn a_timeout_shaped_failure_earns_a_single_call_retry() {
         assert!(should_retry_singly(&failed(FailureKind::Timeout)));
         assert!(!should_retry_singly(&failed(FailureKind::Connect)));
+        let unknown_method =
+            NetError::Rpc { endpoint: endpoint(), code: -32601, message: String::new() };
+        assert!(!should_retry_singly(&unknown_method), "a complaint about the call alone");
     }
 }

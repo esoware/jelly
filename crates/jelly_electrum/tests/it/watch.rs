@@ -6,7 +6,7 @@ use jelly_electrum::{
     ElectrumError, Method,
     test_util::{Answer, FakeElectrum, bitcoin_genesis_header},
 };
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::common::script;
 
@@ -122,6 +122,9 @@ async fn bug_a_script_the_server_refuses_never_keeps_the_later_ones_from_registe
     assert_eq!(fake.calls_to(Method::ScripthashSubscribe).len(), scripts.len());
 }
 
+/// Less than the watch waits, and far more than the fake takes to answer.
+const FLOOR: Duration = Duration::from_secs(1);
+
 #[tokio::test(start_paused = true)]
 async fn bug_a_server_that_never_stops_pushing_wakes_the_watch_no_faster_than_a_floor() {
     let fake = watching_fake();
@@ -131,11 +134,21 @@ async fn bug_a_server_that_never_stops_pushing_wakes_the_watch_no_faster_than_a_
         fake.push_notification(Method::HeadersSubscribe, r#"[{"height":101}]"#);
         client.tip().await.expect("a request that flushes the push");
     };
-    let soon = Duration::from_millis(100);
+    let woken = async || {
+        push().await;
+        client.watch(&[]).await.expect("the push wakes the watch");
+    };
+    let ten_wakes = async {
+        for _ in 0..10 {
+            woken().await;
+        }
+    };
+    timeout(FLOOR * 10, ten_wakes).await.expect_err("each wake is a whole sync");
+
+    sleep(Duration::from_mins(1)).await;
+    timeout(FLOOR / 10, woken()).await.expect("the first push after a quiet spell is immediate");
     push().await;
-    timeout(soon, client.watch(&[])).await.expect("the first is immediate").expect("a wake");
-    push().await;
-    timeout(soon, client.watch(&[])).await.expect_err("the floor holds it back");
+    timeout(FLOOR / 10, client.watch(&[])).await.expect_err("the floor holds it back");
     let kept = timeout(Duration::from_secs(5), client.watch(&[])).await;
     kept.expect("the canceled wait lost no push").expect("a wake");
 }

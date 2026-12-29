@@ -348,4 +348,15 @@ mod tests {
             "the parent and the child should pay ten per virtual byte, but pay {paid} over {vsize}"
         );
     }
+
+    #[test]
+    fn a_child_above_the_fee_ceiling_is_refused() {
+        let parent = parent(500_000, 100_000);
+        let capped = UtxoParams { fee_ceiling: units(1), ..parent.scene.params };
+        let request = parent.request(TEN_PER_VB, &[]);
+        assert!(matches!(
+            build_child(&capped, &parent.package, &request),
+            Err(UtxoError::FeeCeiling { .. })
+        ));
+    }
 }

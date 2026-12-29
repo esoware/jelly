@@ -12,8 +12,8 @@ use jelly_core::{
     Deadline, FailureKind, KeyKind, KeyMaterial, Token, TokenId, TxDetail, TxPreview, TxRecord,
     TxRequest, TxWarningKind, WalletEvent, WatchedAddress,
     test_util::{
-        FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-        endpoint, key_material_of,
+        FakeClock, FakeEventSink, JsonChange, MemoryCursorStore, TxRequestBuilder,
+        WatchedAddressBuilder, endpoint, key_material_of,
     },
 };
 use jelly_net::NetError;
@@ -185,6 +185,7 @@ struct Script {
 struct State {
     scripts: Vec<Script>,
     calls: Vec<Call>,
+    change: Option<JsonChange>,
 }
 
 #[derive(Debug, Default)]
@@ -227,6 +228,10 @@ impl FakeNode {
         }
         drop(state);
         Arc::clone(self)
+    }
+
+    pub(crate) fn change_answer(&self, change: JsonChange) {
+        self.state.lock().change = Some(change);
     }
 
     pub(crate) fn calls(&self) -> Vec<Call> {
@@ -273,7 +278,14 @@ impl FakeNode {
         } else {
             script.queue.front().cloned()
         };
-        answer.expect("every script holds an answer")
+        let answer = answer.expect("every script holds an answer");
+        if let Answer::Body(text) = &answer
+            && state.change.is_some()
+        {
+            let answer = serde_json::from_str(text).expect("a scripted answer is json");
+            return Answer::Body(JsonChange::answer(&mut state.change, answer).to_string());
+        }
+        answer
     }
 }
 
@@ -320,7 +332,7 @@ impl Harness {
         config: TronConfig,
         cursors: Arc<MemoryCursorStore>,
     ) -> Self {
-        let clock = Arc::new(FakeClock::default());
+        let clock = Arc::new(clock_at_head());
         let adapter = TronAdapter::new(
             Arc::<FakeNode>::clone(fake),
             Arc::<MemoryCursorStore>::clone(&cursors),
@@ -420,13 +432,25 @@ pub(crate) async fn pass(harness: &Harness, sink: &FakeEventSink) -> ChainSyncPr
     harness.adapter.sync(harness.deadline(), sink).await.expect("the pass completes")
 }
 
+/// The time of the block `now_block.json` holds.
+pub(crate) const HEAD_MILLIS: i64 = 1_786_585_806_000;
+
+pub(crate) const fn clock_at_head() -> FakeClock {
+    FakeClock::new(HEAD_MILLIS.unsigned_abs())
+}
+
+/// Moves the clock on with the head [`head_after`] answers.
+pub(crate) fn set_clock_after(clock: &FakeClock, secs: i64) {
+    clock.set_unix_millis((HEAD_MILLIS + secs * 1_000).unsigned_abs());
+}
+
 /// The tip `now_block.json` holds, some seconds on.
 pub(crate) fn head_json(secs: i64) -> String {
     format!(
         r#"{{"blockID":"000000000515a651af7c721ebc0c55d84f973b989508d8f40ba10affa980fd3e",
             "block_header":{{"raw_data":{{"number":{},"timestamp":{}}}}}}}"#,
         85_304_913 + secs / 3,
-        1_786_585_806_000 + secs * 1_000
+        HEAD_MILLIS + secs * 1_000
     )
 }
 

@@ -156,6 +156,7 @@ async fn bug_a_changed_key_is_reported_with_its_hash_and_trusted_once_the_user_s
         connected
     };
     let refused = connect(SpkiPin { sha256: [9; 32] }).await.expect_err("another key is pinned");
+    assert_eq!(refused.kind(), FailureKind::KeyChanged);
     let label = refused.label().expect("the server's name");
     let ProbeReport::KeyChanged { spki_sha256 } = ProbeReport::from_failure(label, &refused) else {
         panic!("a changed key has a result of its own: {refused}");

@@ -495,17 +495,16 @@ impl Subaddresses for MoneroAdapter {
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        RawTx, SystemClock, Transport,
+        RawTx, SystemClock,
         test_util::{FakeEventSink, MemoryCursorStore},
     };
-    use jelly_net::{Endpoint, HttpClient, NetRuntime, PacerPolicy, test_util::LoopbackHttp};
+    use jelly_net::test_util::LoopbackHttp;
     use monero_wallet::transaction::{Input, Timelock, Transaction, TransactionPrefix};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::daemon::MoneroConnector;
-    use crate::fixtures::account;
-    use crate::node::{NodeChoice, PooledNode};
+    use crate::fixtures::{account, pooled};
+    use crate::node::NodeChoice;
     use crate::params::CHAIN;
 
     const HEIGHT: u64 = 3_000_000;
@@ -547,20 +546,6 @@ mod tests {
         })
         .await
         .expect("a loopback server")
-    }
-
-    fn pooled(daemons: &[&LoopbackHttp]) -> (Arc<NetRuntime>, PooledNode) {
-        let runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
-        let client = HttpClient::new(None).expect("an http client");
-        let connector = MoneroConnector::new(client, Duration::from_secs(5));
-        let endpoints = daemons
-            .iter()
-            .map(|daemon| {
-                Endpoint::parse(CHAIN, Transport::MoneroRpc, daemon.url()).expect("a loopback url")
-            })
-            .collect();
-        let pool = runtime.pool(CHAIN, Transport::MoneroRpc, Arc::new(connector), endpoints);
-        (runtime, PooledNode::new(Arc::new(pool)))
     }
 
     async fn adapter(daemons: &[&LoopbackHttp]) -> MoneroAdapter {

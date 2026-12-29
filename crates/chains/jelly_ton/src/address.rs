@@ -132,10 +132,113 @@ mod tests {
             request(&format!("amount=123&text=order%207&exp=2000000000&jetton={contract}")),
             Ok(PaymentRequest { asset, ..asked })
         );
-        for query in ["bin=AAAA", "init=AAAA", "text=one&text=two", "exp=soon"] {
+        for query in ["bin=AAAA", "init=AAAA", "text=one&text=two", "amount=1&AMOUNT=1", "exp=soon"]
+        {
             let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
             assert_eq!(request(query), Err(unsupported), "{query}");
         }
-        assert_eq!(request("amount=-1"), Err(AddressError::RequestedAmount { chain: CHAIN }));
+        assert_eq!(request("text="), Ok(PaymentRequest::to(&address)), "an empty text is none");
+        for amount in ["-1", "0", "1.5", ""] {
+            let refused = AddressError::RequestedAmount { chain: CHAIN };
+            assert_eq!(request(&format!("amount={amount}")), Err(refused), "{amount}");
+        }
+    }
+
+    fn spelling_of(value: &str) -> Result<String, AddressError> {
+        TonDestination::parse(value).map(|destination| destination.spelling())
+    }
+
+    /// wallet-core's `ton_address.rs`.
+    #[test]
+    fn a_published_address_is_read_and_one_with_any_part_wrong_is_refused() {
+        for (value, spelling) in [
+            (
+                "Ef8JfFPRpHBV_tZpCurvxMJW69nt2js3SuGEWojGnOpCVPRe",
+                "Ef8JfFPRpHBV_tZpCurvxMJW69nt2js3SuGEWojGnOpCVPRe",
+            ),
+            (
+                "Ef_drj6m7jcME0fWTA-OwFC-6F0Le2SuOUQ6ibRc3Vz8HL8H",
+                "Ef_drj6m7jcME0fWTA-OwFC-6F0Le2SuOUQ6ibRc3Vz8HL8H",
+            ),
+            (
+                "-1:8a8627861a5dd96c9db3ce0807b122da5ed473934ce7568a5b4b1c361cbb28ae",
+                "-1:8a8627861a5dd96c9db3ce0807b122da5ed473934ce7568a5b4b1c361cbb28ae",
+            ),
+            (
+                "EQAN6Dr3vziti1Kp9D3aEFqJX4bBVfCaV57Z+9jwKTBXICv8",
+                "EQAN6Dr3vziti1Kp9D3aEFqJX4bBVfCaV57Z-9jwKTBXICv8",
+            ),
+            (
+                "EQCmGW+z+UL00FmnhWaMvJq/i86YY5GlJP3uJW19KC5Tzq4C",
+                "EQCmGW-z-UL00FmnhWaMvJq_i86YY5GlJP3uJW19KC5Tzq4C",
+            ),
+        ] {
+            assert_eq!(spelling_of(value).unwrap(), spelling);
+        }
+        let invalid = AddressError::Invalid { chain: CHAIN };
+        let wrong_network = AddressError::WrongNetwork { chain: CHAIN };
+        for (value, refusal, what) in [
+            ("EQIcIZpPoMnWXd8FbC1KaLtcyIgVUlwsbFK_3P6f5uf_YyzoE", invalid, "49 characters"),
+            ("EQIcIZpPoMnWXd8FbC1KaLtcyIgVUlwsbFK_3P6f5uf_YyE", invalid, "47 characters"),
+            ("EQIcIZpPoMnWXd8FbC1KaLtcyIgVUlwsbFK_3P6f5uf_Yyw=", invalid, "padding"),
+            (
+                "1:0ccd5119f27f7fe4614476c34f7e5e93c7ae098e577cf2012f8b8043165cb809",
+                wrong_network,
+                "workchain 1",
+            ),
+            ("EQEMzVEZ8n9_5GFEdsNPfl6Tx64Jjld88gEvi4BDFly4CSyl", wrong_network, "workchain 1"),
+            (
+                "-2:e0e98cfcf743292298ad9e379a3c2e6401797b9cbfc0fe98b4e14fd0ce07ecdf",
+                wrong_network,
+                "workchain -2",
+            ),
+            ("Ef7g6Yz890MpIpitnjeaPC5kAXl7nL_A_pi04U_Qzgfs3-Cj", wrong_network, "workchain -2"),
+            ("MwCKhieGGl3ZbJ2zzggHsSLaXtRzk0znVopbSxw2HLsorsn8", invalid, "tag 0x33"),
+            ("swCKhieGGl3ZbJ2zzggHsSLaXtRzk0znVopbSxw2HLsornJ2", invalid, "tag 0xb3"),
+            ("EQCKhieGGl3ZbJ2zzggHsSLaXtRzk0znVopbSxw2HLsormVH", invalid, "swapped checksum"),
+            ("EQCKhieGGl3ZbJ2zzggHsSLaXtRzk0znVopbSxw2HLsorpcF", invalid, "wrong checksum"),
+        ] {
+            assert_eq!(spelling_of(value), Err(refusal), "{what}: {value}");
+        }
+    }
+
+    /// The `parseTonDeeplink` table of mytonwallet's `util/deeplink/index.test.ts`.
+    #[test]
+    fn a_link_names_its_token_its_comment_and_when_it_ends() {
+        const RECIPIENT: &str = "EQAIsixsrb93f9kDyplo_bK5OdgW5r0WCcIJZdGOUG1B282S";
+        const TETHER: &str = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
+        const PAYLOAD: &str = "te6ccgEBAQEANwAAaV0r640BleSq4Ql3m5OrdlSApYTNRMdDGUFXwTpwZ1oe1G8cPlS_Zym8CwoAdO4mWSned-Fg";
+        let request =
+            |query: &str| payment_request(&format!("ton://transfer/{RECIPIENT}?amount=1&{query}"));
+        let coin = PaymentRequest::to(RECIPIENT).of_coin(Some(Amount::from_base_units(1)));
+        let token = PaymentRequest {
+            asset: Some(RequestedAsset::Token { contract: TETHER.to_owned() }),
+            ..coin.clone()
+        };
+        let comment = Some(String::from("My Wallet"));
+        for (query, wanted) in [
+            (String::new(), coin.clone()),
+            (
+                String::from("exp=2147483647"),
+                PaymentRequest { expires_at_unix_secs: Some(2_147_483_647), ..coin.clone() },
+            ),
+            (String::from("text=My Wallet"), PaymentRequest { comment: comment.clone(), ..coin }),
+            (format!("jetton={TETHER}"), token.clone()),
+            (format!("jetton={TETHER}&text=My Wallet"), PaymentRequest { comment, ..token }),
+        ] {
+            assert_eq!(request(&query), Ok(wanted), "{query}");
+        }
+        for query in [
+            format!("bin={PAYLOAD}"),
+            format!("text=My Wallet&bin={PAYLOAD}"),
+            format!("jetton={TETHER}&bin={PAYLOAD}"),
+            String::from("text=My Wallet&other=1"),
+        ] {
+            assert_eq!(
+                request(&query),
+                Err(AddressError::UnsupportedRequest { chain: CHAIN }),
+                "{query}"
+            );
+        }
     }
 }

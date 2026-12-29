@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use jelly_core::EndpointLabel;
@@ -41,6 +41,7 @@ pub(crate) struct RpcSocket {
     inner: Arc<Inner>,
     outgoing: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU64,
+    batches_at_once: AtomicUsize,
     _tasks: JoinSet<()>,
 }
 
@@ -52,7 +53,14 @@ impl RpcSocket {
         let mut tasks = JoinSet::new();
         tasks.spawn(read_loop(reader, Arc::clone(&inner)));
         tasks.spawn(write_loop(writer, queue, Arc::clone(&inner)));
-        Self { inner, outgoing, next_id: AtomicU64::new(1), _tasks: tasks }
+        // At 50 outstanding requests for a transaction, Fulcrum by default stops reading the socket
+        // for 200 ms.
+        let batches_at_once = AtomicUsize::new(2);
+        Self { inner, outgoing, next_id: AtomicU64::new(1), batches_at_once, _tasks: tasks }
+    }
+
+    pub(crate) fn send_one_batch_at_a_time(&self) {
+        self.batches_at_once.store(1, Ordering::Relaxed);
     }
 
     pub(crate) fn label(&self) -> &EndpointLabel {
@@ -94,9 +102,7 @@ impl RpcSocket {
         params: &[P],
     ) -> Result<Vec<Result<T, ElectrumError>>, ElectrumError> {
         let mut results = Vec::with_capacity(params.len());
-        // No more than two batches at once. At 50 outstanding requests for a transaction, Fulcrum by
-        // default stops reading the socket for 200 ms.
-        for pair in params.chunks(2 * MAX_BATCH) {
+        for pair in params.chunks(self.batches_at_once.load(Ordering::Relaxed) * MAX_BATCH) {
             let (first, second) = pair.split_at(pair.len().min(MAX_BATCH));
             let (first, second) = join!(self.answers(method, first), self.answers(method, second));
             for answer in first?.into_iter().chain(second?) {
@@ -521,5 +527,16 @@ mod tests {
         let _first = inner.register(Method::GetHistory, 4, vec![4, 5]).unwrap();
         let _second = inner.register(Method::ListUnspent, 6, vec![6, 7]).unwrap();
         inner.deliver(line.as_bytes()).expect_err("either batch can be meant");
+    }
+
+    #[test]
+    fn a_request_from_the_server_is_ignored_unless_it_takes_the_id_of_a_call() {
+        let request =
+            |id: u64| format!(r#"{{"id":{id},"method":"blockchain.block.header","params":[999]}}"#);
+        let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
+        let mut call = inner.register(Method::GetHistory, 1, vec![1]).unwrap();
+        inner.deliver(request(9).as_bytes()).expect("nobody waits for it");
+        call.try_recv().expect_err("the call is still waiting");
+        inner.deliver(request(1).as_bytes()).expect_err("it has neither a result nor an error");
     }
 }

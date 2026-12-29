@@ -1,4 +1,5 @@
-use jelly_keypair::{Secp256k1Key, keccak256};
+use jelly_keypair::{Secp256k1Key, keccak256, verification_context};
+use secp256k1::{Message, XOnlyPublicKey, schnorr};
 
 /// The RLP signing data of EIP-155's worked example. Hashing it here, not pinning the
 /// digest, also tests [`keccak256`].
@@ -51,6 +52,27 @@ fn every_signature_is_low_s() {
             );
         }
     }
+}
+
+/// The first key path spend of BIP-341's wallet test vectors. The output it spends has no script
+/// tree.
+#[test]
+fn a_taproot_signature_spends_the_output_of_an_internal_key() {
+    let key = secp256k1_key("6b973d88838f27366ed61c9ad6367663045cb456e28335c109e30717ae0c6baa");
+    let output_key: XOnlyPublicKey =
+        "53a1f6e454df1aa2776a2814a721372d6258050de330b3c6d10ee8f4e0dda343"
+            .parse()
+            .expect("a public key");
+    let digest = keccak256(b"any digest");
+    let mut signatures = [[0; 64]; 2];
+    for signature in &mut signatures {
+        *signature = key.sign_taproot_key_spend(&digest).expect("random bytes");
+        let signature = schnorr::Signature::from_slice(signature).expect("a signature");
+        verification_context()
+            .verify_schnorr(&signature, &Message::from_digest(digest), &output_key)
+            .expect("the tweaked key signed it");
+    }
+    assert_ne!(signatures[0], signatures[1], "the nonce is not the digest's alone");
 }
 
 #[test]

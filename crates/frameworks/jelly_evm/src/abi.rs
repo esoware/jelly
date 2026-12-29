@@ -241,6 +241,7 @@ mod tests {
         assert_eq!(hex::encode(IERC20::transferCall::SELECTOR), "a9059cbb");
         assert_eq!(hex::encode(IMulticall3::aggregate3Call::SELECTOR), "82ad56cb");
         assert_eq!(hex::encode(IMulticall3::getEthBalanceCall::SELECTOR), "4d2301cc");
+        assert_eq!(hex::encode(IMulticall3::getCurrentBlockTimestampCall::SELECTOR), "0f28c97d");
         assert_eq!(
             hex::encode(TRANSFER_TOPIC),
             "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -262,6 +263,45 @@ mod tests {
              0000000000000000000000005041ed759dd4afc3a72b8192c143f72f4724081a\
              00000000000000000000000000000000000000000000000000000000000f4240"
         );
+    }
+
+    /// `transfer` and `transferFrom` as `MetaMask`'s recipient tests spell them.
+    #[test]
+    fn calls_that_move_tokens_or_let_others_move_them_decode_to_whom_they_name() {
+        const FROM: &str = "0987654321098765432109876543210987654321";
+        const TO: &str = "1234cccccccccccccccccccccccccccccccc9abc";
+        const HUNDRED: &str = "0000000000000000000000000000000000000000000000000000000000000064";
+        let named = |calldata: &[u8]| {
+            let (kind, from, to, value) = match decode_token_call(calldata)? {
+                TokenCall::transfer(call) => ("transfer", None, call.to, call.value),
+                TokenCall::transferFrom(call) => ("transfer", Some(call.from), call.to, call.value),
+                TokenCall::approve(call) => ("approval", None, call.spender, call.value),
+                TokenCall::setApprovalForAll(call) => {
+                    ("approval for all", None, call.operator, U256::from(call.approved))
+                }
+            };
+            Some((kind, from.map(hex::encode), hex::encode(to), value))
+        };
+        let word = |text: &str| format!("{text:0>64}");
+        for (text, kind, from, value) in [
+            (format!("a9059cbb{}{HUNDRED}", word(TO)), "transfer", None, 100),
+            (format!("23b872dd{}{}{HUNDRED}", word(FROM), word(TO)), "transfer", Some(FROM), 100),
+            (format!("095ea7b3{}{HUNDRED}", word(TO)), "approval", None, 100),
+            (format!("a22cb465{}{}", word(TO), word("1")), "approval for all", None, 1),
+        ] {
+            let expected = (kind, from.map(str::to_owned), TO.to_owned(), U256::from(value));
+            let data = hex::decode(&text).expect("hex");
+            assert_eq!(named(&data), Some(expected.clone()), "{text}");
+            for length in 0..data.len() {
+                assert_eq!(named(&data[..length]), None, "{length} bytes of {text}");
+            }
+            let trailed = [data.clone(), vec![0xff; 40]].concat();
+            assert_eq!(named(&trailed), Some(expected), "a contract ignores the rest");
+            let mut dirty = data;
+            dirty[4] = 1;
+            assert_eq!(named(&dirty), None, "a byte above the address in {text}");
+        }
+        assert_eq!(named(&hex::decode("d0e30db0").expect("hex")), None);
     }
 
     #[test]
@@ -305,6 +345,25 @@ mod tests {
         assert_eq!(decode_label(&word).as_deref(), Some("MKR"));
         for unreadable in [&[][..], &[0xff; 32], &[1; 20]] {
             assert_eq!(decode_label(unreadable), None);
+        }
+    }
+
+    /// The mainnet answers of MATIC and MKR that `MetaMask`'s ERC-20 tests record. A proxy without
+    /// the function answers nothing.
+    #[test]
+    fn a_recorded_symbol_reads_in_either_shape() {
+        for (answered, symbol) in [
+            (
+                "0000000000000000000000000000000000000000000000000000000000000020\
+                 0000000000000000000000000000000000000000000000000000000000000005\
+                 4d41544943000000000000000000000000000000000000000000000000000000",
+                Some("MATIC"),
+            ),
+            ("4d4b520000000000000000000000000000000000000000000000000000000000", Some("MKR")),
+            ("", None),
+        ] {
+            let answered = hex::decode(answered).expect("hex");
+            assert_eq!(decode_label(&answered).as_deref(), symbol);
         }
     }
 

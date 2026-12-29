@@ -88,7 +88,7 @@ pub(crate) fn decode_label(returned_hex: &str) -> Option<String> {
         return Some(text);
     }
     let word = str::from_utf8(returned.get(..WORD_BYTES)?).ok()?;
-    Some(word.trim_end_matches('\0').to_owned())
+    word.split('\0').next().map(str::to_owned)
 }
 
 fn returned(text: &str) -> Option<Vec<u8>> {
@@ -120,11 +120,22 @@ mod tests {
     }
 
     #[test]
-    fn a_label_is_read_as_text_or_as_a_padded_word() {
+    fn bug_a_label_is_read_as_text_or_as_a_padded_word_and_nonsense_as_nothing() {
         let word = |label: &str| format!("{:0<64}", hex::encode(label));
-        let text = [format!("{:064x}{:064x}", 32, 10), word("Tether USD")].concat();
-        assert_eq!(decode_label(&text).as_deref(), Some("Tether USD"));
-        assert_eq!(decode_label(&word("MKR")).as_deref(), Some("MKR"));
+        let number = |value: u32| format!("{value:064x}");
+        let text = [number(32), number(10), word("Tether USD")].concat();
+        for (returned, label) in [
+            (text, "Tether USD"),
+            (word("MKR"), "MKR"),
+            (word("Legacy Token"), "Legacy Token"),
+            (word("LEG"), "LEG"),
+            ("00".repeat(32), ""),
+            ("00".repeat(40), ""),
+            (number(4_096), ""),
+            ([number(32), number(4_096)].concat(), ""),
+        ] {
+            assert_eq!(decode_label(&returned).unwrap_or_default(), label, "{returned}");
+        }
     }
 
     #[test]

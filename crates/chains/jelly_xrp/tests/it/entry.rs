@@ -19,26 +19,81 @@ struct Derived {
     address: String,
 }
 
-fn vectors() -> Vectors {
+fn vectors() -> Vec<Vectors> {
     serde_json::from_str(include_str!("../vectors/addresses.json")).expect("the vectors parse")
 }
 
 #[test]
 fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() {
-    let suite = vectors();
-    let seed = Seed::from_boxed(hex::decode(&suite.seed).unwrap().try_into().unwrap());
-    for row in &suite.derived {
-        let material =
-            seed.key_material_at(SPEC.key_kind, &parse_path(&row.path).unwrap()).unwrap();
-        assert_eq!(ENTRY.address(&material, None).unwrap(), row.address, "{}", row.path);
-        assert_eq!(ENTRY.export_key(&material).unwrap().as_str(), row.secret, "{}", row.path);
+    for suite in vectors() {
+        let seed = Seed::from_boxed(hex::decode(&suite.seed).unwrap().try_into().unwrap());
+        for row in &suite.derived {
+            let material =
+                seed.key_material_at(SPEC.key_kind, &parse_path(&row.path).unwrap()).unwrap();
+            assert_eq!(ENTRY.address(&material, None).unwrap(), row.address, "{}", row.path);
+            assert_eq!(ENTRY.export_key(&material).unwrap().as_str(), row.secret, "{}", row.path);
+        }
+        assert_eq!(SPEC.default_path.replace("{index}", "0"), suite.derived[0].path);
     }
-    assert_eq!(SPEC.default_path.replace("{index}", "0"), suite.derived[0].path);
+}
+
+#[derive(Deserialize)]
+struct XAddresses {
+    published: Vec<XAddress>,
+    malformed: Malformed,
+}
+
+#[derive(Deserialize)]
+struct XAddress {
+    classic: String,
+    tag: Option<u32>,
+    mainnet: String,
+    testnet: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Malformed {
+    hidden_tag: String,
+    tag_of_64_bits: String,
+    prefix: String,
+    checksum: String,
+}
+
+#[test]
+fn x_addresses_carry_the_account_and_tag_other_wallets_read_in_them() {
+    let XAddresses { published, malformed } =
+        serde_json::from_str(include_str!("../vectors/x_addresses.json")).unwrap();
+    assert_eq!(published.len(), 25);
+    for row in &published {
+        let request = match row.tag {
+            Some(tag) => format!("xrpl:{}?dt={tag}", row.classic),
+            None => row.classic.clone(),
+        };
+        let canonical = if row.tag.is_some() { &row.mainnet } else { &row.classic };
+        for spelling in [&request, &row.mainnet] {
+            let address = ENTRY.validate_address(spelling).unwrap();
+            assert_eq!(address.value(), canonical, "{spelling}");
+        }
+        if let Some(testnet) = &row.testnet {
+            let wrong_network = AddressError::WrongNetwork { chain: ChainId::Xrp };
+            assert_eq!(ENTRY.validate_address(testnet), Err(wrong_network), "{testnet}");
+        }
+    }
+    let invalid = AddressError::Invalid { chain: ChainId::Xrp };
+    let checksum = AddressError::Checksum { chain: ChainId::Xrp };
+    for (value, refusal) in [
+        (malformed.hidden_tag, invalid),
+        (malformed.tag_of_64_bits, invalid),
+        (malformed.prefix, invalid),
+        (malformed.checksum, checksum),
+    ] {
+        assert_eq!(ENTRY.validate_address(&value), Err(refusal), "{value}");
+    }
 }
 
 #[test]
 fn an_exported_key_imports_to_the_same_address_with_or_without_a_prefix() {
-    for row in vectors().derived {
+    for row in vectors().into_iter().flat_map(|suite| suite.derived) {
         for input in [row.secret.clone(), format!(" 0x{} ", row.secret.to_uppercase())] {
             assert_eq!(ENTRY.recognize_key(&input), Some("32-byte hex key"));
             let imported = ENTRY.import_key(&input, None).unwrap();
@@ -51,21 +106,55 @@ fn an_exported_key_imports_to_the_same_address_with_or_without_a_prefix() {
 }
 
 /// `ripple-keypairs`' `test/fixtures/api.json`.
+const SEED: &str = "sp5fghtJtpUorTwvof1NpDXAzNwf5";
+const SEED_KEY: &str = "00D78B9735C3F26501C7337B8A5727FD53A6EFDBC6AA55984F098488561F985E23";
+const SEED_ADDRESS: &str = "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1";
+const ED25519_SEED: &str = "sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r";
+const ED25519_KEY: &str = "EDB4C4E046826BD26190D09715FC31F4E6A728204EADD112905B08B14B7F15C4F3";
+/// The family seed `secret-numbers`' `test/api.test.ts` gives for its secret numbers.
+const NUMBERS_SEED: &str = "sswpWwri7Y11dNCSmXdphgcoPZk3y";
+const NUMBERS_KEY: &str = "005122B2127B4635FEE7D242FA6EC9B02B611C04494D0D7D49764374D90C8BC8D3";
+const NUMBERS_ADDRESS: &str = "rfqJsRLLmr7wdWnEzW1mP6AVaPSdzmso9Z";
+
 #[test]
-fn bug_a_family_seed_and_a_prefixed_key_open_the_account_they_publish() {
-    const SEED: &str = "sp5fghtJtpUorTwvof1NpDXAzNwf5";
-    const KEY: &str = "00D78B9735C3F26501C7337B8A5727FD53A6EFDBC6AA55984F098488561F985E23";
-    for (input, format) in [(SEED, "XRP family seed"), (KEY, "32-byte hex key")] {
-        assert_eq!(ENTRY.recognize_key(input), Some(format));
-        let imported = ENTRY.import_key(input, None).unwrap().material;
-        let address = ENTRY.address(&imported, None).unwrap();
-        assert_eq!(address, "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1");
-        assert_eq!(ENTRY.export_key(&imported).unwrap().to_uppercase(), KEY[2..]);
+fn bug_the_secrets_xrp_wallets_give_out_open_the_accounts_they_publish() {
+    for (input, format, key, address) in [
+        (SEED, "XRP family seed", SEED_KEY, SEED_ADDRESS),
+        (SEED_KEY, "32-byte hex key", SEED_KEY, SEED_ADDRESS),
+        (NUMBERS_SEED, "XRP family seed", NUMBERS_KEY, NUMBERS_ADDRESS),
+        (NUMBERS_KEY, "32-byte hex key", NUMBERS_KEY, NUMBERS_ADDRESS),
+    ] {
+        let input = format!(" {input}\n");
+        assert_eq!(ENTRY.recognize_key(&input), Some(format));
+        let imported = ENTRY.import_key(&input, None).unwrap().material;
+        assert_eq!(imported.kind(), KeyKind::Secp256k1);
+        assert_eq!(ENTRY.address(&imported, None).unwrap(), address, "{input}");
+        let exported = ENTRY.export_key(&imported).unwrap();
+        assert_eq!(exported.to_uppercase(), key[2..], "an export is an ordinary key");
     }
-    let mistyped = ENTRY.import_key("sp5fghtJtpUorTwvof1NpDXAzNwf6", None).unwrap_err();
-    assert!(matches!(mistyped, KeyError::SecretChecksum), "{mistyped:?}");
-    let ed25519 = ENTRY.import_key("sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r", None).unwrap_err();
-    assert!(matches!(ed25519, KeyError::Ed25519Unsupported { .. }), "{ed25519:?}");
+}
+
+#[test]
+fn an_ed25519_secret_is_refused_and_never_read_as_another_account() {
+    assert_eq!(ENTRY.recognize_key(ED25519_SEED), Some("XRP family seed"));
+    let refused = ENTRY.import_key(ED25519_SEED, None).unwrap_err();
+    assert!(matches!(refused, KeyError::Ed25519Unsupported { chain: ChainId::Xrp }), "{refused:?}");
+    assert_eq!(ENTRY.recognize_key(ED25519_KEY), None);
+    assert!(matches!(ENTRY.import_key(ED25519_KEY, None), Err(KeyError::UnknownFormat)));
+}
+
+#[test]
+fn a_mistyped_secret_is_refused_without_quoting_it() {
+    for input in ["sp5fghtJtpUorTwvof1NpDXAzNwf6", "sEdSKaCy2JT7JaM7v95H9SxkhP9wS2s"] {
+        let refused = ENTRY.import_key(input, None).unwrap_err();
+        assert!(matches!(refused, KeyError::SecretChecksum), "{input}: {refused:?}");
+        assert_redacted("import_key", input, &refused);
+    }
+    // Another prefix of 33 bytes, and an address.
+    for input in [&SEED_KEY.replacen("00", "03", 1), SEED_ADDRESS] {
+        assert_eq!(ENTRY.recognize_key(input), None);
+        assert!(matches!(ENTRY.import_key(input, None), Err(KeyError::UnknownFormat)), "{input}");
+    }
 }
 
 #[test]

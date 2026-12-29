@@ -3,11 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use alloy::hex;
 use alloy::primitives::{Address, B256, U256};
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, WalletEvent,
+    Deadline, ScanStream, TokenId, TxCall, TxDetection, TxDirection, TxOutcome, WalletEvent,
     WatchedAddress,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances},
 };
@@ -1400,24 +1401,37 @@ async fn bug_a_pass_that_prices_a_long_op_stack_history_still_reports_its_balanc
     );
 }
 
+/// Since 1 November 2026 every free Etherscan key shares one pool of calls for Arbitrum One.
+const SPENT_POOL: &str = r#"{"status":"0","message":"NOTOK","result":"Community Free API limit reached. Resets 2026-06-24 12:00:00 UTC."}"#;
+
 #[tokio::test]
 async fn bug_a_service_with_nothing_left_to_give_leaves_the_history_to_logs_for_an_hour() {
     let history = FakeHistory::new();
-    history.refuse(
-        r#"{"status":"0","message":"NOTOK","result":"Max daily rate limit reached. 100000 day/limit"}"#,
-    );
-    let harness = Harness::new(Setup { history: Some(Arc::clone(&history)), ..Setup::default() });
+    history.refuse(SPENT_POOL);
+    let harness =
+        Harness::new(Setup { history: Some(Arc::clone(&history)), ..Setup::on(ARBITRUM) });
     harness.watch_owner().await.unwrap();
-    harness.node.quiet(&sheet(ETH));
-    for (minutes, reads) in [(0, 1), (59, 1), (1, 2)] {
-        harness.clock.advance(Duration::from_mins(minutes));
-        harness.sync().await.unwrap();
-        assert!(
-            !harness.node.calls_to(Method::GetLogs).is_empty(),
-            "a user without a key sees them"
-        );
-        assert_eq!(history.reads().len(), reads, "after {minutes} more minutes");
-    }
+    harness.node.quiet(&sheets_on(ARBITRUM, 1, ETH));
+    harness.sync().await.unwrap();
+    assert!(
+        !harness.node.calls_to(Method::GetLogs).is_empty(),
+        "a user without a key sees the token transfers, so one with a key should too"
+    );
+    assert_eq!(history.reads().len(), 1);
+
+    history.serve(&fixture("etherscan.json", "txlist"), &fixture("etherscan.json", "empty"));
+    history.accept();
+    harness.clock.advance(Duration::from_mins(59));
+    harness.sync().await.unwrap();
+    assert_eq!(history.reads().len(), 1, "it is left alone for a while");
+
+    harness.clock.advance(Duration::from_mins(1));
+    harness.drain();
+    harness.node.forget_calls();
+    harness.sync().await.unwrap();
+    assert!(history.reads().len() > 1, "then it is asked again");
+    assert!(!harness.records().is_empty(), "and lists what the logs left out");
+    assert!(harness.node.calls_to(Method::GetLogs).is_empty());
 }
 
 /// A deposit made directly at the bridge's portal names its sender on both layers.
@@ -1439,4 +1453,95 @@ async fn bug_coin_bridged_to_oneself_is_income() {
         (records[0].direction, records[0].amount.base_units()),
         (TxDirection::Incoming, ETH)
     );
+}
+
+#[tokio::test]
+async fn a_call_the_owner_made_is_named_when_it_gives_or_takes_a_permission() {
+    let usdc = TokenId::UsdcBase.contract();
+    let word = |text: &str| format!("{text:0>64}");
+    let approve =
+        |value: &str| format!("0x095ea7b3{}{}", word(PEER.trim_start_matches("0x")), word(value));
+    let row = |index: u8, from: &str, to: &str, value: u128, input: &str| {
+        serde_json::json!({
+            "blockNumber": "18000001",
+            "timeStamp": "1692000012",
+            "hash": format!("0x{}", hex::encode([index; 32])),
+            "from": from,
+            "to": to,
+            "value": value.to_string(),
+            "gasUsed": "46000",
+            "gasPrice": "1000000",
+            "isError": "0",
+            "input": input,
+        })
+    };
+    let cut = approve("64")[..60].to_owned();
+    let rows = [
+        row(1, OWNER, usdc, 0, &approve("64")),
+        row(2, OWNER, usdc, 0, &approve("0")),
+        row(3, OWNER, usdc, 0, &cut),
+        row(4, PEER, OWNER, ETH, &approve("64")),
+    ];
+    let txlist = serde_json::json!({ "status": "1", "message": "OK", "result": rows });
+    let history = FakeHistory::new();
+    history.serve(&txlist.to_string(), &fixture("etherscan.json", "empty"));
+    let harness = Harness::new(Setup { history: Some(history), ..Setup::on(ETHEREUM) });
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheets_on(ETHEREUM, 1, ETH));
+    harness.sync().await.unwrap();
+
+    let records = harness.records();
+    let call_of = |index: u8| {
+        let txid = format!("0x{}", hex::encode([index; 32]));
+        records.iter().find(|record| record.txid.value() == txid).expect("a record").call
+    };
+    assert_eq!(call_of(1), Some(TxCall::Approval), "{records:?}");
+    assert_eq!(call_of(2), Some(TxCall::Revocation));
+    assert_eq!(call_of(3), None, "a service cut it short");
+    assert_eq!(call_of(4), None, "a stranger's data says nothing about the owner");
+}
+
+/// A bot filter answers a proxy or Tor address this way.
+#[tokio::test]
+async fn bug_a_service_that_refuses_the_caller_leaves_the_history_to_logs() {
+    for status in ["403 Forbidden", "401 Unauthorized"] {
+        let service = LoopbackHttp::start(move |_| (status, String::from("<html>no</html>")))
+            .await
+            .expect("the loopback service starts");
+        let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]);
+        let node = FakeNode::new();
+        node.quiet(&sheet(ETH));
+        let clock = Arc::new(FakeClock::default());
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let adapter = EvmAdapter::builder(
+            ETHEREUM,
+            Arc::<FakeNode>::clone(&node),
+            cursors,
+            Arc::<FakeClock>::clone(&clock),
+        )
+        .history(Arc::new(EtherscanHistory::keyless(pool, ETHEREUM)))
+        .build();
+        let owner = watched(7, ChainId::Ethereum, OWNER);
+        adapter.set_watch_set(&[owner]).await.unwrap();
+        for _ in 0..2 {
+            let deadline = clock.deadline_in(Duration::from_secs(60));
+            adapter.sync(deadline, &FakeEventSink::new()).await.unwrap();
+        }
+        assert!(!node.calls_to(Method::GetLogs).is_empty(), "{status}: nothing else lists tokens");
+        assert_eq!(service.requests().len(), 1, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_sync_the_user_asked_for_reads_a_quiet_address_at_once() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    harness.sync().await.unwrap();
+    let before = history.reads().len();
+
+    harness.adapter.hurry();
+    harness.sync().await.unwrap();
+    assert_eq!(history.reads().len(), before + 2);
+    harness.sync().await.unwrap();
+    assert_eq!(history.reads().len(), before + 2, "one click is one read");
 }

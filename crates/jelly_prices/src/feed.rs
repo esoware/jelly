@@ -326,23 +326,66 @@ mod tests {
         assert_eq!(btc.as_of_unix_secs, harness.started_unix_secs);
     }
 
-    #[tokio::test]
-    async fn bug_one_unlisted_pair_costs_one_price() {
-        let unlisted = kraken_key(Ticker::of(Coin::Pol));
+    const UNKNOWN_PAIR: &str = r#"{"error":["EQuery:Unknown asset pair"],"result":{}}"#;
+
+    /// Kraken at a time when it no longer lists `pair`.
+    fn without(pair: &'static str) -> impl Fn(&QuoteRequest) -> Reply + Send + Sync {
         let script = everything_at("100.0");
-        let mut harness = harness(ScriptedFetch::new(move |request| {
-            if request.url().contains(unlisted) {
-                return Reply::Body(r#"{"error":["EQuery:Unknown asset pair"]}"#.to_owned());
+        move |request| {
+            if request.url().contains(pair) {
+                return Reply::Body(UNKNOWN_PAIR.to_owned());
             }
             let Reply::Body(body) = script(request) else { unreachable!("it always answers") };
-            Reply::Body(body.replace(unlisted, "OTHERUSD"))
-        }));
-        harness.poller.poll_once().await;
-        assert_eq!(harness.feed.snapshot().len(), PRICED_ASSETS - 1);
-        assert_eq!(harness.fetch.count(), 2);
+            Reply::Body(body.replace(pair, "OTHERUSD"))
+        }
+    }
 
-        harness.poller.poll_once().await;
+    #[tokio::test]
+    async fn bug_one_unlisted_pair_costs_one_price() {
+        for (coin, chain) in [(Coin::Gram, ChainId::Ton), (Coin::Pol, ChainId::Polygon)] {
+            let mut harness = harness(ScriptedFetch::new(without(kraken_key(Ticker::of(coin)))));
+            harness.poller.poll_once().await;
+            let snapshot = harness.feed.snapshot();
+            assert!(snapshot.get(BTC).is_some(), "{coin:?} silenced bitcoin");
+            assert_eq!(snapshot.get(AssetId::Native(chain)), None);
+            assert_eq!(snapshot.len(), PRICED_ASSETS - 1);
+            assert_eq!(harness.fetch.count(), 2);
+
+            harness.poller.poll_once().await;
+            assert_eq!(harness.fetch.count(), 3, "the pair that is gone was named again");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_kraken_no_longer_lists_costs_only_that_currency() {
+        let franc = kraken_rate_key(FiatCurrency::Chf).expect("a pair");
+        let mut harness = harness(ScriptedFetch::new(without(franc)));
+        for (currency, count) in [(FiatCurrency::Eur, PRICED_ASSETS), (FiatCurrency::Chf, 0)] {
+            harness.poller.poll_once().await;
+            harness.feed.set_currency(currency);
+            assert_eq!(harness.feed.snapshot().len(), count, "{currency:?}");
+        }
         assert_eq!(harness.fetch.count(), 3, "the pair that is gone was named again");
+    }
+
+    #[tokio::test]
+    async fn an_outage_kraken_reports_like_an_unlisted_pair_changes_no_request() {
+        let is_down = Arc::new(AtomicBool::new(true));
+        let script = everything_at("100.0");
+        let mut harness = harness(ScriptedFetch::new({
+            let is_down = Arc::clone(&is_down);
+            move |request| {
+                if is_down.load(Ordering::SeqCst) {
+                    return Reply::Body(r#"{"error":["EService:Unavailable"]}"#.to_owned());
+                }
+                script(request)
+            }
+        }));
+        assert!(harness.poller.poll_once().await.is_failure());
+        is_down.store(false, Ordering::SeqCst);
+        harness.poller.poll_once().await;
+        assert_eq!(harness.feed.snapshot().len(), PRICED_ASSETS, "a pair was left out");
+        assert_eq!(harness.fetch.count(), 3, "the pairs are still named");
     }
 
     #[tokio::test]

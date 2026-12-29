@@ -322,6 +322,18 @@ impl ContractResult {
         Self::parse(text.trim().to_ascii_uppercase().as_str()).unwrap_or(Self::Unclassified)
     }
 
+    /// java-tron has no name for a code newer than itself, and gives its number.
+    fn read(value: &Value) -> Self {
+        let Some(number) = value.as_u64() else {
+            return Self::classify(value.as_str().unwrap_or_default());
+        };
+        Self::ALL
+            .into_iter()
+            .zip(0..)
+            .find(|(_, at)| *at == number)
+            .map_or(Self::Unclassified, |(result, _)| result)
+    }
+
     pub(crate) const fn is_success(self) -> bool {
         matches!(self, Self::Success)
     }
@@ -344,7 +356,7 @@ pub(crate) struct TransactionInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct Receipt {
-    result: Option<String>,
+    result: Option<Value>,
 }
 
 impl TransactionInfo {
@@ -362,8 +374,10 @@ impl TransactionInfo {
 
     /// A native transfer's receipt has no result.
     pub(crate) fn result(&self) -> ContractResult {
-        match self.receipt.result.as_deref() {
-            Some(result) => ContractResult::classify(result),
+        let named = self.receipt.result.as_ref().map(ContractResult::read);
+        // What is left out reads as the default.
+        match named.filter(|result| *result != ContractResult::Default) {
+            Some(result) => result,
             None if self.result.as_deref() == Some("FAILED") => ContractResult::Unclassified,
             None => ContractResult::Success,
         }
@@ -440,30 +454,37 @@ mod tests {
         assert_eq!((funded.balance_sun(), funded.is_activated()), (7, true));
     }
 
+    /// The first row is from wallet-cli's `account-response.test.ts`.
     #[test]
-    fn a_stake_counts_whatever_it_is_for_and_a_loan_from_another_account_does_not() {
-        for (fields, expected) in [
-            (r#""frozenV2":[{"amount":1},{"type":"ENERGY","amount":2},{"type":"TRON_POWER"}]"#, 3),
-            (r#""unfrozenV2":[{"unfreeze_amount":16,"unfreeze_expire_time":1700000000001}]"#, 16),
+    fn a_stake_counts_whatever_it_is_for_and_a_missing_amount_is_zero() {
+        for (fields, staked_sun) in [
             (
-                r#""delegated_frozenV2_balance_for_bandwidth":3,"account_resource":{
-                    "delegated_frozenV2_balance_for_energy":5,"energy_usage":100}"#,
-                8,
+                r#""frozenV2":[{"amount":1},{"type":"ENERGY","amount":2},
+                    {"type":"TRON_POWER","amount":4},{"type":"OTHER","amount":8}],
+                    "unfrozenV2":[{"unfreeze_amount":16,"unfreeze_expire_time":1700000000001}]"#,
+                31,
             ),
+            (r#""frozenV2":[{},{"type":"ENERGY"},{"type":"TRON_POWER"}]"#, 0),
+            (r#""unfrozenV2":[{"unfreeze_amount":1},{"type":"ENERGY"}]"#, 1),
+            (r#""delegated_frozenV2_balance_for_bandwidth":3"#, 3),
+            (r#""account_resource":{"delegated_frozenV2_balance_for_energy":5}"#, 5),
+            (r#""frozen":[{"frozen_balance":7,"expire_time":1}]"#, 7),
+            (r#""account_resource":{"frozen_balance_for_energy":{"frozen_balance":9}}"#, 9),
+            (r#""tron_power":{"frozen_balance":11}"#, 11),
+            (r#""delegated_frozen_balance_for_bandwidth":13"#, 13),
+            (r#""account_resource":{"delegated_frozen_balance_for_energy":15}"#, 15),
             (
-                r#""frozen":[{"frozen_balance":7,"expire_time":1}],"account_resource":{
-                    "frozen_balance_for_energy":{"frozen_balance":9}}"#,
-                16,
-            ),
-            (
-                r#""acquired_delegated_frozenV2_balance_for_bandwidth":17,"allowance":21,
-                    "frozen_supply":[{"frozen_balance":5}]"#,
+                r#""acquired_delegated_frozenV2_balance_for_bandwidth":17,"account_resource":{
+                    "acquired_delegated_frozenV2_balance_for_energy":19}"#,
                 0,
             ),
+            (r#""allowance":21"#, 0),
+            (r#""frozen_supply":[{"frozen_balance":5}]"#, 0),
         ] {
             let body = format!(r#"{{"address":"{OWNER}","balance":100,{fields}}}"#);
             let account: Account = serde_json::from_str(&body).expect("an account");
-            assert_eq!((account.balance_sun(), account.staked_sun()), (100, expected), "{fields}");
+            assert_eq!(account.staked_sun(), staked_sun, "{fields}");
+            assert_eq!(account.balance_sun(), 100);
         }
     }
 
@@ -594,6 +615,57 @@ mod tests {
         let unmined: TransactionInfo =
             answered(Route::TransactionInfoById, "{}").decode().expect("decodes");
         assert_eq!(unmined.height(), None, "a transaction that is not mined has no block");
+    }
+
+    #[test]
+    fn a_receipt_fails_a_call_at_either_level_and_by_name_or_number() {
+        for (body, is_success) in [
+            (r#"{"receipt":{"result":"SUCCESS"}}"#, true),
+            (r#"{"receipt":{"result":"REVERT"}}"#, false),
+            (r#"{"result":"FAILED","receipt":{"result":"OUT_OF_ENERGY"}}"#, false),
+            (r#"{"result":"FAILED","receipt":{}}"#, false),
+            (r#"{"result":"FAILED","receipt":{"result":"DEFAULT"}}"#, false),
+            (r#"{"receipt":{"result":"DEFAULT"}}"#, true),
+            (r#"{"receipt":{}}"#, true),
+            (r#"{"receipt":{"result":17}}"#, false),
+            (r#"{"receipt":{"result":2}}"#, false),
+            (r#"{"receipt":{"result":1}}"#, true),
+            (r#"{"receipt":{"result":0}}"#, true),
+        ] {
+            let info: TransactionInfo =
+                answered(Route::TransactionInfoById, body).decode().expect("decodes");
+            assert_eq!(info.result().is_success(), is_success, "{body}");
+        }
+    }
+
+    /// java-tron's `Transaction.Result.contractResult`, numbered from zero.
+    #[test]
+    fn a_contract_result_is_the_same_by_its_name_and_by_the_protocols_number() {
+        let table = [
+            "DEFAULT",
+            "SUCCESS",
+            "REVERT",
+            "BAD_JUMP_DESTINATION",
+            "OUT_OF_MEMORY",
+            "PRECOMPILED_CONTRACT",
+            "STACK_TOO_SMALL",
+            "STACK_TOO_LARGE",
+            "ILLEGAL_OPERATION",
+            "STACK_OVERFLOW",
+            "OUT_OF_ENERGY",
+            "OUT_OF_TIME",
+            "JVM_STACK_OVER_FLOW",
+            "UNKNOWN",
+            "TRANSFER_FAILED",
+            "INVALID_CODE",
+        ];
+        assert_eq!(table.len() + 1, ContractResult::COUNT, "and one for a word none of them is");
+        for (number, name) in table.into_iter().enumerate() {
+            let result = ContractResult::classify(name);
+            assert_eq!(result.as_str(), name);
+            assert_eq!(ContractResult::read(&number.into()), result);
+        }
+        assert_eq!(ContractResult::read(&table.len().into()), ContractResult::Unclassified);
     }
 
     #[test]

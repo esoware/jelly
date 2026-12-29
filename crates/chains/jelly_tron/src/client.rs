@@ -291,15 +291,20 @@ impl TronClient {
         loop {
             let request =
                 Request::history(stream, address, order, page_rows, fingerprint.as_deref());
-            let page: Page = match self.node.call(&request).await {
+            let answer = match self.node.call(&request).await {
                 Err(TronError::Net(NetError::TooLarge { .. })) if page_rows > 1 => {
                     page_rows = (page_rows / 10).max(1);
                     fingerprint = None;
                     rows.clear();
                     continue;
                 }
-                answer => answer?.decode()?,
+                answer => answer?,
             };
+            let page: Page = answer.decode()?;
+            // `TronGrid` gives a fingerprint only if more rows follow.
+            if fingerprint.is_some() && page.data.is_empty() {
+                return Err(answer.unusable("history row"));
+            }
             fingerprint = page.fingerprint().map(str::to_owned);
             let is_last = fingerprint.is_none() || page.data.is_empty();
             rows.extend(page.rows());

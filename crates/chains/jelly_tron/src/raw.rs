@@ -347,6 +347,18 @@ mod tests {
         RawWire::decode(raw.as_slice()).expect("it decodes")
     }
 
+    /// java-tron's `Transaction.Contract.ContractType`.
+    #[test]
+    fn each_contract_has_the_number_and_the_name_the_protocol_gives_it() {
+        let table = [(1, "TransferContract"), (31, "TriggerSmartContract")];
+        assert_eq!(Contract::COUNT, table.len());
+        for (number, name) in table {
+            let contract = Contract::of_discriminant(number).expect("a contract");
+            assert_eq!((contract.discriminant(), contract.as_str()), (number, name));
+        }
+        assert_eq!(Contract::of_discriminant(54), None, "staking is not built here");
+    }
+
     #[test]
     fn a_rebuild_reproduces_the_recorded_mainnet_bytes_and_id() {
         let raw = transfer(&recorded_header(), &body(TRX_OWNER_HEX), &body(TRX_RECIPIENT_HEX), 7)

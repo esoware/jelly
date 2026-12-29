@@ -1,23 +1,30 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainId, Clock as _, CursorBytes,
-    CursorScope, CursorStore as _, Deadline, HeldReason, ScanStream, TokenId, TxDetection,
-    TxDirection, TxOutcome, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balance_updates, balances, records},
+    CursorScope, CursorStore as _, Deadline, HeldReason, KeyKind, ScanStream, TokenId, TxDetection,
+    TxDirection, TxOutcome, WalletEvent, WatchedAddress,
+    test_util::{
+        FakeClock, FakeEventSink, MemoryCursorStore, balance_updates, balances, key_material_of,
+        records,
+    },
 };
 use jelly_tron::{
-    Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
-    test_util::{OWNER, OWNER_KEY, RECIPIENT, TRX_OWNER, TRX_OWNER_HEX, TRX_RECIPIENT, USDT},
+    Answered, ENTRY, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
+    test_util::{
+        OWNER, OWNER_KEY, RECIPIENT, TRX_OWNER, TRX_OWNER_HEX, TRX_RECIPIENT, TRX_RECIPIENT_HEX,
+        USDT,
+    },
 };
 use tokio::time::sleep;
 
 use crate::common::{
     Answer, FakeNode, HISTORY_SWEEP, Harness, TOKEN_HISTORY, TRX, USDT_ASSET, account,
-    balances_only, base, fixture, funded, history_page, key_material, last_page, pass,
-    quiet_history, ready, request, sender, watched, watching_owner,
+    balances_only, base, clock_at_head, fixture, funded, history_page, key_material, last_page,
+    pass, quiet_history, ready, request, sender, transfer_row, txids, watched, watching_owner,
 };
 
 #[tokio::test]
@@ -175,6 +182,75 @@ async fn a_walk_goes_on_after_the_last_transaction_this_wallet_reported() {
 }
 
 #[tokio::test]
+async fn a_budget_that_ran_out_moves_the_walk_no_further_than_it_read() {
+    let rows: Vec<String> = [1_786_449_345_000, 1_786_500_000_000, 1_786_514_976_000]
+        .into_iter()
+        .enumerate()
+        .map(|(index, millis)| {
+            let txid = format!("{index:064x}");
+            transfer_row(&txid, millis, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5)
+        })
+        .collect();
+    let [oldest, unread, newest] = [0, 1, 2].map(|index| rows[index].as_str());
+    let fake = balances_only(TRX_OWNER)
+        .on(Route::NativeHistory, history_page(&[oldest, unread], Some("Fp1")))
+        .on_matching(
+            Route::NativeHistory,
+            "order_by=block_timestamp,desc",
+            history_page(&[newest, unread], Some("Fp2")),
+        )
+        .on_matching(
+            Route::NativeHistory,
+            "min_timestamp=1786449345001",
+            history_page(&[unread, newest], None),
+        )
+        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
+    let config = TronConfig { history_pages: 1, ..TronConfig::default() };
+    let harness = watching_owner(&fake, config).await;
+    for (expected, is_complete) in [(vec![0, 2], false), (vec![1], true)] {
+        let sink = FakeEventSink::new();
+        assert_eq!(pass(&harness, &sink).await.is_history_complete, is_complete);
+        let expected: Vec<String> = expected.iter().map(|index| format!("{index:064x}")).collect();
+        assert_eq!(txids(&records(&sink.drain())), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_history_is_written_out_page_by_page_and_closes_with_its_last_one() {
+    let row = |index: usize, millis: i64| {
+        transfer_row(&format!("{index:064x}"), millis, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5)
+    };
+    let [oldest, newest] = [row(0, 1_786_449_345_000), row(1, 1_786_514_976_000)];
+    let fake = balances_only(TRX_OWNER)
+        .on(Route::NativeHistory, history_page(&[&oldest, &newest], Some("Fp1")))
+        .on_matching(
+            Route::NativeHistory,
+            "min_timestamp=1786449345001",
+            history_page(&[&newest], None),
+        )
+        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
+    let config = TronConfig { history_pages: 1, ..TronConfig::default() };
+    let harness = watching_owner(&fake, config).await;
+
+    let sink = FakeEventSink::new();
+    let progress = pass(&harness, &sink).await;
+    assert!(!progress.is_history_complete, "a history still filling in is not synced");
+    assert!(
+        harness
+            .cursors
+            .load_scan(CursorScope::Address(4), ScanStream::TronTransfers)
+            .await
+            .unwrap()
+            .is_some(),
+        "the walk was written out"
+    );
+
+    let progress = pass(&harness, &sink).await;
+    assert!(progress.is_history_complete);
+    assert_eq!(records(&sink.drain()).len(), 2);
+}
+
+#[tokio::test]
 async fn an_empty_page_ends_history_even_with_a_fingerprint() {
     let fake = quiet_history(&balances_only(OWNER));
     for route in [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory] {
@@ -287,7 +363,19 @@ async fn one_address_that_will_not_answer_does_not_abort_the_pass() {
         !balances(&events).iter().any(|(id, _, _)| *id == 1),
         "the address that did not answer reports nothing rather than a confident zero"
     );
+    assert_eq!(harness.fake.count(Route::NativeHistory), 2, "both histories are read");
     assert!(events.iter().any(|event| matches!(*event, WalletEvent::SyncProgress(_))));
+}
+
+#[tokio::test]
+async fn bug_a_pass_in_which_no_account_answered_is_an_error() {
+    let fake = quiet_history(&balances_only(OWNER));
+    fake.always(Route::Account, Answer::Transport);
+    let harness = Harness::new(&fake);
+    harness.adapter.set_watch_set(&[watched(1, OWNER), watched(4, TRX_OWNER)]).await.unwrap();
+    let sink = FakeEventSink::new();
+    harness.adapter.sync(harness.deadline(), &sink).await.expect_err("no balance was read");
+    assert!(balances(&sink.drain()).is_empty());
 }
 
 #[tokio::test]
@@ -441,6 +529,143 @@ async fn bug_every_balance_shows_before_a_history_that_outlasts_the_pass() {
     assert_eq!(shown, [1, 1, 1, 4, 4, 4]);
 }
 
+/// Every request takes some time.
+#[derive(Debug)]
+struct Slow {
+    inner: Arc<FakeNode>,
+    clock: Arc<FakeClock>,
+    wallet: Duration,
+    history: Duration,
+}
+
+#[async_trait]
+impl TronNode for Slow {
+    async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        self.clock.advance(if request.route().is_indexer() { self.history } else { self.wallet });
+        self.inner.call(request).await
+    }
+
+    async fn broadcast(
+        &self,
+        preferred: &Request,
+        fallback: &Request,
+    ) -> Result<Answered, TronError> {
+        self.inner.broadcast(preferred, fallback).await
+    }
+}
+
+fn addresses(count: u8) -> Vec<WatchedAddress> {
+    let one = |id: u8| {
+        let key = key_material_of(KeyKind::Secp256k1, vec![id; 32]);
+        watched(id.into(), &ENTRY.address(&key, None).expect("a key has an address"))
+    };
+    (1..=count).map(one).collect()
+}
+
+#[tokio::test]
+async fn bug_every_balance_of_a_large_wallet_shows_before_any_history_is_read() {
+    let fake = quiet_history(&balances_only(OWNER));
+    fake.always(Route::Account, account(OWNER, 7));
+    let clock = Arc::new(clock_at_head());
+    let adapter = TronAdapter::new(
+        Arc::new(Slow {
+            inner: Arc::clone(&fake),
+            clock: Arc::clone(&clock),
+            wallet: Duration::from_secs(1),
+            history: Duration::from_secs(4),
+        }),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    let crowd = addresses(20);
+    adapter.set_watch_set(&crowd).await.unwrap();
+    let mut histories = Vec::new();
+    for pass in 1..=4 {
+        fake.forget_calls();
+        let sink = FakeEventSink::new();
+        // The head, TRX and two tokens of twenty addresses, and the three lists of five.
+        let deadline = clock.deadline_in(Duration::from_secs(1 + 20 * 3 + 5 * 3 * 4));
+        let progress = adapter.sync(deadline, &sink).await.unwrap();
+        assert_eq!(progress.is_history_complete, pass == 4, "pass {pass}");
+        let mut shown: Vec<i64> = balances(&sink.drain())
+            .into_iter()
+            .filter(|(_, asset, _)| *asset == TRX)
+            .map(|(address_id, ..)| address_id)
+            .collect();
+        shown.sort_unstable();
+        assert_eq!(shown, (1..=20).collect::<Vec<i64>>(), "pass {pass}");
+        let calls = fake.calls();
+        histories.extend(calls.into_iter().filter(|call| call.route.is_indexer()));
+    }
+    for (index, entry) in crowd.iter().enumerate() {
+        let read = &histories[index * 3..(index + 1) * 3];
+        assert!(
+            read.iter().all(|call| call.path.contains(entry.address.value())),
+            "each history is read once, from where the last pass stopped: {read:?}"
+        );
+    }
+    assert_eq!(histories.len(), 60);
+}
+
+/// At the pace of the shipped endpoints and the engine's budget for a pass, balances alone take up a
+/// pass from 200 addresses on, and from fewer with added tokens or slower answers.
+#[tokio::test]
+async fn bug_a_wallet_with_too_many_addresses_for_one_pass_still_reads_its_histories() {
+    let fake = sender()
+        .on(Route::Account, account(RECIPIENT, 7))
+        .on(Route::TransactionInfoById, Answer::body(r#"{"id":"aa","blockNumber":85304800}"#));
+    let clock = Arc::new(clock_at_head());
+    let adapter = TronAdapter::new(
+        Arc::new(Slow {
+            inner: Arc::clone(&fake),
+            clock: Arc::clone(&clock),
+            wallet: Duration::from_millis(200),
+            history: Duration::from_millis(200),
+        }),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    let mut crowd = addresses(240);
+    crowd.push(watched(1_000, OWNER));
+    adapter.set_watch_set(&crowd).await.unwrap();
+    let mut payment = request(TRX, RECIPIENT, 1_000_000);
+    payment.from_address_ids = vec![1_000];
+    let unsigned = adapter.build_tx(&payment).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    fake.forget_calls();
+
+    let mut shown = BTreeSet::new();
+    let sink = FakeEventSink::new();
+    // Three passes go once around, and the end of one can cut an address's lists short.
+    for pass in 1..=6 {
+        adapter.sync(clock.deadline_in(Duration::from_secs(120)), &sink).await.unwrap();
+        let events = sink.drain();
+        shown.extend(balances(&events).into_iter().map(|(address_id, ..)| address_id));
+        if pass == 3 {
+            assert_eq!(shown.len(), crowd.len(), "every balance within three passes");
+        }
+        if pass == 1 {
+            let landed = records(&events).iter().any(|record| record.txid == signed.txid);
+            assert!(landed, "a payment is followed up before anything else");
+        }
+        assert!(fake.count(Route::NativeHistory) > 0, "pass {pass} reads histories");
+    }
+    let calls = fake.calls();
+    for entry in &crowd {
+        let is_read = |route| {
+            calls
+                .iter()
+                .any(|call| call.route == route && call.path.contains(entry.address.value()))
+        };
+        for route in [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory] {
+            assert!(is_read(route), "{route} of address {}", entry.id);
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_empty_watch_set_is_a_complete_pass() {
     let harness = Harness::new(&funded(1));
@@ -533,6 +758,26 @@ async fn an_incoming_trc20_transfer_listed_before_its_receipt_is_placed_once_a_n
         "the transfer is reported in block 85304913 once a node has its receipt, because the \
          store keeps an unplaced report as pending for good: {heights:?}"
     );
+}
+
+#[tokio::test]
+async fn a_list_is_not_complete_while_a_row_of_its_last_page_is_unreported() {
+    let row = format!(
+        r#"{{"transaction_id":"{TOKEN_TXID}","token_info":{{"address":"{USDT}"}},
+            "block_timestamp":1786585800000,"from":"{TRX_OWNER}","to":"{TOKEN_HISTORY}",
+            "type":"Transfer","value":"1000000"}}"#
+    );
+    let fake = quiet_history(&balances_only(TOKEN_HISTORY))
+        .always(Route::TokenHistory, history_page(&[&row], None))
+        .on(Route::TransactionInfoById, Answer::Status(500))
+        .on(Route::TransactionInfoById, Answer::body(r#"{"blockNumber":85304900}"#));
+    let harness = Harness::new(&fake);
+    harness.adapter.set_watch_set(&[watched(9, TOKEN_HISTORY)]).await.unwrap();
+    let sink = FakeEventSink::new();
+    for is_complete in [false, true] {
+        assert_eq!(pass(&harness, &sink).await.is_history_complete, is_complete);
+    }
+    assert_eq!(txids(&records(&sink.drain())), [TOKEN_TXID]);
 }
 
 #[tokio::test]

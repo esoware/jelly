@@ -1,0 +1,32 @@
+{
+    "_source": "get_transaction_pool_hashes and get_transactions (pruned, with one id nobody holds) from a restricted mainnet node, 2026-12-28.",
+    "hashes": {
+        "credits": 0,
+        "status": "OK",
+        "top_hash": "",
+        "tx_hashes": ["fac19821f4b948094728a07f8727b33bf03dc60ba548fbc7da374a5b3efdae77"],
+        "untrusted": false
+    },
+    "transactions": {
+        "credits": 0,
+        "missed_tx": ["0101010101010101010101010101010101010101010101010101010101010101"],
+        "status": "OK",
+        "top_hash": "",
+        "txs": [
+            {
+                "as_hex": "",
+                "as_json": "",
+                "double_spend_seen": false,
+                "in_pool": true,
+                "prunable_as_hex": "",
+                "prunable_hash": "78b89b40cab3a1def4fb514283a51b508c42e02703122c2f33ce92c43fcc5e61",
+                "pruned_as_hex": "020001020010a0eca550839073a5830febe70dc138c8078cdd0fefeb019f2bee75c809d63e8102c708a205a00234f8cef5cb55e941c473dac9f74a618923d786dcf6cd94806472d4286f80803e03000354578157bfe8c47597be5bf8e345597be58956d70e248b87a648199c748118da720003da551f1c6a5058975a857fa83205f2a37f7a3f280f6cadd395be998526201e633c0003ac6c706bb43e640aa5fd74c8707da8f030dbdb98ba17402125b7153d61f0c036ec210164312598aade348b49de321e5ea05a719f4afdf6417b42ab78a73c68c14c533506a09d981422aa48c069e724fdd794549d33f77d6ad6193425f54ebe691f12d862083a396b131d7922a2dfbd3e59ed56c768062c731549918cb41e2f7e4ff6a05d927ab6485431c27ccfecd940d77d8c3eb6bf9f96ac0066df82772c9b179768840304ded25cf4b31b96c6bde606176129d11794e26dc17c0770eea33c",
+                "received_timestamp": 0,
+                "relayed": true,
+                "tx_hash": "fac19821f4b948094728a07f8727b33bf03dc60ba548fbc7da374a5b3efdae77"
+            }
+        ],
+        "txs_as_hex": [""],
+        "untrusted": false
+    }
+}

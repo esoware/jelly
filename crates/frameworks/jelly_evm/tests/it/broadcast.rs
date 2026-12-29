@@ -4,17 +4,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorStore, RawTx, RetryPolicy, SignedTx,
-    TxId, TxOutcome,
+    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorStore, ErrorCode, RawTx, RetryPolicy,
+    SignedTx, TxId, TxOutcome,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
 };
-use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, RpcCall};
+use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, PooledNode, RpcCall};
+use jelly_net::test_util::LoopbackHttp;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::{
     Answer, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, TIP, detail,
-    fixture, key_material, payment, pinned, quantity, receipt_for, sheet, watched,
+    fixture, http_pool, key_material, payment, pinned, quantity, receipt_for, sheet, watched,
 };
 
 #[tokio::test]
@@ -28,7 +29,8 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
 
     store.reservation_refusal().store(true, Ordering::SeqCst);
-    assert!(adapter.broadcast(&signed).await.is_err(), "the write before sending failed");
+    let error = adapter.broadcast(&signed).await.expect_err("the write before sending failed");
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
     assert!(node.calls_to(Method::SendRawTransaction).is_empty(), "so the bytes never left");
 
     store.reservation_refusal().store(false, Ordering::SeqCst);
@@ -49,6 +51,8 @@ async fn bug_a_send_that_was_reported_as_failed_never_goes_out_after_a_restart()
     restarted.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
     assert_eq!(restarted.adapter.in_flight(), 0);
 }
+
+const NONCE_TOO_LOW: &str = "nonce too low: next nonce 8, tx nonce 7";
 
 #[derive(Debug)]
 struct StoreFailsOnSend {
@@ -227,6 +231,26 @@ async fn bug_a_payment_no_endpoint_was_offered_frees_its_nonce_and_is_never_sent
     let failed = harness.adapter.broadcast(&signed).await.expect_err("nothing was sent");
     assert!(matches!(failed, ChainError::EndpointsDown { .. }), "{failed:?}");
     assert_eq!(harness.adapter.in_flight(), 0);
+    let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
+    let next = harness.adapter.build_tx(&request).await.unwrap();
+    assert_eq!(detail(&next.preview.details, "Nonce"), "7");
+
+    let stored = harness.stored_sent_set().await.expect("the released set was written");
+    let restored = Harness::new(Setup::default());
+    restored.seed_sent_set(stored).await;
+    restored.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    assert_eq!(restored.adapter.in_flight(), 0, "no later session sends it");
+}
+
+#[tokio::test]
+async fn a_payment_that_may_have_left_stays_followed_once_no_endpoint_is_up() {
+    let (harness, signed) = signed().await;
+    for answer in [Answer::Unreachable, Answer::Unsent] {
+        harness.node.on(Method::SendRawTransaction, answer);
+        let offered = harness.adapter.broadcast(&signed).await;
+        assert!(matches!(offered, Err(ChainError::Unresolved(_))), "{offered:?}");
+    }
+    assert_eq!(harness.stored_txids().await, [signed.txid.value()]);
 }
 
 #[tokio::test]
@@ -473,4 +497,101 @@ async fn bug_a_pass_never_sends_a_payment_whose_reservation_is_not_stored_yet() 
         "the sent set is saved before the bytes go out, since a crash or a failed write here \
          frees the nonce of a payment that is already on its way"
     );
+}
+
+#[derive(Debug)]
+struct BroadcastsElsewhere {
+    inner: Arc<FakeNode>,
+    sending: PooledNode,
+}
+
+#[async_trait]
+impl EvmNode for BroadcastsElsewhere {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.sending.broadcast(call).await
+    }
+}
+
+/// A gateway can send a node's refusal under an HTTP status of its own.
+#[tokio::test]
+async fn a_refusal_sent_under_an_http_error_status_still_decides_the_payment() {
+    for (message, is_released) in
+        [("insufficient funds for transfer", true), (NONCE_TOO_LOW, false)]
+    {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "error": { "code": -32_000, "message": message },
+        });
+        let service = LoopbackHttp::start(move |_| ("500 Internal Server Error", body.to_string()))
+            .await
+            .expect("a loopback service");
+        let pool = http_pool(ChainId::Ethereum, &[service.url()]);
+        let clock = Arc::new(FakeClock::default());
+        let sending = PooledNode::new(ETHEREUM, pool, Arc::<FakeClock>::clone(&clock))
+            .expect("a node over the service");
+        let node = FakeNode::new();
+        let asked = Arc::new(BroadcastsElsewhere { inner: Arc::clone(&node), sending });
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let (adapter, signed) = signed_payment(&node, asked, cursors, &clock).await;
+
+        let refused = adapter.broadcast(&signed).await;
+        assert_eq!(
+            matches!(refused, Err(ChainError::Rejected(_))),
+            is_released,
+            "{message}: {refused:?}"
+        );
+        assert_eq!(adapter.in_flight(), usize::from(!is_released), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_payment_whose_nonce_is_refused_as_used_is_kept_when_no_node_has_it_yet() {
+    for receipt in [Answer::ok("null"), Answer::Unreachable] {
+        let (harness, signed) = signed().await;
+        harness.node.on(Method::SendRawTransaction, Answer::refused(NONCE_TOO_LOW));
+        harness.node.on(Method::GetTransactionReceipt, receipt);
+
+        let refused = harness.adapter.broadcast(&signed).await;
+        assert!(
+            matches!(refused, Err(ChainError::Unresolved(_))),
+            "the node asked can trail the one that has it, and a user told that it failed pays \
+             again: {refused:?}"
+        );
+        assert_eq!(harness.stored_txids().await, [signed.txid.value()]);
+
+        let mut next = payment(PEER, 7);
+        next.nonce = None;
+        let next = harness.adapter.build_tx(&next).await.unwrap();
+        assert_eq!(
+            detail(&next.preview.details, "Nonce"),
+            "8",
+            "the node still counts seven, and its refusal says seven is spent"
+        );
+    }
+}
+
+/// An account another wallet delegated takes one pending transaction at a time.
+#[tokio::test]
+async fn bug_a_second_send_from_a_delegated_account_is_refused_and_not_sent_later() {
+    for message in [
+        "in-flight transaction limit reached for delegated accounts",
+        "gapped-nonce tx from delegated accounts",
+    ] {
+        let (harness, signed) = signed().await;
+        harness.node.on(Method::SendRawTransaction, Answer::refused(message));
+        let error = harness.adapter.broadcast(&signed).await.expect_err("a refusal");
+        assert!(
+            matches!(error, ChainError::Rejected(ref rejection)
+                if rejection.retry == RetryPolicy::DidNotLand),
+            "a user told that it may still go through pays again: {error:?}"
+        );
+        assert_eq!(harness.adapter.in_flight(), 0, "{message}");
+    }
 }

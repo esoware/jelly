@@ -560,9 +560,10 @@ mod tests {
     #[test]
     fn a_coin_with_no_positive_effective_value_is_not_a_candidate() {
         let scene = bitcoin_scene();
-        let coins = vec![confirmed(&scene.ours, 1, 500)];
-        assert!(ordered_candidates(&coins, TEN_PER_VB, Eligible::Trusted).is_empty());
-        assert_eq!(ordered_candidates(&coins, ONE_PER_VB, Eligible::Trusted).len(), 1);
+        // A P2WPKH input costs 680 at ten per virtual byte.
+        let coins = scene.coins(&[300, 680, 681]);
+        assert_eq!(ordered_candidates(&coins, TEN_PER_VB, Eligible::Trusted), coins[2..]);
+        assert_eq!(ordered_candidates(&coins, ONE_PER_VB, Eligible::Trusted).len(), 3);
     }
 
     #[test]
@@ -733,13 +734,24 @@ mod tests {
         let scene = bitcoin_scene();
         let mut coins = scene.coins(&[10_000, 10_000, 10_000]);
         coins.push(unconfirmed(&scene.ours, 10, 1_000_000));
-        coins.push(unconfirmed(&scene.ours, 11, 20_000));
-        let mut request = scene.selection(50_000, ONE_PER_VB);
+        coins.extend((20..60u8).map(|seed| unconfirmed(&scene.ours, seed, 10_000)));
+        let mut request = scene.selection(100_000, ONE_PER_VB);
         request.long_term_fee_rate = TEN_PER_VB;
 
         let selection = scene.select(&request, &coins).unwrap();
         let values: Vec<Amount> = selection.inputs.iter().map(Utxo::value).collect();
         assert_eq!(values, [units(1_000_000)]);
+    }
+
+    #[test]
+    fn bug_a_set_that_pays_to_the_last_unit_is_found() {
+        let scene = bitcoin_scene();
+        let coins = scene.coins(&[13_000, 8_000, 13_000]);
+        let mut request = scene.selection(15_462, FeeRate::from_sat_per_kwu(7_777));
+        request.long_term_fee_rate = ONE_PER_VB;
+        let selection = scene.select(&request, &coins).unwrap();
+        assert_eq!(selection.change, None, "{} in fees", selection.fee);
+        assert_eq!(selection.input_total(), units(21_000));
     }
 
     /// With an odd number of P2TR inputs the search's fee model runs 2 wu over what a
@@ -813,10 +825,11 @@ mod tests {
         let one_more = predict_weight(vec![UtxoScript::P2wpkh; spent + 1], [recipient]);
         assert!(selection.weight <= weight::MAX_STANDARD_WEIGHT, "{:?}", selection.weight);
         assert!(one_more > weight::MAX_STANDARD_WEIGHT, "{spent} coins left room for another");
-        assert!(selection.inputs.iter().all(|coin| coin.value() >= units(10_000 + 131)));
         let left_out = selection.left_out;
         assert_eq!(left_out.overflow_count, 1_600 - spent);
-        let expected: u64 = (0..(1_600 - spent) as u64).map(|vout| 10_000 + vout).sum();
+        let smallest = 0..(1_600 - spent) as u64;
+        assert!(selection.inputs.iter().all(|coin| coin.value() >= units(10_000 + smallest.end)));
+        let expected: u64 = smallest.map(|vout| 10_000 + vout).sum();
         assert_eq!(left_out.overflow, units(expected));
         assert_eq!(left_out.held, HeldCoins::default());
     }

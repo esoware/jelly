@@ -465,6 +465,30 @@ mod tests {
         assert_eq!(ledger.next_nonce(owner, 20), 20, "a node that moved on wins");
     }
 
+    /// The table of `MetaMask`'s nonce tracker.
+    #[test]
+    fn the_next_nonce_is_the_first_one_from_the_count_on_that_no_send_holds() {
+        let owner = address(1);
+        for (held_nonces, settled_to, count, next) in [
+            (3..=31, 0, 3, 32),
+            (6..=8, 0, 6, 9),
+            (0..=1, 0, 5, 5),
+            (0..=4, 0, 3, 5),
+            (64..=73, 0, 64, 74),
+            (5..=9, 0, 0, 0),
+            (100..=100, 10, 50, 50),
+            (12..=14, 12, 7, 15),
+        ] {
+            let mut ledger = Ledger::new();
+            ledger.settled_to.insert(owner, settled_to);
+            for nonce in held_nonces.clone() {
+                ledger.hold(held(owner, nonce, 1_000));
+            }
+            assert_eq!(ledger.next_nonce(owner, count), next, "{held_nonces:?} at {count}");
+        }
+        assert_eq!(Ledger::new().next_nonce(owner, 0), 0);
+    }
+
     #[test]
     fn a_slot_given_back_below_a_held_one_is_filled_first() {
         let mut ledger = Ledger::new();
@@ -541,6 +565,16 @@ mod tests {
         assert_eq!(ledger.watching().len(), 0, "nothing is watched before it is sent");
         ledger.mark_sent(txid);
         assert_eq!(ledger.watching(), vec![InFlight { txid, from: owner }]);
+    }
+
+    #[test]
+    fn a_signed_unsent_slot_does_not_become_available_to_another_build() {
+        let mut ledger = Ledger::new();
+        let owner = address(1);
+        ledger.record_signed(signed(owner, 5, 1_000, 3));
+        assert_eq!(ledger.next_nonce(owner, 5), 6);
+        ledger.mark_sent(txid_of(3));
+        assert_eq!(ledger.watching(), vec![InFlight { txid: txid_of(3), from: owner }]);
     }
 
     #[test]

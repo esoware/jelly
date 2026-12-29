@@ -29,21 +29,14 @@ pub(crate) enum BalanceRead {
 }
 
 impl BalanceRead {
-    fn call(self) -> RpcCall {
+    fn call(self, block: BlockNumberOrTag) -> RpcCall {
         match self {
-            Self::Native { owner } => {
-                RpcCall::new(Method::GetBalance, &(owner, BlockNumberOrTag::Latest))
-            }
+            Self::Native { owner } => RpcCall::new(Method::GetBalance, &(owner, block)),
             Self::Token { owner, token } => RpcCall::new(
                 Method::Call,
-                &(
-                    CallObject::read(token.address(), abi::balance_of_calldata(owner)),
-                    BlockNumberOrTag::Latest,
-                ),
+                &(CallObject::read(token.address(), abi::balance_of_calldata(owner)), block),
             ),
-            Self::Nonce { owner } => {
-                RpcCall::new(Method::GetTransactionCount, &(owner, BlockNumberOrTag::Latest))
-            }
+            Self::Nonce { owner } => RpcCall::new(Method::GetTransactionCount, &(owner, block)),
         }
     }
 
@@ -271,7 +264,7 @@ impl EvmClient {
                 "the aggregate balance read failed, falling back to a json-rpc batch"
             ),
         }
-        self.balances_by_batch(reads).await
+        self.balances_by_batch(reads, at).await
     }
 
     /// One call for every question, so a contract that answers some of them is still one answer.
@@ -387,22 +380,25 @@ impl EvmClient {
     async fn balances_by_batch(
         &self,
         reads: &[BalanceRead],
+        at: Option<u64>,
     ) -> Result<(Vec<Option<U256>>, u64), EvmError> {
+        let block = at.map_or(BlockNumberOrTag::Latest, BlockNumberOrTag::Number);
         let mut calls: Vec<RpcCall> = reads
             .iter()
             .map(|read| match *read {
-                BalanceRead::Token { .. } => read.call().or_unknown(),
-                BalanceRead::Native { .. } | BalanceRead::Nonce { .. } => read.call(),
+                BalanceRead::Token { .. } => read.call(block).or_unknown(),
+                BalanceRead::Native { .. } | BalanceRead::Nonce { .. } => read.call(block),
             })
             .collect();
-        calls.push(RpcCall::height(FIRST_SYNCED_BLOCK));
+        calls.push(RpcCall::height(at.unwrap_or(FIRST_SYNCED_BLOCK)));
         let answered = self.node.batch(&calls).await?;
         let rows = reads
             .iter()
             .enumerate()
             .map(|(index, read)| read.decode(&answered, index).ok())
             .collect();
-        Ok((rows, height_at(&answered, reads.len())?))
+        let height = at.map_or_else(|| height_at(&answered, reads.len()), Ok)?;
+        Ok((rows, height))
     }
 
     pub(crate) async fn fee_history(&self, blocks: u64) -> Result<FeeHistory, EvmError> {
@@ -423,16 +419,16 @@ impl EvmClient {
             // Counts the sender's executable mempool, so two sends in a row don't read the same
             // nonce.
             RpcCall::new(Method::GetTransactionCount, &(owner, BlockNumberOrTag::Pending)),
-            native_read.call(),
+            native_read.call(BlockNumberOrTag::Latest),
         ];
         if let Some((_, read)) = token_read {
-            calls.push(read.call());
+            calls.push(read.call(BlockNumberOrTag::Latest));
         }
         if let Some(blocks) = fee_history_blocks {
             calls.push(fee_history_call(blocks));
         }
         let mined_read = BalanceRead::Nonce { owner };
-        calls.push(mined_read.call());
+        calls.push(mined_read.call(BlockNumberOrTag::Latest));
 
         let answered = self.node.batch(&calls).await?;
         let nonce: U256 = answered.decode_at(0, Method::GetTransactionCount)?;

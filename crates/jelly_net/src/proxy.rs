@@ -602,6 +602,11 @@ mod tests {
             ("http=127.0.0.1:8080;https=127.0.0.1:8443", true),
             ("ftp://proxy.example", true),
             ("http://proxy.example:3128 ", true),
+            ("\"http://proxy.example:3128\"", true),
+            ("http:/proxy.example:3128", true),
+            ("socks5a://proxy.example:1080", true),
+            ("http://user:pass word@proxy.example:3128", true),
+            ("http://user:pass|word@proxy.example:3128", true),
             ("socks5h://127.0.0.1:9050", false),
             ("", false),
         ] {
@@ -612,6 +617,24 @@ mod tests {
             SystemRoute::of(&matcher),
             SystemRoute { tls: RouteKind::Direct, plaintext: RouteKind::Unreadable }
         );
+    }
+
+    /// From hyper-util's `win.rs`. Before 0.1.22 it takes the whole Windows setting for one address.
+    #[test]
+    fn bug_a_proxy_per_protocol_is_never_read_as_no_proxy() {
+        for (server, kind) in [
+            ("http=127.0.0.1:8080;https=127.0.0.1:8443", RouteKind::Direct),
+            ("http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:9050", RouteKind::Direct),
+            ("socks=127.0.0.1:9050", RouteKind::Unreadable),
+            ("ftp=127.0.0.1:21 SOCKS=127.0.0.1:9050", RouteKind::Direct),
+            ("us:e=r@127.0.0.1:3128", RouteKind::Proxy),
+            ("127.0.0.1:3128", RouteKind::Proxy),
+        ] {
+            let matcher = Matcher::builder().http(server).https(server).build();
+            let read = SystemRoute { tls: kind, plaintext: kind };
+            assert_eq!(SystemRoute::of(&matcher), read, "{server}");
+            assert_eq!(is_unread(server), kind == RouteKind::Direct, "{server}");
+        }
     }
 
     #[test]
@@ -706,10 +729,13 @@ mod tests {
 
     #[test]
     fn a_system_proxy_whose_address_is_no_url_is_never_bypassed_by_the_http_client() {
-        let matcher = Matcher::builder().all("http://proxy.1").build();
-        let destination = Url::parse("https://issuer.example/a.json").expect("a url");
-        let proxy = intercepted(&matcher, &destination).expect("a proxy that never answers");
-        assert_eq!(proxy.host_str(), Some("proxy.invalid"));
+        for address in ["http://proxy.1", "http://proxy.example:31280000"] {
+            let matcher = Matcher::builder().all(address).build();
+            let destination = Url::parse("https://issuer.example/a.json").expect("a url");
+            let proxy = intercepted(&matcher, &destination).expect("a proxy that never answers");
+            assert_eq!(proxy.host_str(), Some("proxy.invalid"), "{address}");
+            system(address).expect_err(address);
+        }
     }
 
     #[tokio::test]

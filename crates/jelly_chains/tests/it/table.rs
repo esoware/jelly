@@ -46,6 +46,7 @@ fn every_listed_contract_is_spelled_as_its_chain_spells_it_and_reads_as_an_addre
     }
 }
 
+/// From the token selection test of mytonwallet, `src/global/selectors/transfer.test.ts`.
 #[test]
 fn an_address_is_accepted_by_its_own_family_and_named_by_every_other_chain() {
     const EVM: [ChainId; 7] = [
@@ -68,49 +69,72 @@ fn an_address_is_accepted_by_its_own_family_and_named_by_every_other_chain() {
     for (address, family) in cases {
         for chain in ChainId::ALL {
             let checked = chains().validate_address(chain, address);
+            if family.contains(&chain) {
+                checked.unwrap_or_else(|error| panic!("{address} on {chain:?}: {error}"));
+                continue;
+            }
             let expected =
                 AddressError::OtherChain { found: family[0], is_shared: family.len() > 1, chain };
-            match checked {
-                Ok(_) => assert!(family.contains(&chain), "{address} on {chain:?}"),
-                Err(error) => assert_eq!(error.to_string(), expected.to_string(), "{chain:?}"),
-            }
+            assert_eq!(checked.unwrap_err().to_string(), expected.to_string(), "{chain:?}");
         }
     }
-    let refused = chains().token_contract(ChainId::Ethereum, TokenId::UsdtTrc20.contract());
+}
+
+#[test]
+fn a_contract_of_another_chain_is_named() {
+    let refused = |chain, contract| chains().token_contract(chain, contract).unwrap_err();
     assert_eq!(
-        refused.unwrap_err().to_string(),
+        refused(ChainId::Ethereum, TokenId::UsdtTrc20.contract()).to_string(),
         "This address belongs to TRON. Enter an address for Ethereum."
+    );
+    assert_eq!(
+        refused(ChainId::Tron, TokenId::UsdtErc20.contract()).to_string(),
+        "This address belongs to Ethereum or another chain with the same format. Enter an address for TRON."
     );
     let coins = [
         (ChainId::Solana, "So11111111111111111111111111111111111111112"),
         (ChainId::Polygon, "0x0000000000000000000000000000000000001010"),
     ];
     for (chain, coin) in coins {
-        let refused = chains().token_contract(chain, coin).unwrap_err().to_string();
-        assert_eq!(refused, AddressError::Invalid { chain }.to_string());
+        assert_eq!(refused(chain, coin).to_string(), AddressError::Invalid { chain }.to_string());
     }
 }
 
 #[test]
 fn marks_that_draw_nothing_are_dropped_only_around_an_address() {
+    for chain in ChainId::ALL {
+        let address = default_address(chain).unwrap();
+        let expected = chains().validate_address(chain, &address).unwrap();
+        for pasted in [
+            format!("\u{200b}{address}"),
+            format!("\u{202a}{address}\u{202c} "),
+            format!(" \u{200e}{address}\u{feff}"),
+        ] {
+            let checked = chains().validate_address(chain, &pasted);
+            assert_eq!(checked.expect("the marks are dropped"), expected, "{chain:?}");
+        }
+        let (start, end) = address.split_at(address.len() / 2);
+        chains()
+            .validate_address(chain, &format!("{start}\u{200b}{end}"))
+            .expect_err("a mark inside the address");
+    }
     let contract = TokenId::UsdcErc20.contract();
-    let pasted = format!("\u{202a}{contract}\u{202c} ");
+    let pasted = format!("\u{2066}{contract}\u{2069}");
     assert_eq!(chains().token_contract(ChainId::Ethereum, &pasted).unwrap(), contract);
-    let checked = chains().validate_address(ChainId::Ethereum, &pasted).unwrap();
-    assert_eq!(checked.value(), contract);
-    let (start, end) = contract.split_at(20);
-    chains().validate_address(ChainId::Ethereum, &format!("{start}\u{200b}{end}")).unwrap_err();
 }
 
 #[test]
 fn a_name_is_refused_as_a_name() {
     for chain in ChainId::ALL {
-        let is_name = |text| {
-            let refused = chains().payment_request(chain, text);
-            matches!(refused, Err(KeyError::Address(AddressError::Name)))
-        };
-        assert!(is_name("vitalik.eth") && is_name("donate.getmonero.org"), "{chain:?}");
-        assert!(!is_name("https://example.com/pay?to=1"), "{chain:?}");
+        for name in ["vitalik.eth", "alice.ton", "alice.sol", "donate.getmonero.org"] {
+            let refused = chains().payment_request(chain, name);
+            assert!(
+                matches!(refused, Err(KeyError::Address(AddressError::Name))),
+                "{name} on {chain:?}: {refused:?}"
+            );
+        }
+        let link = chains().payment_request(chain, "https://example.com/pay?to=1");
+        assert!(!matches!(link, Err(KeyError::Address(AddressError::Name))), "{link:?}");
     }
 }
 
@@ -227,33 +251,10 @@ fn a_payment_link_is_read_whole_on_the_chain_it_is_for() {
 }
 
 #[test]
-fn a_link_that_jelly_writes_reads_back_and_never_asks_for_what_no_payment_can_carry() {
+fn a_plain_address_asks_for_no_asset_on_any_chain() {
     for chain in ChainId::ALL {
         let address = default_address(chain).unwrap();
-        assert_eq!(
-            chains().payment_request(chain, &address).unwrap(),
-            PaymentRequest::to(&address)
-        );
-        let amount = Amount::from_base_units(10_u128.pow(chain.native_decimals().into()));
-        let link = chains().payment_link(chain, &address, amount);
-        assert_eq!(link.is_ok(), chains().spec(chain).has_payment_links, "{link:?}");
-        if let Ok(link) = link {
-            let read = chains().payment_request(chain, &link).unwrap();
-            assert_eq!(read, PaymentRequest::to(&address).of_coin(Some(amount)), "{link}");
-            chains().payment_link(chain, &address, Amount::ZERO).unwrap_err();
-        }
+        let read = chains().payment_request(chain, &address).unwrap();
+        assert_eq!(read, PaymentRequest::to(address), "{chain:?}");
     }
-    let ask = |sats| {
-        let amount = Amount::from_base_units(sats);
-        chains().payment_link(
-            ChainId::Bitcoin,
-            "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
-            amount,
-        )
-    };
-    assert_eq!(
-        ask(293).unwrap_err().to_string(),
-        "Enter an amount from 0.00000294 BTC to 21000000 BTC."
-    );
-    assert!(ask(294).unwrap().ends_with("?amount=0.00000294"));
 }

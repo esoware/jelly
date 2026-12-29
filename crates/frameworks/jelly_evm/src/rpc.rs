@@ -302,7 +302,7 @@ mod tests {
         let body = r#"{
             "transactionHash":"0x1f1a0a2f5568b22f6c1b539336ebe1c09b471df2c2097506feaa7275b747f676",
             "status":"0x1","gasUsed":"0x5208","effectiveGasPrice":"0x3b9aca00","l1Fee":"0x64",
-            "operatorFeeScalar":"0x1","operatorFeeConstant":"0xa"
+            "operatorFeeScalar":"0x1","operatorFeeConstant":"0xa","daFootprintGasScalar":"0x190"
         }"#;
         let receipt: Receipt = serde_json::from_str(body).expect("it decodes");
         assert_eq!(receipt.fee_wei(), Some(21_000_002_100_110));

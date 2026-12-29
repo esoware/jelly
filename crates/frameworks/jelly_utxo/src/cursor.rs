@@ -422,6 +422,7 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use jelly_core::ScriptKind;
+    use serde_json::Value;
 
     use super::*;
     use crate::fixtures::{BITCOIN, LITECOIN, confirmed, incoming, unconfirmed};
@@ -542,6 +543,86 @@ mod tests {
         // 0.5.0 wrote the digest too, and the shared ones, of which this has none.
         let released = [&CURSOR_VERSION.to_le_bytes(), &bytes[4..], &[0; 4]].concat();
         assert!(SyncCursor::decode(&released).expect("it still reads").matches(&history));
+    }
+
+    const RELEASED: &str = include_str!("../tests/vectors/released_cursors.json");
+
+    #[test]
+    fn a_cursor_a_released_version_wrote_says_what_it_said_there() {
+        let file: Value = serde_json::from_str(RELEASED).unwrap();
+        for version in ["0.4.0", "0.5.0"] {
+            let rows = file[version].as_array().unwrap();
+            let expected = [
+                ("settled", vec![(500_000, Some(799_900))], vec![Some(799_900)]),
+                ("misstated", vec![], vec![Some(799_900)]),
+                ("incoming", vec![(500_000, None)], vec![None]),
+                ("send", vec![(399_000, None)], vec![None, Some(799_900)]),
+                ("send_unlisted", vec![(500_000, Some(799_900))], vec![Some(799_900)]),
+                ("forged_pending", vec![(390_000, None)], vec![None, None, Some(799_900)]),
+                (
+                    "forged_mined",
+                    vec![(390_000, Some(799_998))],
+                    vec![None, Some(799_900), Some(799_998)],
+                ),
+                ("shared", vec![(60_000, Some(799_900))], vec![Some(799_900)]),
+                ("shared", vec![(70_000, Some(799_900))], vec![Some(799_900)]),
+            ];
+            assert_eq!(rows.len(), expected.len());
+            for (row, (name, coins, mut heights)) in rows.iter().zip(expected) {
+                assert_eq!(row["name"], name);
+                let bytes = hex::decode(row["cursor"].as_str().unwrap()).unwrap();
+                let cursor = SyncCursor::decode(&bytes).unwrap();
+                let held = cursor.coins().iter();
+                let held: Vec<(u64, Option<u32>)> =
+                    held.map(|coin| (to_u64(coin.value).unwrap(), coin.height)).collect();
+                assert_eq!(held, coins, "{version} {name}");
+                if version == "0.4.0" {
+                    heights.retain(Option::is_some);
+                }
+                let history = cursor.history();
+                let mut seen: Vec<Option<u32>> = history.iter().map(|item| item.height).collect();
+                seen.sort_unstable();
+                assert_eq!(seen, heights, "{version} {name}");
+                assert!(cursor.matches(&history), "{version} {name}");
+                assert_eq!(cursor.shared.is_empty(), version == "0.4.0" || name != "shared");
+                assert!(cursor.pending().iter().all(|tx| tx.unlisted_since.is_none()));
+                assert_eq!(SyncCursor::decode(&cursor.encode()), Some(cursor), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_cursor_of_an_older_version_is_still_partial() {
+        let mut older = SyncCursor::new(&[], &[entry(3, Some(TIP))], Vec::new()).encode();
+        older[4] = PARTIAL;
+        assert!(SyncCursor::decode(&older).expect("it reads").is_partial());
+        older[4] = DIGESTED;
+        assert!(SyncCursor::decode(&older).is_none(), "a digest has to follow");
+        older[4] = 3;
+        assert!(SyncCursor::decode(&older).is_none());
+    }
+
+    /// Servers order the entries within a block, and those in the mempool, as they like.
+    #[test]
+    fn only_a_whole_cursor_matches_and_only_the_history_it_was_read_from() {
+        let history = [entry(3, Some(TIP)), entry(4, Some(TIP)), entry(5, None)];
+        let mut reversed = history;
+        reversed.reverse();
+        let whole = SyncCursor::new(&[], &history, Vec::new());
+        assert!(whole.matches(&history) && whole.matches(&reversed));
+        for other in [
+            vec![history[0], history[1]],
+            vec![history[0], history[1], entry(5, Some(TIP))],
+            vec![history[0], history[1], entry(6, None)],
+            [history.as_slice(), &[entry(6, None)]].concat(),
+        ] {
+            assert!(!whole.matches(&other), "{other:?}");
+        }
+        for read in [&history[..], &[]] {
+            let cursor = SyncCursor::partial(&[], read, Vec::new());
+            assert!(!cursor.matches(read), "{cursor:?}");
+            assert_eq!(SyncCursor::decode(&cursor.encode()), Some(cursor));
+        }
     }
 
     #[test]

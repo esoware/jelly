@@ -137,8 +137,16 @@ async fn a_send_that_already_landed_is_never_answered_as_if_it_had_not_gone_out(
     let harness = Harness::new().await;
     let (_, signed) = harness.send(Some(1_000)).await;
     let landed = harness.tip + 1;
-    let chain = base_chain(harness.height).landed(landed, 1, &signed).run(landed + 1, 128, 1);
-    harness.node.serve(chain.finish());
+    let chain = || base_chain(harness.height).landed(landed, 1, &signed);
+    harness.node.serve(chain().finish());
+    harness.node.set_tip(landed);
+    harness.sync().await;
+    let left = account_balance(&harness.adapter, 0).total();
+    harness.adapter.broadcast(&signed).await.expect("a node takes what a block has");
+    harness.sync().await;
+    assert_eq!(account_balance(&harness.adapter, 0).total(), left, "the balance changes once");
+
+    harness.node.serve(chain().run(landed + 1, 128, 1).finish());
     harness.node.set_tip(landed + 128);
     harness.sync().await;
     assert_eq!(in_flight(&harness.adapter), 0, "the scan settled it");

@@ -120,16 +120,20 @@ async fn only_a_first_attempt_that_no_endpoint_took_ends_a_send() {
 async fn sends_from_several_addresses_load_once_each_and_oldest_first() {
     let store = Arc::new(MemoryCursorStore::new());
     let book = book_over(&store);
-    for (address_ids, name) in [(&[7][..], "a"), (&[3, 7], "b"), (&[3], "c")] {
+    for (address_ids, name) in [(&[7][..], "a"), (&[3, 7], "b"), (&[3], "c"), (&[7], "d")] {
         sign(&book, address_ids, name);
         book.submit(&signed(name), accepted).await.unwrap();
     }
+    let reversed = book_over(&store);
+    reversed.load(&[7, 3]).await.unwrap();
+    assert_eq!(names(&reversed), ["a", "b", "d", "c"]);
     let restarted = book_over(&store);
     restarted.load(&[3, 7]).await.unwrap();
-    assert_eq!(names(&restarted), ["a", "b", "c"]);
+    assert_eq!(names(&restarted), ["a", "b", "c", "d"]);
 
     restarted.retain(&[3]);
     assert!(restarted.settle(&signed("b").txid).await.unwrap());
+    assert!(!restarted.settle(&signed("b").txid).await.unwrap(), "it is already gone");
     assert_eq!((names(&restarted), stored(&store, 3).await), (vec!["c".into()], "c".into()));
 }
 
@@ -140,24 +144,31 @@ async fn an_unreadable_send_blocks_every_other_and_is_left_as_it_was() {
     let scope = CursorScope::Address(7);
     store.reserve(scope, Payment::SLOT, CursorBytes::copied(&[0xff])).await.unwrap();
     sign(&book, &[7], "held");
-    book.load(&[7]).await.unwrap_err();
-    book.ensure_readable().unwrap_err();
-    let held = book.submit(&signed("held"), accepted).await.unwrap_err();
-    assert!(matches!(held, ChainError::Internal { .. }), "{held:?}");
+    let never = async |_payment| unreachable!("every send is blocked");
+    for _ in 0..2 {
+        book.load(&[7]).await.unwrap_err();
+        book.ensure_readable().unwrap_err();
+        book.settle(&signed("held").txid).await.unwrap_err();
+    }
+    let held = book.submit(&signed("held"), never).await.unwrap_err();
+    assert!(matches!(held, ChainError::Internal { .. }), "it never left: {held:?}");
     assert_eq!(store.reserve_count(), 1, "nothing wrote over it");
 }
 
 #[tokio::test]
 async fn an_address_that_takes_one_payment_at_a_time_replaces_only_an_unsent_one() {
     let book = book_over(&Arc::new(MemoryCursorStore::new()));
-    let [first, second] = ["first", "second"].map(|name| Payment(name.to_owned()));
+    let [first, second, other] = ["first", "second", "other"].map(|name| Payment(name.to_owned()));
     assert!(book.hold_alone(7, first.clone()));
     assert!(book.hold_alone(7, second.clone()));
+    assert!(book.hold_alone(9, other));
+    assert_eq!(names(&book), ["second", "other"]);
     let gone = book.attach_signed(&first, &signed("first")).unwrap_err();
     assert!(matches!(gone, ChainError::Expired), "{gone:?}");
     book.attach_signed(&second, &signed("second")).unwrap();
     book.submit(&signed("second"), accepted).await.unwrap();
     assert!(!book.hold_alone(7, first));
+    book.attach_signed(&second, &signed("second")).expect_err("a sent one is not signed again");
     book.release_unsent(|_| true);
     assert_eq!(names(&book), ["second"]);
 }

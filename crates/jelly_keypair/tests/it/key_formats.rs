@@ -32,6 +32,15 @@ fn other_text_is_not_a_wif() {
     }
 }
 
+/// From Electrum-LTC's `electrum_ltc/tests/test_bitcoin.py`. Its checksum is valid and it ends in
+/// 0xcb.
+#[test]
+fn a_key_whose_compression_byte_is_not_one_is_not_a_wif() {
+    let text = "T35S1qU6BBimysGNP3HG2FbQg9Mox1UbMDgGw5vfsgJakYaq8SfU";
+    assert!(matches!(wif_decode(text), Err(KeyError::UnknownFormat)));
+    assert_eq!(wif_version(text), None);
+}
+
 #[test]
 fn a_wif_outside_the_curve_order_is_refused() {
     assert!(matches!(wif_decode(&wif_encode(&[0xff; 32], 0x80)), Err(KeyError::InvalidSecretKey)));

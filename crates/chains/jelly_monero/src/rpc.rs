@@ -230,6 +230,45 @@ mod tests {
         );
     }
 
+    /// The four tiers of each case in monero's `wallet_fee_cases_from_pdf`, in
+    /// `tests/unit_tests/scaling_2021.cpp`.
+    #[test]
+    fn the_fee_tiers_of_the_2021_scaling_paper_are_taken() {
+        for fees in [
+            [20_000, 80_000, 320_000, 4_000_000],
+            [20_000, 80_000, 320_000, 1_300_000],
+            [890, 3_600, 68_000, 850_000],
+            [800, 3_200, 64_000, 800_000],
+            [800, 3_200, 64_000, 260_000],
+        ] {
+            let body = json!({"status": "OK", "fees": fees, "quantization_mask": 10_000});
+            let ladder = estimate(&body.to_string()).ladder(&endpoint()).expect("a ladder");
+            assert_eq!(ladder.rates().map(|rate| rate.per_weight())[..], fees[..3]);
+        }
+        let rate = FeeRate::new(890, 10_000).expect("a rate");
+        assert_eq!(estimate_fee(rate, 1).base_units(), 1_370_000);
+    }
+
+    #[test]
+    fn bug_each_tier_has_a_ceiling_of_its_own() {
+        // wallet2's `MAX_2021_FEES_PER_BYTE`.
+        let maxima = [1_200_000, 4_700_000, 19_000_000];
+        let quoted = |fees: [u64; 3]| {
+            let body = json!({"status": "OK", "fees": fees, "quantization_mask": 10_000});
+            estimate(&body.to_string()).ladder(&endpoint())
+        };
+        assert_eq!(quoted(maxima).expect("a ladder").rates().map(|rate| rate.per_weight()), maxima);
+        for tier in 0..3 {
+            let mut fees = maxima;
+            fees[tier] += 1;
+            let refused = quoted(fees);
+            assert!(
+                matches!(refused, Err(MoneroError::FeeCeiling { .. })),
+                "expected {fees:?} to be refused for its tier {tier}, got {refused:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_pool_weight_is_read_off_the_pool_statistics() {
         let answer: PoolStatsAnswer = serde_json::from_str(

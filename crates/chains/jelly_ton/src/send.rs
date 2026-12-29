@@ -6,6 +6,7 @@ use crate::address::{TonDestination, non_bounceable};
 use crate::client::{Account, AccountState, TonClient, UNREASONABLE_FEE};
 use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
 use crate::error::TonError;
+use crate::history::JettonWallet;
 use crate::jetton::{attached_nanogram, master};
 use crate::payload::{Payment, Transfer};
 use crate::state::States;
@@ -35,6 +36,7 @@ struct Sender<'a> {
     is_deploy: bool,
     valid_until: u32,
     tip: u64,
+    known_wallets: Vec<JettonWallet>,
     comment: Option<String>,
 }
 
@@ -109,7 +111,7 @@ pub(crate) async fn resolve(
             }
         }
     }
-    let seen = states.seen(source_id);
+    let (seen, known_wallets) = states.known(source_id).await?;
     // A state from before the last send would hand out its sequence number again.
     let is_usable = |tip: u64, account: &Account| seen.can_follow(tip, account, clock);
     let (tip, account) = client.head(&source.address, is_usable).await?;
@@ -140,6 +142,7 @@ pub(crate) async fn resolve(
         is_deploy,
         valid_until,
         tip,
+        known_wallets,
         comment,
     };
     let payment = match jetton {
@@ -231,8 +234,7 @@ async fn jetton_payment(
     let owner = &sender.source.address;
     let wallet = client.jetton_wallet_address(token, owner, sender.tip).await?;
     // A payment would spend that token instead.
-    let known = states.jetton_wallets(sender.source.address_id);
-    if known.iter().any(|other| other.token != token && other.address == wallet) {
+    if sender.known_wallets.iter().any(|other| other.token != token && other.address == wallet) {
         return Err(TonError::MethodFailed);
     }
     let account = client.account(&wallet, sender.tip).await?;

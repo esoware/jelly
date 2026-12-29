@@ -159,17 +159,25 @@ async fn listing_filters_by_chain() {
 async fn bug_addresses_list_in_the_order_they_were_made_with_standalone_keys_last() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "ordered").await;
-    let imported = NewAddress {
+    let imported = |address| NewAddress {
         source: KeySource::Imported { vault_entry: "entry".to_owned() },
-        ..common::new_address(wallet.id, ChainId::Bitcoin, "1legacy")
+        ..common::new_address(wallet.id, ChainId::Bitcoin, address)
     };
-    harness.store.insert_address(imported).await.unwrap();
-    for address in ["bc1qzzz", "bc1qaaa"] {
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, address).await;
+    for new in [
+        imported("1legacy"),
+        common::new_address(wallet.id, ChainId::Bitcoin, "bc1qzzz"),
+        common::new_address(wallet.id, ChainId::Bitcoin, "bc1qaaa"),
+        imported("1another"),
+    ] {
+        harness.store.insert_address(new).await.unwrap();
     }
-    let rows = harness.store.list_addresses(wallet.id, None).await.unwrap();
-    let listed: Vec<&str> = rows.iter().map(|row| row.address.as_str()).collect();
-    assert_eq!(listed, ["bc1qzzz", "bc1qaaa", "1legacy"]);
+
+    let expected = ["bc1qzzz", "bc1qaaa", "1legacy", "1another"];
+    for chain in [Some(ChainId::Bitcoin), None] {
+        let rows = harness.store.list_addresses(wallet.id, chain).await.unwrap();
+        let listed: Vec<&str> = rows.iter().map(|row| row.address.as_str()).collect();
+        assert_eq!(listed, expected, "{chain:?}");
+    }
 }
 
 #[tokio::test]

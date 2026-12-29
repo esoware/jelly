@@ -636,8 +636,11 @@ const fn progress_of(restore_height: u64, synced: u64, tip: u64) -> ChainSyncPro
 
 #[cfg(test)]
 mod tests {
+    use monero_wallet::ringct::{RctProofs, RctPrunable};
+
     use super::*;
-    use crate::fixtures::account;
+    use crate::fixtures::{account, recorded_account};
+    use crate::test_util::{recorded, recorded_block};
 
     #[test]
     fn progress_reports_the_blocks_between_the_scan_and_the_tip() {
@@ -652,6 +655,10 @@ mod tests {
         let ahead = progress_of(500, 1_200, 1_100);
         assert_eq!((ahead.blocks_left, ahead.tip_height), (Some(0), Some(1_100)));
         assert!(ahead.is_history_complete, "the node is behind");
+
+        let reached = |restore_height| progress_of(restore_height, restore_height, 1_100);
+        assert!(reached(1_100 + 720).is_history_complete);
+        assert!(!reached(1_101 + 720).is_history_complete);
     }
 
     #[test]
@@ -672,5 +679,32 @@ mod tests {
             matches!(scan_at(next), Err(MoneroError::ProtocolTooNew { version, height: 1 }) if version == next),
             "the next one is refused by name"
         );
+    }
+
+    /// wallet2 once believed the `RingCT` data of a miner transaction, which let a miner fake a
+    /// deposit of any size.
+    #[test]
+    fn a_miner_transaction_pays_what_it_shows_in_the_clear() {
+        let recorded = recorded();
+        let mut block = recorded_block(&recorded);
+        let paying = block.transactions.remove(0);
+        let Transaction::V2 { mut prefix, proofs: Some(proofs) } = paying else {
+            panic!("the recorded transaction is a RingCT one");
+        };
+        for output in &mut prefix.outputs {
+            output.amount = Some(1);
+        }
+        prefix.inputs = vec![Input::Gen(block.block.number())];
+        let prunable = RctPrunable::MlsagBorromean { mlsags: Vec::new(), borromean: Vec::new() };
+        let miner =
+            Transaction::V2 { prefix, proofs: Some(RctProofs { base: proofs.base, prunable }) };
+        block.block = Block::new(block.block.header, miner, Vec::new()).expect("a block");
+
+        let account = recorded_account();
+        let scanned = scan_blocks(&mut WindowScanner::new(&account, (1, 1)), &account, vec![block])
+            .expect("the block scans");
+        let amounts: Vec<u64> = scanned[0].outputs.iter().map(OwnedOutput::amount).collect();
+        assert!(recorded.output_amount > 1, "the RingCT data holds more");
+        assert_eq!(amounts, [1, 1]);
     }
 }

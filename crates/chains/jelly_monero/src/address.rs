@@ -71,6 +71,11 @@ mod tests {
 
     #[derive(Deserialize)]
     struct AddressVectors {
+        accounts: Vec<Account>,
+    }
+
+    #[derive(Deserialize)]
+    struct Account {
         integrated: Integrated,
     }
 
@@ -86,14 +91,15 @@ mod tests {
         let vectors: AddressVectors =
             serde_json::from_str(include_str!("../tests/vectors/subaddresses.json"))
                 .expect("the vector file parses");
-        let integrated = &vectors.integrated;
-        let payment_id: [u8; 8] = hex::decode(&integrated.payment_id)
-            .expect("hex")
-            .try_into()
-            .expect("an eight-byte payment id");
-        let recipient = parse_recipient(&integrated.address).expect("an integrated address");
-        assert_eq!(recipient.payment_id(), Some(payment_id));
-        assert_eq!(recipient.to_string(), integrated.address);
+        for Account { integrated } in &vectors.accounts {
+            let payment_id: [u8; 8] = hex::decode(&integrated.payment_id)
+                .expect("hex")
+                .try_into()
+                .expect("an eight-byte payment id");
+            let recipient = parse_recipient(&integrated.address).expect("an integrated address");
+            assert_eq!(recipient.payment_id(), Some(payment_id));
+            assert_eq!(recipient.to_string(), integrated.address);
+        }
     }
 
     #[test]

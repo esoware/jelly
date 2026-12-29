@@ -53,20 +53,47 @@ mod tests {
     use super::*;
     use crate::config::CHAIN;
 
+    async fn identity_of(info: Value, entry: Value) -> Result<Identity, NetError> {
+        let server = LoopbackHttp::start(move |request| {
+            let call: Value = serde_json::from_str(&request.body).expect("a json request");
+            let result = match call["method"].as_str() {
+                Some("server_info") => json!({"info": info}),
+                Some("ledger_entry") => entry.clone(),
+                method => panic!("the check needs no {method:?} call"),
+            };
+            ("200 OK", json!({"result": result}).to_string())
+        })
+        .await
+        .expect("a loopback server");
+        let endpoint = Endpoint::parse(CHAIN, Transport::HttpJsonrpc, server.url()).unwrap();
+        let client = HttpClient::new(None).expect("an http client");
+        let connection = HttpEndpoint::new(client, endpoint.clone());
+        XrpIdentity.identify(&endpoint, &connection).await
+    }
+
     #[tokio::test]
     async fn bug_a_server_whose_config_names_no_network_proves_mainnet_by_an_old_ledger() {
+        // Read from s1.ripple.com, xrplcluster.com, and honeycluster.io on 2026-12-28, with 254 of
+        // the hashes left out.
+        let entry = |last_hash: &str| {
+            json!({"index": "80FF75BFB4F671EBB41858C316EAF264462435E67D571AEC8C4E26FEB053C13B",
+                "ledger_index": 109_287_528, "validated": true, "status": "success", "node": {
+                    "Flags": 0, "LastLedgerSequence": 130_816, "LedgerEntryType": "LedgerHashes",
+                    "Hashes": ["AD230716115E26667FFDA239B9BC63499FF02A475CCD9275D8F8AEB46154558D",
+                        last_hash]}})
+        };
+        let mainnet = "499AA6071F7CDE2031F46D362654B13BC7013156A8244A894098625BCC39A977";
         let other = "818CE6D8378E9D8EA5D676FC1BE996B8317DFB3716DED37CBEFD4C10A7B9C3F7";
-        for (last_hash, is_mainnet) in [(OLD_LEDGER_HASH, true), (other, false)] {
-            let server = LoopbackHttp::start(move |_| {
-                let hashes = json!([other, last_hash]);
-                ("200 OK", json!({"result":{"info":{},"node":{"Hashes":hashes}}}).to_string())
-            })
-            .await
-            .unwrap();
-            let endpoint = Endpoint::parse(CHAIN, Transport::HttpJsonrpc, server.url()).unwrap();
-            let connection = HttpEndpoint::new(HttpClient::new(None).unwrap(), endpoint.clone());
-            let identity = XrpIdentity.identify(&endpoint, &connection).await;
-            assert_eq!(matches!(identity, Ok(Identity::Confirmed { .. })), is_mainnet);
+        let missing = json!({"error": "entryNotFound", "error_code": 21, "validated": true,
+            "ledger_index": 9_000, "status": "error"});
+
+        let proved = identity_of(json!({}), entry(mainnet)).await.unwrap();
+        assert!(matches!(proved, Identity::Confirmed { .. }), "{proved:?}");
+        for entry in [entry(other), missing, json!({}), json!({"error": "noCurrent"})] {
+            let refused = identity_of(json!({}), entry.clone()).await;
+            refused.expect_err(&format!("{entry} proves nothing"));
         }
+        let testnet = identity_of(json!({"network_id": 1}), entry(mainnet)).await.unwrap();
+        assert!(matches!(testnet, Identity::Mismatch { .. }), "the server's own word stands");
     }
 }

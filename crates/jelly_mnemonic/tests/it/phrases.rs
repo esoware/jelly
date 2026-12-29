@@ -24,7 +24,22 @@ fn list_numbers_and_separators_are_not_words() {
         TEST_PHRASE.split(' ').enumerate().map(|(i, word)| format!("{}. {word}", i + 1)).collect();
     let glued: Vec<String> =
         TEST_PHRASE.split(' ').enumerate().map(|(i, word)| format!("{}){word}", i + 1)).collect();
-    for phrase in [numbered.join("\n"), glued.join(" "), TEST_PHRASE.replace(' ', ", ")] {
+    let each = |write: fn(usize, &str) -> String| {
+        let words = TEST_PHRASE.split(' ').enumerate().map(|(i, word)| write(i + 1, word));
+        words.collect::<Vec<_>>().join("\n")
+    };
+    for phrase in [
+        numbered.join("\n"),
+        glued.join(" "),
+        TEST_PHRASE.replace(' ', ", "),
+        format!("\"{TEST_PHRASE}\""),
+        format!("{TEST_PHRASE}."),
+        format!("\u{201c}{TEST_PHRASE}.\u{201d}"),
+        each(|_, word| format!("'{word}'")),
+        each(|number, word| format!("#{number} {word}")),
+        each(|number, word| format!("{number}/ {word}")),
+        each(|_, word| format!("\u{2022} {word}")),
+    ] {
         assert_eq!(
             Mnemonic::parse(&phrase).expect("the phrase parses").phrase().as_str(),
             TEST_PHRASE,
@@ -41,18 +56,33 @@ fn a_word_cut_to_four_letters_is_completed_and_a_shorter_one_is_not() {
 
     let shorter = TEST_PHRASE.replacen("abandon", "aban", 1).replace("about", "abo");
     assert!(matches!(Mnemonic::parse(&shorter), Err(KeyError::UnknownWord { index: 11 })));
+    let longer = TEST_PHRASE.replacen("abandon", "abandoned", 1);
+    assert!(matches!(Mnemonic::parse(&longer), Err(KeyError::UnknownWord { index: 0 })));
 }
 
-/// From Electrum's `test_mnemonic.py`.
+/// From Electrum's `test_wallet_vertical.py` and `test_mnemonic.py`.
 #[test]
 fn bug_an_electrum_seed_is_named_and_not_called_wrong() {
     for seed in [
-        "cram swing cover prefer miss modify ritual silly deliver chunk behind inform able",
+        "cycle rocket west magnet parrot shuffle foot correct salt library feed song",
         "bitter grass shiver impose acquire brush forget axis eager alone wine silver",
+        "cram swing cover prefer miss modify ritual silly deliver chunk behind inform able",
+        "  fRoSt pig brisk excIte novel rePort CamEra enlist axis nation nOVeL dEsert ",
+        "bind clever room kidney crucial sausage spy edit canvas soul liquid ribbon slam open \
+         alpha suffer gate relax voice carpet law hill woman tonight abstract",
     ] {
         let refused = Mnemonic::parse(seed);
         assert!(matches!(refused, Err(KeyError::ElectrumSeed)), "{seed}: {refused:?}");
     }
+    let mistyped = "cycle rocket west magnet parrot shuffle foot correct salt library feed feed";
+    assert!(matches!(Mnemonic::parse(mistyped), Err(KeyError::PhraseChecksum)));
+}
+
+/// Found by search. One phrase in 215 passes both checks, and it's a BIP-39 one more often.
+#[test]
+fn a_phrase_that_is_an_electrum_seed_too_still_parses() {
+    let both = "faint install grace local bonus loan awesome remind wheat rule screen renew";
+    assert_eq!(Mnemonic::parse(both).expect("a valid phrase").phrase().as_str(), both);
 }
 
 #[test]

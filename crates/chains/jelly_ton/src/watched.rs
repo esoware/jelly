@@ -67,17 +67,19 @@ mod tests {
     }
 
     #[test]
-    fn one_foreign_keyless_or_unreadable_row_refuses_the_whole_watch_set() {
+    fn one_foreign_keyless_unreadable_or_requesting_row_refuses_the_whole_watch_set() {
         let address = wallet_address(&PUBKEY, Version::V5r1);
         let owner = keyed(7, CHAIN, &address);
         let mismatch = "The TON source address does not match its wallet key.";
         assert_refused(&[owner.clone(), keyed(8, ChainId::Tron, &address)], mismatch);
         let keyless = WatchedAddressBuilder::new(8, CHAIN, &address).build();
         assert_refused(&[owner.clone(), keyless], "The TON wallet public key is missing.");
-        assert_refused(
-            &[owner.clone(), keyed(8, CHAIN, "not an address")],
-            "The TON source address is not valid.",
-        );
+        for unreadable in ["not an address", &format!("ton://transfer/{address}?text=order")] {
+            assert_refused(
+                &[owner.clone(), keyed(8, CHAIN, unreadable)],
+                "The TON source address is not valid.",
+            );
+        }
         let foreign = wallet_address(&[8; 32], Version::V5r1);
         assert_refused(&[owner, keyed(8, CHAIN, &foreign)], mismatch);
     }

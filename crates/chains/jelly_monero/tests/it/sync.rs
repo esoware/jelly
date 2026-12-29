@@ -22,7 +22,7 @@ use tokio::time::{sleep, timeout};
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, PRIMARY_ID, balance_event_count,
     balances_announced, base_chain, bytes32, config, fixture_adapter, payment, recorded,
-    recorded_block, recorded_height, stored_scan, stranger, synced_height, watched,
+    recorded_block, recorded_height, stored_scan, stranger, synced_height, unowned_point, watched,
 };
 
 #[tokio::test]
@@ -102,6 +102,38 @@ async fn a_pass_finds_the_recorded_payment_and_persists_its_progress() {
 
     let blob = stored_scan(&*harness.cursors).await.unwrap().expect("a checkpoint was written");
     assert!(!blob.is_empty());
+}
+
+#[tokio::test]
+async fn a_broken_or_repeated_field_in_extra_neither_loses_nor_doubles_a_payment() {
+    const KEY_TAG: u8 = 1;
+    const UNKNOWN_TAG: u8 = 0x77;
+    let recorded = recorded();
+    let total = Amount::from(recorded.output_amount * 2);
+    let extra = recorded_block(&recorded).transactions[0].prefix().extra.clone();
+    let (own_key, rest) = extra.split_at(33);
+    assert_eq!(own_key[0], KEY_TAG, "the recorded extra starts with its transaction key");
+    let mut wrong_key = vec![KEY_TAG];
+    wrong_key.extend_from_slice(&unowned_point(0xcc, 1).compress().to_bytes());
+    for (case, extra) in [
+        ("an unknown tag after the key", [own_key, &[UNKNOWN_TAG, 0xff, 0xff, 0xff]].concat()),
+        ("the same key twice", [own_key, own_key, rest].concat()),
+        ("a wrong key before the right one", [&wrong_key, own_key, rest].concat()),
+    ] {
+        let harness = Harness::unsynced(config()).await;
+        let mut block = recorded_block(&recorded);
+        block.transactions[0].prefix_mut().extra = extra;
+        harness.node.serve(
+            ChainBuilder::default()
+                .recorded(block)
+                .run(harness.height + 1, CHAIN_BLOCKS, 1)
+                .finish(),
+        );
+        let (_, events) = harness.sync().await;
+        assert_eq!(account_balance(&harness.adapter, 0).total(), total, "{case}");
+        let amounts: Vec<Amount> = records(&events).iter().map(|record| record.amount).collect();
+        assert_eq!(amounts, [total], "{case}");
+    }
 }
 
 #[tokio::test]
@@ -600,6 +632,15 @@ async fn bug_a_transaction_from_another_device_shows_before_a_block_has_it() {
     assert_eq!(account_balance(&other, 1).total(), Amount::ZERO, "a node can make it up");
     assert!(records(&sync(&harness, &other).await).is_empty(), "it shows once");
     assert!(records(&harness.sync().await.1).is_empty(), "the sender has a row for it already");
+    let restored = copy(&harness).await;
+    let events = records(&sync(&harness, &restored).await);
+    let is_shown = |record: &TxRecord| {
+        (record.txid == signed.txid)
+            && (record.direction, record.amount, record.height)
+                == (TxDirection::Outgoing, amount, None)
+    };
+    assert!(events.iter().any(is_shown), "a wallet restored meanwhile lists it too: {events:?}");
+    assert!(account_balance(&restored, 0).spendable() < held);
 
     // No pool holds it anymore, and no block ever did.
     harness.node.forget(&bytes32(signed.txid.value()));

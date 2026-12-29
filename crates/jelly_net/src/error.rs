@@ -176,10 +176,24 @@ impl NetError {
             !kind.is_unreachable()
                 && !matches!(kind, FailureKind::RateLimited | FailureKind::Unavailable)
         };
-        if let Self::AllFailed { attempts, .. } = self {
-            return attempts.iter().any(|attempt| is_answer(attempt.kind));
+        match self {
+            Self::AllFailed { attempts, .. } => {
+                attempts.iter().any(|attempt| is_answer(attempt.kind))
+            }
+            Self::Endpoint { .. }
+            | Self::Timeout { .. }
+            | Self::Protocol { .. }
+            | Self::TooLarge { .. }
+            | Self::Status { .. }
+            | Self::RateLimited { .. }
+            | Self::Rpc { .. }
+            | Self::PassedOver { .. }
+            | Self::NoneReady { .. } => is_answer(self.kind()),
+            Self::WrongNetwork { .. }
+            | Self::NoEndpoints { .. }
+            | Self::InvalidUrl { .. }
+            | Self::Config { .. } => false,
         }
-        is_answer(self.kind())
     }
 
     pub const fn label(&self) -> Option<&EndpointLabel> {

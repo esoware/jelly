@@ -195,6 +195,29 @@ mod tests {
         assert_eq!(rate_from_histogram(fast, &buckets), Some(kwu(21 * 250)));
     }
 
+    /// The buckets and the rates are from `test_depth_target_to_fee` in Electrum's
+    /// `tests/test_fee_policy.py`.
+    #[test]
+    fn a_histogram_rate_gets_ahead_of_the_band_that_crosses_the_target() {
+        let buckets = [
+            bucket(49, 100_110),
+            bucket(10, 121_301),
+            bucket(6, 153_731),
+            bucket(5, 125_872),
+            bucket(1, 36_488_810),
+        ];
+        for (target_vsize, sat_per_vb) in
+            [(1_000_000, 2), (500_000, 6), (250_000, 7), (200_000, 11), (100_000, 50)]
+        {
+            // A mempool so many times as large is as deep to a whole block.
+            let scale = BLOCK_VSIZE / target_vsize;
+            let deeper =
+                buckets.map(|bucket| HistogramBucket { vsize: bucket.vsize * scale, ..bucket });
+            let rate = rate_from_histogram(1, &deeper);
+            assert_eq!(rate, Some(kwu(sat_per_vb * 250)), "{target_vsize}");
+        }
+    }
+
     #[test]
     fn a_mempool_that_fits_inside_the_target_costs_its_cheapest_rate() {
         let buckets = [bucket(9, 10), bucket(3, 10)];

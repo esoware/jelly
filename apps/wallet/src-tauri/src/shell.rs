@@ -118,3 +118,23 @@ fn shutdown(handle: &AppHandle) {
     });
     tracing::info!(target: TARGET, "jelly stopped");
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs::{DirBuilder, metadata};
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    use super::make_private;
+
+    #[test]
+    fn bug_only_the_user_can_open_the_data_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let existing = scratch.path().join("existing");
+        DirBuilder::new().mode(0o755).create(&existing).unwrap();
+        for directory in [existing, scratch.path().join("new")] {
+            make_private(&directory).unwrap();
+            let mode = metadata(&directory).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", directory.display());
+        }
+    }
+}

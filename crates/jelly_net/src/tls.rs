@@ -320,6 +320,10 @@ impl ServerCertVerifier for TofuVerifier {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use jelly_core::test_util::MemoryPinStore;
+
     use super::*;
 
     const FIRST: [u8; 32] = [7u8; 32];
@@ -347,16 +351,77 @@ mod tests {
         assert_eq!(verdict(Some(&recorded), &SECOND, false), Verdict::Refused(&recorded));
     }
 
+    const ROOT: &[u8] = include_bytes!("../tests/fixtures/test_root.der");
+
+    /// Signed by `ROOT` for `node.example`, and valid from 28 December 2026 to 23 December 2046.
+    const LEAF: &[u8] = include_bytes!("../tests/fixtures/test_leaf.der");
+
+    fn judged_by(
+        roots: RootCertStore,
+        host: &str,
+        at_unix_secs: u64,
+    ) -> Result<bool, rustls::Error> {
+        let provider = Arc::clone(crypto_provider());
+        let ca = WebPkiServerVerifier::builder_with_provider(roots.into(), Arc::clone(&provider));
+        let pins = Arc::new(MemoryPinStore::new());
+        pins.put(ChainId::Bitcoin, host, 50002, pinned(FIRST));
+        let verifier = TofuVerifier {
+            ca: ca.build().expect("a verifier"),
+            provider,
+            pins: Arc::<MemoryPinStore>::clone(&pins),
+            chain: ChainId::Bitcoin,
+            port: 50002,
+            presented: Mutex::new(None),
+        };
+        let name = ServerName::try_from(host).expect("a host name");
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(at_unix_secs));
+        verifier.verify_server_cert(&CertificateDer::from(LEAF), &[], &name, &[], now)?;
+        verifier.record()?;
+        Ok(pins.get(ChainId::Bitcoin, host, 50002) != Some(pinned(FIRST)))
+    }
+
+    #[test]
+    fn only_a_certificate_that_passes_the_ca_checks_replaces_a_pin() {
+        let trusting = || {
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(ROOT)).expect("a root");
+            roots
+        };
+        let valid = 1_800_000_000;
+        assert_eq!(judged_by(trusting(), "node.example", valid), Ok(true));
+        for (roots, host, at_unix_secs) in [
+            (trusting(), "node.example", 2_500_000_000),
+            (trusting(), "node.example", 1_700_000_000),
+            (trusting(), "other.example", valid),
+            (RootCertStore::clone(roots()), "node.example", valid),
+        ] {
+            let refused = judged_by(roots, host, at_unix_secs).expect_err("the pin holds");
+            assert_eq!(failure_kind(&refused), Some(FailureKind::KeyChanged), "{refused}");
+        }
+    }
+
     #[test]
     fn bug_a_certificate_outside_its_dates_is_told_apart_from_any_other() {
-        for (refusal, kind) in [
-            (CertificateError::Expired, FailureKind::CertificateDates),
-            (CertificateError::NotValidYet, FailureKind::CertificateDates),
-            (CertificateError::UnknownIssuer, FailureKind::Tls),
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ROOT)).expect("a root");
+        let ca = WebPkiServerVerifier::builder_with_provider(
+            roots.into(),
+            Arc::clone(crypto_provider()),
+        );
+        let ca = ca.build().expect("a verifier");
+        for (host, at_unix_secs, kind) in [
+            ("node.example", 2_500_000_000, FailureKind::CertificateDates),
+            ("node.example", 1_700_000_000, FailureKind::CertificateDates),
+            ("other.example", 1_800_000_000, FailureKind::Tls),
         ] {
+            let name = ServerName::try_from(host).expect("a host name");
+            let now = UnixTime::since_unix_epoch(Duration::from_secs(at_unix_secs));
+            let refused = ca
+                .verify_server_cert(&CertificateDer::from(LEAF), &[], &name, &[], now)
+                .expect_err("not valid");
             // As tokio-rustls and reqwest hand it on.
-            let wrapped = io::Error::other(io::Error::other(rustls::Error::from(refusal)));
-            assert_eq!(failure_kind(&wrapped), Some(kind));
+            let wrapped = io::Error::other(io::Error::other(refused));
+            assert_eq!(failure_kind(&wrapped), Some(kind), "{host} at {at_unix_secs}");
         }
         assert_eq!(failure_kind(&io::Error::other("refused")), None);
     }

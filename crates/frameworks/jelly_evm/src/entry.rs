@@ -112,6 +112,13 @@ fn payee(chain: ChainId, value: &str) -> Result<String, AddressError> {
 /// EIP-681 numbers are in base units and can have a fraction and an exponent, as in `2.014e18`.
 fn units_of(text: &str, chain: ChainId) -> Result<Amount, AddressError> {
     let (number, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    // `Amount` counts the zeros at the end of a fraction as precision.
+    let number = if number.contains('.') && number.ends_with('0') {
+        let shortest = number.trim_end_matches('0');
+        shortest.strip_suffix('.').unwrap_or(shortest)
+    } else {
+        number
+    };
     let amount = exponent.parse().ok().and_then(|exponent| Amount::parse(number, exponent).ok());
     amount.filter(|amount| !amount.is_zero()).ok_or(AddressError::RequestedAmount { chain })
 }

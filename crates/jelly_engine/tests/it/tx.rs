@@ -3,15 +3,16 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainError, ChainId, Clock as _, CoreError, FeeSelection, PendingTxId,
-    RejectionKind, RetryPolicy, SendAmount, TxDirection, TxId, TxOutcome, TxRecord, TxRequest,
-    TxWarningKind, WalletEvent, test_util::TxRequestBuilder,
+    Amount, AssetId, ChainError, ChainId, Clock as _, CoreError, ErrorCode, FeeSelection,
+    PendingTxId, RejectionKind, RetryPolicy, SendAmount, TokenId, TxDirection, TxId, TxOutcome,
+    TxRecord, TxRequest, TxWarningKind, WalletEvent, test_util::TxRequestBuilder,
 };
-use jelly_engine::{PendingChange, TxQuery, test_util};
-use tokio::time::{pause, timeout};
+use jelly_engine::{PassphraseInput, PendingChange, TxQuery, test_util};
+use jelly_keypair::test_util::TEST_PHRASE;
+use tokio::time::{pause, sleep, timeout};
 
 use crate::common::{
-    Harness, OTHER_PASSWORD, PASSWORD, add_synced_address, detected_so_far, harness,
+    Harness, OTHER_PASSWORD, PASSWORD, Step, add_synced_address, detected_so_far, harness,
     next_announced, run_pass, secret,
 };
 
@@ -152,6 +153,18 @@ async fn a_guessed_or_spent_token_is_refused() {
 }
 
 #[tokio::test]
+async fn two_submits_of_one_authorization_at_once_broadcast_once() {
+    let (harness, from) = ready().await;
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let submit = || harness.engine.submit_tx(prepared.id, secret(PASSWORD));
+    let (first, second) = tokio::join!(submit(), submit());
+    let (sent, refused) = if first.is_ok() { (first, second) } else { (second, first) };
+    sent.expect("one of them is sent");
+    assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
+    assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 1);
+}
+
+#[tokio::test]
 async fn a_wrong_password_leaves_the_token_unspent() {
     let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
@@ -221,6 +234,37 @@ async fn an_expired_authorization_is_refused_before_anything_evicts_it() {
 }
 
 #[tokio::test]
+async fn bug_a_review_is_built_again_before_its_network_stops_taking_it() {
+    for (chain, to, secs) in [
+        (ChainId::Solana, "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9", 12),
+        (ChainId::Xrp, "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", 40),
+        (ChainId::Ton, "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx", 120),
+        (CHAIN, RECIPIENT, 300),
+    ] {
+        let (harness, from) = ready_on(chain).await;
+        for (waited_secs, is_sent) in [(secs - 1, true), (secs, false)] {
+            let prepared = harness.engine.prepare_tx(request_on(chain, from, to)).await.unwrap();
+            harness.clock.advance(Duration::from_secs(waited_secs));
+            let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+            let is_rebuild = matches!(sent, Err(CoreError::RebuildRequired));
+            assert_eq!((sent.is_ok(), is_rebuild), (is_sent, !is_sent), "{chain:?}: {sent:?}");
+        }
+        let state = harness.builder.state(chain);
+        assert_eq!((state.broadcast_count(), state.discards()), (1, 1), "{chain:?}");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_review_does_not_outlive_a_computer_that_slept() {
+    let (harness, from) = ready().await;
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    harness.clock.suspend(PAST_EXPIRY);
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+    assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{refused:?}");
+    assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 0);
+}
+
+#[tokio::test]
 async fn an_authorization_that_expires_while_signing_is_never_broadcast() {
     let (harness, from) = ready().await;
     let state = harness.builder.state(CHAIN);
@@ -235,6 +279,23 @@ async fn an_authorization_that_expires_while_signing_is_never_broadcast() {
 }
 
 #[tokio::test]
+async fn a_payment_its_adapter_finds_expired_is_released_and_built_again() {
+    for step in [Step::Sign, Step::Broadcast] {
+        let (harness, from) = ready().await;
+        let state = harness.builder.state(CHAIN);
+        *state.expires_at.lock() = Some(step);
+        let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+        let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+        assert_eq!(refused.unwrap_err().code(), ErrorCode::RebuildRequired, "{step:?}");
+        assert_eq!(state.broadcast_count(), 0, "{step:?}");
+
+        *state.expires_at.lock() = None;
+        send(&harness, request(from)).await;
+        assert_eq!((state.broadcast_count(), state.discards()), (1, 1), "{step:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_refusal_releases_the_reservation() {
     let (harness, from) = ready().await;
     let state = harness.builder.state(CHAIN);
@@ -243,6 +304,24 @@ async fn a_refusal_releases_the_reservation() {
     let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::Chain(ChainError::Rejected(_)))), "{refused:?}");
     assert_eq!(state.discards(), 1);
+}
+
+/// An endpoint has read the signed bytes, so building the payment again by itself could pay twice.
+#[tokio::test]
+async fn a_payment_refused_as_stale_ends_as_refused_and_is_not_built_again() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.refuse(RejectionKind::StaleReference, RetryPolicy::DidNotLand);
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+    assert!(
+        matches!(refused, Err(CoreError::Chain(ChainError::Rejected(ref rejection)))
+            if rejection.kind == RejectionKind::StaleReference),
+        "{refused:?}"
+    );
+    assert_eq!((state.broadcast_count(), state.discards()), (1, 1));
+    let again = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+    assert!(matches!(again, Err(CoreError::UnknownPendingTx(_))), "{again:?}");
 }
 
 #[tokio::test]
@@ -377,13 +456,13 @@ async fn a_cancel_is_quoted_planned_and_signed_like_a_bump() {
         .unwrap();
     let canceled = harness.engine.submit_tx(cancel.id, secret(PASSWORD)).await.unwrap();
 
-    let query = TxQuery { txid: Some(canceled.value().to_owned()), ..Default::default() };
-    let rows = harness.engine.list_txs(query).await.unwrap().rows;
-    let row = rows.first().expect("the cancel is recorded");
+    let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
+    let [row] = rows.as_slice() else { panic!("only one of the two can confirm: {rows:?}") };
+    assert_eq!(row.txid, canceled.value());
+    assert_eq!((row.replaced_txid.as_deref(), row.is_cancel), (Some(sent.value()), true));
     assert_eq!(row.direction, TxDirection::SelfTransfer, "the cancel is a send to itself");
     assert_eq!(row.amount, Amount::ZERO);
     assert_eq!(row.sender_ids, vec![from]);
-    assert_eq!((row.replaced_txid.as_deref(), row.is_cancel), (Some(sent.value()), true));
 }
 
 #[tokio::test]
@@ -506,6 +585,26 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
 }
 
 #[tokio::test]
+async fn an_address_has_a_pending_send_until_a_block_takes_it() {
+    let (harness, from) = ready().await;
+    let idle = add_synced_address(&harness, CHAIN).await.id;
+    let has_pending = async |ids: &[i64]| harness.engine.has_pending_sends(ids).await.unwrap();
+    assert!(!has_pending(&[from, idle]).await);
+    let sent = send(&harness, request(from)).await;
+    assert!(has_pending(&[idle, from]).await);
+    assert!(!has_pending(&[idle]).await);
+
+    let amount = Amount::from_base_units(10_000);
+    let mined =
+        TxRecord::builder(AssetId::Native(CHAIN), from, sent, TxDirection::Outgoing, amount)
+            .confirmed_at(100, Some(1_700_000_000), 100)
+            .build();
+    test_util::event_sink(&harness.engine).emit(WalletEvent::TxDetected(mined)).await;
+    test_util::settled(&harness.engine).await;
+    assert!(!has_pending(&[idle, from]).await);
+}
+
+#[tokio::test]
 async fn bug_a_payment_that_reached_no_node_releases_its_reservation() {
     let (harness, from) = ready().await;
     let state = harness.builder.state(CHAIN);
@@ -599,35 +698,35 @@ async fn bug_neither_a_running_pass_nor_a_hanging_quote_holds_up_a_send() {
     state.read_started.notified().await;
 
     timeout(Duration::from_secs(10), send(&harness, request(from))).await.expect("it goes out");
+    assert_eq!(test_util::last_sync_failure(&harness.engine, CHAIN), None);
 }
 
 #[tokio::test]
-async fn bug_a_new_review_releases_the_one_a_crashed_page_left() {
+async fn bug_a_new_review_releases_the_one_a_crashed_page_abandoned() {
     let (harness, from) = ready().await;
-    let first = harness.engine.prepare_tx(request(from)).await.unwrap();
-    harness.engine.prepare_tx(request(from)).await.unwrap();
-    assert_eq!(harness.builder.state(CHAIN).discards(), 1);
-    let refused = harness.engine.submit_tx(first.id, secret(PASSWORD)).await;
+    let state = harness.builder.state(CHAIN);
+    let abandoned = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    assert_eq!(state.discards(), 1, "the second build has to find the first one's nonce free");
+
+    let refused = harness.engine.submit_tx(abandoned.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
-}
+    let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+    let sent = sent.unwrap();
 
-#[tokio::test]
-async fn bug_a_payment_like_one_that_is_still_pending_is_warned_about_and_the_first_can_be_resent()
-{
-    let (harness, from) = ready().await;
-    let sent = send(&harness, request(from)).await;
-    let warned = harness.engine.prepare_tx(request(from)).await.unwrap().preview.warnings;
-    let kinds: Vec<TxWarningKind> = warned.iter().map(|warning| warning.kind).collect();
-    assert_eq!(kinds, [TxWarningKind::RepeatedPayment]);
-    let value = Amount::from_base_units(10_001);
-    let other = TxRequest { amount: SendAmount::Exact { value }, ..request(from) };
-    assert!(harness.engine.prepare_tx(other).await.unwrap().preview.warnings.is_empty());
-
-    assert!(harness.engine.has_pending_sends(&[from]).await.unwrap());
-    let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
-    assert!(rows[0].is_unseen && rows[0].can_resend, "{rows:?}");
-    harness.engine.resend_tx(&sent).await.unwrap();
-    assert_eq!(*harness.builder.state(CHAIN).resent.lock(), [sent]);
+    harness.engine.prepare_tx(request(from)).await.unwrap();
+    let bump =
+        harness.engine.prepare_change(&sent, PendingChange::SpeedUp, &rate("20")).await.unwrap();
+    let cancel = harness
+        .engine
+        .prepare_change(&sent, PendingChange::Cancel, &FeeSelection::NORMAL)
+        .await
+        .unwrap();
+    assert_eq!(state.discards(), 3);
+    let held = test_util::list_pending_txs(&harness.engine).await.unwrap();
+    assert_eq!(held.iter().map(|held| held.id).collect::<Vec<_>>(), [cancel.id]);
+    let refused = harness.engine.delete_pending_tx(bump.id).await;
+    assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
 }
 
 #[tokio::test]
@@ -639,9 +738,14 @@ async fn a_payment_link_fills_what_the_form_leaves_out_and_never_contradicts_it(
     let linked = TxRequestBuilder::new(from, to, AssetId::Native(TON), amount).build();
     let preview = harness.engine.prepare_tx(linked.clone()).await.unwrap().preview;
     assert_eq!(preview.comment.as_deref(), Some("4711"));
+    let tether = AssetId::Token(TokenId::UsdtJetton.into());
+    let to_jetton = format!("{to}&jetton={}", TokenId::UsdtJetton.contract());
+    let paid = TxRequest { asset: tether, to: to_jetton.clone(), ..linked.clone() };
+    harness.engine.prepare_tx(paid).await.unwrap();
     let contradicted = TxRequest { comment: Some("other".to_owned()), ..linked.clone() };
-    let expired = TxRequest { to: format!("{to}&exp=1"), ..linked };
-    for refused in [contradicted, expired] {
+    let other_asset = TxRequest { to: to_jetton, ..linked.clone() };
+    let expired = TxRequest { to: format!("{to}&exp=946684800"), ..linked };
+    for refused in [contradicted, other_asset, expired] {
         let refused = harness.engine.prepare_tx(refused).await;
         assert!(matches!(refused, Err(CoreError::InvalidInput { .. })), "{refused:?}");
     }
@@ -682,4 +786,219 @@ async fn history_names_who_was_paid_and_hides_the_links_of_strangers() {
         shown,
         [(Some("Friend"), Some("See t.me/friend")), (None, Some("order 7.")), (None, None)]
     );
+}
+
+async fn ready_on_both(first: ChainId, second: ChainId) -> (Harness, i64, i64) {
+    let harness = harness().await;
+    harness.builder.install(&[first, second]);
+    harness.seed_wallet("spender").await;
+    let mut from = [0; 2];
+    for (chain, from) in [first, second].into_iter().zip(&mut from) {
+        test_util::wait_for_pass(&harness.engine, chain, 0).await;
+        *from = add_synced_address(&harness, chain).await.id;
+    }
+    (harness, from[0], from[1])
+}
+
+fn request_on(chain: ChainId, from: i64, to: &str) -> TxRequest {
+    let amount = Amount::from_base_units(10_000);
+    TxRequestBuilder::new(from, to, AssetId::Native(chain), amount).build()
+}
+
+#[tokio::test]
+async fn bug_a_quote_that_hangs_holds_up_nothing_else() {
+    const HANGING: ChainId = ChainId::Zcash;
+    let (harness, slow, from) = ready_on_both(HANGING, CHAIN).await;
+    let state = harness.builder.state(HANGING);
+    state.should_hang_reads.store(true, Ordering::SeqCst);
+    let hanging = {
+        let engine = harness.engine.clone();
+        let to = "t1b9xfAk3kZp5Qk3rinDPq7zzLkJGHTChDS";
+        tokio::spawn(async move { engine.quote_fees(request_on(HANGING, slow, to)).await })
+    };
+    state.read_started.notified().await;
+
+    let others = async {
+        harness.engine.quote_fees(request(from)).await.unwrap();
+        send(&harness, request(from)).await;
+        test_util::rebuild_adapters(&harness.engine).await.unwrap();
+    };
+    timeout(Duration::from_secs(30), others).await.expect("nothing waits for the quote");
+    assert!(!hanging.is_finished());
+}
+
+#[tokio::test]
+async fn no_pass_starts_while_a_send_is_out() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_broadcast.store(true, Ordering::SeqCst);
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let submitting = {
+        let engine = harness.engine.clone();
+        tokio::spawn(async move { engine.submit_tx(prepared.id, secret(PASSWORD)).await })
+    };
+    state.read_started.notified().await;
+
+    let handed = state.watch_set_count();
+    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+    pause();
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(state.watch_set_count(), handed);
+    submitting.abort();
+    state.watch_sets_reach(handed + 1).await;
+}
+
+#[tokio::test]
+async fn a_payment_that_repeats_a_pending_one_is_warned_about() {
+    const ETHEREUM: ChainId = ChainId::Ethereum;
+    let (harness, from) = ready_on(ETHEREUM).await;
+    let is_warned = async |to: &str, amount: u128| {
+        let amount = SendAmount::Exact { value: Amount::from_base_units(amount) };
+        let request = TxRequest { amount, ..request_on(ETHEREUM, from, to) };
+        let prepared = harness.engine.prepare_tx(request).await.unwrap();
+        let mut warnings = prepared.preview.warnings.iter();
+        warnings.any(|warning| warning.kind == TxWarningKind::RepeatedPayment)
+    };
+    assert!(!is_warned(EVM_RECIPIENT, 10_000).await);
+    let sent = send(&harness, request_on(ETHEREUM, from, EVM_RECIPIENT)).await;
+
+    assert!(is_warned(EVM_RECIPIENT, 10_000).await);
+    assert!(!is_warned(EVM_RECIPIENT, 10_001).await);
+    assert!(!is_warned("0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F", 10_000).await);
+    let bump =
+        harness.engine.prepare_change(&sent, PendingChange::SpeedUp, &rate("20")).await.unwrap();
+    assert!(bump.preview.warnings.is_empty(), "a replacement repeats what it replaces");
+
+    let mined = TxRecord::builder(
+        AssetId::Native(ETHEREUM),
+        from,
+        sent,
+        TxDirection::Outgoing,
+        Amount::from_base_units(10_000),
+    )
+    .confirmed_at(100, Some(1_800_000_000), 100)
+    .build();
+    test_util::event_sink(&harness.engine).emit(WalletEvent::TxDetected(mined)).await;
+    test_util::settled(&harness.engine).await;
+    assert!(!is_warned(EVM_RECIPIENT, 10_000).await, "that payment has landed");
+}
+
+#[tokio::test]
+async fn a_tag_inside_the_address_is_the_one_of_the_payment_and_tells_its_payee() {
+    const ACCOUNT: &str = "rPEPPER7kfTD9w2To4CQk6UCfuHM9c6GDY";
+    let (harness, from) = ready_on(ChainId::Xrp).await;
+    let tagged = request_on(ChainId::Xrp, from, &format!("xrpl:{ACCOUNT}?dt=123"));
+    let contradicted = TxRequest { destination_tag: Some(124), ..tagged.clone() };
+    let refused = harness.engine.prepare_tx(contradicted).await;
+    assert!(matches!(refused, Err(CoreError::InvalidInput { .. })), "{refused:?}");
+    let sent = send(&harness, tagged.clone()).await;
+    let query = TxQuery { txid: Some(sent.value().to_owned()), ..TxQuery::default() };
+    let row = harness.engine.list_txs(query).await.unwrap().rows.remove(0);
+    assert_eq!(row.counterparty.as_deref(), Some(ACCOUNT));
+    assert_eq!(row.reference.as_deref(), Some("123"));
+
+    let is_repeat = async |destination_tag| {
+        let request = TxRequest { to: ACCOUNT.to_owned(), destination_tag, ..tagged.clone() };
+        let prepared = harness.engine.prepare_tx(request).await.unwrap();
+        let mut warnings = prepared.preview.warnings.iter();
+        warnings.any(|warning| warning.kind == TxWarningKind::RepeatedPayment)
+    };
+    assert!(is_repeat(Some(123)).await);
+    assert!(!is_repeat(Some(124)).await, "another tag names another payee");
+    assert!(!is_repeat(None).await);
+}
+
+#[tokio::test]
+async fn bug_a_lock_shows_at_once_while_a_broadcast_hangs() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_broadcast.store(true, Ordering::SeqCst);
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let submitting = {
+        let engine = harness.engine.clone();
+        tokio::spawn(async move { engine.submit_tx(prepared.id, secret(PASSWORD)).await })
+    };
+    state.read_started.notified().await;
+
+    pause();
+    let locking = harness.engine.lock_wallet();
+    timeout(Duration::from_secs(5), locking).await.expect_err("the broadcast has to end first");
+    assert!(!harness.engine.lock_state_now().is_unlocked(), "the wallet is still on screen");
+    submitting.abort();
+}
+
+#[tokio::test]
+async fn a_send_that_cannot_be_stored_is_refused_as_a_storage_failure() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_reserve.store(true, Ordering::SeqCst);
+    // The store reads the clock before it writes.
+    state.break_clock_on_broadcast(Arc::clone(&harness.clock));
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::Storage);
+    assert_eq!(state.broadcast_count(), 0);
+    assert_eq!(state.discards(), 1);
+}
+
+/// The all-abandon phrase's first two Zcash addresses, and the first as a TEX address, encoded by a
+/// script that also reproduces ZIP 320's pair.
+const ZCASH_FIRST_TEX: &str = "tex1j4jdnlkjg7vxk9dz747skwcr9m4js3mvsg2wra";
+const ZCASH_FIRST: &str = "t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F";
+/// ZIP 320's pair.
+const STRANGERS_TEX: &str = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
+const STRANGERS: &str = "t1VmmGiyjVNeCjxDZzg7vZmd99WyzVby9yC";
+
+/// The two ids of the phrase's first two addresses.
+async fn zcash_wallet() -> (Harness, [i64; 2]) {
+    const ZCASH: ChainId = ChainId::Zcash;
+    let harness = harness().await;
+    harness.builder.install(&[ZCASH]);
+    harness.restore(TEST_PHRASE, PassphraseInput::None).await.expect("the wallet imports");
+    test_util::wait_for_pass(&harness.engine, ZCASH, 0).await;
+    let first = add_synced_address(&harness, ZCASH).await;
+    assert_eq!(first.address, ZCASH_FIRST, "the phrase's first address");
+    let second = add_synced_address(&harness, ZCASH).await;
+    (harness, [first.id, second.id])
+}
+
+async fn zcash_row(harness: &Harness, txid: &str) -> (TxDirection, Option<String>) {
+    let query = TxQuery { txid: Some(txid.to_owned()), ..TxQuery::default() };
+    let row = harness.engine.list_txs(query).await.expect("the row is listed").rows.remove(0);
+    (row.direction, row.counterparty)
+}
+
+#[tokio::test]
+async fn bug_a_payment_to_another_spelling_of_an_own_address_reads_as_a_self_transfer() {
+    let (harness, [first, second]) = zcash_wallet().await;
+    for (from, counterparty) in [(first, None), (second, Some(ZCASH_FIRST.to_owned()))] {
+        let sent = send(&harness, request_on(ChainId::Zcash, from, ZCASH_FIRST_TEX)).await;
+        let own = (TxDirection::SelfTransfer, counterparty);
+        assert_eq!(zcash_row(&harness, sent.value()).await, own, "sent from {from}");
+    }
+    let sent = send(&harness, request_on(ChainId::Zcash, second, STRANGERS_TEX)).await;
+    let theirs = (TxDirection::Outgoing, Some(STRANGERS.to_owned()));
+    assert_eq!(zcash_row(&harness, sent.value()).await, theirs);
+}
+
+#[tokio::test]
+async fn bug_a_pass_that_names_an_own_address_in_another_spelling_reports_a_self_transfer() {
+    let (harness, [_, second]) = zcash_wallet().await;
+    let sink = test_util::event_sink(&harness.engine);
+    let txid = TxId::new(ChainId::Zcash, "aa".repeat(32));
+    let record = TxRecord::builder(
+        AssetId::Native(ChainId::Zcash),
+        second,
+        txid.clone(),
+        TxDirection::Outgoing,
+        Amount::from_base_units(5),
+    )
+    .counterparty(ZCASH_FIRST_TEX)
+    .seen_at(1_700_000_000)
+    .build();
+    sink.emit(WalletEvent::TxDetected(record)).await;
+    test_util::settled(&harness.engine).await;
+    let own = (TxDirection::SelfTransfer, Some(ZCASH_FIRST.to_owned()));
+    assert_eq!(zcash_row(&harness, txid.value()).await, own);
 }

@@ -104,17 +104,29 @@ mod scripts {
         );
     }
 
+    #[tokio::test]
+    async fn a_mempool_fee_nothing_reads_never_costs_the_history() {
+        let fake = FakeElectrum::new();
+        let entry = format!(r#"[{{"tx_hash":"{GENESIS_COINBASE_TXID}","height":0,"fee":-0.5}}]"#);
+        fake.always(Method::GetHistory, Answer::Result(entry));
+        let client = fake.client().await.expect("the fake negotiates");
+        let histories = client.histories(&[script()]).await.expect("a history");
+        assert_eq!(histories[0].as_ref().map(Vec::len).ok(), Some(1));
+    }
+
     /// `ElectrumX` can list a transaction in the block that just took it and still in the mempool.
     #[tokio::test]
     async fn bug_a_transaction_listed_mined_and_waiting_counts_as_mined() {
-        let listed = listing(&[(GENESIS_COINBASE_TXID, 0), (GENESIS_COINBASE_TXID, 900_000)]);
         let fake = FakeElectrum::new();
-        fake.always(Method::GetHistory, listed);
         let client = fake.client().await.expect("the fake negotiates");
-        let histories = client.histories(&[script()]).await.expect("a history");
         let txid = GENESIS_COINBASE_TXID.parse().expect("a txid");
-        let history = histories[0].as_ref().expect("one script, one history");
-        assert_eq!(*history, [HistoryEntry { txid, height: Some(900_000) }]);
+        for heights in [[900_000, 0], [-1, 900_000]] {
+            let listed = heights.map(|height| (GENESIS_COINBASE_TXID, height));
+            fake.always(Method::GetHistory, listing(&listed));
+            let histories = client.histories(&[script()]).await.expect("a history");
+            let history = histories[0].as_ref().expect("one script, one history");
+            assert_eq!(*history, [HistoryEntry { txid, height: Some(900_000) }], "{heights:?}");
+        }
     }
 
     fn listing(entries: &[(&str, i32)]) -> Answer {
@@ -134,23 +146,37 @@ mod scripts {
     async fn bug_a_history_whose_status_has_not_changed_is_not_asked_for_again() {
         let fake = FakeElectrum::new();
         let client = fake.client().await.expect("the fake negotiates");
-        let asked = async |entries: &[(&str, i32)], status: String| {
+        let asked = async |entries: &[(&str, i32)], status: &str| {
             fake.always(Method::GetHistory, listing(entries));
-            fake.always(Method::ScripthashSubscribe, Answer::Result(status));
+            fake.always(Method::ScripthashSubscribe, Answer::Result(status.to_owned()));
             fake.forget_calls();
             let histories = client.histories(&[script()]).await.expect("a history");
             assert_eq!(histories[0].as_ref().map(Vec::len).ok(), Some(entries.len()));
             fake.calls_to(Method::GetHistory).len()
         };
-        let one = [(GENESIS_COINBASE_TXID, 900_000)];
-        let two = [one[0], (LITECOIN_HOGEX_TXID, -1)];
-        assert_eq!(asked(&one, status_of(&one)).await, 1, "nothing is known yet");
-        assert_eq!(asked(&one, status_of(&one)).await, 0);
-        assert_eq!(asked(&two, status_of(&two)).await, 1, "something changed");
-        assert_eq!(asked(&[], "null".to_owned()).await, 1);
-        assert_eq!(asked(&[], "null".to_owned()).await, 0);
+        let mined = (GENESIS_COINBASE_TXID, 900_000);
+        let waiting = (LITECOIN_HOGEX_TXID, -1);
+        let one = status_of(&[mined]);
+        assert_eq!(asked(&[mined], &one).await, 1, "nothing is known yet");
+        assert_eq!(asked(&[mined], &one).await, 0);
+        let both = status_of(&[mined, waiting]);
+        assert_eq!(asked(&[mined, waiting], &both).await, 1, "something changed");
+        assert_eq!(asked(&[mined, waiting], &both).await, 0);
+        assert_eq!(asked(&[], "null").await, 1);
+        assert_eq!(asked(&[], "null").await, 0);
+
+        // It changed between the two answers, or the server is confused.
+        for _ in 0..2 {
+            assert_eq!(asked(&[mined, waiting], &one).await, 1);
+        }
         let refused = r#"null,"error":{"code":1,"message":"subscription limit reached"}"#;
-        assert_eq!(asked(&[], refused.to_owned()).await, 1, "without a status it has to ask");
+        for _ in 0..2 {
+            assert_eq!(asked(&[mined], refused).await, 1, "without a status it has to ask");
+        }
+
+        assert_eq!(asked(&[mined], &one).await, 0, "the last answer already hashed to it");
+        fake.on(Method::ScripthashSubscribe, Answer::HangUp);
+        assert_eq!(asked(&[mined], &one).await, 1, "a new socket can be another server");
     }
 
     #[tokio::test]
@@ -343,17 +369,35 @@ mod txs {
         assert_eq!((tx.input.len(), tx.output.len()), (2, 1));
     }
 
-    /// Litecoin Core puts the MWEB body of a transaction that waits in the mempool before the lock
-    /// time.
+    /// Litecoin Core's `SerializeTransaction` puts the MWEB body of a transaction that waits in the
+    /// mempool before the lock time.
     #[tokio::test]
     async fn bug_an_unconfirmed_litecoin_peg_in_decodes_and_keeps_its_id() {
-        let (inputs_and_outputs, lock_time) = LITECOIN_HOGEX.split_at(LITECOIN_HOGEX.len() - 10);
-        let served = format!("{inputs_and_outputs}01aabbcc{}", &lock_time[2..]);
+        let head = "02000000";
+        let input = format!("01{}0000000000fdffffff", "11".repeat(32));
+        let peg_in = format!("00e1f50500000000225920{}", "22".repeat(32));
+        let change = format!("80f0fa0200000000160014{}", "33".repeat(20));
+        let witness = format!("0248{}2102{}", "44".repeat(72), "55".repeat(32));
+        let every_byte = hex::encode((0..=u8::MAX).collect::<Vec<u8>>());
+        let served =
+            |body: &str| format!("{head}0009{input}02{peg_in}{change}{witness}{body}40ac2700");
+        let txid: Txid = "8592423a6a8849bd05e526d443bebdc4b433e1db0575d37c89ca282ba79ee3dc"
+            .parse()
+            .expect("a txid");
         let fake = FakeElectrum::new();
-        fake.always(Method::GetTransaction, Answer::Result(quoted(&served)));
         let client = fake.client().await.expect("the fake negotiates");
-        let txid: Txid = LITECOIN_HOGEX_TXID.parse().expect("a txid");
+        for body in [format!("01{every_byte}"), "01".to_owned()] {
+            fake.always(Method::GetTransaction, Answer::Result(quoted(&served(&body))));
+            let fetched = client.txs(&[txid]).await.expect("a peg-in is a transaction");
+            let tx = fetched[0].as_ref().expect("one txid, one transaction");
+            assert_eq!(tx.compute_txid(), txid);
+            assert_eq!(tx.output.len(), 2);
+            assert_eq!(tx.input[0].witness.len(), 2);
+            assert_eq!(tx.lock_time.to_consensus_u32(), 2_600_000);
+        }
+
+        fake.always(Method::GetTransaction, Answer::Result(quoted(&served(""))));
         let fetched = client.txs(&[txid]).await.expect("one answer");
-        assert_eq!(fetched[0].as_ref().map(Transaction::compute_txid).ok(), Some(txid));
+        assert!(fetched[0].is_err(), "the flag promises at least one byte");
     }
 }

@@ -65,6 +65,10 @@ impl FakeHistory {
         *self.refusal.lock() = Some(body.to_owned());
     }
 
+    pub fn accept(&self) {
+        *self.refusal.lock() = None;
+    }
+
     pub fn reads(&self) -> Vec<(Address, u64)> {
         self.reads.lock().clone()
     }

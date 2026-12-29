@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::slice::from_ref;
 
 use async_trait::async_trait;
-use bitcoin::Txid;
+use bitcoin::{Script, Txid};
 use jelly_core::{
     ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, HeldSend, TxCancel, TxId, UnsignedTx,
 };
@@ -12,6 +12,7 @@ use crate::adapter::child_paying::ChildPaying;
 use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
 use crate::adapter::replacing::Replacing;
+use crate::adapter::watched::Watched;
 use crate::adapter::{quote, send};
 use crate::build::BuiltTx;
 use crate::cpfp::Unconfirmed;
@@ -56,41 +57,52 @@ impl ResolvedBump {
 impl UtxoAdapter {
     /// A transaction no pass has seen counts as unconfirmed, so this never refuses a
     /// bump that could work.
-    async fn pending_original(&self, txid: &TxId) -> Result<Original, UtxoError> {
+    async fn pending_original(
+        &self,
+        txid: &TxId,
+        watched: &[Watched],
+    ) -> Result<Original, UtxoError> {
         self.ensure_readable()?;
         let parsed = txid.value().parse::<Txid>().map_err(|_| UtxoError::NotATxid)?;
         if self.state.read().confirmations(&parsed) > 0 {
             return Err(UtxoError::AlreadyConfirmed { txid: parsed });
         }
-        self.original(parsed).await
+        self.original(parsed, watched).await
     }
 
     /// By the wallet's own copy, if it sent it.
-    async fn original(&self, txid: Txid) -> Result<Original, UtxoError> {
-        match self.sends.find(&self.params.txid(txid)).filter(HeldSend::is_sent) {
-            Some(held) => held.payment.original(),
-            None => self.client.original(txid).await,
+    async fn original(&self, txid: Txid, watched: &[Watched]) -> Result<Original, UtxoError> {
+        if let Some(held) = self.sends.find(&self.params.txid(txid)).filter(HeldSend::is_sent) {
+            return held.payment.original();
         }
+        let original = self.client.original(txid).await?;
+        let is_own =
+            |script: &Script| watched.iter().any(|entry| entry.script.script_pubkey() == script);
+        if !original.is_signed(is_own) {
+            return Err(UtxoError::UnsignedOriginal { txid });
+        }
+        Ok(original)
     }
 
     async fn resolve_bump(&self, txid: &TxId, is_cancel: bool) -> Result<ResolvedBump, UtxoError> {
         let method =
             self.params.bump_method.ok_or(UtxoError::NoBumpMethod { chain: self.params.chain })?;
-        let original = self.pending_original(txid).await?;
+        let watched = self.watch_set();
+        let original = self.pending_original(txid, &watched).await?;
         let bumping = match method {
             BumpMethod::Replace => {
                 let eviction = self.unsettled().eviction(original.txid())?;
                 Bumping::Replace(Replacing::resolve(
                     &self.params,
-                    &self.watch_set(),
+                    &watched,
                     original,
                     eviction,
                     is_cancel,
                 )?)
             }
             BumpMethod::ChildPaysForParent => {
-                let ancestors = self.unconfirmed_ancestors(&original).await?;
-                Bumping::Child(ChildPaying::resolve(&self.watch_set(), &original, ancestors)?)
+                let ancestors = self.unconfirmed_ancestors(&original, &watched).await?;
+                Bumping::Child(ChildPaying::resolve(&watched, &original, ancestors)?)
             }
         };
         let fee_context = self.fee_context().await;
@@ -179,6 +191,7 @@ impl UtxoAdapter {
     async fn unconfirmed_ancestors(
         &self,
         original: &Original,
+        watched: &[Watched],
     ) -> Result<Vec<Unconfirmed>, UtxoError> {
         let mut found = Vec::new();
         let mut seen = BTreeSet::from([original.txid()]);
@@ -190,7 +203,7 @@ impl UtxoAdapter {
             if found.len() >= MAX_PACKAGE - 1 {
                 return Err(UtxoError::AncestorLimit { txid: original.txid() });
             }
-            let ancestor = self.original(txid).await?;
+            let ancestor = self.original(txid, watched).await?;
             waiting.extend(ancestor.spends().iter().map(|spent| spent.txid));
             found.push(Unconfirmed::from(&ancestor));
         }

@@ -60,17 +60,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_fee_is_zip_317s_for_the_inputs_and_the_height_it_is_given() {
-        // NU8, at 3685000, has an action cover 160 bytes instead of 150.
-        for (height, input_count, fee_zat) in [
-            (3_514_159, 1, 10_000),
-            (3_514_159, 2, 10_000),
-            (3_514_159, 3, 15_000),
+    fn a_fee_is_zip_317s_for_the_inputs_and_the_height() {
+        // ZIP 2009 lowers the marginal fee at 3590000, and NU8 raises the bytes it covers from 150
+        // to 160 at 3685000.
+        for (target_height, input_count, fee_zat) in [
             (3_514_159, 7, 35_000),
+            (3_589_999, 1, 10_000),
+            (3_589_999, 2, 10_000),
+            (3_589_999, 3, 15_000),
+            (3_589_999, 16, 80_000),
+            (3_590_000, 16, 16_000),
+            (3_684_999, 16, 16_000),
+            (3_685_000, 16, 15_000),
+            (3_684_999, 2, 2_000),
+            (3_685_000, 2, 2_000),
+            (3_685_000, 3, 3_000),
             (3_700_000, 7, 7_000),
-            (3_700_000, 16, 15_000),
         ] {
-            assert_eq!(conventional_fee(height, input_count), fee_zat, "{height}: {input_count}");
+            assert_eq!(
+                conventional_fee(target_height, input_count),
+                fee_zat,
+                "{input_count} inputs at height {target_height}"
+            );
         }
     }
 

@@ -55,7 +55,7 @@ impl StreamCursor {
     /// Stops one lag below the tip, so every walk reads that span again and finds a row listed late
     /// below a newer one, and one that had no block yet.
     pub(crate) fn advance(&mut self, millis: Option<i64>, tip_millis: i64) {
-        let millis = millis.map(|millis| millis.min(tip_millis - INDEXER_LAG_MILLIS));
+        let millis = millis.map(|millis| millis.min(tip_millis.saturating_sub(INDEXER_LAG_MILLIS)));
         self.from_millis = self.from_millis.max(millis);
     }
 
@@ -84,8 +84,10 @@ mod tests {
             cursor.advance(Some(millis), TIP_MILLIS);
             assert_eq!(cursor.from_millis, Some(from_millis), "{millis}");
         }
-        cursor.advance(Some(TIP_MILLIS), TIP_MILLIS - 1);
-        assert_eq!(cursor.from_millis, Some(floor_millis), "a head that is behind");
+        for tip_millis in [TIP_MILLIS - 1, i64::MIN] {
+            cursor.advance(Some(TIP_MILLIS), tip_millis);
+            assert_eq!(cursor.from_millis, Some(floor_millis), "a head that is behind");
+        }
     }
 
     #[test]

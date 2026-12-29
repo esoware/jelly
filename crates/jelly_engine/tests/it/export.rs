@@ -109,9 +109,11 @@ async fn an_imported_key_exports_in_the_chain_encoding() {
 async fn bug_a_monero_subaddress_exports_no_key_that_opens_an_empty_wallet() {
     let harness = harness().await;
     harness.seed_wallet("monero").await;
-    let primary = harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
-    let refused = harness.engine.export_private_key(primary.id, secret(PASSWORD)).await;
-    assert!(matches!(refused, Err(CoreError::Unsupported(_))), "{refused:?}");
+    for name in ["the primary address", "a subaddress"] {
+        let added = harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
+        let refused = harness.engine.export_private_key(added.id, secret(PASSWORD)).await;
+        assert!(matches!(refused, Err(CoreError::Unsupported(_))), "{name}: {refused:?}");
+    }
 }
 
 fn is_hex(value: &str) -> bool {

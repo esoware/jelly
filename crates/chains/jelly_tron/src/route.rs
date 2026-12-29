@@ -385,5 +385,7 @@ mod tests {
     fn the_head_block_is_read_without_its_transactions() {
         let request = Request::now_block();
         assert_eq!(request.body(), Some(r#"{"detail":false}"#));
+        let request = Request::block(85_304_894);
+        assert_eq!(request.body(), Some(r#"{"id_or_num":"85304894","detail":false}"#));
     }
 }

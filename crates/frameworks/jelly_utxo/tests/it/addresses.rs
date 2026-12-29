@@ -239,17 +239,26 @@ async fn an_address_litecoin_refuses_by_name_cannot_be_watched_either() {
 /// A bare WIF doesn't say which address of its key was used.
 #[tokio::test]
 async fn bug_the_legacy_address_of_an_imported_key_is_found_by_its_history() {
-    let harness = Harness::new(Setup::on(&BITCOIN));
-    let keys = BITCOIN.script_kinds.iter().map(|kind| test_key(&BITCOIN, *kind, 1));
-    let addresses: Vec<Address> = keys
-        .map(|key| Address::assume_canonical(BITCOIN.chain, key.address().to_owned()))
-        .collect();
-    let legacy = test_key(&BITCOIN, ScriptKind::P2pkh, 1);
-    let history = format!(r#"[{{"tx_hash":"{}","height":2}}]"#, "11".repeat(32));
-    let answers =
-        [(script_hash(&legacy.script_pubkey()), history), ("*".to_owned(), "[]".to_owned())];
-    harness.chain.server.always(Method::GetHistory, Answer::Keyed(answers.into()));
-    let probe = harness.adapter.script_probe().expect("one key has several addresses");
-    let used = probe.used(&addresses).await.unwrap();
-    assert_eq!(used.iter().map(Address::value).collect::<Vec<_>>(), [legacy.address()]);
+    let listed = format!(r#"[{{"tx_hash":"{}","height":2}}]"#, "11".repeat(32));
+    // A server refuses only a history that is too long for it.
+    let refused = r#"null,"error":{"code":1,"message":"history too large"}"#.to_owned();
+    for params in [BITCOIN, LITECOIN] {
+        let keys = params.script_kinds.iter().map(|kind| test_key(&params, *kind, 1));
+        let addresses: Vec<Address> = keys
+            .map(|key| Address::assume_canonical(params.chain, key.address().to_owned()))
+            .collect();
+        let legacy = test_key(&params, ScriptKind::P2pkh, 1);
+        for history in [&listed, &refused] {
+            let harness = Harness::new(Setup::on(&params));
+            let answers = [
+                (script_hash(&legacy.script_pubkey()), history.clone()),
+                ("*".to_owned(), "[]".to_owned()),
+            ];
+            harness.chain.server.always(Method::GetHistory, Answer::Keyed(answers.into()));
+            let probe = harness.adapter.script_probe().expect("one key has several addresses");
+            let used = probe.used(&addresses).await.unwrap();
+            let used: Vec<&str> = used.iter().map(Address::value).collect();
+            assert_eq!(used, [legacy.address()], "{}: {history}", params.chain);
+        }
+    }
 }

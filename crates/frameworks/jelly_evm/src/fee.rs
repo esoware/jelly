@@ -306,7 +306,7 @@ mod tests {
     use jelly_core::{Amount, AssetId, ChainId, test_util::TxRequestBuilder};
 
     use super::*;
-    use crate::fixtures::{AVALANCHE, BSC, ETHEREUM, NETWORKS};
+    use crate::fixtures::{AVALANCHE, BASE, BSC, ETHEREUM, NETWORKS, POLYGON};
 
     const GWEI: u128 = 1_000_000_000;
 
@@ -387,6 +387,62 @@ mod tests {
             listed,
             vec![(FeeLevel::Slow, slow), (FeeLevel::Normal, normal), (FeeLevel::Fast, fast)]
         );
+    }
+
+    /// The blocks and the medium and high tips of `MetaMask`'s own estimator test, whose slowest
+    /// tip has a higher floor.
+    #[test]
+    fn the_levels_sample_blocks_whose_columns_are_out_of_order() {
+        let body = r#"{
+            "baseFeePerGas":["0x45d964b800","0x174876e800","0x2e90edd000"],
+            "reward":[
+                ["0x0","0x3b9aca00","0x0"],
+                ["0x1dcd6500","0x5f5e1000","0xb2d05e00"],
+                ["0x1dcd6500","0x77359400","0xb2d05e00"]
+            ]
+        }"#;
+        let market = FeeMarket::from_history(&history(body), &ETHEREUM).expect("a market");
+        for (level, tip, cap) in [
+            (FeeLevel::Slow, 470_000_000, 400_470_000_000),
+            (FeeLevel::Normal, 1_552_000_000, 401_552_000_000),
+            (FeeLevel::Fast, 2_940_000_000, 402_940_000_000),
+        ] {
+            let pair = market.level(level);
+            assert_eq!(pair.max_priority_fee_per_gas(), tip, "{level}");
+            assert_eq!(pair.max_fee_per_gas(), cap, "{level}");
+        }
+    }
+
+    /// The highest rise of the base fee per block, in ten-thousandths: EIP-1559's denominator of 8,
+    /// Base's elasticity of 5 over 1,000, and Bor's denominator of 64 at a 65 percent target.
+    #[test]
+    fn every_level_stays_payable_through_half_a_minute_of_full_blocks() {
+        for (params, rise) in [(ETHEREUM, 1_250), (BASE, 40), (POLYGON, 84)] {
+            let body = r#"{"baseFeePerGas":["0x174876e800","0x174876e800"]}"#;
+            let market = FeeMarket::from_history(&history(body), &params).expect("a market");
+            let mut base_fee = market.base_fee_per_gas();
+            for _ in 0..30_000 / params.block_millis {
+                base_fee += base_fee * rise / 10_000;
+            }
+            for (level, pair) in market.levels() {
+                let cap = pair.max_fee_per_gas();
+                assert!(cap > base_fee, "{:?} {level}: {cap} is under {base_fee}", params.chain);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tip_no_market_asks_for_is_not_taken_from_a_node() {
+        let body = r#"{"baseFeePerGas":["0x0","0x0"],
+            "reward":[["0x48c27395000","0x48c27395000","0x48c27395000"]]}"#;
+        for params in NETWORKS {
+            let market = FeeMarket::from_history(&history(body), &params).expect("a market");
+            for (level, pair) in market.levels() {
+                let fee_wei = pair.max_cost_wei(TRANSFER_GAS).expect("a fee");
+                let chain = params.chain;
+                assert!(fee_wei < 25_000_000_000_000_000, "{chain:?} {level}: {fee_wei}");
+            }
+        }
     }
 
     #[test]
@@ -491,8 +547,10 @@ mod tests {
         assert_eq!(transfer.expected(), 21_000);
 
         let token = GasLimit::estimated(46_109, true, &ETHEREUM).expect("a limit");
-        assert_eq!(token.limit(), 46_109 + NEW_SLOT_GAS, "it can fill an emptied balance");
+        assert_eq!(token.limit(), 46_109 + 97_920, "it can fill an emptied balance");
         assert_eq!(token.expected(), 46_109, "the fee to expect leaves the new slot out");
+        let dear = GasLimit::estimated(1_000_000, true, &ETHEREUM).expect("a limit");
+        assert_eq!(dear.limit(), 1_200_000, "a fifth covers it");
 
         GasLimit::new(MAX_TX_GAS, GasSource::UserOverride, &ETHEREUM).unwrap();
         assert!(matches!(
@@ -512,6 +570,28 @@ mod tests {
             GasLimit::estimated(u64::MAX, false, &ETHEREUM),
             Err(EvmError::GasAboveCap { .. })
         ));
+    }
+
+    /// `MetaMask`'s recorded estimates before and after EIP-2780, with that EIP's final price for a
+    /// new account.
+    #[test]
+    fn a_limit_covers_the_estimate_of_every_transfer_on_both_sides_of_eip_2780() {
+        for (transfer, estimates) in [
+            ("to oneself", [21_000, 12_000]),
+            ("of nothing", [21_000, 15_000]),
+            ("to an existing account", [21_000, 21_000]),
+            ("to a delegated account", [26_000, 27_500]),
+            ("from a delegated account", [27_000, 29_492]),
+            ("to a new account", [21_000, 204_600]),
+        ] {
+            for estimate in estimates {
+                let gas = GasLimit::estimated(estimate, false, &ETHEREUM).expect("a limit");
+                assert!(gas.limit() >= estimate, "{transfer}: {} for {estimate}", gas.limit());
+                assert_eq!(gas.expected(), estimate, "{transfer}");
+            }
+        }
+        let to_new = GasLimit::estimated(204_600, false, &ETHEREUM).expect("a limit");
+        assert_eq!(to_new.limit(), 245_520, "the estimate and a fifth again");
     }
 
     #[test]

@@ -130,8 +130,13 @@ mod tests {
     }
 
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct AddressVectors {
+        accounts: Vec<Published>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Published {
         spend_key: String,
         primary: String,
         rows: Vec<Row>,
@@ -149,11 +154,13 @@ mod tests {
         let vectors: AddressVectors =
             serde_json::from_str(include_str!("../tests/vectors/subaddresses.json"))
                 .expect("the vector file parses");
-        let account = account_of(&vectors.spend_key);
-        assert_eq!(account.address(0, 0), vectors.primary);
-        for row in &vectors.rows {
-            let address = account.address(row.major, row.minor);
-            assert_eq!(address, row.address, "({}, {})", row.major, row.minor);
+        for published in &vectors.accounts {
+            let account = account_of(&published.spend_key);
+            assert_eq!(account.address(0, 0), published.primary);
+            for row in &published.rows {
+                let address = account.address(row.major, row.minor);
+                assert_eq!(address, row.address, "({}, {})", row.major, row.minor);
+            }
         }
     }
 

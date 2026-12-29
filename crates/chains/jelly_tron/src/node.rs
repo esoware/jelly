@@ -328,11 +328,16 @@ impl TronNode for PooledNode {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, Transport, test_util::FakeClock};
+    use jelly_core::{ChainId, TokenId, Transport, test_util::FakeClock};
     use jelly_net::test_util::{LoopbackHttp, ServedRequest, http_pool, http_pool_over};
 
     use super::*;
-    use crate::fixtures::answered;
+    use crate::client::TronClient;
+    use crate::cursor::Stream;
+    use crate::fixtures::{answered, body, header};
+    use crate::history::Page;
+    use crate::test_util::{OWNER, RECIPIENT};
+    use crate::{broadcast, raw};
 
     /// The first of them is the user's pin if `is_pinned`.
     async fn serving(answers: &[&'static str], is_pinned: bool) -> (PooledNode, Vec<LoopbackHttp>) {
@@ -380,13 +385,140 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_opinion_comes_from_another_endpoint_unless_the_first_is_a_pin() {
-        for (is_pinned, asked) in [(false, [1, 1]), (true, [2, 0])] {
-            let (node, servers) = serving(&[r#"{"id":"aa"}"#; 2], is_pinned).await;
+    async fn a_second_opinion_comes_from_another_endpoint_unless_there_is_none_or_one_is_pinned() {
+        const RECEIPT: &str = r#"{"id":"aa","blockNumber":7}"#;
+        for (count, is_pinned, asked) in
+            [(2, false, &[1, 1][..]), (1, false, &[2]), (2, true, &[2, 0])]
+        {
+            let (node, servers) = serving(&[RECEIPT; 2][..count], is_pinned).await;
             let request = Request::transaction_info_by_id("aa");
             let first = node.call(&request).await.unwrap();
             node.call(&request.but(Some(first.endpoint()))).await.unwrap();
-            assert_eq!([0, 1].map(|index| servers[index].requests().len()), asked);
+            let requests: Vec<usize> =
+                servers.iter().map(|server| server.requests().len()).collect();
+            assert_eq!(requests, asked, "{count} endpoints, pinned: {is_pinned}");
+        }
+    }
+
+    const TAKEN: &str = r#"{"result":true}"#;
+    const TAPOS: &str = r#"{"result":false,"code":"TAPOS_ERROR"}"#;
+    const BUSY: &str = r#"{"result":false,"code":"SERVER_BUSY"}"#;
+    /// java-tron's answer when no peer takes a transaction it has put in its pool.
+    const UNRELAYED: &str = r#"{"result":false,"code":"NOT_ENOUGH_EFFECTIVE_CONNECTION"}"#;
+    /// java-tron notes the ID of a transaction before it judges it, and answers this from then on.
+    const SEEN: &str = r#"{"result":false,"code":"DUP_TRANSACTION_ERROR"}"#;
+    const THROWN: &str = r#"{"result":false,"code":"OTHER_ERROR"}"#;
+    /// Stands for a connection that ended before the answer.
+    const LOST: &str = "";
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Offer {
+        Taken,
+        /// Nobody has it.
+        Refused,
+        Unknown,
+    }
+
+    async fn offer(replies: &[&'static str], is_pinned: bool) -> (Offer, Vec<usize>) {
+        let (node, servers) = serving(replies, is_pinned).await;
+        let client = TronClient::new(Arc::new(node));
+        let raw_data =
+            raw::transfer(&header(), &body(OWNER), &body(RECIPIENT), 1).expect("a transfer builds");
+        let signed = raw::signed_bytes(&raw_data, &[7; raw::SIGNATURE_BYTES]);
+        let outcome = match broadcast::deliver(&client, &signed).await {
+            Ok(BroadcastReply::Accepted { .. }) => Offer::Taken,
+            Ok(BroadcastReply::Refused(rejection)) if rejection.retry.proves_absent() => {
+                Offer::Refused
+            }
+            Err(TronError::Net(error)) if error.is_unsent() => Offer::Refused,
+            Ok(BroadcastReply::Refused(_)) | Err(_) => Offer::Unknown,
+        };
+        (outcome, servers.iter().map(|server| server.requests().len()).collect())
+    }
+
+    #[tokio::test]
+    async fn bug_a_send_is_refused_only_once_every_endpoint_asked_refuses_it() {
+        for (replies, outcome, asked) in [
+            (&[TAPOS, TAKEN][..], Offer::Taken, &[1, 1][..]),
+            (&[TAPOS, TAPOS], Offer::Refused, &[1, 1]),
+            (&[TAPOS], Offer::Refused, &[1]),
+            (&[TAPOS, LOST], Offer::Unknown, &[1, 1]),
+            (&[LOST, TAPOS], Offer::Unknown, &[1, 0]),
+            (&[UNRELAYED, TAPOS], Offer::Unknown, &[1, 1]),
+            (&[TAPOS, UNRELAYED], Offer::Unknown, &[1, 1]),
+            (&[THROWN, TAPOS], Offer::Unknown, &[1, 1]),
+            (&[UNRELAYED], Offer::Unknown, &[1]),
+            (&[BUSY, TAPOS], Offer::Unknown, &[1, 1]),
+            (&[BUSY], Offer::Unknown, &[1]),
+            (&[BUSY, UNRELAYED], Offer::Unknown, &[1, 1]),
+            (&[SEEN, TAKEN], Offer::Taken, &[1, 0]),
+            (&[SEEN], Offer::Taken, &[1]),
+            (&[TAPOS, SEEN], Offer::Taken, &[1, 1]),
+        ] {
+            assert_eq!(offer(replies, false).await, (outcome, asked.to_vec()), "{replies:?}");
+        }
+        let pinned = offer(&[TAPOS, TAKEN], true).await;
+        assert_eq!(pinned, (Offer::Refused, vec![1, 0]), "no other host learns of the payment");
+    }
+
+    #[tokio::test]
+    async fn bug_an_answer_that_cannot_be_used_goes_to_the_next_endpoint() {
+        const HEAD: &str = include_str!("../tests/fixtures/now_block.json");
+        const PARAMETERS: &str = include_str!("../tests/fixtures/chain_parameters.json");
+        const RESOURCES: &str = include_str!("../tests/fixtures/account_resource.json");
+        const BALANCE: &str = include_str!("../tests/fixtures/constant_balance_of.json");
+        const RECEIPT: &str = r#"{"id":"aa","blockNumber":7,"receipt":{"result":"SUCCESS"}}"#;
+        const FAULT: &str = r#"{"Error":"class java.lang.NullPointerException : null"}"#;
+        const NO_KEY: &str = r#"{"success":false,"message":"no key"}"#;
+        let usdt = TokenId::UsdtTrc20.contract();
+        let account = format!(r#"{{"address":"{OWNER}","balance":7}}"#);
+        let contract = format!(r#"{{"origin_address":"{RECIPIENT}"}}"#);
+        let head = || {
+            Request::now_block().wanting(Wanted::HeadSince { timestamp_millis: 1_786_585_800_000 })
+        };
+        for (request, right, wrong) in [
+            (head(), HEAD, "{}"),
+            (head(), HEAD, r#"{"blockID":"00ff","block_header":{}}"#),
+            (Request::account(OWNER), &account, r#"{"balance":7}"#),
+            (Request::account(OWNER), &account, "<html>"),
+            (Request::account(OWNER), &account, FAULT),
+            (Request::account_resource(OWNER), RESOURCES, NO_KEY),
+            (Request::chain_parameters(), PARAMETERS, NO_KEY),
+            (Request::balance_of(&body(OWNER), usdt), BALANCE, NO_KEY),
+            (Request::contract(usdt), &contract, NO_KEY),
+            (Request::transaction_by_id("aa"), r#"{"txID":"aa"}"#, NO_KEY),
+            (Request::transaction_info_by_id("aa"), RECEIPT, NO_KEY),
+        ] {
+            let answering = async |answer: &str| {
+                let answer = answer.to_owned();
+                LoopbackHttp::start(move |_| ("200 OK", answer.clone())).await.unwrap()
+            };
+            let (first, second) = (answering(wrong).await, answering(right).await);
+            let urls = [first.url(), second.url()];
+            let clock = Arc::new(FakeClock::default());
+            let node =
+                PooledNode::new(http_pool(ChainId::Tron, Transport::TronHttp, clock, &urls), None);
+            for _ in 0..2 {
+                assert_eq!(node.call(&request).await.unwrap().body, right, "{wrong}");
+            }
+            let asked = (first.requests().len(), second.requests().len());
+            assert_eq!(asked, (1, 2), "{request:?}: the first loses its place, after {wrong}");
+        }
+    }
+
+    #[test]
+    fn a_page_without_a_list_is_no_page_and_one_with_an_odd_row_is() {
+        for stream in Stream::ALL {
+            for (body, is_page) in [
+                (r#"{"success":true}"#, false),
+                (r#"{"data":null}"#, false),
+                (r#"{"data":[]}"#, true),
+                (r#"{"data":[7]}"#, true),
+            ] {
+                let answer = answered(stream.route(), body);
+                let is_read = answer.is_readable() && answer.decode::<Page>().is_ok();
+                assert_eq!(is_read, is_page, "{stream:?}: {body}");
+            }
         }
     }
 

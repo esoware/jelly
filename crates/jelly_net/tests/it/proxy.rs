@@ -329,10 +329,16 @@ async fn bug_an_endpoint_on_this_machine_is_never_asked_through_the_proxy() {
     let http = HttpClient::new(Some(&proxy)).expect("the client builds");
     let budget = Duration::from_millis(300);
 
-    // Nothing listens on port 9 here, and only the proxy is asked for the other host.
-    for (host, is_proxied) in
-        [("127.0.0.1", false), ("[::1]", false), ("localhost", false), ("8.8.8.8", true)]
-    {
+    // Nothing listens on port 9 here, and only the proxy is asked for the other hosts.
+    for (host, is_proxied) in [
+        ("127.0.0.1", false),
+        ("127.5.6.7", false),
+        ("[::1]", false),
+        ("localhost", false),
+        ("localhost.", false),
+        ("8.8.8.8", true),
+        ("example.com", true),
+    ] {
         let socket =
             Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, &format!("ssl://{host}:9"))
                 .expect(host);

@@ -108,9 +108,15 @@ impl Cursor {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeSet, HashSet};
+
+    use proptest::prelude::*;
+    use proptest::test_runner::RngSeed;
     use serde_json::json;
 
     use super::*;
+
+    const PROPERTY_SEED: u64 = 20_261_021;
 
     #[test]
     fn a_cursor_round_trips_and_one_of_another_or_no_version_is_refused() {
@@ -153,6 +159,168 @@ mod tests {
                 cursor.mark_read(marker, reached_ledger, 90_000_000),
                 Err(XrpError::Protocol)
             ));
+        }
+    }
+
+    /// A ledger can hold several of the account's transactions, oldest first.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct Row {
+        ledger: u32,
+        index: u32,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Kind {
+        /// Its marker names the next row it hasn't returned.
+        Rippled,
+        /// Its marker names the last row it returned.
+        Clio,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Pass {
+        new_ledgers: u32,
+        /// How far below the tip each new row is, and how many share its ledger.
+        rows: Vec<(u32, u32)>,
+        /// How far the server that names the tip is behind.
+        lag: u32,
+        pages: Vec<Page>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Page {
+        kind: Kind,
+        limit: usize,
+        /// The row can't be recorded, or no server keeps the ledgers it is from.
+        does_fail: bool,
+    }
+
+    impl Page {
+        /// Rows from `first` to `last`, in the ledgers the marker doesn't rule out.
+        fn read(&self, history: &[Row], cursor: &Cursor, tip: u32) -> (Vec<Row>, Option<Value>) {
+            let (first, last) = cursor.range(tip);
+            let held = history.iter().filter(|row| (first..=last).contains(&row.ledger));
+            let mut rows: Vec<Row> = match cursor.marker() {
+                None => held.copied().collect(),
+                Some(marker) => {
+                    let named = |field: &str| {
+                        marker[field].as_u64().and_then(|number| u32::try_from(number).ok())
+                    };
+                    let at = Row {
+                        ledger: named("ledger").expect("a ledger"),
+                        index: named("seq").expect("an index"),
+                    };
+                    held.copied()
+                        .filter(|row| match self.kind {
+                            Kind::Rippled => *row >= at,
+                            Kind::Clio => *row > at,
+                        })
+                        .collect()
+                }
+            };
+            let rest = rows.split_off(self.limit.min(rows.len()));
+            let next = match self.kind {
+                Kind::Rippled => rest.first(),
+                Kind::Clio => rest.first().and_then(|_| rows.last()),
+            };
+            let marker = next.map(|row| json!({"ledger": row.ledger, "seq": row.index}));
+            (rows, marker)
+        }
+    }
+
+    fn run(
+        cursor: &mut Cursor,
+        pages: &[Page],
+        history: &[Row],
+        tip: u32,
+        recorded: &mut HashSet<Row>,
+    ) {
+        let last_change = history.iter().rfind(|row| row.ledger <= tip).map(|row| row.ledger);
+        if last_change.is_some_and(|last_change| cursor.has_read_through(last_change)) {
+            return;
+        }
+        for page in pages {
+            if cursor.is_past(tip) || page.does_fail {
+                break;
+            }
+            let (rows, marker) = page.read(history, cursor, tip);
+            let reached = rows.last().map(|row| row.ledger);
+            cursor.mark_read(marker, reached, tip).expect("an honest page");
+            recorded.extend(rows);
+            if cursor.has_read_through(tip) {
+                break;
+            }
+        }
+    }
+
+    /// The two kinds of server mix only while every ledger has fewer rows than a page. A marker
+    /// inside a ledger that fills one means nothing to the other kind.
+    fn passes() -> impl Strategy<Value = Vec<Pass>> {
+        let kinds = prop_oneof![
+            Just((vec![Kind::Rippled, Kind::Clio], 1..3u32)),
+            Just((vec![Kind::Rippled], 1..12u32)),
+            Just((vec![Kind::Clio], 1..12u32)),
+        ];
+        kinds.prop_flat_map(|(kinds, sharing)| {
+            let page = (prop::sample::select(kinds), 3..8usize, prop::bool::weighted(0.1))
+                .prop_map(|(kind, limit, does_fail)| Page { kind, limit, does_fail });
+            let pages = prop::collection::vec(page, 0..4);
+            let pass = (1..2_000u32, pages).prop_flat_map(move |(new_ledgers, pages)| {
+                let rows = prop::collection::vec((0..new_ledgers, sharing.clone()), 0..6);
+                (rows, prop_oneof![3 => Just(0), 1 => 0..400u32]).prop_map(move |(rows, lag)| {
+                    Pass { new_ledgers, rows, lag, pages: pages.clone() }
+                })
+            });
+            prop::collection::vec(pass, 1..12)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 512,
+            rng_seed: RngSeed::Fixed(PROPERTY_SEED),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn a_walk_over_any_history_records_every_row(
+            passes in passes(),
+            last_kind in prop::sample::select(vec![Kind::Rippled, Kind::Clio]),
+        ) {
+            let mut cursor = Cursor::default();
+            let mut tip = FIRST_MAINNET_LEDGER;
+            let mut history: Vec<Row> = Vec::new();
+            let mut recorded = HashSet::new();
+            let mut kind = last_kind;
+            for pass in &passes {
+                tip += pass.new_ledgers;
+                let fresh: BTreeSet<Row> = pass
+                    .rows
+                    .iter()
+                    .flat_map(|&(below, sharing)| {
+                        (0..sharing).map(move |index| Row { ledger: tip - below, index })
+                    })
+                    .collect();
+                history.extend(fresh);
+                let seen_tip = tip.saturating_sub(pass.lag).max(FIRST_MAINNET_LEDGER);
+                run(&mut cursor, &pass.pages, &history, seen_tip, &mut recorded);
+                if let Some(page) = pass.pages.last() {
+                    kind = page.kind;
+                }
+                cursor = Cursor::decode(&cursor.encode().with_bytes(<[u8]>::to_vec))
+                    .expect("what it stored reads back");
+            }
+
+            let honest = vec![Page { kind, limit: 5, does_fail: false }; 3];
+            let most_passes = 2 + history.len();
+            for _ in 0..most_passes {
+                run(&mut cursor, &honest, &history, tip, &mut recorded);
+            }
+            let last_change = history.last().map_or(tip, |row| row.ledger);
+            prop_assert!(cursor.has_read_through(last_change), "{:?}", cursor);
+            let lost: Vec<&Row> = history.iter().filter(|row| !recorded.contains(row)).collect();
+            prop_assert!(lost.is_empty(), "{:?} of {:?}", lost, history);
         }
     }
 }

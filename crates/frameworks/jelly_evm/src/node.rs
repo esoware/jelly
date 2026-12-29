@@ -238,7 +238,10 @@ impl PooledNode {
         let method = height.method();
         let standing = |endpoint: &Endpoint| self.standing(endpoint);
         let answered = self.pool.call_ranked(method.as_str(), classify_batch, standing, run).await;
-        best.settle(answered).map_err(|error| EvmError::from_net(method, error))
+        let answered = best.settle(answered).map_err(|error| EvmError::from_net(method, error))?;
+        // With every block old, the other reads go to the endpoint with the newest one too.
+        self.stuck_until.lock().remove(answered.endpoint());
+        Ok(answered)
     }
 
     const fn classifier(method: Method) -> fn(&NetError) -> Outcome {
@@ -395,15 +398,18 @@ mod tests {
 
     #[tokio::test]
     async fn bug_a_broadcast_one_host_limits_goes_to_the_next() {
-        let limited = LoopbackHttp::json_rpc(|_, _| Err((-32_005, "limit exceeded")));
-        let taking = LoopbackHttp::json_rpc(|_, _| Ok(B256::ZERO.to_string().into()));
-        let (limited, taking) = (limited.await.unwrap(), taking.await.unwrap());
-        let urls = [limited.url(), taking.url()];
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let pool = http_pool(ETHEREUM.chain, Transport::HttpJsonrpc, Arc::clone(&clock), &urls);
-        let node = PooledNode::new(&ETHEREUM, pool, clock).unwrap();
-        let send = RpcCall::new(Method::SendRawTransaction, &("0x02",));
-        node.broadcast(&send).await.expect("the second host takes it");
+        for code in [-32_005, -32_097] {
+            let limited = LoopbackHttp::json_rpc(move |_, _| Err((code, "limit exceeded")));
+            let taking = LoopbackHttp::json_rpc(|_, _| Ok(B256::ZERO.to_string().into()));
+            let (limited, taking) = (limited.await.unwrap(), taking.await.unwrap());
+            let urls = [limited.url(), taking.url()];
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+            let pool = http_pool(ETHEREUM.chain, Transport::HttpJsonrpc, Arc::clone(&clock), &urls);
+            let node = PooledNode::new(&ETHEREUM, pool, clock).unwrap();
+            let send = RpcCall::new(Method::SendRawTransaction, &("0x02",));
+            let sent = node.broadcast(&send).await;
+            assert!(sent.is_ok(), "{code}: the second host takes it: {sent:?}");
+        }
     }
 
     #[test]
@@ -444,10 +450,15 @@ mod tests {
         }
     }
 
+    /// Geth leaves out the base fees when it has no blocks to report.
     #[test]
     fn bug_a_fee_history_without_a_base_fee_is_no_price() {
         let call = RpcCall::new(Method::FeeHistory, &[(); 0]);
-        for body in [r#"{"gasUsedRatio":null}"#, r#"{"baseFeePerGas":[]}"#] {
+        for body in [
+            r#"{"oldestBlock":"0x0","gasUsedRatio":null}"#,
+            r#"{"oldestBlock":"0x0","gasUsedRatio":null,"baseFeePerGas":null}"#,
+            r#"{"oldestBlock":"0x0","gasUsedRatio":[],"baseFeePerGas":[]}"#,
+        ] {
             let answer = RawValue::from_string(body.to_owned()).expect("valid json");
             let checked = call.checked(&endpoint(), answer);
             assert!(matches!(checked, Err(NetError::Protocol { .. })), "{body}: {checked:?}");

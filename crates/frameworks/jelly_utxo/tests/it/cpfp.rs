@@ -1,9 +1,10 @@
-use bitcoin::{OutPoint, Transaction};
+use bitcoin::hashes::Hash as _;
+use bitcoin::{OutPoint, ScriptBuf, Transaction, WScriptHash, Witness};
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, FeeRate, FeeSelection, ScriptKind, SignedTx, TxId,
     TxWarningKind, UnsignedTx,
 };
-use jelly_utxo::test_util::{MINED_AT, tx_spending, units};
+use jelly_utxo::test_util::{MINED_AT, signed_by, tx_paying, tx_spending, tx_spending_each, units};
 
 use crate::common::{
     CHANGE_VOUT, Harness, LITECOIN, Ledger, Setup, Wallet, at, decode, drain, payload, quoted_rate,
@@ -31,7 +32,11 @@ fn priced(tx: &Transaction, spent: u64) -> (u64, u64) {
 }
 
 async fn unseen(amount: Option<u64>, rate: &str) -> Sent {
-    let (harness, wallet) = synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+    unseen_from(ScriptKind::P2wpkh, amount, rate).await
+}
+
+async fn unseen_from(kind: ScriptKind, amount: Option<u64>, rate: &str) -> Sent {
+    let (harness, wallet) = synced(Setup::on(&LITECOIN), kind, &[FUNDING_SAT]).await;
     let request = if let Some(amount) = amount {
         harness.request(wallet.theirs.address(), amount, rate)
     } else {
@@ -225,4 +230,116 @@ async fn bug_a_send_no_pass_has_seen_yet_can_be_sped_up() {
     let change = OutPoint { txid: sent.tx.compute_txid(), vout: CHANGE_VOUT };
     let spent = payload(&child).tx.input[0].previous_output;
     assert_eq!(spent, change, "the child should spend the change of the send it speeds up");
+}
+
+fn is_refused_as_unsigned(outcome: &Result<UnsignedTx, ChainError>, txid: &str) -> bool {
+    matches!(*outcome, Err(ChainError::InvalidInput { ref detail, .. })
+        if detail.contains("no valid signature from this wallet") && detail.contains(txid))
+}
+
+/// A txid doesn't commit to a witness, and a child pays for the whole size of its package.
+#[tokio::test]
+async fn bug_a_padded_witness_never_raises_what_a_child_pays() {
+    for kind in [ScriptKind::P2wpkh, ScriptKind::P2shP2wpkh, ScriptKind::P2pkh] {
+        let sent = unseen_from(kind, Some(PAYMENT_SAT), RATE).await;
+        sent.harness.sync().await.unwrap();
+        let unsigned = sent
+            .harness
+            .adapter
+            .build_tx(&sent.harness.request(sent.wallet.theirs.address(), PAYMENT_SAT, RATE))
+            .await
+            .unwrap();
+        let second =
+            sent.harness.adapter.sign_tx(&unsigned, &[sent.wallet.ours.material()]).unwrap();
+        let second_tx = decode(second.raw.as_bytes());
+        let second_change = second_tx.output[CHANGE_INDEX].value.to_sat();
+        let padded = |tx: &Transaction| {
+            let mut copy = tx.clone();
+            copy.input[0].witness.push([0; 10_000]);
+            assert_eq!(copy.compute_txid(), tx.compute_txid());
+            copy
+        };
+        let serve = |first: &Transaction, second: &Transaction| {
+            Ledger::new()
+                .known(&sent.wallet.funding)
+                .confirmed(&sent.wallet.payment, MINED_AT)
+                .mempool(first)
+                .mempool(second)
+                .unconfirmed(second, CHANGE_VOUT, second_change)
+                .serve(&sent.harness);
+        };
+        serve(&sent.tx, &second_tx);
+        sent.harness.sync().await.unwrap();
+        let child = sent.bump(&second.txid, &at(HIGHER)).await.unwrap();
+        let honest = child.preview.fee;
+        sent.harness.adapter.pending_tracker().unwrap().discard(&child).await.unwrap();
+
+        for (first, second_copy, damaged) in [
+            (sent.tx.clone(), padded(&second_tx), &second.txid),
+            (padded(&sent.tx), second_tx.clone(), &sent.signed.txid),
+        ] {
+            serve(&first, &second_copy);
+            let outcome = sent.bump(&second.txid, &at(HIGHER)).await;
+            assert!(
+                is_refused_as_unsigned(&outcome, damaged.value()),
+                "{kind:?}: the package costs {honest}, but a server that pads {damaged:?} makes the child pay \
+                 {:?}",
+                outcome.map(|child| child.preview.fee)
+            );
+        }
+    }
+}
+
+/// Another wallet on the same seed can spend a payment before it confirms, or share one with a
+/// stranger. Jelly can't judge what the stranger signed.
+#[tokio::test]
+async fn a_child_pays_for_ancestors_a_stranger_funded() {
+    let (harness, wallet) = synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+    let [ours, theirs] = [&wallet.ours, &wallet.theirs];
+    let stranger = harness.key(ScriptKind::P2wpkh, 9);
+    let vault = ScriptBuf::new_p2wsh(&WScriptHash::hash(&[0x51]));
+    let foreign = tx_paying(&[(vault, 61_000), (stranger.script_pubkey(), 50_000)]);
+    let spending = |spent: [(&Transaction, u32); 2], outputs: &[(ScriptBuf, u64)]| {
+        let spent = spent.map(|(tx, vout)| OutPoint { txid: tx.compute_txid(), vout });
+        tx_spending_each(&spent, outputs)
+    };
+
+    let mut incoming = tx_spending(&foreign, 0, &[(ours.script_pubkey(), 60_000)]);
+    incoming.input[0].witness.push([0x51]);
+    let mut shared = signed_by(
+        &LITECOIN,
+        &[ours, &stranger],
+        &[&wallet.payment, &foreign],
+        spending(
+            [(&wallet.payment, 0), (&foreign, 1)],
+            &[(theirs.script_pubkey(), 100_000), (ours.script_pubkey(), 449_000)],
+        ),
+    );
+    shared.input[1].witness = Witness::from_slice(&[[7; 72]]);
+    let send = signed_by(
+        &LITECOIN,
+        &[ours],
+        &[&incoming, &shared],
+        spending(
+            [(&incoming, 0), (&shared, 1)],
+            &[(theirs.script_pubkey(), 50_000), (ours.script_pubkey(), 458_000)],
+        ),
+    );
+    Ledger::new()
+        .known(&wallet.funding)
+        .known(&foreign)
+        .confirmed(&wallet.payment, MINED_AT)
+        .mempool(&incoming)
+        .mempool(&shared)
+        .mempool(&send)
+        .unconfirmed(&send, CHANGE_VOUT, 458_000)
+        .serve(&harness);
+    harness.sync().await.unwrap();
+
+    let txid = TxId::new(LITECOIN.chain, send.compute_txid().to_string());
+    let bump = harness.adapter.fee_bump().expect("litecoin bumps");
+    let child = bump.build_bump(&txid, &at(HIGHER)).await.unwrap();
+    assert_eq!(child.replaces, None, "a child leaves its parent pending");
+    let members = [priced(&send, 509_000), priced(&incoming, 61_000), priced(&shared, 550_000)];
+    assert_eq!(payload(&child).fee, package_fee(&members, priced_vsize(&child)));
 }

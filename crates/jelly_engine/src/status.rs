@@ -192,4 +192,21 @@ mod tests {
         assert!(board.loading().borrow().is_empty());
         assert!(board.stale().borrow().is_empty());
     }
+
+    /// A pass can finish without having read a tip.
+    #[test]
+    fn progress_that_states_no_height_leaves_the_last_one_standing() {
+        let board = StatusBoard::default();
+        let tip = || board.tips().get(&ChainId::Bitcoin).copied();
+        board.preload_tip(ChainId::Bitcoin, 800_000);
+
+        let partway = ChainSyncProgress::at_tip(ChainId::Bitcoin, 800_010, false);
+        board.record_progress(ChainSyncProgress { tip_height: None, ..partway });
+        assert_eq!(tip(), Some(800_000), "the preloaded height survives");
+        // A stated height still wins, even going down.
+        for height in [800_010, 700_000] {
+            board.record_progress(ChainSyncProgress { tip_height: Some(height), ..partway });
+            assert_eq!(tip(), Some(height));
+        }
+    }
 }

@@ -309,6 +309,23 @@ mod tests {
     }
 
     #[test]
+    fn bug_an_output_worth_nothing_is_no_payment() {
+        let row = WatchedAddressBuilder::new(7, ChainId::Monero, "4AAA").subaddress(0, 0).build();
+        let watched = Watched::from([row].as_slice());
+        let mut state = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
+        let block = Scanned {
+            block: BlockRef { height: 200, hash: [1; 32] },
+            timestamp_secs: 0,
+            outputs: vec![output([0xbb; 32], 1, 0, 0)],
+            spends: Vec::new(),
+            is_pool: false,
+        };
+        let records = record_block(&watched, &mut state, block, 200);
+        assert!(records.is_empty(), "expected no payment of zero in the history, got {records:?}");
+        assert!(state.outputs().is_empty(), "and no coin to offer");
+    }
+
+    #[test]
     fn bug_a_payment_beside_one_to_its_own_subaddress_keeps_what_the_stranger_got() {
         let watched = Watched::from(
             [(7, 0), (8, 1)]

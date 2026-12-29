@@ -47,9 +47,6 @@ impl Replacing {
         if owned.count() < original.tx().input.len() {
             return Err(UtxoError::SharedFunding { txid });
         }
-        if !original.is_signed() {
-            return Err(UtxoError::UnsignedOriginal { txid });
-        }
         let outputs = &original.tx().output;
         let paid_by = |owners: &[Watched]| {
             outputs

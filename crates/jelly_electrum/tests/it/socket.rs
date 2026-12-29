@@ -207,6 +207,10 @@ mod batching {
         assert!(matches!(&fetched[..], [Err(ElectrumError::Rpc { .. }), Ok(tx)] if *tx == known));
     }
 
+    fn two_batches() -> Vec<ScriptBuf> {
+        (0..40).map(|seed| ScriptBuf::from_bytes(vec![seed; 22])).collect()
+    }
+
     /// The fake holds a deferred answer back until the next request comes in.
     #[tokio::test(start_paused = true)]
     async fn a_second_batch_does_not_wait_for_the_answer_to_the_first() {
@@ -214,10 +218,27 @@ mod batching {
         fake.on(Method::ListUnspent, Answer::Deferred("[]".to_owned()));
         fake.always(Method::ListUnspent, Answer::Result("[]".to_owned()));
         let client = fake.client().await.expect("the fake negotiates");
-        let scripts: Vec<ScriptBuf> =
-            (0..40).map(|seed| ScriptBuf::from_bytes(vec![seed; 22])).collect();
-        client.unspents(&scripts).await.expect("both batches are answered");
+        client.unspents(&two_batches()).await.expect("both batches are answered");
         assert_eq!(fake.sockets_opened(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_server_that_refuses_two_batches_at_once_is_asked_for_one_at_a_time() {
+        let fake = FakeElectrum::new();
+        fake.on(Method::ListUnspent, Answer::Silence);
+        let message = "Batch limit exceeded".to_owned();
+        // This one could mean either batch.
+        fake.on(Method::ListUnspent, Answer::Unnamed { code: 4, message });
+        fake.always(Method::ListUnspent, Answer::Result("[]".to_owned()));
+        let client = fake.client().await.expect("the fake negotiates");
+        let unspents = client.unspents(&two_batches()).await.expect("one after the other");
+        assert!(unspents.len() == 40 && unspents.iter().all(Result::is_ok), "{unspents:?}");
+        assert_eq!(fake.sockets_opened(), 2);
+
+        // A held answer never comes when nothing follows, so this shows that the second one waits.
+        fake.on(Method::ListUnspent, Answer::Deferred("[]".to_owned()));
+        let error = client.unspents(&two_batches()).await.expect_err("the first is never answered");
+        assert!(matches!(error, ElectrumError::Timeout { .. }), "{error}");
     }
 
     #[tokio::test]

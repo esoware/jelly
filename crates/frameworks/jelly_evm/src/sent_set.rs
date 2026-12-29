@@ -350,6 +350,13 @@ mod tests {
         assert!(matches!(set.into_entries(), Err(EvmError::UnreadableState)));
     }
 
+    /// Version 0.5.0 stored the holes below its sends.
+    #[test]
+    fn a_stored_set_with_gaps_still_loads() {
+        let stored = br#"{"version":1,"entries":[],"settled":[],"gaps":[["0x0101010101010101010101010101010101010101",5]]}"#;
+        assert!(SentSet::decode(stored).is_some());
+    }
+
     #[test]
     fn a_stored_set_from_another_version_or_shape_is_refused() {
         assert!(SentSet::decode(b"not json").is_none());

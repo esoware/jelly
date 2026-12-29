@@ -270,6 +270,9 @@ impl WalletEngine {
         let range = self.inner.table.entry(chain).height_range_at(first_used_unix_secs);
         let range =
             range.ok_or(CoreError::Unsupported("this chain is not scanned from a height"))?;
+        if self.inner.clock.now_secs().is_ok_and(|now| first_used_unix_secs > now) {
+            return Err(CoreError::invalid_input("Enter a date that has passed."));
+        }
         self.set_restore_height(chain, Some(*range.start())).await
     }
 

@@ -3,13 +3,23 @@ use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
-    ReservationSlot, ScanStream, SendAmount, TxOutcome, TxRecord, TxRequest, WalletEvent,
+    ReservationSlot, ScanStream, SendAmount, TxDirection, TxOutcome, TxRequest, WalletEvent,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore},
 };
-use zcash_primitives::transaction::Transaction;
-use zcash_protocol::consensus::{BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters as _};
+use jelly_zcash::ENTRY;
+use serde_json::json;
+use zcash_primitives::transaction::{Authorized, Transaction, TransactionData, TxVersion};
+use zcash_protocol::{
+    consensus::{BlockHeight, BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters as _},
+    value::Zatoshis,
+};
+use zcash_script::script::Code;
+use zcash_transparent::{
+    address::Script,
+    bundle::{self, Bundle, OutPoint, TxIn, TxOut},
+};
 
-use super::common::{Node, document, key, request, watched};
+use super::common::{Node, OWNER, RECIPIENT, TEX, document, key, request, watched};
 
 fn assert_held(error: &ChainError) {
     assert!(
@@ -57,7 +67,9 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
     adapter.set_watch_set(&watched).await.unwrap();
     assert_eq!(cursors.scan_read_count(), 0);
     adapter.set_watch_set(&watched).await.unwrap();
-    adapter.set_watch_set(&watched).await.unwrap();
+    cursors.reservation_failure().store(true, Ordering::SeqCst);
+    adapter.set_watch_set(&watched).await.expect("nothing is read");
+    cursors.reservation_failure().store(false, Ordering::SeqCst);
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     assert_eq!(
         cursors.scan_read_count(),
@@ -210,6 +222,73 @@ async fn bug_a_send_an_older_release_stored_around_nu7_stops_no_later_pass() {
     }
 }
 
+/// As a release that knows other upgrades and fees than this one stored it.
+fn stored_send(node: &Node, branch: BranchId, target_height: u32, fee_zat: u64) -> CursorBytes {
+    let expiry_height = target_height + 120;
+    let point = OutPoint::new(*node.funding.txid().as_ref(), 0);
+    let amount_zat = 1_000_000 - fee_zat;
+    let script = ENTRY.script_pubkey(RECIPIENT).expect("the recipient has a script");
+    let paid = Zatoshis::from_u64(amount_zat).expect("the amount is within the supply");
+    let tx = TransactionData::<Authorized>::from_parts(
+        TxVersion::V5,
+        branch,
+        0,
+        BlockHeight::from_u32(expiry_height),
+        Some(Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(point, Script(Code(vec![0, 0])), u32::MAX)],
+            vec![TxOut::new(paid, Script(Code(script)))],
+            bundle::Authorized,
+        )),
+        None,
+        None,
+        None,
+    )
+    .expect("a transparent transaction has no shielded balance")
+    .freeze()
+    .expect("the transaction is valid");
+    let mut raw = Vec::new();
+    tx.write(&mut raw).expect("a transaction writes to a vector");
+    let payment = json!({"sources":[{"address_id":1,"address":OWNER}],"to":RECIPIENT,
+        "target_height":target_height,"expiry_height":expiry_height,
+        "inputs":[{"txid":node.funding.txid().to_string(),"index":0,"value_zat":1_000_000,
+            "address":OWNER}],
+        "amount_zat":amount_zat,"change_zat":0,"fee_zat":fee_zat,"dropped_change_zat":0});
+    let send = json!({"payment":payment,"txid":tx.txid().to_string(),"raw_hex":hex::encode(raw)});
+    let sends = json!({"version":1,"pending":[send]});
+    CursorBytes::new(serde_json::to_vec(&sends).expect("the sends serialize"))
+}
+
+#[tokio::test]
+async fn bug_a_stored_send_built_under_other_rules_is_followed_to_its_end() {
+    // One built just before NU8 by a release that didn't know its height, and one that paid more
+    // than ten times the fee.
+    for (target_height, fee_zat) in [(3_684_950, 2_000), (3_600_000, 40_000)] {
+        let node = Node::new();
+        node.state.lock().height = target_height + 60;
+        let stored = stored_send(&node, BranchId::Nu7, target_height, fee_zat);
+        node.cursors
+            .reserve(CursorScope::Address(1), ReservationSlot::ZcashSends, stored)
+            .await
+            .unwrap();
+        let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
+        let restored = adapter.set_watch_set(&[watched()]).await;
+        assert!(restored.is_ok(), "expected the send to be read back, got {restored:?}");
+        assert_held(&adapter.quote_fee(&request()).await.unwrap_err());
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        node.state.lock().height = target_height + 130;
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        let outcomes: Vec<TxOutcome> = sink
+            .detected()
+            .into_iter()
+            .filter(|record| record.txid.value() != node.funding.txid().to_string())
+            .map(|record| record.outcome)
+            .collect();
+        assert_eq!(outcomes, [TxOutcome::Unknown, TxOutcome::Failed]);
+        adapter.build_tx(&request()).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_broadcast_refused_before_submission_releases_its_coins() {
     let node = Node::new();
@@ -248,7 +327,9 @@ async fn expiry_is_capped_at_network_upgrades_and_rechecked_before_broadcast() {
 
 #[tokio::test]
 async fn unreadable_stored_sends_block_every_build_broadcast_and_pass_and_are_left_as_they_were() {
-    for bytes in [b"not json".as_slice(), br#"{"version":99,"pending":[]}"#] {
+    let unreadable: [&[u8]; 3] =
+        [b"not json", br#"{"version":99,"pending":[]}"#, br#"{"version":1}"#];
+    for bytes in unreadable {
         let node = Node::new();
         let adapter = node.adapter().await;
         let unsigned = adapter.build_tx(&request()).await.unwrap();
@@ -299,20 +380,53 @@ async fn bug_a_payment_stored_by_a_write_that_reported_a_failure_is_never_sent()
 
 #[tokio::test]
 async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
+    for has_restarted in [false, true] {
+        let node = Node::new();
+        let mut adapter = node.adapter().await;
+        let unsigned = adapter.build_tx(&request()).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+        node.state.lock().height += 51;
+        node.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
+        node.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+        if has_restarted {
+            adapter = node.adapter().await;
+        }
+        for row_count in [1, 0] {
+            let sink = FakeEventSink::new();
+            adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+            let mut rows = sink.detected();
+            rows.retain(|record| record.txid == signed.txid);
+            assert_eq!(rows.len(), row_count, "restarted: {has_restarted}, {rows:?}");
+            assert!(rows.iter().all(|record| record.outcome == TxOutcome::Failed), "{rows:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_payment_that_was_never_recorded_is_listed_after_a_restart() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
-    node.state.lock().height += 51;
-    node.cursors.reservation_refusal().store(true, Ordering::SeqCst);
-    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
-    node.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+    let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    let is_end =
-        |record: &TxRecord| record.txid == signed.txid && record.outcome == TxOutcome::Failed;
-    assert!(sink.records().iter().any(is_end));
+    let mut rows = sink.detected();
+    rows.retain(|record| record.txid == signed.txid);
+    let [row] = rows.as_slice() else { panic!("one record, not {rows:?}") };
+    assert_eq!(
+        (row.outcome, row.direction, row.timestamp),
+        (TxOutcome::Unknown, TxDirection::Outgoing, None)
+    );
+    let preview = unsigned.preview;
+    assert_eq!(
+        (row.amount, row.fee, &row.counterparty),
+        (preview.amount, Some(preview.fee), &Some(preview.to)),
+        "the row states what the review showed"
+    );
 }
 
 #[tokio::test]
@@ -329,14 +443,23 @@ async fn bug_a_broadcast_no_endpoint_read_fails_outright_and_releases_its_coins(
         "expected a payment no endpoint read to fail outright and free its coins, got {error:?}, \
          and building it again gave {rebuilt:?}"
     );
+    node.state.lock().is_rate_limited = false;
+    let adapter = node.adapter().await;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    assert!(node.state.lock().submissions.is_empty(), "no later pass sends it");
+    adapter.build_tx(&request()).await.unwrap();
 }
 
 #[tokio::test]
 async fn bug_a_payment_to_a_tex_address_shows_it_in_the_review() {
-    let tex = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
-    let request = TxRequest { to: tex.to_owned(), ..request() };
-    let unsigned = Node::new().adapter().await.build_tx(&request).await.unwrap();
-    assert_eq!(unsigned.preview.to, tex);
+    let adapter = Node::new().adapter().await;
+    let request = TxRequest { to: TEX.to_owned(), ..request() };
+    let unsigned = adapter.build_tx(&request).await.unwrap();
+    assert_eq!(unsigned.preview.to, TEX);
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    let tx = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+    let paid = &tx.transparent_bundle().unwrap().vout()[0];
+    assert_eq!(paid.script_pubkey().0.0, ENTRY.script_pubkey(RECIPIENT).unwrap());
 }
 
 #[tokio::test]
@@ -393,6 +516,9 @@ async fn a_payment_an_endpoint_may_have_read_stays_unresolved_however_a_later_at
     assert_unresolved("no clear answer").await;
     node.state.lock().is_rate_limited = true;
     assert_unresolved("turned away unread").await;
+    node.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+    assert_unresolved("not stored").await;
+    node.cursors.reservation_refusal().store(false, Ordering::SeqCst);
     assert_held(&adapter.build_tx(&request()).await.unwrap_err());
     node.state.lock().block_age_secs = 3_601;
     assert_unresolved("refused before submission").await;

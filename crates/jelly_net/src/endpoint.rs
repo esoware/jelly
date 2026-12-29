@@ -284,6 +284,7 @@ fn normalized_port(parsed: &Url, scheme: &str) -> Option<u16> {
 }
 
 pub(crate) fn is_loopback(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
 }
 
@@ -368,15 +369,24 @@ mod tests {
 
     #[test]
     fn an_electrum_address_names_a_port_and_is_plaintext_only_as_tcp() {
-        let no_port = electrum("ssl://example.com").expect_err("no port");
-        assert_eq!(no_port, UrlRejection::MissingPort);
+        for url in ["ssl://example.com", "tcp://127.0.0.1"] {
+            assert_eq!(electrum(url).expect_err("no port"), UrlRejection::MissingPort, "{url}");
+        }
 
+        assert_eq!(electrum("tcp://127.0.0.1:50001").expect("loopback"), "tcp://127.0.0.1:50001");
         let lan = "tcp://192.168.1.10:50001";
         assert_eq!(electrum(lan).expect_err("plaintext"), UrlRejection::PlaintextNotAllowed);
-        let allowed = |url| canonicalize(url, Transport::ElectrumSsl, PlaintextPolicy::Allowed);
-        assert_eq!(allowed(lan).expect("plaintext was allowed"), lan);
-        let http = allowed("http://127.0.0.1:50002").expect_err("not an electrum scheme");
-        assert_eq!(http, UrlRejection::UnsupportedScheme);
+        let allowed = canonicalize(lan, Transport::ElectrumSsl, PlaintextPolicy::Allowed);
+        assert_eq!(allowed.expect("insecure was allowed"), lan);
+
+        for (url, transport) in [
+            ("http://127.0.0.1:50002", Transport::ElectrumSsl),
+            ("ws://127.0.0.1:50002", Transport::ElectrumSsl),
+            ("tcp://127.0.0.1:8545", Transport::HttpJsonrpc),
+        ] {
+            let refused = canonicalize(url, transport, PlaintextPolicy::Allowed).expect_err(url);
+            assert_eq!(refused, UrlRejection::UnsupportedScheme, "{url}");
+        }
     }
 
     #[test]

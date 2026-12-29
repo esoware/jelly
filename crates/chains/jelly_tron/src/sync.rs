@@ -52,15 +52,15 @@ pub(crate) async fn run(
         follow_up(inputs, &head, events).await?
     };
 
-    let next_start = &inputs.states.next_start;
-    let start = next_start.fetch_add(1, Ordering::Relaxed) % watched.len();
+    let States { next_balance, next_history, .. } = inputs.states;
+    let start = next_balance.fetch_add(1, Ordering::Relaxed) % watched.len();
     let (left_out, reached) = watched.split_at(start);
     let mut failure = None;
     // Those of a few hundred addresses would use up the time for their histories.
     let balances_until = inputs.clock.deadline_in(deadline.remaining(inputs.clock) / 2);
     for (offset, entry) in reached.iter().chain(left_out).enumerate() {
         if balances_until.is_expired(inputs.clock) {
-            next_start.store(start + offset, Ordering::Relaxed);
+            next_balance.store(start + offset, Ordering::Relaxed);
             break;
         }
         match balances(inputs, entry, balances_until, events).await {
@@ -78,10 +78,14 @@ pub(crate) async fn run(
             }
         }
     }
-    for entry in reached.iter().chain(left_out) {
+    let start = next_history.load(Ordering::Relaxed) % watched.len();
+    let (left_out, reached) = watched.split_at(start);
+    for (offset, entry) in reached.iter().chain(left_out).enumerate() {
         if deadline.is_expired(inputs.clock) {
             break;
         }
+        // Before the read, so an address that uses up a pass can't hold up the others.
+        next_history.store(start + offset + 1, Ordering::Relaxed);
         let gate = gates.entry(entry.address_id).or_default();
         let has_own_send = reported_sends.contains(&entry.address_id);
         walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;

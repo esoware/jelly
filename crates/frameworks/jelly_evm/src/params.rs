@@ -84,6 +84,15 @@ mod tests {
     fn at_least_the_last_minute_of_blocks_is_read_again() {
         for params in NETWORKS {
             assert!(params.rescan_overlap_blocks() * params.block_millis >= 60_000);
+            assert!(params.rescan_overlap_blocks() < params.log_window_blocks);
+        }
+    }
+
+    #[test]
+    fn a_settled_send_is_as_deep_as_a_trailing_node_is_behind() {
+        for params in NETWORKS {
+            let depth_millis = u64::from(params.confirmations_target) * params.block_millis;
+            assert!(depth_millis >= 5_000, "{:?}: {depth_millis} ms", params.chain);
         }
     }
 

@@ -3,7 +3,7 @@ use jelly_core::{
     SecretText,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
-use jelly_keypair::{Bip32Path, PathTemplate, parse_path, test_util::test_seed};
+use jelly_keypair::{Bip32Path, PathTemplate, Seed, parse_path, test_util::test_seed};
 use jelly_solana::{ENTRY, SPEC};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -17,10 +17,19 @@ const ADDRESS: &str = "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk";
 
 #[derive(Deserialize)]
 struct Vectors {
+    published: Vec<Published>,
     derived: Vec<Derived>,
     raw: Vec<Raw>,
     valid: Vec<String>,
     invalid: Vec<Invalid>,
+}
+
+#[derive(Deserialize)]
+struct Published {
+    phrase: String,
+    seed: String,
+    path: String,
+    address: String,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +68,17 @@ fn address_of(material: &KeyMaterial) -> String {
 
 fn imported_address(input: &str) -> String {
     address_of(&ENTRY.import_key(input, None).expect("the key imports").material)
+}
+
+#[test]
+fn each_published_phrase_gives_its_address_at_its_path() {
+    for row in &vectors().published {
+        let bytes = hex::decode(&row.seed).expect("the vector seed is hex");
+        let seed = Seed::from_boxed(Box::new(bytes.try_into().expect("a 64-byte seed")));
+        let path = parse_path(&row.path).expect("the vector path parses");
+        let material = seed.key_material_at(SPEC.key_kind, &path).expect("a derived key");
+        assert_eq!(address_of(&material), row.address, "{} at {}", row.phrase, row.path);
+    }
 }
 
 #[test]
@@ -169,6 +189,28 @@ fn a_payment_request_carries_its_amount_and_its_memo() {
         let uri = format!(" solana:{ADDRESS}?{query}\n");
         assert_eq!(ENTRY.payment_request(&uri), Ok(wanted), "{uri}");
         assert_eq!(ENTRY.validate_address(&uri).expect("an address").value(), ADDRESS, "{uri}");
+    }
+}
+
+#[test]
+fn payment_requests_that_jelly_cannot_meet_are_refused() {
+    let chain = ChainId::Solana;
+    let unsupported = AddressError::UnsupportedRequest { chain };
+    let amount = AddressError::RequestedAmount { chain };
+    for (uri, refusal) in [
+        (format!("solana:{ADDRESS}?memo=one&memo=two"), unsupported),
+        (format!("solana:{ADDRESS}?amount=1&amount=2"), unsupported),
+        (format!("solana:{ADDRESS}?amount=0"), amount),
+        (format!("solana:{ADDRESS}?amount=0.0000000001"), amount),
+        // From the Solana Pay spec, for a server that builds the transaction.
+        (String::from("solana:https://example.com/solana-pay"), AddressError::Malformed { chain }),
+        (
+            String::from("solana:https%3A%2F%2Fexample.com%2Fsolana-pay%3Forder%3D12345"),
+            AddressError::WrongLength { chain },
+        ),
+    ] {
+        assert_eq!(ENTRY.payment_request(&uri), Err(refusal), "{uri}");
+        assert_eq!(ENTRY.validate_address(&uri), Err(refusal), "{uri}");
     }
 }
 

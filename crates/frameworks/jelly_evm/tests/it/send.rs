@@ -24,6 +24,10 @@ async fn build(harness: &Harness, request: &TxRequest) -> Result<UnsignedTx, Cha
     harness.adapter.build_tx(request).await
 }
 
+fn ordinary() -> TxRequest {
+    pinned(PEER, ETHEREUM.native(), ETH / 10, 30 * GWEI, GWEI, 21_000)
+}
+
 #[tokio::test]
 async fn a_native_build_previews_the_transaction_fields_and_costs() {
     let harness = Harness::ethereum();
@@ -377,6 +381,8 @@ async fn custom_data_rides_beside_the_coin_and_the_review_says_that_it_calls_the
     let mut request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
     request.data = Some(String::from("0xdeadbeef"));
     let preview = build(&harness, &request).await.unwrap().preview;
+    assert_eq!(preview.amount.base_units(), ETH);
+    assert_eq!(detail(&preview.details, "Value in wei"), ETH.to_string());
     assert_eq!(detail(&preview.details, "Calldata"), "0xdeadbeef");
     assert_eq!(detail(&preview.details, "Calldata bytes"), "4");
     assert!(
@@ -395,11 +401,17 @@ async fn bug_custom_data_and_the_tokens_own_contract_are_refused_on_a_token_send
     let own = pinned(USDT, usdt(), 1_000_000, 30 * GWEI, GWEI, 65_000);
     let mut call = pinned(PEER, usdt(), 1_000_000, 30 * GWEI, GWEI, 65_000);
     call.data = Some(String::from("0xdeadbeef"));
+    harness.node.forget_calls();
     for (request, reason) in [(own, "own contract"), (call, "Choose ETH")] {
-        let refused = build(&harness, &request).await.expect_err(reason);
-        assert!(matches!(refused, ChainError::InvalidInput { .. }), "{refused:?}");
-        assert!(refused.to_string().contains(reason), "{refused}");
+        for refused in [
+            build(&harness, &request).await.map(drop).expect_err(reason),
+            harness.adapter.quote_fee(&request).await.map(drop).expect_err(reason),
+        ] {
+            assert!(matches!(refused, ChainError::InvalidInput { .. }), "{refused:?}");
+            assert!(refused.to_string().contains(reason), "{refused}");
+        }
     }
+    assert!(harness.node.calls().is_empty(), "nothing was asked");
 }
 
 #[tokio::test]
@@ -408,17 +420,27 @@ async fn bug_the_review_names_who_custom_data_pays_or_lets_spend() {
     const WORD: &str = "0000000000000000000000001234cccccccccccccccccccccccccccccccc9abc";
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
-    for (data, named) in [
-        (format!("0xa9059cbb{WORD}{:064x}", 5_000_000_000_u64), "5000 USDC"),
-        (format!("0x095ea7b3{WORD}{}", "f".repeat(64)), "unlimited amount of USDC"),
-        (format!("0xa22cb465{WORD}{:064x}", 1), "every token"),
+    for (contract, data, named) in [
+        (USDC, format!("0xa9059cbb{WORD}{:064x}", 5_000_000_000_u64), "5000 USDC"),
+        (
+            USDC,
+            format!("0x23b872dd{:0>64}{WORD}{:064x}", PEER.trim_start_matches("0x"), 1),
+            "from 0x5041ed759Dd4aFc3a72b8192C143F72f4724081A",
+        ),
+        (USDC, format!("0x095ea7b3{WORD}{}", "f".repeat(64)), "unlimited amount of USDC"),
+        (SECOND, format!("0x095ea7b3{WORD}{:064x}", 7), "7 units"),
+        (SECOND, format!("0xa22cb465{WORD}{:064x}", 1), "every token"),
     ] {
         ready(&harness, 0, 5 * ETH, None);
-        let mut call = pinned(USDC, ETHEREUM.native(), 0, 30 * GWEI, GWEI, 65_000);
+        let mut call = pinned(contract, ETHEREUM.native(), 0, 30 * GWEI, GWEI, 65_000);
         call.data = Some(data);
         let warnings = build(&harness, &call).await.unwrap().preview.warnings;
         let is_named = |text: &str| text.contains(TAKER) && text.contains(named);
         assert!(warnings.iter().any(|warning| is_named(&warning.message)), "{warnings:?}");
+        assert!(
+            warnings.iter().all(|warning| !warning.message.contains("amount is zero")),
+            "a call needs no amount: {warnings:?}"
+        );
     }
 }
 
@@ -495,16 +517,22 @@ async fn a_build_discarded_below_a_sent_one_leaves_a_gap_the_next_build_fills() 
     );
 }
 
-/// The user pinned it, or one endpoint counted too high.
+/// The user pinned it, another wallet's transaction below it was evicted, or one endpoint counted
+/// too high.
 #[tokio::test]
 async fn bug_a_send_above_a_hole_does_not_take_the_later_ones_with_it() {
-    let harness = Harness::signer(common::Setup::default(), 5).await;
-    let mut request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
-    request.nonce = Some(1_000);
-    harness.send(&request).await;
-    request.nonce = None;
-    let next = build(&harness, &request).await.unwrap().preview;
-    assert_eq!(detail(&next.details, "Nonce"), "5", "nonce 5 is free, and 1,000 waits for it");
+    for stranded in [6, 41, 1_000] {
+        let harness = Harness::signer(common::Setup::default(), 5).await;
+        harness.send(&TxRequest { nonce: Some(stranded), ..ordinary() }).await;
+        let mut taken = Vec::new();
+        for _ in 0..2 {
+            let unsigned = build(&harness, &ordinary()).await.unwrap();
+            taken.push(detail(&unsigned.preview.details, "Nonce"));
+            harness.send_built(&unsigned).await;
+        }
+        let second = if stranded == 6 { "7" } else { "6" };
+        assert_eq!(taken, ["5", second], "nonce 5 is free, and {stranded} waits for it");
+    }
 }
 
 #[tokio::test]
@@ -521,8 +549,10 @@ async fn reusing_a_nonce_is_a_replacement_and_has_to_outbid_what_it_replaces() {
     let ChainError::InvalidInput { detail: ref text, .. } = error else {
         panic!("unexpected {error:?}");
     };
-    assert!(text.contains("nonce 5"), "{text}");
-    assert!(text.contains("33 gwei"), "a tenth above thirty gwei: {text}");
+    assert_eq!(
+        text,
+        "To replace nonce 5, raise the fee per gas to at least 33 gwei and the priority fee to at least 1.1 gwei."
+    );
 
     let mut higher = pinned(PEER, ETHEREUM.native(), ETH, 33 * GWEI, GWEI * 11 / 10, 21_000);
     higher.nonce = Some(5);
@@ -760,6 +790,12 @@ async fn bug_a_build_never_takes_the_nonce_of_a_send_already_mined() {
         "a node that trails the chain still counts twelve, but the wallet saw nonce 12 mined, so a \
          payment that takes it again can never confirm"
     );
+
+    // The pending count comes first, and the mined one last.
+    harness.node.on(Method::GetTransactionCount, Answer::ok(&quantity(12)));
+    harness.node.on(Method::GetTransactionCount, Answer::ok(&quantity(15)));
+    let next = build(&harness, &ordinary()).await.unwrap();
+    assert_eq!(detail(&next.preview.details, "Nonce"), "15", "the two came from two nodes");
 }
 
 /// Geth's pool checks only the coin a sender's pending transactions cost, so it takes both sends
@@ -778,4 +814,63 @@ async fn bug_a_token_send_never_silently_spends_what_a_pending_one_will_take() {
         }
         other => panic!("eight of the ten USDT are already on their way out, not {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_balance_of_exactly_the_payment_and_its_worst_case_fee_is_enough() {
+    const FEE_WEI: u128 = 30 * GWEI * 21_000;
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    let payment = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
+
+    ready(&harness, 0, ETH + FEE_WEI - 1, None);
+    let short = build(&harness, &payment).await;
+    assert!(matches!(short, Err(ChainError::InsufficientFunds { .. })), "{short:?}");
+    ready(&harness, 0, ETH + FEE_WEI, None);
+    let preview = build(&harness, &payment).await.expect("not one wei short").preview;
+    assert_eq!(detail(&preview.details, "Native balance after"), "0 ETH");
+}
+
+async fn restarted_after_settling_nonce_12() -> Harness {
+    let harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
+    harness.node.quiet(&sheet(4 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, TIP - 100)));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    for _ in 0..3 {
+        harness.sync().await.expect("the pass syncs");
+    }
+    let stored = harness.stored_sent_set().await.expect("a stored set");
+    let text = stored.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).expect("json");
+    assert!(!text.contains(&txid.to_ascii_lowercase()), "it is acknowledged: {text}");
+    let restarted = harness.carrying(&[]);
+    let signer = watched(7, ChainId::Ethereum, common::SIGNER);
+    restarted.watch(&[signer]).await.expect("the signer is watched");
+    restarted
+}
+
+/// A deep reorganization took the send back, and the passes since then saw its nonce free.
+#[tokio::test]
+async fn a_settled_nonce_the_chain_no_longer_counts_is_free_again_after_a_restart() {
+    let harness = restarted_after_settling_nonce_12().await;
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
+    harness.sync().await.unwrap();
+    harness.clock.advance(Duration::from_mins(10));
+    harness.sync().await.unwrap();
+
+    let restarted = harness.carrying(&[]);
+    restarted.watch(&[watched(7, ChainId::Ethereum, common::SIGNER)]).await.unwrap();
+    let next = build(&restarted, &ordinary()).await.unwrap();
+    assert_eq!(detail(&next.preview.details, "Nonce"), "12");
+}
+
+/// Flashbots Protect answers a few nonce reads this way once a private send fails.
+#[tokio::test]
+async fn a_wrong_nonce_a_sync_judged_never_becomes_the_nonce_of_a_payment() {
+    let harness = Harness::signer(common::Setup::default(), 1_000_000_001).await;
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.sync().await.unwrap();
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(5)));
+    let next = build(&harness, &ordinary()).await.unwrap();
+    assert_eq!(detail(&next.preview.details, "Nonce"), "5");
 }

@@ -1,11 +1,13 @@
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::mem::take;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use jelly_core::{ChainId, CoreError, PhraseLength, SecretText, WalletColor};
+use jelly_core::{ChainId, CoreError, PhraseLength, SecretText, WalletColor, WalletEvent};
 use jelly_engine::{
     EngineDeps, LockReason, LockState, PassphraseInput, StartupError, WalletEngine, WalletRecord,
     test_util,
@@ -15,11 +17,13 @@ use jelly_vault::{
     test_util::{MemoryKeyStore, password},
 };
 use parking_lot::Mutex;
+use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::{
-    OTHER_PASSWORD, PASSWORD, harness, harness_in, harness_with_keystore, prompt, secret, stored,
+    OTHER_PASSWORD, PASSWORD, harness, harness_in, harness_with_keystore, prompt, record, secret,
+    secret_text, stored,
 };
 
 #[tokio::test]
@@ -243,6 +247,17 @@ async fn a_wallet_name_is_trimmed_and_never_blank() {
         "{refused:?}"
     );
     assert_eq!(harness.engine.list_wallets().await.unwrap(), vec![created.wallet]);
+}
+
+#[tokio::test]
+async fn white_space_inside_a_wallet_name_is_one_space() {
+    let harness = harness().await;
+    let created = harness.seed_wallet("cold  storage\u{a0}box").await;
+    assert_eq!(created.wallet.name, "cold storage box");
+
+    let id = created.wallet.id;
+    harness.engine.update_wallet(id, "a \t b", WalletColor::default()).await.unwrap();
+    harness.engine.delete_wallet(id, "a b").await.unwrap();
 }
 
 #[tokio::test]
@@ -579,6 +594,23 @@ async fn settings_do_not_need_an_open_wallet() {
     assert_eq!(after.auto_lock_minutes, settings.auto_lock_minutes + 1);
 }
 
+#[tokio::test]
+async fn the_settings_name_the_wallet_opened_last() {
+    let harness = harness().await;
+    assert_eq!(harness.engine.app_settings().await.last_wallet_id, None);
+    let first = harness.seed_wallet("first").await.wallet.id;
+    let second = harness.seed_wallet("second").await.wallet.id;
+    assert_eq!(harness.engine.app_settings().await.last_wallet_id, Some(second));
+
+    let refused = harness.engine.unlock_wallet(first, secret("wrong"), None).await;
+    assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
+    assert_eq!(harness.engine.app_settings().await.last_wallet_id, Some(second));
+
+    harness.engine.unlock_wallet(first, secret(PASSWORD), None).await.unwrap();
+    harness.engine.lock_wallet().await;
+    assert_eq!(harness.engine.app_settings().await.last_wallet_id, Some(first));
+}
+
 #[derive(Debug, Default)]
 struct PromptingKeyStore {
     store: MemoryKeyStore,
@@ -650,34 +682,61 @@ async fn bug_a_key_created_as_the_wallet_locks_is_refused_or_kept() {
     }
 }
 
-#[tokio::test]
-async fn bug_every_wallet_opens_again_after_its_database_is_lost() {
-    const PASSPHRASE: &str = "eleven marmots";
-    let harness = harness().await;
-    let mut wallets = Vec::new();
-    for passphrase in [PassphraseInput::None, stored(PASSPHRASE), prompt(PASSPHRASE)] {
-        let id = harness.seed_wallet_with("savings", passphrase).await.wallet.id;
-        let address = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
-        wallets.push((id, address.address));
-    }
-    let keystore = Arc::clone(&harness.keystore);
-    let scratch = harness.shut_down().await;
-    fs::remove_file(scratch.path().join("jelly.sqlite")).unwrap();
+fn overwrite_page_with(database: &Path, marker: &[u8]) {
+    const PAGE: usize = 4_096;
+    let mut bytes = fs::read(database).expect("the database is a file");
+    let page = bytes
+        .chunks(PAGE)
+        .position(|page| page.windows(marker.len()).any(|window| window == marker))
+        .expect("a page holds the marker");
+    bytes[page * PAGE..][..PAGE].fill(0xAA);
+    fs::write(database, bytes).expect("the database is a file");
+}
 
-    let harness = harness_in(test_util::config(), scratch, keystore).await;
-    let engine = &harness.engine;
-    assert_eq!(engine.list_wallets().await.unwrap()[0].name, "Recovered wallet 1");
-    let unlock = async |id, passphrase: &str| {
-        let passphrase = SecretText::new(passphrase.to_owned());
-        engine.unlock_wallet(id, secret(PASSWORD), Some(passphrase)).await
-    };
-    let refused = unlock(wallets[2].0, "").await;
-    assert!(matches!(refused, Err(CoreError::WrongPassphrase)), "{refused:?}");
-    for ((id, address), passphrase) in wallets.into_iter().zip(["", "", PASSPHRASE]) {
-        unlock(id, passphrase).await.unwrap();
-        let again = engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
-        assert_eq!(again.address, address, "the same seed");
-        assert_eq!(engine.app_settings().await.last_wallet_id, Some(id));
+#[tokio::test]
+async fn bug_every_wallet_opens_again_after_its_database_is_lost_or_damaged() {
+    const PASSPHRASE: &str = "eleven marmots";
+    type Damage = fn(&Path);
+    let damages: [(&str, Damage); 4] = [
+        ("deleted", |database| fs::remove_file(database).unwrap()),
+        ("cut to nothing", |database| fs::write(database, b"").unwrap()),
+        ("not a database", |database| fs::write(database, b"not a database").unwrap()),
+        ("one page of txs", |database| overwrite_page_with(database, b"marked-txid")),
+    ];
+    for (damage, apply) in damages {
+        let harness = harness().await;
+        let mut wallets = Vec::new();
+        for passphrase in [PassphraseInput::None, stored(PASSPHRASE), prompt(PASSPHRASE)] {
+            let id = harness.seed_wallet_with("savings", passphrase).await.wallet.id;
+            let address = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
+            let sink = test_util::event_sink(&harness.engine);
+            sink.emit(WalletEvent::TxDetected(record(address.id, "marked-txid"))).await;
+            test_util::settled(&harness.engine).await;
+            wallets.push((id, address.address));
+        }
+        let keystore = Arc::clone(&harness.keystore);
+        let scratch = harness.shut_down().await;
+        apply(&scratch.path().join("jelly.sqlite"));
+
+        let harness = harness_in(test_util::config(), scratch, keystore).await;
+        let engine = &harness.engine;
+        let listed = engine.list_wallets().await.unwrap();
+        let names: Vec<&str> = listed.iter().map(|wallet| wallet.name.as_str()).collect();
+        let expected = ["Recovered wallet 1", "Recovered wallet 2", "Recovered wallet 3"];
+        assert_eq!(names, expected, "{damage}");
+        let unlock = async |id, passphrase: &str| {
+            engine.unlock_wallet(id, secret(PASSWORD), Some(secret_text(passphrase))).await
+        };
+        for wrong in ["", "twelve marmots"] {
+            let refused = unlock(wallets[2].0, wrong).await;
+            assert!(matches!(refused, Err(CoreError::WrongPassphrase)), "{damage}: {refused:?}");
+        }
+        for ((id, address), passphrase) in wallets.into_iter().zip(["", "", PASSPHRASE]) {
+            unlock(id, passphrase).await.expect(damage);
+            let again = engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
+            assert_eq!(again.address, address, "{damage}: the same seed");
+            assert_eq!(engine.app_settings().await.last_wallet_id, Some(id));
+        }
     }
 }
 
@@ -698,4 +757,171 @@ async fn bug_only_a_wallet_without_a_readable_vault_can_be_forgotten() {
     assert!(matches!(refused, Err(CoreError::VaultMissing(_))), "{refused:?}");
     harness.engine.forget_wallet(id, "gone").await.unwrap();
     assert!(harness.engine.list_wallets().await.unwrap().is_empty());
+}
+
+/// Copies the data directory and the keychain as they are while a creation asks for its key and
+/// stores it, which is all that is left when the process is killed there.
+#[derive(Debug)]
+struct SnapshottingKeyStore {
+    store: MemoryKeyStore,
+    data_dir: PathBuf,
+    snapshots: Mutex<Vec<(&'static str, TempDir, Option<MasterKey>)>>,
+}
+
+impl SnapshottingKeyStore {
+    fn snapshot(&self, step: &'static str, wallet_id: &str) {
+        let copy = tempfile::tempdir().expect("the copy is made");
+        copy_directory(&self.data_dir, copy.path());
+        let key = self.store.get(wallet_id).expect("the copy is made");
+        self.snapshots.lock().push((step, copy, key));
+    }
+}
+
+fn copy_directory(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("the copy is made");
+    for entry in fs::read_dir(from).expect("the copy is made") {
+        let entry = entry.expect("the copy is made");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("the copy is made").is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else if entry.file_name() != "jelly.lock" {
+            fs::copy(entry.path(), target).expect("the copy is made");
+        }
+    }
+}
+
+impl MasterKeyStore for SnapshottingKeyStore {
+    fn get(&self, wallet_id: &str) -> Result<Option<MasterKey>, VaultError> {
+        self.snapshot("before the vault file", wallet_id);
+        self.store.get(wallet_id)
+    }
+
+    fn put(&self, wallet_id: &str, key: &MasterKey) -> Result<(), VaultError> {
+        self.snapshot("before the master key", wallet_id);
+        self.store.put(wallet_id, key)?;
+        self.snapshot("after the master key", wallet_id);
+        Ok(())
+    }
+
+    fn delete(&self, wallet_id: &str) -> Result<(), VaultError> {
+        self.store.delete(wallet_id)
+    }
+}
+
+#[tokio::test]
+async fn bug_a_wallet_whose_creation_was_killed_at_any_step_can_be_deleted() {
+    let scratch = tempfile::tempdir().unwrap();
+    let keystore = Arc::new(SnapshottingKeyStore {
+        store: MemoryKeyStore::new(),
+        data_dir: scratch.path().to_path_buf(),
+        snapshots: Mutex::default(),
+    });
+    let harness = harness_in(test_util::config(), scratch, Arc::clone(&keystore)).await;
+    let id = harness.seed_wallet("killed").await.wallet.id;
+
+    let mut steps = BTreeSet::new();
+    let snapshots = take(&mut *keystore.snapshots.lock());
+    for (step, copy, key) in snapshots {
+        steps.insert(step);
+        let left = Arc::new(MemoryKeyStore::new());
+        if let Some(key) = key {
+            left.put(&id.to_string(), &key).unwrap();
+        }
+        let killed = harness_in(test_util::config(), copy, Arc::clone(&left)).await;
+        for wallet in killed.engine.list_wallets().await.unwrap() {
+            let deleted = killed.engine.delete_wallet(wallet.id, &wallet.name).await;
+            assert!(deleted.is_ok(), "killed {step}: {deleted:?}");
+        }
+        assert!(killed.engine.list_wallets().await.unwrap().is_empty());
+        assert!(!test_util::vault_path(killed.scratch.path(), id).exists());
+        assert!(left.is_empty(), "killed {step}: a master key was left behind");
+    }
+    assert_eq!(steps.len(), 3, "{steps:?}");
+}
+
+#[tokio::test]
+async fn a_recovered_wallet_can_be_deleted_without_its_password_or_master_key() {
+    for has_master_key in [true, false] {
+        let harness = harness().await;
+        let id = harness.seed_wallet("doomed").await.wallet.id;
+        let keystore = Arc::clone(&harness.keystore);
+        let scratch = harness.shut_down().await;
+        fs::remove_file(scratch.path().join("jelly.sqlite")).unwrap();
+        if !has_master_key {
+            keystore.delete(&id.to_string()).unwrap();
+        }
+
+        let harness = harness_in(test_util::config(), scratch, keystore).await;
+        let engine = &harness.engine;
+        let wallet = engine.list_wallets().await.unwrap().remove(0);
+        if !has_master_key {
+            let refused = engine.unlock_wallet(id, secret(PASSWORD), None).await;
+            assert!(matches!(refused, Err(CoreError::MasterKeyMissing(_))), "{refused:?}");
+        }
+        engine.delete_wallet(id, &wallet.name).await.unwrap();
+        assert!(!test_util::vault_path(harness.scratch.path(), id).exists());
+
+        let keystore = Arc::clone(&harness.keystore);
+        let scratch = harness.shut_down().await;
+        let harness = harness_in(test_util::config(), scratch, keystore).await;
+        assert!(harness.engine.list_wallets().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_forgotten_wallet_comes_back_only_with_a_whole_vault() {
+    let harness = harness().await;
+    let id = harness.seed_wallet("away").await.wallet.id;
+    harness.engine.lock_wallet().await;
+    let path = test_util::vault_path(harness.scratch.path(), id);
+    let whole = fs::read(&path).unwrap();
+    let mut damaged = whole.clone();
+    let digit = damaged.iter().rposition(u8::is_ascii_digit).expect("the tag is hex");
+    damaged[digit] = if damaged[digit] == b'0' { b'1' } else { b'0' };
+    fs::write(&path, &damaged).unwrap();
+    harness.engine.forget_wallet(id, "away").await.unwrap();
+
+    let keystore = Arc::clone(&harness.keystore);
+    let scratch = harness.shut_down().await;
+    let harness = harness_in(test_util::config(), scratch, Arc::clone(&keystore)).await;
+    assert!(harness.engine.list_wallets().await.unwrap().is_empty());
+    assert_eq!(fs::read(&path).unwrap(), damaged, "the file stays where it is");
+
+    let scratch = harness.shut_down().await;
+    fs::write(&path, &whole).unwrap();
+    let harness = harness_in(test_util::config(), scratch, keystore).await;
+    assert_eq!(harness.engine.list_wallets().await.unwrap().len(), 1);
+    harness.engine.unlock_wallet(id, secret(PASSWORD), Some(secret_text(""))).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_wallet_whose_vault_is_missing_or_damaged_is_forgotten_and_nothing_is_deleted() {
+    let harness = harness().await;
+    let wallet = harness.seed_wallet("keep").await.wallet;
+    let (engine, id) = (&harness.engine, wallet.id);
+    let path = test_util::vault_path(harness.scratch.path(), id);
+    let whole = fs::read(&path).unwrap();
+
+    engine.lock_wallet().await;
+    let refused = engine.forget_wallet(id, "other").await;
+    assert!(matches!(refused, Err(CoreError::ConfirmationRequired { .. })), "{refused:?}");
+    let refused = engine.forget_wallet(id, "keep").await;
+    assert!(matches!(refused, Err(CoreError::Unsupported(_))), "a whole vault: {refused:?}");
+    let newer = String::from_utf8(whole.clone()).unwrap();
+    let newer = newer.replace("\"format_version\": 3", "\"format_version\": 4");
+    fs::write(&path, newer).unwrap();
+    let refused = engine.forget_wallet(id, "keep").await;
+    assert!(matches!(refused, Err(CoreError::VaultTooNew(_))), "a newer one: {refused:?}");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let refused = engine.forget_wallet(id, "keep").await;
+    assert!(matches!(refused, Err(CoreError::Storage { .. })), "an I/O error: {refused:?}");
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(engine.list_wallets().await.unwrap(), [wallet]);
+
+    fs::write(&path, b"not a vault").unwrap();
+    engine.forget_wallet(id, "keep").await.unwrap();
+    assert!(engine.list_wallets().await.unwrap().is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"not a vault");
+    assert!(harness.keystore.contains(&id.to_string()));
 }

@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
-    ReservationSlot, SignedTx, TxOutcome, WalletEvent,
+    ReservationSlot, SignedTx, TxDirection, TxOutcome, WalletEvent,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_xrp::XrpAdapter;
@@ -65,6 +65,21 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
     cursors.scan_failure().store(false, Ordering::SeqCst);
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     adapter.build_tx(&request()).await.unwrap();
+}
+
+#[tokio::test]
+async fn bug_a_payment_confirmed_after_its_last_ledger_is_built_again_and_never_submitted() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    node.state.lock().ledger += 21;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    let refused = adapter.sign_tx(&unsigned, &[key()]);
+    assert!(matches!(refused, Err(ChainError::Expired)), "the pass released it: {refused:?}");
+    assert!(node.state.lock().submissions.is_empty());
+
+    let signed = send(&adapter).await;
+    assert_eq!(node.state.lock().submissions, [hex::encode_upper(signed.raw.as_bytes())]);
 }
 
 #[tokio::test]
@@ -160,20 +175,60 @@ async fn an_expired_send_that_left_its_sequence_unused_fails_with_the_amount_att
 }
 
 #[tokio::test]
-async fn bug_an_expired_send_whose_ledgers_no_server_keeps_stops_blocking_the_account() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    send(&adapter).await;
-    {
-        let mut state = node.state.lock();
-        state.sender.sequence = 8;
-        state.ledger = 90_000_600;
-        state.first_ledger = 90_000_088;
+async fn an_expired_send_whose_sequence_is_used_ends_as_the_ledgers_say_or_without_a_verdict() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Ledgers {
+        ListIt,
+        ListOthers,
+        AreGone,
+        AreOutOfReach,
     }
-    let sink = FakeEventSink::new();
-    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    assert!(sink.records().is_empty(), "nothing says how it ended");
-    adapter.build_tx(&request()).await.unwrap();
+    for (ledgers, is_deleted) in [
+        (Ledgers::ListIt, false),
+        (Ledgers::ListOthers, false),
+        (Ledgers::ListOthers, true),
+        (Ledgers::AreGone, false),
+        (Ledgers::AreGone, true),
+        (Ledgers::AreOutOfReach, false),
+    ] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let signed = send(&adapter).await;
+        {
+            let mut state = node.state.lock();
+            state.ledger = 90_000_600;
+            state.sender.sequence = 8;
+            state.sender.is_funded = !is_deleted;
+            match ledgers {
+                Ledgers::ListIt => {
+                    let landed =
+                        transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990);
+                    state.pages.push_back(json!({"account":OWNER,"validated":true,
+                        "ledger_index_min":90_000_001,"ledger_index_max":90_000_020,
+                        "transactions":[landed]}));
+                }
+                Ledgers::ListOthers => {}
+                Ledgers::AreGone => state.first_ledger = 90_000_088,
+                Ledgers::AreOutOfReach => state.has_history_error = true,
+            }
+        }
+        let sink = FakeEventSink::new();
+        let _ = adapter.sync(Deadline::NEVER, &sink).await;
+        let outcomes: Vec<TxOutcome> = sink.records().iter().map(|record| record.outcome).collect();
+        let expected: &[TxOutcome] = match ledgers {
+            Ledgers::ListIt => &[TxOutcome::Success],
+            Ledgers::ListOthers => &[TxOutcome::Failed],
+            Ledgers::AreGone | Ledgers::AreOutOfReach => &[],
+        };
+        assert_eq!(outcomes, expected, "{ledgers:?}, deleted: {is_deleted}");
+        node.state.lock().sender.is_funded = true;
+        let next = adapter.build_tx(&request()).await;
+        if ledgers == Ledgers::AreOutOfReach {
+            assert_refused(&next.unwrap_err(), BUSY);
+        } else {
+            assert!(next.is_ok(), "{ledgers:?}, deleted: {is_deleted}: {next:?}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -394,4 +449,36 @@ async fn an_unreadable_stored_send_blocks_every_build_broadcast_and_pass_and_is_
         assert_eq!(node.cursors.reserve_count(), writes);
         assert_eq!(node.state.lock().submissions.len(), 1);
     }
+}
+
+/// The app can stop between the broadcast and the row the engine writes after it.
+#[tokio::test]
+async fn a_payment_that_was_never_recorded_is_listed_after_a_restart() {
+    let node = Node::new();
+    let signed = send(&node.adapter().await).await;
+    let sink = FakeEventSink::new();
+    node.adapter().await.sync(Deadline::NEVER, &sink).await.unwrap();
+    let [row] = sink.detected().try_into().unwrap();
+    assert_eq!((row.txid, row.outcome, row.timestamp), (signed.txid, TxOutcome::Unknown, None));
+    assert_eq!((row.direction, row.amount.base_units()), (TxDirection::Outgoing, 2_000_000));
+    assert_eq!(row.fee, Some(Amount::from_base_units(10)));
+    assert_eq!(row.counterparty.as_deref(), Some(RECIPIENT));
+}
+
+/// The store refuses to drop a payment whose last row it lost.
+#[tokio::test]
+async fn a_payment_whose_end_was_lost_is_reported_again() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let signed = send(&adapter).await;
+    node.state.lock().ledger = 90_000_021;
+    node.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap_err();
+    node.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+    let lost = sink.records();
+    node.adapter().await.sync(Deadline::NEVER, &sink).await.unwrap();
+    let again = sink.records();
+    assert_eq!(again, lost);
+    assert_eq!((&again[0].txid, again[0].outcome), (&signed.txid, TxOutcome::Failed));
 }

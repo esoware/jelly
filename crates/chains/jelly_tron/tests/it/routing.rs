@@ -5,24 +5,26 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, EndpointHealth,
-    EndpointOverride, FailureKind, SecretText, SystemClock, Transport, TxOutcome, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, Deadline, EndpointHealth,
+    EndpointOverride, FailureKind, SecretText, SystemClock, TokenReader as _, Transport, TxOutcome,
+    WalletEvent,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, MemoryPinStore, balances, records},
 };
 use jelly_net::{
     Connect, Endpoint, EndpointRegistry, HttpClient, HttpEndpoint, Identity, IdentityCheck as _,
-    NetError, NetRuntime, PacerPolicy,
+    NetError, NetRuntime, Network, PacerPolicy,
     test_util::{LoopbackHttp, ServedRequest, http_pool},
 };
 use jelly_tron::{
-    PooledNode, TronAdapter, TronIdentity,
+    PooledNode, SPEC, TronAdapter, TronIdentity,
     test_util::{OWNER, OWNER_KEY, RECIPIENT, USDT, account_resource},
 };
+use parking_lot::Mutex;
 use tokio::time::timeout;
 
 use crate::common::{
-    HISTORY_SWEEP, TRX, body_of, fixture, head_json, key_material, ready, request, sender,
-    transfer_row, watched,
+    HISTORY_SWEEP, TRX, USDT_ASSET, body_of, clock_at_head, fixture, head_json, key_material,
+    ready, request, sender, transfer_row, watched, word,
 };
 
 const TRONGRID: &str = "https://api.trongrid.io";
@@ -503,23 +505,29 @@ async fn a_send_refused_after_another_node_turned_it_away_is_still_followed() {
     assert_eq!(adapter.in_flight(), 1);
 }
 
-/// A full node some time behind the clock. java-tron ships with contract calls off.
-async fn full_node(
-    behind_secs: i64,
-    balance_sun: u64,
-    can_call: bool,
+/// What a full node some time behind the clock answers. One that syncs from block zero has no account.
+async fn full_node(behind_secs: i64, balance_sun: Option<u64>, usdt: u128) -> LoopbackHttp {
+    full_node_knowing("{}", behind_secs, balance_sun, usdt).await
+}
+
+async fn full_node_knowing(
     receipt: &'static str,
+    behind_secs: i64,
+    balance_sun: Option<u64>,
+    usdt: u128,
 ) -> LoopbackHttp {
     LoopbackHttp::start(move |request| {
         let body = match request.path() {
             "/wallet/getblock" => head_json(-behind_secs),
-            "/wallet/getaccount" => format!(r#"{{"address":"41","balance":{balance_sun}}}"#),
-            "/wallet/triggerconstantcontract" if can_call => {
-                fixture!("constant_balance_of").to_owned()
-            }
+            "/wallet/getaccount" => balance_sun.map_or_else(
+                || String::from("{}"),
+                |sun| format!(r#"{{"address":"{OWNER}","balance":{sun},"create_time":1}}"#),
+            ),
             "/wallet/triggerconstantcontract" => {
-                String::from(r#"{"result":{"code":"CONTRACT_VALIDATE_ERROR","message":"off"}}"#)
+                format!(r#"{{"result":{{"result":true}},"constant_result":["{}"]}}"#, word(usdt))
             }
+            "/wallet/getchainparameters" => fixture!("chain_parameters").to_owned(),
+            "/wallet/getaccountresource" => account_resource(0, 0, 0),
             _ => receipt.to_owned(),
         };
         ("200 OK", body)
@@ -528,37 +536,75 @@ async fn full_node(
     .expect("a loopback server")
 }
 
+async fn over(servers: &[&LoopbackHttp], clock: &Arc<FakeClock>) -> TronAdapter {
+    let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
+    let clock = Arc::<FakeClock>::clone(clock);
+    let pool =
+        http_pool(ChainId::Tron, Transport::TronHttp, Arc::<FakeClock>::clone(&clock), &urls);
+    let node = PooledNode::new(pool, None);
+    let adapter = TronAdapter::new(Arc::new(node), Arc::new(MemoryCursorStore::new()), clock, &[]);
+    adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
+    adapter
+}
+
 #[tokio::test]
-async fn bug_a_node_that_has_stopped_or_runs_no_calls_is_passed_over_for_one_that_can_answer() {
+async fn bug_a_node_that_has_stopped_is_passed_over_for_one_that_goes_on() {
     const HOURS: i64 = 3_600;
-    for (first, second) in [
-        (
-            full_node(6 * HOURS, 9_000_000, true, "{}").await,
-            full_node(60, 7_000_000, true, "{}").await,
-        ),
-        (
-            full_node(6 * HOURS, 9_000_000, true, "{}").await,
-            full_node(HOURS, 7_000_000, true, "{}").await,
-        ),
-        (full_node(0, 7_000_000, false, "{}").await, full_node(0, 7_000_000, true, "{}").await),
-    ] {
-        let clock = Arc::new(FakeClock::new(1_786_585_806_000));
-        let urls = [first.url(), second.url()];
-        let pool =
-            http_pool(ChainId::Tron, Transport::TronHttp, Arc::<FakeClock>::clone(&clock), &urls);
-        let adapter = TronAdapter::new(
-            Arc::new(PooledNode::new(pool, None)),
-            Arc::new(MemoryCursorStore::new()),
-            Arc::<FakeClock>::clone(&clock),
-            &[],
-        );
-        adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    let clock = Arc::new(clock_at_head());
+    for stopped in
+        [full_node(6 * HOURS, Some(9_000_000), 9).await, full_node(6 * HOURS, None, 0).await]
+    {
+        let current = full_node(60, Some(7_000_000), 7).await;
+        let adapter = over(&[&stopped, &current], &clock).await;
         let sink = FakeEventSink::new();
-        adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
-        let balances = balances(&sink.drain());
-        assert!(has_reported_trx(&balances), "{balances:?}");
-        assert_eq!(balances.len(), 3, "and that of each token: {balances:?}");
+        for _ in 0..2 {
+            adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
+            let balances = balances(&sink.drain());
+            assert!(has_reported_trx(&balances), "{balances:?}");
+            assert!(balances.contains(&(1, USDT_ASSET, Amount::from_base_units(7))));
+        }
+
+        let too_much = adapter.build_tx(&request(TRX, RECIPIENT, 8_000_000)).await;
+        assert!(matches!(too_much, Err(ChainError::InsufficientFunds { .. })), "{too_much:?}");
     }
+}
+
+/// java-tron ships with `vm.supportConstant` off.
+#[tokio::test]
+async fn bug_a_node_without_contract_calls_is_passed_over_for_one_that_runs_them() {
+    const OFF: &str = r#"{"result":{"code":"CONTRACT_VALIDATE_ERROR","message":"7468697320"}}"#;
+    let own = LoopbackHttp::start(|request| {
+        let body = match request.path() {
+            "/wallet/getblock" => head_json(0),
+            "/wallet/getaccount" => format!(r#"{{"address":"{OWNER}","balance":7000000}}"#),
+            "/wallet/triggerconstantcontract" => OFF.to_owned(),
+            _ => String::from("{}"),
+        };
+        ("200 OK", body)
+    })
+    .await
+    .expect("a loopback server");
+    let other = full_node(0, Some(7_000_000), 7).await;
+    let clock = Arc::new(clock_at_head());
+    let adapter = over(&[&own, &other], &clock).await;
+    let sink = FakeEventSink::new();
+    adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
+    assert!(balances(&sink.drain()).contains(&(1, USDT_ASSET, Amount::from_base_units(7))));
+
+    let alone = over(&[&own], &clock).await;
+    let facts = alone.token_facts(USDT).await;
+    assert_eq!(facts.unwrap(), None, "the refusal of every endpoint is all there is to go by");
+}
+
+#[tokio::test]
+async fn the_newest_of_several_old_heads_still_has_balances_to_show() {
+    let clock = Arc::new(clock_at_head());
+    let older = full_node(9_000, Some(1), 0).await;
+    let newer = full_node(6_000, Some(7_000_000), 0).await;
+    let adapter = over(&[&older, &newer], &clock).await;
+    let sink = FakeEventSink::new();
+    adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
+    assert!(has_reported_trx(&balances(&sink.drain())));
 }
 
 #[tokio::test]
@@ -641,7 +687,9 @@ async fn bug_a_send_has_failed_only_once_a_second_endpoint_says_so() {
         let mut servers = Vec::new();
         for &endpoint in endpoints {
             servers.push(match endpoint {
-                Some((receipt, secs)) => full_node(-secs, 7_000_000, true, receipt).await,
+                Some((receipt, secs)) => {
+                    full_node_knowing(receipt, -secs, Some(7_000_000), 0).await
+                }
                 None => LoopbackHttp::start(|_| ("502 Bad Gateway", String::new())).await.unwrap(),
             });
         }
@@ -730,4 +778,145 @@ async fn bug_a_page_of_the_largest_transactions_the_network_allows_is_read() {
         PAYMENTS,
         "three payments with the longest memo the network takes do not block the history for good"
     );
+}
+
+#[tokio::test]
+async fn bug_a_refused_fingerprint_is_not_held_against_the_indexer() {
+    let owner = hex::encode(body_of(OWNER));
+    let stranger = hex::encode(body_of(RECIPIENT));
+    let row = transfer_row(&"ab".repeat(32), 1_786_500_000_000, &stranger, &owner, 1);
+    let trongrid = LoopbackHttp::start(move |request| match request.path() {
+        IDENTITY_PATH => ("200 OK", MAINNET_BLOCK_ZERO.to_owned()),
+        path if path.ends_with("/transactions") => match request.param("fingerprint") {
+            Some(_) => ("400 Bad Request", String::from(r#"{"success":false}"#)),
+            None => ("200 OK", format!(r#"{{"data":[{row}],"meta":{{"fingerprint":"Fp1"}}}}"#)),
+        },
+        _ => ("200 OK", fixture!("page_empty").to_owned()),
+    })
+    .await
+    .expect("a loopback server");
+    let mut hosts = Hosts::start(&[]).await;
+    let stand_in = Endpoint::parse(ChainId::Tron, Transport::TronHttp, trongrid.url())
+        .expect("a loopback url");
+    hosts.local.insert(TRONGRID.to_owned(), stand_in);
+    hosts.pace_by_the_system_clock();
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
+    hosts.pass_events(&adapter).await;
+
+    let asked = |suffix: &str| {
+        trongrid.requests().iter().filter(|request| request.path().ends_with(suffix)).count()
+    };
+    assert!(asked("/transactions") > 1, "the walk went on to a fingerprint");
+    assert_eq!(asked("/transactions/trc20"), 1, "the next stream is read in the same pass");
+    assert_eq!(asked("/internal-transactions"), 1);
+}
+
+/// `TronGrid` gives a caller without a key 300 credits a second, and a page of token transfers costs
+/// 200.
+const KEYLESS_PAGES_PER_SEC: usize = 300 / 200;
+
+/// The history lists a pass over the shipped endpoints asked for, whether it read them all, and how
+/// long it took.
+async fn paced_pass(key: Option<&str>, pages_per_sec: usize) -> (Vec<String>, bool, Duration) {
+    let served_millis: Mutex<Vec<u64>> = Mutex::default();
+    let trongrid = LoopbackHttp::start(move |request| {
+        if request.path() == IDENTITY_PATH {
+            return ("200 OK", MAINNET_BLOCK_ZERO.to_owned());
+        }
+        let mut served_millis = served_millis.lock();
+        let now_millis = SystemClock.elapsed_millis();
+        served_millis.retain(|millis| now_millis - millis < 1_000);
+        if served_millis.len() == pages_per_sec {
+            return ("429 Too Many Requests", String::from("{}"));
+        }
+        served_millis.push(now_millis);
+        ("200 OK", fixture!("page_empty").to_owned())
+    })
+    .await
+    .expect("a loopback server");
+    let mut hosts = Hosts::start(&[]).await;
+    let stand_in = Endpoint::parse(ChainId::Tron, Transport::TronHttp, trongrid.url())
+        .expect("a loopback url");
+    hosts.local.insert(TRONGRID.to_owned(), stand_in);
+    let pins = Arc::new(MemoryPinStore::new());
+    let network = Network::start(Arc::new(SystemClock), pins, None, &[jelly_tron::ENTRY])
+        .expect("a network without a proxy");
+    let connector = Redirect { client: network.http(), local: hosts.local };
+    let pool = network.primary_pool(&SPEC, connector).expect("the shipped endpoints");
+    let node = PooledNode::new(pool, key.map(|key| SecretText::new(key.to_owned())));
+    let adapter =
+        TronAdapter::new(Arc::new(node), Arc::new(MemoryCursorStore::new()), hosts.clock, &[]);
+    adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
+
+    let started_millis = SystemClock.elapsed_millis();
+    let progress =
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.expect("the pass completes");
+    let took = Duration::from_millis(SystemClock.elapsed_millis() - started_millis);
+    let requests = trongrid.requests();
+    let asked: Vec<String> = requests.iter().map(|request| request.path().to_owned()).collect();
+    (history_reads(&asked), progress.is_history_complete, took)
+}
+
+#[tokio::test]
+async fn bug_one_pass_reads_every_history_list_within_the_indexers_budget() {
+    let (asked, is_complete, _) = paced_pass(None, KEYLESS_PAGES_PER_SEC).await;
+    assert_eq!(asked.len(), 3, "each list once: {asked:?}");
+    assert!(is_complete, "no list was refused: {asked:?}");
+}
+
+#[tokio::test]
+async fn a_key_lifts_the_interval_between_requests_to_the_indexer() {
+    let (asked, is_complete, took) = paced_pass(Some(KEY), usize::MAX).await;
+    assert!(took < Duration::from_millis(2_200), "{took:?}");
+    assert_eq!((asked.len(), is_complete), (3, true), "{asked:?}");
+}
+
+fn receipt(result: &str) -> String {
+    format!(
+        r#"{{"id":"aa","blockNumber":85304915,"blockTimeStamp":1786585812000,
+            "result":"{result}","receipt":{{}}}}"#
+    )
+}
+
+/// The first shipped full node has the block of the payment. The others dropped it, as a lite node
+/// does after about two days, and the archive is off or out.
+#[tokio::test]
+async fn bug_a_failed_payment_settles_when_only_one_endpoint_still_has_its_block() {
+    const DAYS: i64 = 4 * 24 * 60 * 60;
+    fn head_after_days(path: &str) -> Option<String> {
+        (path == "/wallet/getblock").then(|| head_json(DAYS))
+    }
+    let failed: Served = |url, path| {
+        let has_it = url == PUBLICNODE && path == "/wallet/gettransactioninfobyid";
+        let own = has_it.then(|| receipt("FAILED"));
+        own.or_else(|| head_after_days(path)).or_else(|| pruned(url, path))
+    };
+    let landed: Served = |url, path| {
+        let has_it = url == PUBLICNODE && path == "/wallet/gettransactioninfobyid";
+        let own = has_it.then(|| receipt("SUCESS"));
+        own.or_else(|| head_after_days(path)).or_else(|| pruned(url, path))
+    };
+    for (served, outcome) in [(failed, TxOutcome::Failed), (landed, TxOutcome::Success)] {
+        for is_archive_off in [false, true] {
+            let signer = ready(&sender()).await;
+            let payment = request(TRX, RECIPIENT, 1_000_000);
+            let unsigned = signer.adapter.build_tx(&payment).await.unwrap();
+            let signed = signer.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+            signer.adapter.broadcast(&signed).await.unwrap();
+
+            let down = if is_archive_off { Vec::new() } else { vec![TRONGRID.to_owned()] };
+            let mut later = Hosts::serving(&down, served).await;
+            later.clock.advance(Duration::from_secs(DAYS.unsigned_abs()));
+            later.pace_by_the_system_clock();
+            let off =
+                EndpointOverride { is_enabled: !is_archive_off, ..EndpointOverride::new(TRONGRID) };
+            let endpoints = later.configured(vec![off]);
+            let adapter = later.adapter_over(signer.cursors, endpoints, None).await;
+            assert_eq!(adapter.in_flight(), 1, "the payment was read back in");
+            let reported = records(&later.pass_events(&adapter).await);
+            let outcomes: Vec<TxOutcome> = reported.iter().map(|record| record.outcome).collect();
+            assert_eq!(outcomes, [outcome], "archive off: {is_archive_off}");
+            assert_eq!(adapter.in_flight(), 0);
+        }
+    }
 }

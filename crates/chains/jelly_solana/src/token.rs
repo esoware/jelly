@@ -482,6 +482,9 @@ mod tests {
     use serde_json::Value;
     use spl_token_2022_interface::extension::{
         BaseStateWithExtensionsMut as _, StateWithExtensionsMut,
+        confidential_mint_burn::ConfidentialMintBurn, group_member_pointer::GroupMemberPointer,
+        group_pointer::GroupPointer, interest_bearing_mint::InterestBearingConfig,
+        permissioned_burn::PermissionedBurnConfig, scaled_ui_amount::ScaledUiAmountConfig,
     };
 
     use super::*;
@@ -608,22 +611,73 @@ mod tests {
         assert!(matches!(token.validate_mint(&account), Err(SolanaError::TokenConfiguration)));
     }
 
+    fn with_extension(name: &str, extension: ExtensionType, bytes: usize) -> RawAccount {
+        let mut account = recorded_mint(name);
+        let data = mint_data(&mut account);
+        data.extend(u16::from(extension).to_le_bytes());
+        data.extend(u16::try_from(bytes).unwrap().to_le_bytes());
+        data.resize(data.len() + bytes, 0);
+        account
+    }
+
+    #[test]
+    fn a_mint_whose_extensions_leave_the_amount_alone_has_facts() {
+        for name in ["cash", "ousd", "europ"] {
+            assert_eq!(facts(&recorded_mint(name), None).unwrap().unwrap().decimals, 6, "{name}");
+        }
+        for (extension, bytes) in [
+            (ExtensionType::GroupPointer, size_of::<GroupPointer>()),
+            (ExtensionType::TokenGroup, 80),
+            (ExtensionType::GroupMemberPointer, size_of::<GroupMemberPointer>()),
+            (ExtensionType::TokenGroupMember, 72),
+            (ExtensionType::PermissionedBurn, size_of::<PermissionedBurnConfig>()),
+        ] {
+            let mint = with_extension("cash", extension, bytes);
+            assert!(facts(&mint, None).unwrap().is_some(), "{extension:?}");
+        }
+    }
+
+    #[test]
+    fn a_mint_whose_extensions_change_or_stop_a_transfer_is_refused() {
+        for (extension, bytes) in [
+            (ExtensionType::InterestBearingConfig, size_of::<InterestBearingConfig>()),
+            (ExtensionType::ScaledUiAmount, size_of::<ScaledUiAmountConfig>()),
+            (ExtensionType::NonTransferable, 0),
+            (ExtensionType::ConfidentialMintBurn, size_of::<ConfidentialMintBurn>()),
+        ] {
+            let mint = with_extension("cash", extension, bytes);
+            let refused = facts(&mint, None).expect_err("no plain transfer");
+            assert!(matches!(refused, SolanaError::TokenConfiguration), "{extension:?}");
+        }
+        assert!(matches!(
+            facts(&recorded_mint("nvdax"), None),
+            Err(SolanaError::TokenConfiguration)
+        ));
+    }
+
     #[test]
     fn a_mint_that_is_paused_or_freezes_new_accounts_stops_a_build() {
-        let is_refused =
-            |account: &RawAccount| facts(account, None).map(|read| read.unwrap().decimals).is_err();
-        let mut pausable = recorded_mint("ousd");
-        assert!(!is_refused(&pausable));
-        let mut mint = StateWithExtensionsMut::<Mint>::unpack(mint_data(&mut pausable)).unwrap();
-        mint.get_extension_mut::<PausableConfig>().unwrap().paused = true.into();
-        assert!(is_refused(&pausable));
+        let token = |name: &str| {
+            let custom = CustomToken::new(CHAIN, PYUSD_MINT, 6).unwrap();
+            SolanaToken::custom(custom, PYUSD_MINT.parse().unwrap(), &recorded_mint(name)).unwrap()
+        };
+        for name in ["ousd", "europ"] {
+            let mut pausable = recorded_mint(name);
+            token(name).validate_mint(&pausable).unwrap();
+            let mut mint =
+                StateWithExtensionsMut::<Mint>::unpack(mint_data(&mut pausable)).unwrap();
+            mint.get_extension_mut::<PausableConfig>().unwrap().paused = true.into();
+            let refused = token(name).validate_mint(&pausable).expect_err("a paused token");
+            assert!(refused.to_string().contains("paused transfers"), "{name}: {refused:?}");
+        }
 
         let mut freezing = recorded_mint("cash");
-        assert!(!is_refused(&freezing));
+        token("cash").validate_mint(&freezing).unwrap();
         let mut mint = StateWithExtensionsMut::<Mint>::unpack(mint_data(&mut freezing)).unwrap();
         mint.get_extension_mut::<DefaultAccountState>().unwrap().state =
             AccountState::Frozen.into();
-        assert!(is_refused(&freezing));
+        let refused = token("cash").validate_mint(&freezing).expect_err("a frozen token");
+        assert!(matches!(refused, SolanaError::TokenConfiguration), "{refused:?}");
     }
 
     #[test]
@@ -840,5 +894,18 @@ mod tests {
             };
             assert_eq!(listed(token).account_of(&owner).to_string(), expected, "{owner} {mint}");
         }
+    }
+
+    #[test]
+    fn a_token_2022_associated_address_matches_the_published_one() {
+        let root: Value = serde_json::from_str(VECTORS).unwrap();
+        let row = &root["token2022AssociatedAddress"];
+        let text = |field: &str| row[field].as_str().unwrap();
+        let owner: Pubkey = text("owner").parse().unwrap();
+        let mint: Pubkey = text("mint").parse().unwrap();
+        let custom = CustomToken::new(CHAIN, text("mint"), 6).unwrap();
+        let token = SolanaToken::custom(custom, mint, &recorded_mint("paxg")).unwrap();
+        assert!(token.is_token_2022(), "the mint's account belongs to Token-2022");
+        assert_eq!(token.account_of(&owner).to_string(), text("address"));
     }
 }

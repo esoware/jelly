@@ -226,6 +226,9 @@ impl ElectrumClient {
         if matches!(outcome, Err(ElectrumError::Closed { .. })) {
             self.discard(&connection).await;
             let fresh = self.connection().await?;
+            // Fulcrum's refusal of a batch past its limits doesn't say which of two it means, and
+            // that ends the socket.
+            fresh.send_one_batch_at_a_time();
             return call(fresh).await;
         }
         outcome

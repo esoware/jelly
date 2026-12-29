@@ -38,4 +38,5 @@ jelly_core       = { workspace = true, features = ["test-util"] }
 jelly_keypair    = { workspace = true, features = ["test-util"] }
 jelly_net        = { workspace = true, features = ["test-util"] }
 jelly_tron       = { workspace = true, features = ["test-util"] }
+proptest         = { workspace = true }
 tokio            = { workspace = true, features = ["test-util"] }

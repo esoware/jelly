@@ -7,7 +7,8 @@ use jelly_core::{
 use solana_signer::Signer as _;
 
 use crate::common::{
-    Harness, MAX_TRANSACTION_BYTES, OWNER_SEED, PEER, native, other_key, owner_key, request, wire,
+    Harness, MAX_TRANSACTION_BYTES, OWNER_SEED, PEER, detail, native, other_key, owner_key,
+    request, stock_usdc, usdc, wire,
 };
 
 #[tokio::test]
@@ -74,10 +75,18 @@ async fn a_payload_another_adapter_built_is_refused() {
 
 /// Solana plans to remove v0, whose message starts with 0x80, in SIMD-0741.
 #[tokio::test]
-async fn bug_a_send_is_a_legacy_transaction() {
+async fn bug_a_send_is_a_legacy_transaction_whose_instructions_the_review_lists() {
     let harness = Harness::priced().await;
-    let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-    let bytes = signed.raw.as_bytes();
-    assert_eq!((bytes[0], bytes[65]), (1, 1), "one signature, then a header that asks for one");
+    stock_usdc(&harness.node, 50_000_000, true);
+    for (asset, instructions) in [(native(), 4), (usdc(), 5)] {
+        let unsigned = harness.adapter.build_tx(&request(PEER, asset, 1_000)).await.unwrap();
+        let details = &unsigned.preview.details;
+        assert_eq!(detail(details, "Message version").as_deref(), Some("legacy"));
+        let listed = details.iter().filter(|row| row.label.starts_with("Instruction ")).count();
+        assert_eq!(listed, instructions, "{asset:?}");
+
+        let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+        let bytes = signed.raw.as_bytes();
+        assert_eq!((bytes[0], bytes[65]), (1, 1), "one signature, then a header that asks for one");
+    }
 }

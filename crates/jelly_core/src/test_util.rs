@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fs;
 use std::io;
 use std::mem::take;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -29,6 +31,10 @@ use crate::pin::{PinStore, SpkiPin};
 use crate::record::TxRecord;
 use crate::secret::{KeyKind, KeyMaterial};
 use crate::send::{SendAmount, TxRequest};
+
+mod changed;
+
+pub use self::changed::{JsonChange, assert_reads_any, changed_bytes, changed_json, json_change};
 
 pub const MARKER: &str = "zzzzmarker";
 pub const MARKER_PHRASE: &str = "zzzzmarker qqqqsecret abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -595,4 +601,69 @@ impl TxRequestBuilder {
     pub fn build(self) -> TxRequest {
         self.request
     }
+}
+
+/// The rows of a store as a release wrote them, in `tests/stored/<release>/<name>.txt` of the
+/// crate that wrote them.
+///
+/// Each line is an address or `wallet`, a stream or slot, and a payload, which is in hex unless it
+/// is JSON.
+pub struct StoredCase {
+    pub release: String,
+    pub name: String,
+    rows: String,
+}
+
+impl fmt::Debug for StoredCase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.release, self.name)
+    }
+}
+
+impl StoredCase {
+    pub async fn restore(&self, cursors: &dyn CursorStore) {
+        for line in self.rows.lines() {
+            let mut fields = line.splitn(3, ' ');
+            let mut field = || fields.next().expect("a row has three fields");
+            let scope = match field() {
+                "wallet" => CursorScope::Wallet,
+                address_id => CursorScope::Address(address_id.parse().expect("an address id")),
+            };
+            let (name, payload) = (field(), field());
+            let bytes = if payload.starts_with('{') {
+                payload.as_bytes().to_vec()
+            } else {
+                hex::decode(payload).expect("a payload is json or hex")
+            };
+            let payload = CursorBytes::new(bytes);
+            let written = if let Some(stream) = ScanStream::parse(name) {
+                cursors.advance(scope, stream, payload).await
+            } else {
+                let slot = ReservationSlot::parse(name).expect("a stream or a slot");
+                cursors.reserve(scope, slot, payload).await
+            };
+            written.expect("the store takes it");
+        }
+    }
+}
+
+/// What each release stored, in the crate's `tests/stored`.
+pub fn stored_cases(directory: &str) -> Vec<StoredCase> {
+    let sorted = |directory: &Path| {
+        let entries = fs::read_dir(directory).expect("the directory is there");
+        let mut paths: Vec<PathBuf> =
+            entries.map(|entry| entry.expect("its entries read").path()).collect();
+        paths.sort();
+        paths
+    };
+    let name = |path: &Path| path.file_stem().expect("a name").to_string_lossy().into_owned();
+    sorted(Path::new(directory))
+        .iter()
+        .flat_map(|release| sorted(release).into_iter().map(move |file| (release.clone(), file)))
+        .map(|(release, file)| StoredCase {
+            release: release.file_name().expect("a name").to_string_lossy().into_owned(),
+            name: name(&file),
+            rows: fs::read_to_string(&file).expect("the rows read"),
+        })
+        .collect()
 }

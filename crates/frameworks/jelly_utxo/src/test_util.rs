@@ -1,6 +1,6 @@
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::serialize;
-use bitcoin::hashes::Hash as _;
+use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
@@ -51,6 +51,7 @@ struct Vectors {
     derived: Vec<Derived>,
     raw: Vec<Raw>,
     scripts: Vec<ScriptRow>,
+    canonical: Vec<Canonical>,
     invalid: Vec<Invalid>,
     uris: Uris,
 }
@@ -73,6 +74,13 @@ struct Raw {
 struct ScriptRow {
     address: String,
     script_pubkey: String,
+}
+
+#[derive(Deserialize)]
+struct Canonical {
+    input: String,
+    output: String,
+    why: String,
 }
 
 #[derive(Deserialize)]
@@ -133,8 +141,15 @@ pub fn assert_address_vectors(
         }
     }
 
+    for Canonical { input, output, why } in &vectors.canonical {
+        let validated = entry.validate_address(input).expect("a canonical row validates");
+        assert_eq!(validated.value(), output, "{input:?}: {why}");
+        let script = entry.script_pubkey(input).expect("the codec reads it too");
+        assert_eq!(entry.script_pubkey(output), Some(script), "{input:?}: {why}");
+    }
     for row in &vectors.invalid {
         assert!(entry.validate_address(&row.address).is_err(), "{}: {}", row.address, row.why);
+        assert_eq!(entry.script_pubkey(&row.address), None, "{}: {}", row.address, row.why);
     }
     for blank in ["", "   "] {
         assert!(entry.validate_address(blank).is_err(), "{blank:?} is not an address");
@@ -331,6 +346,24 @@ impl FakeChain {
         self.server.always(Method::GetHistory, Answer::Keyed(answers));
     }
 
+    /// Announces the status of each history, which lets a client skip those it already read.
+    pub fn statuses(&self, by_script: &[(ScriptBuf, Vec<(Txid, i32)>)]) {
+        let status_of = |entries: &[(Txid, i32)]| {
+            let listed: Vec<String> =
+                entries.iter().map(|(txid, height)| format!("{txid}:{height}:")).collect();
+            if listed.is_empty() {
+                "null".to_owned()
+            } else {
+                format!("\"{}\"", sha256::Hash::hash(listed.concat().as_bytes()))
+            }
+        };
+        let answers = by_script
+            .iter()
+            .map(|(script, entries)| (script_hash(script), status_of(entries)))
+            .collect();
+        self.server.always(Method::ScripthashSubscribe, Answer::Keyed(answers));
+    }
+
     pub fn unspent(&self, entries: &[ListedUnspent]) {
         self.server.always(Method::ListUnspent, Answer::Result(unspent_json(entries)));
     }
@@ -357,7 +390,7 @@ impl FakeChain {
 }
 
 /// The fake writes this in place of a result, so it ends that field and adds the error.
-const UNKNOWN_TX: &str = r#"null,"error":{"code":2,"message":"daemon error: No such mempool or blockchain transaction"}"#;
+pub const UNKNOWN_TX: &str = r#"null,"error":{"code":2,"message":"daemon error: No such mempool or blockchain transaction"}"#;
 
 fn history_json(entries: &[(Txid, i32)]) -> String {
     let items: Vec<String> = entries

@@ -53,8 +53,11 @@ mod tests {
         test_util::{key_material, key_material_of},
     };
 
+    use serde_json::Value;
+
     use super::*;
     use crate::fixtures::{body, header};
+    use crate::raw::Header;
     use crate::test_util::{OWNER, OWNER_KEY, RECIPIENT};
 
     fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Facts, SignedTx), TronError> {
@@ -65,14 +68,13 @@ mod tests {
         key_material_of(KeyKind::Secp256k1, secret.to_vec())
     }
 
-    fn unsigned(from: &str, to: &str, amount: u128) -> UnsignedTx {
-        let raw_data = raw::transfer(
-            &header(),
-            &body(from),
-            &body(to),
-            u64::try_from(amount).expect("a sun amount"),
-        )
-        .expect("a transfer builds");
+    fn unsigned(from: &str, to: &str, amount_sun: u64) -> UnsignedTx {
+        unsigned_with(&header(), from, to, amount_sun)
+    }
+
+    fn unsigned_with(header: &Header, from: &str, to: &str, amount_sun: u64) -> UnsignedTx {
+        let raw_data =
+            raw::transfer(header, &body(from), &body(to), amount_sun).expect("a transfer builds");
         let payload = TronPayload::new(raw_data);
         let facts = payload.facts(&TokenTable::new(&[])).expect("it reads back");
         let preview = TxPreview {
@@ -89,6 +91,31 @@ mod tests {
             warnings: Vec::new(),
         };
         UnsignedTx { preview, payload: TxPayload::new(payload), replaces: None }
+    }
+
+    #[test]
+    fn a_transfer_another_wallet_signed_gets_the_same_id_and_signature() {
+        let vectors: Value = serde_json::from_str(include_str!("../tests/vectors/signing.json"))
+            .expect("the vector file parses");
+        let vector = &vectors["published"];
+        let text = |field: &str| vector[field].as_str().expect("a text field");
+        let bytes = |field: &str| hex::decode(text(field)).expect("a hex field");
+        let millis = |field: &str| vector[field].as_i64().expect("a time");
+        let header = Header {
+            ref_block_bytes: bytes("refBlockBytes").try_into().expect("two bytes"),
+            ref_block_hash: bytes("refBlockHash").try_into().expect("eight bytes"),
+            timestamp_millis: millis("timestampMs"),
+            expiration_millis: millis("expirationMs"),
+            fee_limit_sun: 0,
+        };
+        let amount_sun = vector["amountSun"].as_u64().expect("an amount");
+        let tx = unsigned_with(&header, text("from"), text("to"), amount_sun);
+        let key = key_material_of(KeyKind::Secp256k1, bytes("secret"));
+
+        let (_, signed) = sign(&tx, &key).expect("the owner signs");
+        assert_eq!(signed.txid.value(), text("txid"));
+        let (_, signature) = raw::signed_parts(signed.raw.as_bytes()).expect("a signed form");
+        assert_eq!(hex::encode(signature), text("signature"));
     }
 
     #[test]

@@ -168,6 +168,24 @@ mod tests {
     }
 
     #[test]
+    fn a_token_listed_since_0_5_0_is_named_in_the_cursors_that_cover_it() {
+        let listed_by_0_5_0 = NETWORKS.map(|params| {
+            let table = TokenTable::new(&params, &[]);
+            (params.chain, table.all().len() - table.later_keys().len())
+        });
+        let expected = [
+            (ChainId::Ethereum, 18),
+            (ChainId::Arbitrum, 10),
+            (ChainId::Base, 5),
+            (ChainId::Optimism, 7),
+            (ChainId::Bsc, 6),
+            (ChainId::Polygon, 6),
+            (ChainId::Avalanche, 6),
+        ];
+        assert_eq!(listed_by_0_5_0, expected);
+    }
+
+    #[test]
     fn an_asset_from_another_network_is_named_rather_than_looked_up() {
         let table = TokenTable::new(&ETHEREUM, &[]);
         assert_eq!(table.of_asset(AssetId::Native(ChainId::Ethereum)).expect("native"), None);

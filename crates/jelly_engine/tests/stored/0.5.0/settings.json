@@ -1,20 +1,20 @@
 {
-    "autoLockMinutes": 45,
-    "etherscanApiKey": null,
-    "trongridApiKey": null,
-    "isPriceFeedEnabled": true,
-    "isPriceChartEnabled": true,
-    "proxy": null,
-    "backdrop": "blur",
-    "isReducedMotionEnabled": false,
-    "shownTokens": [
-        "usdt_erc20",
-        {
-            "chain": "arbitrum",
-            "contract": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
-            "decimals": 8
-        }
-    ],
-    "fiatCurrency": "chf",
-    "amountEntry": "fiat"
+  "autoLockMinutes": 45,
+  "etherscanApiKey": null,
+  "trongridApiKey": null,
+  "isPriceFeedEnabled": true,
+  "isPriceChartEnabled": true,
+  "proxy": null,
+  "backdrop": "blur",
+  "isReducedMotionEnabled": false,
+  "shownTokens": [
+    "usdt_erc20",
+    {
+      "chain": "arbitrum",
+      "contract": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
+      "decimals": 8
+    }
+  ],
+  "fiatCurrency": "chf",
+  "amountEntry": "fiat"
 }

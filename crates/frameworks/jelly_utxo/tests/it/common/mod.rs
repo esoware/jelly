@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitcoin::absolute::LockTime;
-use bitcoin::consensus::deserialize;
+use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
@@ -559,6 +559,12 @@ impl ScriptLedger {
         self
     }
 
+    /// Electrum's height 0, as in [`Ledger::mempool`].
+    #[must_use]
+    pub(crate) fn pending(self, tx: &Transaction, keys: &[&TestKey]) -> Self {
+        self.confirmed(tx, 0, keys)
+    }
+
     #[must_use]
     pub(crate) fn unspent(mut self, tx: &Transaction, vout: u32, height: u32) -> Self {
         let txout = &tx.output[vout as usize];
@@ -571,17 +577,24 @@ impl ScriptLedger {
         self
     }
 
-    pub(crate) fn serve(&self, harness: &Harness, keys: &[&TestKey]) {
-        harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
-        harness.chain.header(BLOCK_UNIX_SECONDS);
-        let histories: Vec<(ScriptBuf, Vec<(Txid, i32)>)> = keys
-            .iter()
+    /// Without it a client has to ask for every history again. Goes with [`Self::serve`].
+    pub(crate) fn announce(&self, harness: &Harness, keys: &[&TestKey]) {
+        harness.chain.statuses(&self.histories_of(keys));
+    }
+
+    fn histories_of(&self, keys: &[&TestKey]) -> Vec<(ScriptBuf, Vec<(Txid, i32)>)> {
+        keys.iter()
             .map(|key| {
                 let script = key.script_pubkey();
                 let entries = self.histories.get(&script).cloned().unwrap_or_default();
                 (script, entries)
             })
-            .collect();
+            .collect()
+    }
+
+    pub(crate) fn serve(&self, harness: &Harness, keys: &[&TestKey]) {
+        harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
+        harness.chain.header(BLOCK_UNIX_SECONDS);
         let unspents: Vec<(ScriptBuf, Vec<ListedUnspent>)> = keys
             .iter()
             .map(|key| {
@@ -590,10 +603,25 @@ impl ScriptLedger {
                 (script, entries)
             })
             .collect();
-        harness.chain.histories(&histories);
+        harness.chain.histories(&self.histories_of(keys));
         harness.chain.unspents(&unspents);
         harness.chain.transactions(&self.known);
     }
+}
+
+/// Answers `Method::GetTransaction` for `known`, but for the transactions in `instead` as given.
+pub(crate) fn serve_transactions(
+    chain: &FakeChain,
+    known: &[&Transaction],
+    instead: &[(&Transaction, &str)],
+) {
+    let mut answers: BTreeMap<String, String> = known
+        .iter()
+        .map(|tx| (tx.compute_txid().to_string(), quoted(&hex::encode(serialize(*tx)))))
+        .collect();
+    let replaced = instead.iter();
+    answers.extend(replaced.map(|(tx, json)| (tx.compute_txid().to_string(), (*json).to_owned())));
+    chain.server.always(Method::GetTransaction, Answer::Keyed(answers));
 }
 
 pub(crate) async fn synced(setup: Setup, kind: ScriptKind, values: &[u64]) -> (Harness, Wallet) {

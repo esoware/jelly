@@ -236,6 +236,32 @@ mod tests {
         );
     }
 
+    /// From Electron Cash's `test_transaction.py`.
+    #[test]
+    fn a_listed_output_with_a_non_minimal_push_does_not_pay_the_address() {
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let script_of = |text: String| ScriptBuf::from(hex::decode(text).unwrap());
+        let ours = SpendableScript::new(script_of(format!("76a914{hash}88ac"))).unwrap();
+        let paying = tx_paying(&[(script_of(format!("76a94c14{hash}88ac")), RECEIVED_SAT)]);
+        let txid = paying.compute_txid();
+        let listed = Unspent {
+            outpoint: OutPoint { txid, vout: 0 },
+            value: bitcoin::Amount::from_sat(RECEIVED_SAT),
+            height: Some(MINED_AT),
+        };
+        let txs = BTreeMap::from([(txid, paying)]);
+        let prevouts = PrevoutMap::default();
+        let funding = Funding {
+            params: &BITCOIN,
+            txs: &txs,
+            prevouts: &prevouts,
+            own_scripts: vec![ours.script_pubkey()],
+        };
+        let (kept, refused) = verified_unspents(from_ref(&listed), &ours, &[], &funding);
+        assert!(kept.is_empty());
+        assert_eq!(refused[0].refusal, UnspentRefusal::WrongScript);
+    }
+
     #[test]
     fn an_outpoint_listed_twice_is_counted_once() {
         let received = received();
@@ -289,25 +315,23 @@ mod tests {
             height: Some(MINED_AT),
         };
 
-        let (kept, refused) = verified_unspents(
-            &[
-                listed(coinbase.compute_txid(), 0),
-                listed(hogex.compute_txid(), 1),
-                listed(payment, 0),
-            ],
-            received.ours.script(),
-            &[],
-            &Funding {
-                params: &LITECOIN,
-                ..funding(&txs, &PrevoutMap::index(txs.values()), &received.ours)
-            },
-        );
-        assert!(refused.is_empty(), "{refused:?}");
-        let origin_of =
-            |txid| kept.iter().find(|coin| coin.outpoint().txid == txid).map(Utxo::origin);
-        assert_eq!(origin_of(coinbase.compute_txid()), Some(Origin::Coinbase));
-        assert_eq!(origin_of(hogex.compute_txid()), Some(Origin::Pegout));
-        assert_eq!(origin_of(payment), Some(Origin::Ordinary));
+        let entries = [
+            listed(coinbase.compute_txid(), 0),
+            listed(hogex.compute_txid(), 1),
+            listed(payment, 0),
+        ];
+        let prevouts = PrevoutMap::index(txs.values());
+        for (params, pegged_out) in [(&*LITECOIN, Origin::Pegout), (&*BITCOIN, Origin::Ordinary)] {
+            let funding = Funding { params, ..funding(&txs, &prevouts, &received.ours) };
+            let (kept, refused) =
+                verified_unspents(&entries, received.ours.script(), &[], &funding);
+            assert!(refused.is_empty(), "{refused:?}");
+            let origin_of =
+                |txid| kept.iter().find(|coin| coin.outpoint().txid == txid).map(Utxo::origin);
+            assert_eq!(origin_of(coinbase.compute_txid()), Some(Origin::Coinbase));
+            assert_eq!(origin_of(hogex.compute_txid()), Some(pegged_out));
+            assert_eq!(origin_of(payment), Some(Origin::Ordinary));
+        }
     }
 
     const TOKEN_TRANSACTION: &str =

@@ -76,6 +76,10 @@ impl Connection {
         self.socket.is_live()
     }
 
+    pub(crate) fn send_one_batch_at_a_time(&self) {
+        self.socket.send_one_batch_at_a_time();
+    }
+
     pub(crate) async fn ping(&self) -> Result<(), ElectrumError> {
         self.socket.call(Method::Ping, &[(); 0]).await
     }

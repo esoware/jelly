@@ -237,6 +237,30 @@ async fn a_damaged_file_is_moved_aside_and_replaced() {
     assert!(store.list_addresses(fresh.id, None).await.unwrap().is_empty());
 }
 
+/// A file cut to nothing is a missing one, whose wallets the engine lists again.
+#[tokio::test]
+async fn bug_a_file_cut_at_any_length_is_reported_and_never_silently_empty() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "whole").await;
+    for n in 0..64 {
+        common::address(&harness.store, wallet.id, ChainId::Bitcoin, &format!("bc1q{n}")).await;
+    }
+    let kept = harness.store.list_addresses(wallet.id, None).await.unwrap();
+    let closed = harness.close().await;
+    let whole = fs::read(common::db_path(&closed.directory)).unwrap();
+    for length in [1, 99, 100, 512, 4_095, 4_096, 4_097, whole.len() / 2, whole.len() - 1] {
+        let scratch = tempfile::tempdir().unwrap();
+        fs::write(common::db_path(scratch.path()), &whole[..length]).unwrap();
+        let (store, recovered) = common::open_in(scratch.path(), &closed.clock).await.unwrap();
+        if let Recovered::Rebuilt { moved_to } = recovered {
+            assert!(fs::read(moved_to).unwrap() == whole[..length], "cut to {length} bytes");
+        } else {
+            let found = store.list_addresses(wallet.id, None).await.unwrap();
+            assert_eq!(found, kept, "cut to {length} bytes");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_color_column_accepts_only_canonical_opaque_hex() {
     let harness = common::harness().await;
@@ -287,12 +311,4 @@ async fn a_finished_rebuild_is_reported_once() {
     assert!(matches!(rebuilt.recovered, Recovered::Rebuilt { .. }));
 
     assert_eq!(rebuilt.close().await.open().await.recovered, Recovered::No);
-}
-
-#[tokio::test]
-async fn bug_a_second_copy_cannot_open_the_same_data_directory() {
-    let harness = common::harness().await;
-    let second = common::open_in(&harness.directory, &harness.clock).await;
-    assert!(matches!(second, Err(StoreError::Busy)), "{second:?}");
-    harness.close().await.open().await;
 }

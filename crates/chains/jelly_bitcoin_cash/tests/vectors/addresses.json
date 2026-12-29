@@ -3,6 +3,7 @@
         "derived": "No published vector. Reproduced by bip_utils, an independent implementation, at the chain's SLIP-44 coin type. Derived from the all-abandon BIP-39 phrase.",
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46. The row also reproduces under bip_utils.",
         "scripts": "A derived address, CashAddr specification vectors with their token-aware twins and a 32-byte script hash, and two of the specification's legacy translations.",
+        "canonical": "Spellings of the P2PKH address of the secp256k1 generator point, by bip_utils. The legacy form is Bitcoin's, whose version bytes Bitcoin Cash kept.",
         "uris": "Payment requests in the chain's own scheme, and bare addresses. A request in another chain's scheme is refused as the wrong network by the chain table, which these rows do not reach."
     },
     "derived": [
@@ -65,7 +66,53 @@
             "why": "legacy: read as written"
         }
     ],
+    "canonical": [
+        {
+            "input": "qp63uahgrxged4z5jswyt5dn5v3lzsem6cy4spdc2h",
+            "output": "bitcoincash:qp63uahgrxged4z5jswyt5dn5v3lzsem6cy4spdc2h",
+            "why": "the prefix is optional on the wire and always written"
+        },
+        {
+            "input": "BITCOINCASH:QP63UAHGRXGED4Z5JSWYT5DN5V3LZSEM6CY4SPDC2H",
+            "output": "bitcoincash:qp63uahgrxged4z5jswyt5dn5v3lzsem6cy4spdc2h",
+            "why": "an all-uppercase spelling, which QR codes use, is written in lower case"
+        },
+        {
+            "input": "  1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  ",
+            "output": "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+            "why": "a legacy address is read as written, which is also Bitcoin's spelling of the same script"
+        },
+        {
+            "input": "bitcoincash:zp63uahgrxged4z5jswyt5dn5v3lzsem6crlrlr74y",
+            "output": "bitcoincash:zp63uahgrxged4z5jswyt5dn5v3lzsem6crlrlr74y",
+            "why": "a token-aware address keeps its type and pays the plain P2PKH script"
+        }
+    ],
     "invalid": [
+        {
+            "address": "ecash:qp63uahgrxged4z5jswyt5dn5v3lzsem6cacy2kzvq",
+            "why": "eCash, which split from Bitcoin Cash and kept the format under its own prefix"
+        },
+        {
+            "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "why": "bitcoin segwit, which Bitcoin Cash has no form of"
+        },
+        {
+            "address": "bitcoincash:qp63uahgrxged4z5jswyt5dn5v3lzsem6cy4spdc2x",
+            "why": "the checksum does not match"
+        },
+        {
+            "address": "bitcoincash:qp63uahgrxged4z5jswyt5dn5v3lzsem6cy4spdc2H",
+            "why": "a mix of cases"
+        },
+        {
+            "address": "not an address",
+            "why": "not an encoding at all"
+        },
+        {
+            "address": "bitcoincash:ppm2qsznhks23z7629mmS6s4cwef74vcwvn0h829pq",
+            "why": "a mix of cases, from Electron Cash's test_cashaddrenc.py"
+        },
         {
             "address": "bchtest:qr7fzmep8g7h7ymfxy74lgc0v950j3r295pdnvy3hr",
             "why": "testnet"
@@ -101,6 +148,10 @@
         {
             "address": "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez",
             "why": "litecoin base58"
+        },
+        {
+            "address": "pqx578nanz2h2estzmkr53zqdg6qt8xyqvh683mrz0",
+            "why": "an eCash address without its prefix, which only the checksum tells apart"
         }
     ],
     "uris": {
@@ -113,6 +164,19 @@
             {
                 "uri": "BITCOINCASH:QQYX49MU0KKN9FTFJ6HJE6G2WFER34YFNQ5TAHQ3Q6",
                 "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6"
+            },
+            {
+                "uri": "BitCoinCash:QRPLWYX7KUEQKRH6DMD3FCLTA6U32HAFP5TNPKCHX2",
+                "address": "bitcoincash:qrplwyx7kueqkrh6dmd3fclta6u32hafp5tnpkchx2"
+            },
+            {
+                "uri": "bitcoincash:QQYX49MU0KKN9FTFJ6HJE6G2WFER34YFNQ5TAHQ3Q6?amount=0.5",
+                "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6",
+                "amount": "50000000"
+            },
+            {
+                "uri": "pqx578nanz2h2estzmkr53zqdg6qt8xyqvwhn6qeyc",
+                "address": "bitcoincash:pqx578nanz2h2estzmkr53zqdg6qt8xyqvwhn6qeyc"
             }
         ],
         "unsupported": [

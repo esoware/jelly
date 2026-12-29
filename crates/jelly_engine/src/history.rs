@@ -303,7 +303,9 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEnt
     } else {
         TxDetection::BalanceDelta
     };
-    let height = members.iter().filter_map(|member| member.row.height).max();
+    let height = members.iter().filter_map(|member| named_block(&member.row)).max();
+    let counted_from =
+        height.or_else(|| members.iter().filter_map(|member| member.row.height).max());
     let timestamp_unix_secs =
         members.iter().filter_map(|member| member.row.timestamp_unix_secs).min();
     let fee = members.iter().filter_map(|member| member.row.fee).max();
@@ -332,9 +334,9 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEnt
         // An empty one sorts before every other.
         reference: members.iter().filter_map(|member| member.row.reference.clone()).max(),
         call: members.iter().find_map(|member| member.row.call),
-        height: members.iter().filter_map(|member| named_block(&member.row)).max(),
+        height,
         timestamp_unix_secs,
-        confirmations: depth(lead.chain, height, tips),
+        confirmations: depth(lead.chain, counted_from, tips),
         detection,
         is_unseen: false,
         can_resend: false,
@@ -419,5 +421,49 @@ mod tests {
         let mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
         let added = CustomToken::new(ChainId::Solana, mint, 5).unwrap();
         assert_eq!(entry_of(AssetId::Token(added.into())).unwrap().amount, Amount::MAX);
+    }
+
+    #[test]
+    fn a_block_is_named_only_where_a_provider_named_it() {
+        let tips = BTreeMap::from([(ChainId::Solana, 109)]);
+        let at = |height: u64, has_stand_in_height: bool| TxRow {
+            height: Some(height),
+            has_stand_in_height,
+            ..row(1, None)
+        };
+        let of_row = |row: TxRow| {
+            let entry = entry_of_row(row, &tips);
+            (entry.height, entry.confirmations)
+        };
+        assert_eq!(of_row(at(100, false)), (Some(100), 10));
+        assert_eq!(of_row(at(100, true)), (None, 10));
+
+        let of_group = |rows: [TxRow; 2]| {
+            let members = rows.map(|row| TxMember { row, is_counterparty_own: false }).into();
+            let group = TxGroup { direction: TxDirection::Outgoing, members };
+            let entry = entry_of_group(group, &tips).unwrap();
+            (entry.height, entry.confirmations)
+        };
+        assert_eq!(of_group([at(100, false), at(101, true)]), (Some(100), 10));
+        assert_eq!(of_group([at(100, true), at(101, true)]), (None, 9));
+    }
+
+    #[test]
+    fn a_link_is_found_with_or_without_a_scheme() {
+        for text in [
+            "https://claim.example",
+            "Claim at ton-bonus.org now",
+            "t.me/bonus_bot",
+            "(www.bonus.xyz)",
+            "Visit bonus.com.",
+            "site.org?id=1",
+            "https://1.2.3.4",
+            "\u{431}\u{43e}\u{43d}\u{443}\u{441}.\u{440}\u{444}",
+        ] {
+            assert!(has_link(text), "{text}");
+        }
+        for text in ["", "4711", "order 7.", "3.50 EUR", "v1.2.3", "rent, May...", "a.b"] {
+            assert!(!has_link(text), "{text}");
+        }
     }
 }

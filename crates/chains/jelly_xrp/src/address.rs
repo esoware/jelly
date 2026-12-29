@@ -188,20 +188,36 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_and_an_amount_are_read_from_every_form_that_carries_them() {
-        let tagged = PaymentRequest { destination_tag: Some(7), ..PaymentRequest::to(CLASSIC) };
-        let embedded = validate(&format!("{CLASSIC}?dt=7")).unwrap().into_value();
-        for value in [&format!("{CLASSIC}:7"), &format!("{CLASSIC}?dt=7"), &embedded] {
-            assert_eq!(request(value).as_ref(), Ok(&tagged), "{value}");
+    fn a_tag_is_read_from_every_form_that_carries_one() {
+        let drops = |drops| Some(Amount::from_base_units(drops));
+        let tagged =
+            |tag| PaymentRequest { destination_tag: Some(tag), ..PaymentRequest::to(CLASSIC) };
+        let embedded = validate(&format!("{CLASSIC}:7")).unwrap().into_value();
+        for (value, wanted) in [
+            (CLASSIC.to_owned(), PaymentRequest::to(CLASSIC)),
+            (format!("{CLASSIC}?dt=123"), tagged(123)),
+            (format!("{CLASSIC}:123"), tagged(123)),
+            (embedded.clone(), tagged(7)),
+            (format!("{embedded}?dt=7"), tagged(7)),
+            (format!("ripple:{CLASSIC}?amount=1.5&dt=0"), tagged(0).of_coin(drops(1_500_000))),
+        ] {
+            assert_eq!(request(&value), Ok(wanted), "{value}");
         }
-        let amount = Some(Amount::from_base_units(1_500_000));
-        assert_eq!(
-            request(&format!("ripple:{CLASSIC}?amount=1.5&dt=7")),
-            Ok(tagged.of_coin(amount))
-        );
-        for value in [format!("{CLASSIC}:abc"), format!("{embedded}:8")] {
+        let account = classic_account(CLASSIC).unwrap();
+        assert_eq!(x_address(&account, 7), embedded);
+        for value in [
+            format!("{CLASSIC}:"),
+            format!("{CLASSIC}:abc"),
+            format!("{CLASSIC}:4294967296"),
+            format!("{embedded}?dt=8"),
+            format!("{embedded}:8"),
+        ] {
             assert_eq!(request(&value), Err(INVALID), "{value}");
         }
+        assert_eq!(
+            request(&format!("{CLASSIC}?amount=0")),
+            Err(AddressError::RequestedAmount { chain: CHAIN })
+        );
     }
 
     #[test]

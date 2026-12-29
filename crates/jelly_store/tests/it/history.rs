@@ -634,6 +634,50 @@ async fn a_write_says_whether_the_row_was_already_there() {
 }
 
 #[tokio::test]
+async fn a_record_that_says_nothing_new_leaves_its_row_unchanged() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "repeats").await;
+    let owner = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
+    let eth = AssetId::Native(ChainId::Ethereum);
+    let transfer = TxRecord::builder(
+        eth,
+        owner.id,
+        TxId::new(ChainId::Ethereum, "transfer"),
+        TxDirection::Outgoing,
+        Amount::from_base_units(500),
+    )
+    .counterparty("0xpeer");
+    let one = async |record: TxRecord| write(&harness.store, vec![record]).await.unwrap()[0];
+
+    let fee = Amount::from_base_units(9);
+    let mined = || transfer.clone().confirmed_at(100, Some(1_700_000_000), 100);
+    assert_eq!(one(mined().fee(fee).build()).await, TxWrite::Inserted);
+    assert_eq!(one(mined().fee(fee).build()).await, TxWrite::Unchanged);
+    assert_eq!(one(mined().build()).await, TxWrite::Unchanged, "a log carries no fee");
+    let sent = transfer.clone().outcome(TxOutcome::Unknown).build();
+    assert_eq!(one(sent).await, TxWrite::Unchanged, "a late record of the send");
+    let other_fee = Amount::from_base_units(10);
+    assert_eq!(one(mined().fee(other_fee).build()).await, TxWrite::Updated);
+
+    let placeholder = TxId::new(ChainId::Ethereum, "balance-change");
+    let moved = TxRecord::builder(
+        eth,
+        owner.id,
+        placeholder.clone(),
+        TxDirection::Outgoing,
+        Amount::from_base_units(509),
+    )
+    .detection(TxDetection::BalanceDelta)
+    .outcome(TxOutcome::Unknown)
+    .build();
+    assert_eq!(one(moved).await, TxWrite::Inserted);
+    let mut explained = mined().fee(other_fee).build();
+    explained.replaces = Some(placeholder);
+    assert_eq!(one(explained.clone()).await, TxWrite::Updated, "the placeholder went");
+    assert_eq!(one(explained).await, TxWrite::Unchanged);
+}
+
+#[tokio::test]
 async fn a_call_to_a_token_contract_is_dropped_beside_the_token_row_that_paid_its_fee() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "calls").await;
@@ -1181,17 +1225,40 @@ async fn bug_a_pooled_send_recorded_after_a_pass_read_it_keeps_the_share_of_each
 #[tokio::test]
 async fn bug_a_payment_that_did_not_happen_keeps_the_amount_it_was_for() {
     let harness = common::harness().await;
-    let wallet = common::wallet(&harness.store, "undone").await;
-    let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
-    for outcome in [TxOutcome::Replaced, TxOutcome::Failed] {
-        let mut sent = share(address.id, "sent", TxDirection::Outgoing, 50_000, "x", None);
-        sent.outcome = TxOutcome::Unknown;
-        let mut undone = sent.clone();
-        (undone.amount, undone.outcome) = (Amount::ZERO, outcome);
-        write(&harness.store, vec![sent, undone]).await.unwrap();
-        let row = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.remove(0);
-        assert_eq!((row.outcome, row.amount.base_units()), (outcome, 50_000));
+    let store = &harness.store;
+    let wallet = common::wallet(store, "undone").await;
+    let address = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
+    let sent = |txid: &str, units: u128, outcome| {
+        let txid = TxId::new(ChainId::Bitcoin, txid);
+        let (asset, amount) = (AssetId::Native(txid.chain()), Amount::from_base_units(units));
+        TxRecord::builder(asset, address.id, txid, TxDirection::Outgoing, amount).outcome(outcome)
+    };
+    let row = async |txid: &str| {
+        let filter = TxFilter { txid: Some(txid.to_owned()), ..TxFilter::new(wallet.id) };
+        store.list_txs(filter).await.unwrap().rows.remove(0)
+    };
+    for (txid, outcome) in [("bumped", TxOutcome::Replaced), ("reverted", TxOutcome::Failed)] {
+        write(store, vec![sent(txid, 50_000, TxOutcome::Unknown).build()]).await.unwrap();
+        let undone = sent(txid, 0, outcome).fee(Amount::ZERO);
+        let undone = if outcome == TxOutcome::Failed {
+            undone.confirmed_at(100, Some(1_700_000_000), 100)
+        } else {
+            undone
+        };
+        write(store, vec![undone.build()]).await.unwrap();
+        let stored = row(txid).await;
+        assert_eq!((stored.outcome, stored.amount.base_units()), (outcome, 50_000), "{txid}");
+        assert_eq!(stored.fee, Some(Amount::ZERO), "{txid}");
     }
+    let reorganized = TxId::new(ChainId::Bitcoin, "reverted");
+    store.transact(move |writer| writer.clear_tx_inclusion(wallet.id, &reorganized)).await.unwrap();
+    let stored = row("reverted").await;
+    assert_eq!((stored.outcome, stored.amount.base_units()), (TxOutcome::Unknown, 50_000));
+
+    let guess = sent("guess", 7, TxOutcome::Unknown).detection(TxDetection::BalanceDelta);
+    write(store, vec![guess.build()]).await.unwrap();
+    write(store, vec![sent("guess", 0, TxOutcome::Failed).build()]).await.unwrap();
+    assert_eq!(row("guess").await.amount, Amount::ZERO, "a change of the balance names no payment");
 }
 
 #[tokio::test]
@@ -1201,27 +1268,90 @@ async fn a_search_finds_part_of_a_txid_or_of_any_rows_counterparty_in_either_cas
     let wallet = common::wallet(store, "searched").await;
     let first = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qfirst").await;
     let second = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qsecond").await;
+    let nameless = TxRecord::builder(
+        AssetId::Native(ChainId::Bitcoin),
+        first.id,
+        TxId::new(ChainId::Bitcoin, "0099ff"),
+        TxDirection::Incoming,
+        Amount::from_base_units(1),
+    )
+    .confirmed_at(100, Some(5), 100)
+    .build();
     let shares = vec![
         share(first.id, "00aa11", TxDirection::Outgoing, 5, "bc1qsecond", Some(10)),
         share(second.id, "00aa11", TxDirection::Outgoing, 7, "0xAbCdEf", Some(10)),
         share(first.id, "00bb22", TxDirection::Incoming, 3, "50%_off", Some(20)),
+        nameless,
     ];
     write(store, shares).await.unwrap();
+
     for (search, grouped, listed) in [
-        ("AA1", vec!["00aa11"], 2),
-        ("0xabcd", vec!["00aa11"], 1),
-        ("%_", vec!["00bb22"], 1),
-        ("00", vec!["00bb22", "00aa11"], 3),
-        ("bc1qfirst", vec![], 0),
+        ("AA1", vec!["00aa11"], vec!["00aa11", "00aa11"]),
+        ("0xabcd", vec!["00aa11"], vec!["00aa11"]),
+        ("bc1qsecond", vec!["00aa11"], vec!["00aa11"]),
+        ("%_", vec!["00bb22"], vec!["00bb22"]),
+        ("00", vec!["00bb22", "00aa11", "0099ff"], vec!["00bb22", "00aa11", "00aa11", "0099ff"]),
+        ("bc1qfirst", vec![], vec![]),
     ] {
         let search = Some(search.to_owned());
         let filter = TxGroupFilter { search: search.clone(), ..group_filter(wallet.id) };
         let groups = store.list_tx_groups(filter).await.unwrap().groups;
-        let found: Vec<String> = groups.iter().map(|group| summary(group).0).collect();
+        let found: Vec<String> = groups.iter().map(summary).map(|(txid, ..)| txid).collect();
         assert_eq!(found, grouped, "{search:?}");
         let filter = TxFilter { search: search.clone(), ..TxFilter::new(wallet.id) };
-        assert_eq!(store.list_txs(filter).await.unwrap().rows.len(), listed, "{search:?}");
+        let rows = store.list_txs(filter).await.unwrap().rows;
+        assert_eq!(txids(&rows), listed, "{search:?}");
     }
+}
+
+#[tokio::test]
+async fn pending_sends_come_before_newer_rows_and_leave_no_gap_in_the_pages() {
+    const DAY_SECS: i64 = 86_400;
+    let harness = common::harness().await;
+    let store = &harness.store;
+    let wallet = common::wallet(store, "stuck").await;
+    let owner = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await.id;
+    let own = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qown").await.id;
+    let day = |day: i64| 1_700_000_000 + day * DAY_SECS;
+    let pending = |address_id, txid: &str, direction, seen_unix_secs| {
+        let txid = TxId::new(ChainId::Bitcoin, txid);
+        let (asset, amount) = (AssetId::Native(txid.chain()), Amount::from_base_units(5));
+        TxRecord::builder(asset, address_id, txid, direction, amount).seen_at(seen_unix_secs)
+    };
+    let mined = (0..60).map(|n| record(owner, &format!("mined-{n:02}"), Some(day(2) + n)));
+    let mut rows: Vec<TxRecord> = mined.collect();
+    rows.extend([
+        // The receiving row is the earliest, and only the other one is a send.
+        pending(own, "inside", TxDirection::Incoming, day(0)).build(),
+        pending(owner, "inside", TxDirection::Outgoing, day(1)).counterparty("bc1qown").build(),
+        pending(owner, "stuck", TxDirection::Outgoing, day(1) + 1).counterparty("x").build(),
+        pending(owner, "arriving", TxDirection::Incoming, day(1)).build(),
+        pending(owner, "gone", TxDirection::Outgoing, day(9)).outcome(TxOutcome::Failed).build(),
+    ]);
+    write(store, rows).await.unwrap();
+
+    let mut wanted = vec![String::from("stuck"), String::from("inside"), String::from("gone")];
+    wanted.extend((0..60).rev().map(|n| format!("mined-{n:02}")));
+    wanted.push(String::from("arriving"));
+
+    let filter = group_filter(wallet.id);
+    let first = store.list_tx_groups(filter.clone()).await.unwrap();
+    assert_eq!(first.groups.len(), PAGE_SIZE + 2, "pending sends take no slot of the page");
+    let cursor = first.next_cursor;
+    let rest = store.list_tx_groups(TxGroupFilter { cursor, ..filter.clone() }).await.unwrap();
+    let groups = first.groups.iter().chain(&rest.groups);
+    assert_eq!(groups.map(|group| summary(group).0).collect::<Vec<_>>(), wanted);
+
+    let filter = TxFilter { address_id: Some(owner), ..TxFilter::new(wallet.id) };
+    let first = store.list_txs(filter.clone()).await.unwrap();
+    let cursor = first.next_cursor;
+    let rest = store.list_txs(TxFilter { cursor, ..filter.clone() }).await.unwrap();
+    assert_eq!([txids(&first.rows), txids(&rest.rows)].concat(), wanted);
+
+    let received = TxFilter { direction: Some(TxDirection::Incoming), ..filter.clone() };
+    assert_eq!(txids(&store.list_txs(received).await.unwrap().rows)[0], "mined-59");
+    let found = TxFilter { search: Some(String::from("STUCK")), ..filter };
+    assert_eq!(txids(&store.list_txs(found).await.unwrap().rows), ["stuck"]);
 }
 
 #[tokio::test]
@@ -1259,4 +1389,76 @@ async fn pending_sends_come_first_and_the_newest_stands_for_those_it_replaced() 
     write(store, (0..60).map(|n| sent(&format!("queued-{n}"), None)).collect()).await.unwrap();
     let rows = store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
     assert_eq!(rows.len(), PAGE_SIZE + 61, "no pending send waits for a later page");
+}
+
+#[tokio::test]
+async fn a_sighting_that_says_nothing_of_a_reference_or_a_replacement_keeps_the_stored_one() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "references").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
+    let mut known = record(address.id, "payment", None);
+    known.reference = Some(String::from("invoice 7"));
+    known.call = Some(TxCall::Approval);
+    known.replaced =
+        Some(ReplacedTx { txid: TxId::new(ChainId::Bitcoin, "stuck"), is_canceled: false });
+    let sighting = record(address.id, "payment", Some(1_700_000_000));
+    let mut read = sighting.clone();
+    read.reference = Some(String::new());
+    for (record, reference) in [
+        (sighting.clone(), None),
+        (known, Some("invoice 7")),
+        (sighting, Some("invoice 7")),
+        (read, Some("")),
+    ] {
+        write(&harness.store, vec![record]).await.unwrap();
+        let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+        assert_eq!(rows[0].reference.as_deref(), reference);
+        assert_eq!(rows[0].replaced_txid.is_some(), reference.is_some());
+        assert_eq!(rows[0].call.is_some(), reference.is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_pending_payment_and_its_replacements_are_listed_as_the_newest_until_one_confirms() {
+    let harness = common::harness().await;
+    let store = &harness.store;
+    let wallet = common::wallet(store, "bumps").await;
+    let address = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
+    let at = |txid: &str, original: Option<&str>, height| {
+        let mut record = record(address.id, txid, None);
+        record.direction = TxDirection::Outgoing;
+        record.replaced = original.map(|txid| {
+            let txid = TxId::new(ChainId::Bitcoin, txid);
+            ReplacedTx { txid, is_canceled: false }
+        });
+        record.height = height;
+        record
+    };
+    let listed = async || -> Vec<String> {
+        let rows = store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+        let groups = store.list_tx_groups(group_filter(wallet.id)).await.unwrap().groups;
+        let leads: Vec<String> =
+            groups.iter().map(|group| group.members[0].row.txid.clone()).collect();
+        let mut listed = txids(&rows);
+        assert_eq!(listed, leads);
+        listed.sort();
+        listed
+    };
+    write(store, vec![at("first", None, None)]).await.unwrap();
+    assert_eq!(listed().await, ["first"]);
+    write(store, vec![at("second", Some("first"), None)]).await.unwrap();
+    write(store, vec![at("third", Some("second"), None)]).await.unwrap();
+    assert_eq!(listed().await, ["third"]);
+    let by_txid = TxFilter { txid: Some(String::from("first")), ..TxFilter::new(wallet.id) };
+    assert_eq!(txids(&store.list_txs(by_txid).await.unwrap().rows), ["first"]);
+
+    write(store, vec![at("first", None, Some(1))]).await.unwrap();
+    assert_eq!(listed().await, ["first", "third"]);
+    let lost = ["second", "third"].map(|txid| {
+        let mut record = at(txid, None, None);
+        record.outcome = TxOutcome::Replaced;
+        record
+    });
+    write(store, lost.to_vec()).await.unwrap();
+    assert_eq!(listed().await, ["first", "second", "third"]);
 }

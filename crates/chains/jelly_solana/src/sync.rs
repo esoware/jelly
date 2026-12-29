@@ -59,7 +59,7 @@ pub(crate) async fn run(
     // A node far behind the last tip is behind the network, and so is one whose tip stands still.
     let least_slot = last_tip.map_or(0, |(slot, since_millis)| {
         let has_stalled = now_millis.saturating_sub(since_millis) >= STALLED_AFTER_MILLIS;
-        if has_stalled { slot + 1 } else { slot.saturating_sub(STATE_LAG_SLOTS) }
+        if has_stalled { slot.saturating_add(1) } else { slot.saturating_sub(STATE_LAG_SLOTS) }
     });
     let tip = inputs.client.tip(READ_COMMITMENT, least_slot, None).await?;
     let same_tip = last_tip.filter(|(slot, _)| *slot == tip.slot);
@@ -149,7 +149,8 @@ async fn follow_up(
             Verdict::Expired | Verdict::Landed { is_failed: true, is_settled: true, .. } => {
                 let mut judged = judge(inputs, entry, tip, Some(&reading.endpoint)).await;
                 // One that never answers would keep the send pending for good.
-                if judged.is_err() && reading.block_height > entry.expiry_height + LONE_WORD_BLOCKS
+                if judged.is_err()
+                    && reading.block_height > entry.expiry_height.saturating_add(LONE_WORD_BLOCKS)
                 {
                     judged = judge(inputs, entry, tip, None).await;
                 }
@@ -192,13 +193,13 @@ async fn judge(
     if let Some(status) = second.into_iter().find_map(|reading| reading.status) {
         return Ok(Some(pending::verdict(Some(&status), 0, 0)));
     }
-    let listing = inputs.client.listing(entry, Source::Any, first).await;
+    let listing = inputs.client.listing(entry, tip, Source::Any, first).await;
     let verdict = listing.map(|listing| listing.verdict(entry));
     if matches!(verdict, Ok(Some(_))) || !inputs.states.can_ask_archive(inputs.clock) {
         return verdict;
     }
     // No pause after an error. The only archive can be `first`, and the walks may still ask it.
-    let listing = inputs.client.listing(entry, Source::Archive, first).await?;
+    let listing = inputs.client.listing(entry, tip, Source::Archive, first).await?;
     Ok(listing.verdict(entry))
 }
 

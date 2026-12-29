@@ -573,15 +573,29 @@ mod tests {
         )
     }
 
+    /// As `agave/transaction-status/src/parse_system.rs` parses it.
+    fn create_account_allow_prefund(payer: Option<(&str, u64)>) -> ParsedInstruction {
+        let mut fields = json!({
+            "newAccount": "opened",
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "space": 165,
+        });
+        if let Some((source, lamports)) = payer {
+            fields["source"] = json!(source);
+            fields["lamports"] = json!(lamports);
+        }
+        let parsed = json!({ "type": "createAccountAllowPrefund", "info": fields });
+        serde_json::from_value(json!({ "program": "system", "parsed": parsed }))
+            .expect("an instruction as a node answers it")
+    }
+
     #[test]
     fn the_rent_of_the_account_a_token_send_opened_is_its_own_and_no_sol_movement() {
-        let mut prefunding = create_account("opened", 1_999);
-        prefunding.parsed.as_mut().expect("a body").kind =
-            String::from("createAccountAllowPrefund");
         for (funding, lamports_before, rent_lamports) in [
             (create_account("opened", 2_000), 0, 2_000),
             (transfer("opened", 1_999), 1, 1_999),
-            (prefunding, 1, 1_999),
+            (create_account_allow_prefund(Some(("me", 2_000))), 0, 2_000),
+            (create_account_allow_prefund(Some(("me", 1_999))), 1, 1_999),
         ] {
             let tx = usdc_send(
                 vec![funding],
@@ -597,6 +611,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_account_opened_without_a_payer_costs_the_sender_no_rent() {
+        let tx = usdc_send(
+            vec![create_account_allow_prefund(None)],
+            vec![100_000, 2_000, 2_000, 0],
+            vec![95_000, 2_000, 2_000, 0],
+        );
+        let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].asset, AssetId::Token(TokenId::UsdcSpl.into()));
+        assert_eq!(records[0].rent, Some(Amount::ZERO));
+    }
+
     /// The rent "me" paid came back when "me" closed the account. "other" opened it again, and "me"
     /// sent "other" as much.
     #[test]
@@ -610,6 +637,12 @@ mod tests {
             vec![93_000, 2_000, 2_000, 50_000],
         );
         let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(
+            records[0].rent,
+            Some(Amount::ZERO),
+            "the account keeps the lamports of another"
+        );
         let sol = records.iter().find(|record| record.asset == NATIVE).expect("a SOL record");
         assert_eq!((sol.direction, sol.amount.base_units()), (TxDirection::Outgoing, 2_000));
         assert_eq!(sol.counterparty.as_deref(), Some("other"));
@@ -618,21 +651,34 @@ mod tests {
     /// As `agave/transaction-status/src/parse_token.rs` parses it.
     #[test]
     fn bug_a_transfer_inside_a_token_batch_reads_like_any_other() {
-        let transfer = json!({ "type": "transferChecked", "info": {
-            "source": "mine",
-            "destination": "opened",
-            "tokenAmount": { "amount": "10", "decimals": 6 },
-        } });
-        let batch = json!({
-            "program": "spl-token",
-            "parsed": { "type": "batch", "info": { "instructions": [transfer] } },
-        });
-        let batch = serde_json::from_value(batch).expect("an instruction as a node answers it");
+        let batch = |destination: &str| {
+            let transfer = json!({ "type": "transferChecked", "info": {
+                "source": "mine",
+                "destination": destination,
+                "tokenAmount": { "amount": "10", "decimals": 6 },
+            } });
+            let batch = json!({
+                "program": "spl-token",
+                "parsed": { "type": "batch", "info": { "instructions": [transfer] } },
+            });
+            serde_json::from_value(batch).expect("an instruction as a node answers it")
+        };
+        let balances = vec![100_000, 2_000, 2_000, 0];
         let left = vec![95_000, 2_000, 2_000, 0];
-        let tx = usdc_send(vec![batch], vec![100_000, 2_000, 2_000, 0], left);
-        let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
+        let paid = usdc_send(vec![batch("opened")], balances.clone(), left.clone());
+        let records = of_transaction(&paid, "sig", "me", 7, &listed_tokens(), 100);
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0].detection, TxDetection::Full);
+
+        let mut kept = usdc_send(vec![batch("mine")], balances, left);
+        let metadata = kept.meta.as_mut().expect("metadata");
+        metadata.post_token_balances = metadata.pre_token_balances.clone();
+        let records = of_transaction(&kept, "sig", "me", 7, &listed_tokens(), 100);
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = &records[0];
+        assert_eq!(record.asset, AssetId::Token(TokenId::UsdcSpl.into()));
+        assert_eq!(record.direction, TxDirection::SelfTransfer);
+        assert_eq!(record.amount, Amount::from_base_units(10));
     }
 
     /// "opened" was prefunded with a lamport, and "other" gets 1,000 lamports that only the

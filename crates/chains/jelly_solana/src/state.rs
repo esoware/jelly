@@ -548,6 +548,39 @@ mod tests {
         assert!(wire.tokens.is_empty());
     }
 
+    #[tokio::test]
+    async fn a_scan_0_5_0_stored_keeps_every_walk() {
+        let key = usdc().asset().key();
+        let stored = format!(
+            r#"{{"version":2,"scan":{{"newest":"a","throughSlot":9,"backfillComplete":true}},
+                "tokens":{{"{key}":{{"newest":"b","throughSlot":9,"backfillComplete":true}}}},
+                "tokenAccounts":{{"{key}":{{"closedAt":5}}}}}}"#
+        );
+        let (states, store) = states();
+        let stored = CursorBytes::new(stored.into_bytes());
+        store.advance(CursorScope::Address(7), SCAN_STREAM, stored).await.unwrap();
+        states.load(&[7]).await.unwrap();
+        for (token, newest) in [(None, "a"), (Some(usdc()), "b")] {
+            let scan = states.scan(7, token);
+            assert_eq!((scan.newest.as_deref(), scan.is_complete()), (Some(newest), true));
+        }
+        let seen = states.token_account(7, usdc().asset());
+        assert_eq!(seen, Some(TokenAccountSeen::ClosedAt(5)));
+    }
+
+    #[test]
+    fn only_so_many_other_token_accounts_are_followed() {
+        let (states, _) = states();
+        for _ in 0..2 {
+            for index in 0..=MAX_OTHER_ACCOUNTS {
+                let account = Pubkey::new_from_array([u8::try_from(index).unwrap(); 32]);
+                states.add_other_account(7, usdc(), &account.to_string());
+            }
+        }
+        assert_eq!(states.other_accounts(7, &listed_tokens()).len(), MAX_OTHER_ACCOUNTS);
+        assert!(states.other_accounts(7, &[]).is_empty(), "its token isn't carried");
+    }
+
     #[test]
     fn a_token_the_owners_walk_never_came_across_is_complete_unread() {
         let (states, _) = states();
@@ -599,11 +632,26 @@ mod tests {
         "recipient":"peer","expiryHeight":330,"chargeLamports":5000,"raw":"AQID",
         "sent":true}]}"#;
 
-    #[test]
-    fn a_stored_send_is_read_only_under_its_own_address() {
-        let read = Tracked::decode(7, STORED_SEND.as_bytes()).expect("a stored send");
-        assert_eq!(read[0].0, tracked("aa", 7));
-        Tracked::decode(8, STORED_SEND.as_bytes()).expect_err("another address's");
+    #[tokio::test]
+    async fn a_stored_send_is_read_and_a_damaged_one_blocks_every_send() {
+        for (bytes, is_read) in [
+            (STORED_SEND.to_owned(), true),
+            (STORED_SEND.replace("AQID", "AQ*D"), false),
+            (STORED_SEND.replace(r#""addressId":7"#, r#""addressId":8"#), false),
+            (STORED_SEND.replace(r#""version":1"#, r#""version":99"#), false),
+            (r#"{"version":1,"pending":[{}]}"#.to_owned(), false),
+            ("not json".to_owned(), false),
+        ] {
+            let (states, store) = states();
+            let stored = CursorBytes::copied(bytes.as_bytes());
+            let scope = CursorScope::Address(7);
+            store.reserve(scope, ReservationSlot::SolanaSends, stored).await.unwrap();
+            assert_eq!(states.sends.load(&[7]).await.is_ok(), is_read, "{bytes}");
+            assert_eq!(states.sends.ensure_readable().is_ok(), is_read, "{bytes}");
+            let held = states.sends.all();
+            assert_eq!(held.len(), usize::from(is_read), "{bytes}");
+            assert!(held.iter().all(|send| send.payment == tracked("aa", 7)), "{held:?}");
+        }
     }
 
     #[test]
