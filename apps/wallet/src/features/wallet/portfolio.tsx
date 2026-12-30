@@ -65,10 +65,7 @@ function SummaryPanel({ allocation, isPriceFeedEnabled }: SummaryPanelProps) {
     const isKnown = !isUnvalued(allocation) && !(isEmpty && hasUnread)
     const text = isKnown ? formatFiat(allocation.total, allocation.currency) : NONE
     const chainCount = new Set(allocation.assets.map((entry) => assetChain(entry.asset))).size
-    const note =
-        hasUnread && !isEmpty
-            ? "Some balances have not loaded yet."
-            : priceNote(allocation, isPriceFeedEnabled)
+    const note = priceNote(allocation, isPriceFeedEnabled)
 
     return (
         <HeroPanel>
