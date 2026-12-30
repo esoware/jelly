@@ -18,7 +18,7 @@ import type {
     TxEntry,
     TxQuery,
 } from "@/ipc/bindings.gen.ts"
-import { addressName, assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
+import { assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
 import { formatClock, formatTimestamp, startOfDayMs } from "@/lib/format.ts"
 import {
@@ -49,6 +49,7 @@ import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { Row } from "@/ui/row.tsx"
 import { Spinner } from "@/ui/spinner.tsx"
 import { useSettled } from "@/ui/use-settled.ts"
+import { AddressOption } from "@/widgets/address.tsx"
 import { FiatValue } from "@/widgets/amounts.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import type { ListState } from "@/widgets/list-status.tsx"
@@ -97,7 +98,7 @@ const ANY = "any"
 
 interface Choice {
     value: string
-    label: string
+    label: ReactNode
 }
 
 const DIRECTION_CHOICES: readonly Choice[] = TX_DIRECTIONS.map((direction) => ({
@@ -106,7 +107,7 @@ const DIRECTION_CHOICES: readonly Choice[] = TX_DIRECTIONS.map((direction) => ({
 }))
 
 interface ClearChipProps {
-    label: string
+    label: ReactNode
     onClear: () => void
 }
 
@@ -165,7 +166,7 @@ function FilterMenu({ chain, addresses, filter, onFilterChange }: FilterMenuProp
     }))
     const addressChoices = addresses.map((row) => ({
         value: String(row.id),
-        label: addressName(row),
+        label: <AddressOption row={row} className="max-w-64 text-caption" />,
     }))
     const chosenAddress = addresses.find((row) => row.id === filter.addressId) ?? null
 
@@ -193,7 +194,7 @@ function FilterMenu({ chain, addresses, filter, onFilterChange }: FilterMenuProp
             )}
             {chosenAddress === null ? null : (
                 <ClearChip
-                    label={addressName(chosenAddress)}
+                    label={<AddressOption row={chosenAddress} className="max-w-48" />}
                     onClear={() => {
                         update({ addressId: null })
                     }}
