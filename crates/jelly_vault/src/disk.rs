@@ -3,11 +3,12 @@
 
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
 
 use crate::error::VaultError;
+use crate::vault_file::VaultFile;
 
 const STAGED_PREFIX: &str = ".jelly-";
 const STAGED_SUFFIX: &str = ".tmp";
@@ -38,17 +39,25 @@ pub fn replace_file(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Best effort. Only a write that never finished leaves one.
+/// Best effort. A power cut can take back a rename that was already reported done, so a whole vault
+/// can hold the only copy of a key and stays for [`crate::Vault::unlock`] to compare.
 pub fn remove_leftovers(directory: &Path) {
-    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
-        let is_staged = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(STAGED_PREFIX) && name.ends_with(STAGED_SUFFIX));
-        if is_staged {
-            let _ = fs::remove_file(entry.path());
+    for leftover in leftovers(directory) {
+        let is_partial = fs::read(&leftover).is_ok_and(|bytes| VaultFile::parse(&bytes).is_err());
+        if is_partial {
+            let _ = fs::remove_file(leftover);
         }
     }
+}
+
+/// What a write staged and never renamed.
+pub(crate) fn leftovers(directory: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(directory).into_iter().flatten().flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        let is_staged = name.starts_with(STAGED_PREFIX) && name.ends_with(STAGED_SUFFIX);
+        is_staged.then(|| entry.path())
+    })
 }
 
 pub(crate) fn remove_if_present(path: &Path) -> Result<(), VaultError> {
@@ -84,7 +93,7 @@ fn stage(directory: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     Ok(staged)
 }
 
-fn parent_of(path: &Path) -> &Path {
+pub(crate) fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 

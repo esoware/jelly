@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jelly_core::KeyMaterial;
@@ -98,6 +98,7 @@ impl Vault {
         if let Err(error) = vault.load_state() {
             tracing::warn!(target: TARGET, %error, "the scan state can't be read, so it starts over");
         }
+        vault.remove_covered_leftovers();
         Ok(vault)
     }
 
@@ -158,6 +159,12 @@ impl Vault {
         }
         disk::remove_if_present(&self.path)?;
         disk::remove_if_present(&self.state_path())?;
+        for leftover in disk::leftovers(disk::parent_of(&self.path)) {
+            let file = fs::read(&leftover).ok().and_then(|bytes| VaultFile::parse(&bytes).ok());
+            if file.is_some_and(|file| file.wallet_id == self.wallet_id) {
+                disk::remove_if_present(&leftover)?;
+            }
+        }
         self.store.delete(&self.wallet_id)?;
         disk::remove_if_present(&staged)?;
         tracing::warn!(target: TARGET, "vault destroyed");
@@ -336,9 +343,7 @@ impl UnlockedVault {
     fn load_state(&mut self) -> Result<(), VaultError> {
         let path = self.handle.state_path();
         if path.exists() {
-            let bytes = fs::read(&path).map_err(|error| VaultError::io(path, error))?;
-            let plaintext = VaultFile::parse(&bytes)?.open(&self.keys.cipher)?;
-            let state = payload::decode(&plaintext)?;
+            let state = self.read_entries(&path)?;
             // The vault file still holds a copy until it is written again.
             self.entries.retain(|_, blob| blob.kind() != BlobKind::MoneroScanState);
             self.entries.extend(state);
@@ -346,6 +351,26 @@ impl UnlockedVault {
             self.persist(BlobKind::MoneroScanState)?;
         }
         Ok(())
+    }
+
+    /// Keeps one sealed under another password, since nothing here can read it.
+    fn remove_covered_leftovers(&self) {
+        for leftover in disk::leftovers(disk::parent_of(&self.handle.path)) {
+            let is_covered = self.read_entries(&leftover).is_ok_and(|entries| {
+                entries.iter().all(|(id, blob)| {
+                    // An older scan is only read again.
+                    blob.kind() == BlobKind::MoneroScanState || self.entries.get(id) == Some(blob)
+                })
+            });
+            if is_covered {
+                let _ = fs::remove_file(leftover);
+            }
+        }
+    }
+
+    fn read_entries(&self, path: &Path) -> Result<BTreeMap<EntryId, SecretBlob>, VaultError> {
+        let bytes = fs::read(path).map_err(|error| VaultError::io(path, error))?;
+        payload::decode(&VaultFile::parse(&bytes)?.open(&self.keys.cipher)?)
     }
 
     fn seal(&self, is_state: bool) -> Result<Vec<u8>, VaultError> {

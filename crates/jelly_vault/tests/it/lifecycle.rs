@@ -6,6 +6,7 @@ use std::thread;
 use jelly_core::KeyKind;
 use jelly_vault::{
     Argon2Params, BlobContent, BlobKind, EntryId, MasterKey, MasterKeyStore, Vault, VaultError,
+    remove_leftovers,
     test_util::{FailingKeyStore, MemoryKeyStore, password},
 };
 
@@ -584,4 +585,50 @@ fn a_destroyed_vault_leaves_no_state_behind_and_a_new_one_takes_none_over() {
     fs::write(&path, state).expect("write");
     fixture.vault().create(&password(TEST_PASSWORD), [seed()]).expect("create");
     assert_eq!(fixture.unlock().expect("unlock").entry_count(), 1);
+}
+
+/// A power cut takes back the rename after a new key, so only the staged file holds it.
+#[test]
+fn bug_a_leftover_goes_only_once_the_vault_holds_every_key_in_it() {
+    let fixture = filled();
+    let before = fixture.read_file();
+    let other = blob(BlobContent::PrivateKey(KeyKind::Secp256k1), 0x44, 32);
+    let id = fixture.unlock().unwrap().insert(other).unwrap();
+    let whole = fixture.read_file();
+    fixture.install(&before);
+    let directory = fixture.path().parent().unwrap();
+    let [leftover, cut] = ["whole", "cut"].map(|name| directory.join(format!(".jelly-{name}.tmp")));
+    fs::write(&leftover, &whole).unwrap();
+    fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+    let start = || {
+        remove_leftovers(directory);
+        fixture.unlock().unwrap()
+    };
+
+    let mut vault = start();
+    assert!(!cut.exists(), "half a file holds no key");
+    vault.insert(key()).unwrap();
+    assert!(vault.read(id).is_err(), "the vault lacks it");
+    drop(vault);
+    drop(start());
+    assert!(leftover.exists(), "the only copy of a key was deleted");
+
+    fixture.install(&whole);
+    drop(start());
+    assert!(!leftover.exists(), "the vault has all that it held");
+}
+
+#[test]
+fn a_destroyed_vault_leaves_only_the_leftovers_of_other_wallets() {
+    let fixture = filled();
+    let other = TempVault::new("other-wallet");
+    other.create().unwrap();
+    let directory = fixture.path().parent().unwrap();
+    let [own, foreign] =
+        ["own", "foreign"].map(|name| directory.join(format!(".jelly-{name}.tmp")));
+    fs::write(&own, fixture.read_file()).unwrap();
+    fs::write(&foreign, other.read_file()).unwrap();
+    fixture.vault().destroy().unwrap();
+    assert!(!own.exists(), "it holds the keys of the deleted wallet");
+    assert!(foreign.exists());
 }
