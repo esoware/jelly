@@ -163,7 +163,8 @@ impl UtxoAdapter {
         if let Bumping::Replace(ref replacing) = resolved.bumping {
             let owner = built.payload.unsigned_txid();
             let sent = replacing.sent(&self.params);
-            let rivals = &resolved.unsettled.conflicts(owner, &sent.spends()) - replacing.evicted();
+            let evicted = resolved.unsettled.with_descendants(BTreeSet::from([sent.txid()]));
+            let rivals = &resolved.unsettled.conflicts(owner, &sent.spends()) - &evicted;
             unsigned.preview.warnings.extend(rivals.into_iter().map(conflict_warning));
             // A pass that never sees the original can't settle it as replaced.
             if !resolved.unsettled.contains(&sent.txid()) {

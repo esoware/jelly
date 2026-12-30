@@ -53,6 +53,7 @@ impl SentTx {
             fee: self.original().ok().map(|original| original.fee()),
             height: None,
             unlisted_since: None,
+            is_checked: true,
         }
     }
 }

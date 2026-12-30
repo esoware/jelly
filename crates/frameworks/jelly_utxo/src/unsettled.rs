@@ -25,6 +25,7 @@ impl Unsettled {
         for tx in txs {
             let known = self.txs.entry(tx.txid).or_insert_with(|| tx.clone());
             known.fee = known.fee.or(tx.fee);
+            known.is_checked |= tx.is_checked;
             // An address that only gets the change records a send as incoming.
             if known.direction == TxDirection::Incoming {
                 known.direction = tx.direction;
@@ -83,8 +84,11 @@ impl Unsettled {
         conflicts
     }
 
+    /// Leaves out an unchecked descendant, since a server can make one up that claims any fee.
     pub(crate) fn eviction(&self, original: Txid) -> Result<Eviction, UtxoError> {
-        let txids = self.with_descendants(BTreeSet::from([original]));
+        let mut checked = self.clone();
+        checked.txs.retain(|_, tx| tx.is_checked);
+        let txids = checked.with_descendants(BTreeSet::from([original]));
         let fees: Vec<Amount> = txids
             .iter()
             .filter(|txid| **txid != original)
@@ -108,6 +112,7 @@ mod tests {
             fee: None,
             height: None,
             unlisted_since: None,
+            is_checked: true,
         };
         let change = CursorPending { direction: TxDirection::Incoming, ..sent.clone() };
         for order in [[&sent, &change], [&change, &sent]] {

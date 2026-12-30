@@ -7,17 +7,18 @@ use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, TxOut, WScriptHash, Witness};
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, FeeQuote, FeeRate, FeeSelection, ReplacedTx, ScriptKind,
-    SignedTx, TxDirection, TxId, TxOutcome, TxRecord, TxWarning, TxWarningKind, UnsignedTx,
-    WalletEvent,
-    test_util::{balances, records},
+    Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, FeeQuote,
+    FeeRate, FeeSelection, ReplacedTx, ScriptKind, SignedTx, TxDirection, TxId, TxOutcome,
+    TxRecord, TxWarning, TxWarningKind, UnsignedTx, WalletEvent,
+    test_util::{MemoryCursorStore, balances, records},
 };
 use jelly_electrum::Method;
 use jelly_keypair::Secp256k1Key;
 use jelly_utxo::{
     UtxoParams,
     test_util::{
-        MINED_AT, TIP, TestKey, signed_by, tx_paying, tx_spending, tx_spending_each, units,
+        MINED_AT, TIP, TestKey, signed_by, tx_paying, tx_spending, tx_spending_each,
+        unchecked_cursor, units,
     },
 };
 
@@ -517,6 +518,44 @@ async fn bug_a_descendant_nobody_signed_never_raises_or_blocks_a_replacement() {
                 let context = format!("{} {moment}, {forgery}", params.chain);
                 let outcome = bumped(harness).await;
                 assert_eq!(outcome.expect(&context), alone, "{context}");
+            }
+        }
+    }
+}
+
+/// 0.5.0 stored what a server listed without a look at who signed it.
+#[tokio::test]
+async fn bug_a_forged_descendant_a_released_version_stored_never_raises_a_replacement() {
+    let unverified = UtxoParams { has_fork_id: true, ..BITCOIN };
+    let sent = sent(&BITCOIN).await;
+    sent.listing(&sent.original).serve(&sent.harness);
+    sent.harness.sync().await.unwrap();
+    let alone = sent.bump_of(&sent.original).await.unwrap().preview;
+    for (forgery, descendants) in made_up_descendants(&sent) {
+        let forged = || descendants.iter().fold(sent.listing(&sent.original), Ledger::mempool);
+        let older = Harness::new(Setup::on(&unverified));
+        older.watch(&[sent.wallet.address()]).await.unwrap();
+        forged().serve(&older);
+        older.sync().await.unwrap();
+        let scope = CursorScope::Address(7);
+        let stream = BITCOIN.scan_stream;
+        let written = older.cursors.load_scan(scope, stream).await.unwrap().expect("a cursor");
+        let released = written.with_bytes(|bytes| unchecked_cursor(bytes).expect("it decodes"));
+
+        for is_listed in [false, true] {
+            let cursors = Arc::new(MemoryCursorStore::new());
+            cursors.advance(scope, stream, CursorBytes::new(released.clone())).await.unwrap();
+            let harness = Harness::over(Setup::on(&BITCOIN), cursors);
+            harness.watch(&[sent.wallet.address()]).await.unwrap();
+            let served = || if is_listed { forged() } else { sent.listing(&sent.original) };
+            for passes in 0..3 {
+                served().serve(&harness);
+                let bump = harness.adapter.fee_bump().expect("the adapter can replace");
+                let unsigned = bump.build_bump(&sent.signed.txid, &at(HIGHER)).await.unwrap();
+                let context = format!("{forgery}, still listed: {is_listed}, {passes} passes");
+                assert_eq!(unsigned.preview.fee, alone.fee, "{context}");
+                assert_eq!(unsigned.preview.warnings, alone.warnings, "{context}");
+                harness.sync().await.unwrap();
             }
         }
     }

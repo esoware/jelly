@@ -1900,9 +1900,7 @@ async fn an_upgrade_reads_on_from_the_cursor_a_released_version_wrote() {
         harness.sync().await.unwrap();
         let (seen, _) = sightings(&harness.drain(), &send);
         let fees: Vec<Option<Amount>> = seen.iter().map(|record| record.fee).collect();
-        // 0.4.0 didn't keep the fee, which a bump has to outbid.
-        let expected = if version == "0.4.0" { vec![Some(units(1_000))] } else { vec![] };
-        assert_eq!(fees, expected, "{version}");
+        assert_eq!(fees, [Some(units(1_000))], "{version}: read again for its signature");
         mined().confirmed(&send, TIP).unspent(&send, 1, 399_000, TIP).serve(&harness);
         harness.sync().await.unwrap();
         let (seen, _) = sightings(&harness.drain(), &send);
@@ -1921,6 +1919,34 @@ async fn an_upgrade_reads_on_from_the_cursor_a_released_version_wrote() {
         harness.sync().await.unwrap();
         let seen = outcomes_at(&harness, TIP + 6, &wallet.payment).await;
         assert_eq!(seen, [TxOutcome::Replaced], "{version}: it vanished before the upgrade");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_forged_conflict_a_released_version_stored_never_settles_the_real_send() {
+    for version in RELEASES {
+        for height in [0, TIP] {
+            let (harness, wallet) = upgraded(version, "forged_pending").await;
+            let outputs =
+                [(wallet.theirs.script_pubkey(), 100_000), (wallet.ours.script_pubkey(), 399_000)];
+            let send = wallet.spending(&wallet.payment, 0, &outputs);
+            let attacker = harness.key(ScriptKind::P2wpkh, 9).script_pubkey();
+            let forged = tx_spending(
+                &wallet.payment,
+                0,
+                &[(attacker, 100_000), (wallet.ours.script_pubkey(), 390_000)],
+            );
+            Ledger::new()
+                .known(&wallet.funding)
+                .confirmed(&wallet.payment, MINED_AT)
+                .confirmed(&forged, height)
+                .serve(&harness);
+            for _ in 0..3 {
+                harness.sync().await.unwrap();
+                let (seen, _) = sightings(&harness.drain(), &send);
+                assert!(seen.is_empty(), "{version} at {height}, nobody signed that: {seen:?}");
+            }
+        }
     }
 }
 

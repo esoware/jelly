@@ -455,6 +455,11 @@ pub fn spendable_kind(params: &UtxoParams, address: &str) -> Result<ScriptKind, 
     Ok(params.spendable_script(address)?.kind().into())
 }
 
+/// As 0.5.0 and earlier wrote it, which checked no signature.
+pub fn unchecked_cursor(bytes: &[u8]) -> Option<Vec<u8>> {
+    Some(SyncCursor::decode(bytes)?.unchecked().encode())
+}
+
 pub fn cursor_summary(bytes: &[u8]) -> Option<(Amount, usize)> {
     let cursor = SyncCursor::decode(bytes)?;
     Some((cursor.balance(), cursor.coins().len()))

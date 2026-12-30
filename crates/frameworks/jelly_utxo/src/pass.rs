@@ -319,7 +319,8 @@ pub(crate) fn reconcile(
     };
     let spends_of = |txid: &Txid| {
         // A txid doesn't cover the witness, so a damaged copy takes nothing back.
-        let before = pending(watched).find(|tx| tx.txid == *txid && !tx.spends.is_empty());
+        let before =
+            pending(watched).find(|tx| tx.txid == *txid && tx.is_checked && !tx.spends.is_empty());
         let proven =
             before.map(|tx| tx.spends.clone()).or_else(|| funding.spends(&fetched.txs[txid]));
         let height = heights.get(txid).copied().flatten().map(u64::from);
@@ -461,6 +462,7 @@ fn refreshed(
                 fee,
                 height: item.height,
                 unlisted_since: None,
+                is_checked: true,
             });
             records.push(record);
         } else {
@@ -541,10 +543,10 @@ fn settled_pending(
     let mut gone = Unsettled::default();
     let mut rivals: Vec<Rival<'_>> = Vec::new();
     for tx in pending(watched) {
-        if heights.contains_key(&tx.txid) {
-            rivals.push(Rival { spends: &tx.spends, is_mined: is_mined(&tx.txid), fee: tx.fee });
-        } else {
+        if !heights.contains_key(&tx.txid) {
             gone.extend([tx]);
+        } else if tx.is_checked {
+            rivals.push(Rival { spends: &tx.spends, is_mined: is_mined(&tx.txid), fee: tx.fee });
         }
     }
     let read = read.iter().filter(|(txid, _)| !gone.contains(txid));
@@ -731,6 +733,7 @@ mod tests {
             fee: None,
             height: None,
             unlisted_since: None,
+            is_checked: true,
         };
         let remembered = [&original, &later].map(|tx| pending(tx, TxDirection::Outgoing)).to_vec();
         let received = vec![pending(&later, TxDirection::Incoming)];
