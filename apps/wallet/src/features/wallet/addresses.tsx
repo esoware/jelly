@@ -13,7 +13,6 @@ import type { AddressRecord, AssetId, BalanceRecord, ChainId } from "@/ipc/bindi
 import { ipc } from "@/ipc/client.ts"
 import {
     SCRIPT_LABELS,
-    addressName,
     chainMeta,
     chainName,
     describeKeySource,
@@ -71,55 +70,39 @@ type AddressDialog =
     | { kind: "remove"; addressId: number }
     | { kind: "delete-key"; addressId: number }
 
-interface LabelFieldProps {
-    row: AddressRecord
+interface LabelInputProps {
+    draft: string
+    onDraftChange: (draft: string | null) => void
     onCommit: (draft: string) => void
 }
 
-function LabelField({ row, onCommit }: LabelFieldProps) {
-    const [draft, setDraft] = useState<string | null>(null)
-
-    if (draft !== null) {
-        return (
-            <Input
-                autoFocus
-                size="sm"
-                autoComplete="off"
-                placeholder="Label"
-                value={draft}
-                onChange={(e) => {
-                    setDraft(e.target.value)
-                }}
-                onClick={(e) => {
-                    e.stopPropagation()
-                }}
-                onBlur={() => {
-                    setDraft(null)
-                    onCommit(draft)
-                }}
-                onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                        e.currentTarget.blur()
-                    }
-                    if (e.key === "Escape") {
-                        setDraft(null)
-                    }
-                }}
-            />
-        )
-    }
-
+function LabelInput({ draft, onDraftChange, onCommit }: LabelInputProps) {
     return (
-        <button
-            type="button"
-            className="max-w-full truncate rounded-sm text-left transition-colors hover:text-fg"
+        <Input
+            autoFocus
+            size="sm"
+            autoComplete="off"
+            placeholder="Label"
+            value={draft}
+            onChange={(e) => {
+                onDraftChange(e.target.value)
+            }}
             onClick={(e) => {
                 e.stopPropagation()
-                setDraft(row.label ?? "")
             }}
-        >
-            {addressName(row)}
-        </button>
+            onBlur={() => {
+                onDraftChange(null)
+                onCommit(draft)
+            }}
+            onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                    e.currentTarget.blur()
+                }
+                if (e.key === "Escape") {
+                    onDraftChange(null)
+                }
+            }}
+        />
     )
 }
 
@@ -196,6 +179,14 @@ interface AddressRowProps {
 }
 
 function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowProps) {
+    const [draft, setDraft] = useState<string | null>(null)
+    const title =
+        row.label === null ? (
+            <MiddleTruncate value={row.address} className="font-mono text-caption" />
+        ) : (
+            <span className="truncate">{row.label}</span>
+        )
+
     return (
         <Row
             onActivate={() => {
@@ -204,17 +195,32 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
         >
             <div className="flex min-w-0 flex-1 flex-col">
                 <span className="flex min-w-0 items-center gap-2 text-body">
-                    <LabelField row={row} onCommit={onRename} />
+                    {draft === null ? (
+                        title
+                    ) : (
+                        <LabelInput draft={draft} onDraftChange={setDraft} onCommit={onRename} />
+                    )}
                     {isStandaloneKey(row.source) ? <Badge>Standalone</Badge> : null}
                     <RowActions>
+                        <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            onClick={() => {
+                                setDraft(row.label ?? "")
+                            }}
+                        >
+                            <Icon name="rename" />
+                        </Button>
                         <CopyButton value={row.address} />
                         <AddressMenu row={row} isKeyShared={isKeyShared} onOpen={onOpen} />
                     </RowActions>
                 </span>
-                <MiddleTruncate
-                    value={row.address}
-                    className="font-mono text-caption text-fg-muted"
-                />
+                {draft === null && row.label === null ? null : (
+                    <MiddleTruncate
+                        value={row.address}
+                        className="font-mono text-caption text-fg-muted"
+                    />
+                )}
             </div>
             <div className="shrink-0 text-caption text-fg-muted">
                 {balance === undefined ? null : (
