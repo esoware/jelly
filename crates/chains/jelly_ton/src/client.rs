@@ -18,7 +18,7 @@ use crate::address::non_bounceable;
 use crate::boc;
 use crate::content::{Content, is_metadata};
 use crate::error::TonError;
-use crate::jetton::master;
+use crate::jetton::{LISTED, listed_wallet, master};
 use crate::message;
 use crate::method::Method;
 use crate::node::{TonNode, newest_block};
@@ -32,6 +32,11 @@ const MAX_NODE_LEAD_SECONDS: i64 = 60;
 
 const UNREAD_TOKEN: TonError =
     TonError::Invalid("Jelly could not read this token's details. Try again later.");
+const UNREADABLE_TOKEN: TonError = TonError::Invalid(
+    "This token keeps its details where Jelly cannot read them, so it cannot be added.",
+);
+pub(crate) const UNREASONABLE_FEE: TonError =
+    TonError::Invalid("The TON fee estimate is not reasonable. Try again later.");
 
 #[derive(Debug)]
 pub(crate) struct TonClient {
@@ -84,8 +89,9 @@ jelly_core::wire_enum! {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Account {
-    balance: String,
-    code: String,
+    #[serde(rename = "balance", deserialize_with = "nanogram")]
+    pub(crate) balance_nanogram: u64,
+    pub(crate) code: String,
     data: String,
     pub(crate) state: AccountState,
     pub(crate) sync_utime: u32,
@@ -105,10 +111,6 @@ impl Account {
             u32::try_from(now_unix_secs.saturating_add(MAX_NODE_LEAD_SECONDS)).ok()
         });
         latest.map_or(self.sync_utime, |latest| self.sync_utime.min(latest))
-    }
-
-    pub(crate) fn balance_nanogram(&self) -> Result<u64, TonError> {
-        decimal_u64(&self.balance)
     }
 
     /// The next seqno, and whether the payment deploys the wallet.
@@ -166,6 +168,16 @@ fn decimal_u64(text: &str) -> Result<u64, TonError> {
         return Err(TonError::Protocol);
     }
     text.parse().map_err(|_| TonError::Protocol)
+}
+
+/// TON Center's own servers disagree on whether an amount is a string or a number.
+fn nanogram<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let amount = Value::deserialize(deserializer)?;
+    let nanogram = match amount.as_str() {
+        Some(text) => decimal_u64(text).ok(),
+        None => amount.as_u64(),
+    };
+    nanogram.ok_or_else(|| D::Error::custom("an amount is not a decimal u64"))
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, TonError> {
@@ -251,7 +263,7 @@ impl TonClient {
         let params = json!({"address": non_bounceable(address)});
         let account: Account =
             decode(self.node.call(Method::GetAddressInformation, params).await?)?;
-        Ok(account.balance_nanogram()? > 0
+        Ok(account.balance_nanogram > 0
             || account.state != AccountState::Uninitialized
             || account.last_transaction_id.lt > 0)
     }
@@ -289,6 +301,16 @@ impl TonClient {
         }
     }
 
+    /// `None` when only the issuer's document has it, since a visit would tell the issuer of a
+    /// payment.
+    pub(crate) async fn on_chain_decimals(&self, token: Token) -> Result<Option<u8>, TonError> {
+        let stack =
+            self.run_get_method(&master(token)?, "get_jetton_data", json!([]), None).await?;
+        Ok(Content::read(&*stack_cell(stack.get(3))?)
+            .filter(|content| content.uri.is_none() || content.has_decimals())
+            .and_then(|content| content.decimals()))
+    }
+
     pub(crate) async fn token_facts(
         &self,
         master: &TonAddress,
@@ -312,7 +334,10 @@ impl TonClient {
         match document {
             Some(document) => content.fill(&document),
             // Labels are a courtesy, but a guessed scale would misstate every amount.
-            None if content.uri.is_some() && !content.has_decimals() => return Err(UNREAD_TOKEN),
+            None if content.uri.is_some() && !content.has_decimals() => {
+                let link = content.uri.as_deref().and_then(PublicLink::parse);
+                return Err(if link.is_some() { UNREAD_TOKEN } else { UNREADABLE_TOKEN });
+            }
             None => {}
         }
         let decimals = content.decimals().ok_or(UNREAD_TOKEN)?;
@@ -335,9 +360,18 @@ impl TonClient {
         &self,
         token: Token,
         owner: &TonAddress,
-        tip: Option<u64>,
+        tip: u64,
     ) -> Result<TonAddress, TonError> {
-        self.wallet_address(&master(token)?, owner, tip).await
+        if let Token::Listed(token) = token {
+            return listed_wallet(token, owner);
+        }
+        let wallet = self.wallet_address(&master(token)?, owner, Some(tip)).await?;
+        for listed in LISTED {
+            if listed_wallet(listed, owner)? == wallet {
+                return Err(TonError::MethodFailed);
+            }
+        }
+        Ok(wallet)
     }
 
     async fn wallet_address(
@@ -394,11 +428,12 @@ impl TonClient {
         let result = self.node.call(Method::EstimateFee, params).await?;
         let mut total_nanogram = 0u64;
         for field in ["in_fwd_fee", "storage_fee", "gas_fee", "fwd_fee"] {
-            let value = &result["source_fees"][field];
-            let fee_nanogram = match value.as_str() {
-                Some(text) => decimal_u64(text)?,
-                None => value.as_u64().ok_or(TonError::Protocol)?,
-            };
+            let fee_nanogram =
+                nanogram(&result["source_fees"][field]).map_err(|_| TonError::Protocol)?;
+            // tonlib leaves these out of a run the wallet refused, and reports no error.
+            if fee_nanogram == 0 && matches!(field, "gas_fee" | "fwd_fee") {
+                return Err(UNREASONABLE_FEE);
+            }
             total_nanogram = total_nanogram.checked_add(fee_nanogram).ok_or(TonError::Protocol)?;
         }
         Ok(total_nanogram)
@@ -443,8 +478,6 @@ impl TonClient {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use jelly_core::{SystemClock, Transport};
     use jelly_net::{
         HttpClient,
@@ -501,6 +534,28 @@ mod tests {
         stack_number(Some(&json!(["cell", "0x1"]))).unwrap_err();
     }
 
+    #[test]
+    fn an_anycast_bit_never_shifts_the_account_that_is_read() {
+        // `addr_std$10`, the anycast bit, workchain 0, and a hash, with no rewrite prefix.
+        let mut builder = CellBuilder::new();
+        builder.store_u8(2, 0b10).unwrap().store_bit(true).unwrap();
+        builder.store_u8(8, 0).unwrap().store_slice(&[0x42; 32]).unwrap();
+        let boc = builder.build().unwrap().to_boc(false).unwrap();
+        let entry = json!(["cell", {"bytes": STANDARD.encode(boc)}]);
+        stack_address(Some(&entry)).unwrap_err();
+
+        // With one, five bits of depth and that many of the account's first bits.
+        let mut builder = CellBuilder::new();
+        builder.store_u8(2, 0b10).unwrap().store_bit(true).unwrap();
+        builder.store_u8(5, 8).unwrap().store_u8(8, 0x7f).unwrap();
+        builder.store_u8(8, 0).unwrap().store_slice(&[0x42; 32]).unwrap();
+        let boc = builder.build().unwrap().to_boc(false).unwrap();
+        let entry = json!(["cell", {"bytes": STANDARD.encode(boc)}]);
+        let mut rewritten = [0x42; 32];
+        rewritten[0] = 0x7f;
+        assert_eq!(stack_address(Some(&entry)).unwrap(), TonAddress::new(0, rewritten.into()));
+    }
+
     #[tokio::test]
     async fn bug_a_page_of_the_largest_messages_the_network_allows_is_read() {
         // `size_limits_config` allows a message of 2^21 bits, and TON Center writes the body twice.
@@ -523,7 +578,7 @@ mod tests {
         let http = HttpClient::new(None).expect("an http client");
         let clock = Arc::new(SystemClock);
         let pool = http_pool(CHAIN, Transport::HttpJsonrpc, clock, &[server.url()]);
-        let client = TonClient::new(Arc::new(PooledNode::new(pool, http, Duration::ZERO)));
+        let client = TonClient::new(Arc::new(PooledNode::new(pool, http)));
 
         let page = client.transactions(&TonAddress::NULL, &position).await;
         assert!(page.is_ok(), "the walk can never get past this page: {page:?}");

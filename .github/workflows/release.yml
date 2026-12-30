@@ -58,8 +58,10 @@ jobs:
                   GH_REPO: ${{ github.repository }}
               run: |
                   commit=$(git rev-parse HEAD)
-                  passed=$(gh run list --workflow ci.yml --commit "$commit" --event push --status success --json databaseId --jq length)
-                  if [ "$passed" = 0 ]; then
+                  run=$(gh run list --workflow ci.yml --commit "$commit" --event push --status success --json databaseId --jq '.[0].databaseId // empty')
+                  # A run succeeds even if a job under continue-on-error failed.
+                  passed=$(gh run view "$run" --json jobs --jq 'all(.jobs[]; .conclusion == "success")' || true)
+                  if [ "$passed" != true ]; then
                     echo "::error::CI hasn't passed on $commit. Wait for it to pass, then rerun this workflow."
                     exit 1
                   fi
@@ -195,6 +197,28 @@ jobs:
                     echo "::error::Tauri's tool cache holds $actual. Pin the tools this Tauri version downloads."
                     exit 1
                   fi
+
+            # The macOS runner can't be relied on to run the other architecture's build.
+            - name: Fail if the app doesn't stay open
+              if: matrix.platform != 'macos-x64'
+              shell: bash
+              env:
+                  RELEASE: target/${{ matrix.target }}/release
+              run: |
+                  case $RUNNER_OS in
+                    Windows) app=("$RELEASE/jelly.exe") ;;
+                    macOS)
+                      hdiutil attach -nobrowse "$RELEASE"/bundle/dmg/*.dmg
+                      app=(/Volumes/Jelly/Jelly.app/Contents/MacOS/jelly)
+                      ;;
+                    Linux)
+                      sudo apt-get install -y xvfb
+                      app=(xvfb-run "$RELEASE"/bundle/appimage/*.AppImage --appimage-extract-and-run)
+                      ;;
+                  esac
+                  "${app[@]}" &
+                  sleep 20
+                  kill $!
 
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:

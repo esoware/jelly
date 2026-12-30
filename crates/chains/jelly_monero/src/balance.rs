@@ -1,6 +1,6 @@
 use jelly_core::Amount;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MoneroBalance {
     pub(crate) total: Amount,
     pub(crate) spendable: Amount,

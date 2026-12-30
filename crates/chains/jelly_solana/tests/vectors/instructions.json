@@ -38,5 +38,11 @@
             "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
             "address": "FzbcyEZ9m8xjtergWgWDq7mfPoHEbboBF791B6cTpzbq"
         }
-    ]
+    ],
+    "token2022AssociatedAddress": {
+        "_source": "trustwallet/wallet-core TWSolanaAddressTests.cpp",
+        "owner": "68dzdXkni9BrAwU1asAwurMEdQhXUJq6MNY8niDAny8t",
+        "mint": "7atgF8KQo4wJrD5ATGX7t1V2zVvykPJbFfNeVf1icFv1",
+        "address": "3PaFQnebQMHBgthRScup2B932cMxA1GBP7m9roCkomHq"
+    }
 }

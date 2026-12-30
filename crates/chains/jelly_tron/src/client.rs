@@ -1,20 +1,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jelly_core::{Amount, Clock, Deadline, Token, TokenFacts};
+use jelly_core::{Amount, Clock, CustomToken, EndpointLabel, Token, TokenFacts};
 use jelly_net::NetError;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
 use crate::abi;
 use crate::address;
-use crate::cursor::{Position, Stream};
+use crate::cursor::Stream;
 use crate::error::TronError;
 use crate::fee::{EnergyReading, OriginShare};
 use crate::history::{NativeRow, Page, Row};
 use crate::node::{Answered, TronNode};
 use crate::params::ChainParams;
-use crate::route::{Request, Wanted};
+use crate::route::{MAX_PAGE_ROWS, Order, Request, Wanted};
 use crate::rpc::{
     Account, BlockRef, ChainParameters, ConstantCall, Head, NowBlock, Resources, SmartContract,
     TransactionInfo, TransactionRow,
@@ -24,9 +24,8 @@ use crate::rpc::{
 /// 65,536, a little over two days.
 const KEPT_MILLIS: i64 = 86_400_000;
 
-/// Stops an indexer whose fingerprints never run out. 1000 rows is far more than one
-/// account sends in a block.
-const PARENT_PAGES: u32 = 5;
+/// So deep, a node a minute behind has the block, and no fork drops it.
+const REFERENCE_DEPTH: u64 = 19;
 
 const fn is_kept(mined_millis: i64, head: &Head) -> bool {
     mined_millis >= head.block.timestamp_millis.saturating_sub(KEPT_MILLIS)
@@ -35,6 +34,7 @@ const fn is_kept(mined_millis: i64, head: &Head) -> bool {
 #[derive(Debug)]
 pub(crate) struct Lookup<T> {
     pub(crate) row: T,
+    pub(crate) endpoint: EndpointLabel,
     /// Whether an empty row means the transaction is in no block up to the head.
     pub(crate) is_conclusive: bool,
 }
@@ -52,23 +52,36 @@ impl TronClient {
         Self { node, contracts: Mutex::new(HashMap::new()) }
     }
 
-    pub(crate) async fn now_block(&self) -> Result<Head, TronError> {
-        self.head(&Request::now_block()).await
+    /// The newest one if none fits the clock, since a wallet with a wrong clock still has balances.
+    pub(crate) async fn newest_head(
+        &self,
+        clock: &dyn Clock,
+        left_out: Option<&EndpointLabel>,
+    ) -> Result<Head, TronError> {
+        let now_millis = clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
+        let wanted =
+            now_millis.map_or(Wanted::Anything, |now_millis| Wanted::HeadNear { now_millis });
+        self.head(&Request::now_block().wanting(wanted).but(left_out)).await
     }
 
-    pub(crate) async fn head_since(&self, oldest_millis: i64) -> Result<BlockRef, TronError> {
-        let wanted = Wanted::HeadSince { timestamp_millis: oldest_millis };
-        let head = self.head(&Request::now_block().wanting(wanted)).await?;
-        if head.block.timestamp_millis < oldest_millis {
-            return Err(TronError::HeadTooOld);
-        }
-        Ok(head.block)
+    /// The block a send names. The head stands in for one its endpoint doesn't have.
+    pub(crate) async fn reference_block(&self, head: &Head) -> BlockRef {
+        let number = head.block.number.saturating_sub(REFERENCE_DEPTH);
+        let read = self.head(&Request::block(number)).await.map(|read| read.block);
+        let is_it = |block: &BlockRef| {
+            block.number == number && block.timestamp_millis <= head.block.timestamp_millis
+        };
+        read.ok().filter(is_it).unwrap_or(head.block)
     }
 
     async fn head(&self, request: &Request) -> Result<Head, TronError> {
         let answer = self.node.call(request).await?;
         let block: NowBlock = answer.decode()?;
-        Ok(Head { block: block.block_ref(&answer)?, endpoint: answer.endpoint().clone() })
+        Ok(Head {
+            block: block.block_ref(&answer)?,
+            endpoint: answer.endpoint().clone(),
+            left_out: request.left_out().cloned(),
+        })
     }
 
     pub(crate) async fn chain_parameters(&self) -> Result<ChainParams, TronError> {
@@ -119,6 +132,13 @@ impl TronClient {
         Ok(Some(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref())))
     }
 
+    pub(crate) async fn is_scaled_as_added(&self, token: CustomToken) -> Result<bool, TronError> {
+        let contract = address::Body::parse("token contract", token.contract())?;
+        let request = Request::token_view(&contract, abi::DECIMALS_SIGNATURE);
+        let decimals = self.token_view(&request, abi::decode_decimals).await?;
+        Ok(decimals == Some(token.decimals()))
+    }
+
     /// `None` when the chain answered that there is nothing to read, which is not a failed read.
     async fn token_view<T>(
         &self,
@@ -127,7 +147,7 @@ impl TronClient {
     ) -> Result<Option<T>, TronError> {
         match self.constant_call(request).await {
             Ok((_, call)) => Ok(call.first_word().and_then(decode)),
-            Err(TronError::CallFailed { .. }) => Ok(None),
+            Err(TronError::CallFailed { .. } | TronError::WouldFail) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -151,7 +171,11 @@ impl TronClient {
         let answer = self.node.call(request).await?;
         let call: ConstantCall = answer.decode()?;
         if let Some(detail) = call.failure() {
-            return Err(TronError::CallFailed { detail });
+            return Err(if call.has_run() {
+                TronError::WouldFail
+            } else {
+                TronError::CallFailed { detail }
+            });
         }
         Ok((answer, call))
     }
@@ -188,14 +212,13 @@ impl TronClient {
         Ok(contract)
     }
 
-    /// Without `mined_millis`, asks every endpoint before finding nothing.
     pub(crate) async fn receipt(
         &self,
         txid: &str,
-        mined_millis: Option<i64>,
+        mined_millis: i64,
         head: &Head,
     ) -> Result<Lookup<TransactionInfo>, TronError> {
-        self.look_up(Request::transaction_info_by_id(txid), mined_millis, head).await
+        self.look_up(Request::transaction_info_by_id(txid), Some(mined_millis), head).await
     }
 
     pub(crate) async fn receipt_everywhere(
@@ -245,68 +268,61 @@ impl TronClient {
     ) -> Result<Lookup<T>, TronError> {
         let is_kept = mined_millis.is_some_and(|mined| is_kept(mined, head));
         let wanted = if is_kept { Wanted::Anything } else { Wanted::Transaction };
-        let answer = self.node.call(&request.wanting(wanted)).await?;
-        let is_conclusive = !is_kept || *answer.endpoint() == head.endpoint;
-        Ok(Lookup { row: answer.decode()?, is_conclusive })
+        let request = request.wanting(wanted).but(head.left_out.as_ref());
+        let answer = self.node.call(&request).await?;
+        let endpoint = answer.endpoint().clone();
+        let is_conclusive = !is_kept || endpoint == head.endpoint;
+        Ok(Lookup { row: answer.decode()?, endpoint, is_conclusive })
     }
 
+    /// Whole blocks of rows, and whether they are the last ones.
+    ///
+    /// A page can cut its last block, so that one is left to the next page. Only a fingerprint gets
+    /// past a block that fills a page.
     pub(crate) async fn history<T: DeserializeOwned + Row>(
         &self,
         stream: Stream,
         address: &str,
-        position: Option<&Position>,
-    ) -> Result<Page<T>, TronError> {
-        let mut position = position.cloned().unwrap_or_default();
+        order: Order,
+    ) -> Result<(Vec<T>, bool), TronError> {
+        let mut page_rows = MAX_PAGE_ROWS;
+        let mut fingerprint: Option<String> = None;
+        let mut rows: Vec<T> = Vec::new();
         loop {
-            let request = Request::history(stream, address, &position);
+            let request =
+                Request::history(stream, address, order, page_rows, fingerprint.as_deref());
             let answer = match self.node.call(&request).await {
-                Err(error @ TronError::Net(NetError::TooLarge { .. })) => {
-                    position = position.narrowed().ok_or(error)?;
+                Err(TronError::Net(NetError::TooLarge { .. })) if page_rows > 1 => {
+                    page_rows = (page_rows / 10).max(1);
+                    fingerprint = None;
+                    rows.clear();
                     continue;
                 }
-                other => other?,
+                answer => answer?,
             };
-            let mut page: Page<T> = answer.decode()?;
-            let oldest_millis = page.data.last().and_then(Row::timestamp_millis);
-            page.next = position.after(page.fingerprint(), oldest_millis);
-            return Ok(page);
+            let page: Page = answer.decode()?;
+            // `TronGrid` gives a fingerprint only if more rows follow.
+            if fingerprint.is_some() && page.data.is_empty() {
+                return Err(answer.unusable("history row"));
+            }
+            fingerprint = page.fingerprint().map(str::to_owned);
+            let is_last = fingerprint.is_none() || page.data.is_empty();
+            rows.extend(page.rows());
+            if is_last {
+                return Ok((rows, true));
+            }
+            let cut_millis = rows.last().and_then(Row::timestamp_millis);
+            if rows.first().is_some_and(|row| row.timestamp_millis() != cut_millis) {
+                rows.retain(|row| row.timestamp_millis() != cut_millis);
+                return Ok((rows, false));
+            }
         }
     }
 
-    /// The indexer row of the transaction an internal transfer ran in.
-    ///
-    /// Read from the sender's history, so it matches the row the sender's native stream lists.
-    pub(crate) async fn parent(
-        &self,
-        txid: &str,
-        timestamp_millis: i64,
-        deadline: Deadline,
-        clock: &dyn Clock,
-    ) -> Result<Option<NativeRow>, TronError> {
+    /// As a full node has it, without its block, fee, or internal transfers.
+    pub(crate) async fn transaction(&self, txid: &str) -> Result<NativeRow, TronError> {
         let request = Request::transaction_by_id(txid).wanting(Wanted::Transaction);
-        let answer = self.node.call(&request).await?;
-        let held: NativeRow = answer.decode()?;
-        let sender = held.sender().ok_or_else(|| answer.unusable("transaction sender"))?;
-        let mut fingerprint = None;
-        let mut pages_read: u32 = 0;
-        loop {
-            let request = Request::sent_at(&sender, timestamp_millis, fingerprint.as_deref());
-            let answer = self.node.call(&request).await?;
-            let page: Page<NativeRow> = answer.decode()?;
-            pages_read += 1;
-            let next = page.fingerprint().map(str::to_owned);
-            let has_ended = page.data.is_empty() || next.is_none() || next == fingerprint;
-            if let Some(row) = page.data.into_iter().find(|row| row.txid() == txid) {
-                return Ok(Some(row));
-            }
-            if has_ended || pages_read >= PARENT_PAGES {
-                return Ok(None);
-            }
-            if deadline.is_expired(clock) {
-                return Err(TronError::OutOfTime);
-            }
-            fingerprint = next;
-        }
+        self.node.call(&request).await?.decode()
     }
 
     pub(crate) async fn broadcast(

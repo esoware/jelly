@@ -3,7 +3,6 @@
 mod adapter;
 mod address;
 mod build;
-mod claim;
 mod cpfp;
 mod cursor;
 mod entry;
@@ -23,6 +22,7 @@ mod record;
 mod replacement;
 mod script;
 mod select;
+mod sent;
 mod sign;
 mod slp;
 #[cfg(feature = "test-util")]
@@ -36,13 +36,14 @@ mod wif;
 mod wiring;
 
 pub use crate::adapter::UtxoAdapter;
-pub use crate::address::UtxoCodec;
+pub use crate::address::{AddressCodec, UtxoCodec};
 pub use crate::entry::UtxoEntry;
 pub use crate::error::UtxoError;
 pub use crate::fee_api::{FeeApi, MempoolFeeApi, RecommendedFees};
-pub use crate::legacy::{Base58Versions, Legacy, is_legacy};
+pub use crate::legacy::{Base58Versions, Legacy, decode_base58};
 pub use crate::params::{
     AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
+pub use crate::select::HeldCoins;
 pub use crate::wif::WifFormat;
 pub use crate::wiring::{build, probe};

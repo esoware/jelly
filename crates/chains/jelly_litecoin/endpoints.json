@@ -13,11 +13,6 @@
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
-            "url": "ssl://0xrpc.io:60002",
-            "transport": "electrum_ssl",
-            "note": "Fulcrum 2.1, CA-valid certificate"
-        },
-        {
             "url": "ssl://electrum-ltc.petrkr.net:60002",
             "transport": "electrum_ssl",
             "note": "Fulcrum 2.1, CA-valid certificate"

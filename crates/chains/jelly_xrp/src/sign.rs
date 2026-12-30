@@ -1,6 +1,7 @@
 use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, UnsignedTx};
 use jelly_keypair::Secp256k1Key;
 use sha2::{Digest as _, Sha512};
+use zeroize::Zeroizing;
 
 use crate::address::{classic_account, pubkey_address};
 use crate::config::CHAIN;
@@ -11,18 +12,19 @@ use crate::preview;
 const SIGNING_PREFIX: [u8; 4] = *b"STX\0";
 const TXID_PREFIX: [u8; 4] = *b"TXN\0";
 
-fn sha512_half(prefix: [u8; 4], bytes: &[u8]) -> [u8; 32] {
-    let digest = Sha512::new().chain_update(prefix).chain_update(bytes).finalize();
+pub(crate) fn sha512_half(prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
+    let digest: Zeroizing<[u8; 64]> =
+        Zeroizing::new(Sha512::new().chain_update(prefix).chain_update(bytes).finalize().into());
     digest[..32].try_into().expect("a SHA-512 digest is 64 bytes")
 }
 
 pub(crate) fn txid(bytes: &[u8]) -> String {
-    hex::encode_upper(sha512_half(TXID_PREFIX, bytes))
+    hex::encode_upper(sha512_half(&TXID_PREFIX, bytes))
 }
 
 fn serialize(payment: &Payment, pubkey: &[u8; 33], signature: Option<&[u8]>) -> Vec<u8> {
-    let account = classic_account(&payment.from).expect("a validated sender decodes");
-    let destination = classic_account(&payment.to).expect("a validated recipient decodes");
+    let account = classic_account(&payment.from).expect("a payment's sender decodes");
+    let destination = classic_account(&payment.to).expect("a payment's recipient decodes");
     // Canonical binary format, with fields sorted by type code and then field code. Flags is
     // tfFullyCanonicalSig. A native amount clears bit 63 for XRP and sets bit 62 for positive.
     let (transaction_type, amount_drops) = match payment.kind {
@@ -62,9 +64,12 @@ fn serialize(payment: &Payment, pubkey: &[u8; 33], signature: Option<&[u8]>) -> 
     bytes
 }
 
-pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, SignedTx), XrpError> {
-    let payment = Payment::decode(&tx.payload)?;
-    if tx.preview != preview::of(&payment) {
+pub(crate) fn sign<'a>(
+    tx: &'a UnsignedTx,
+    key: &KeyMaterial,
+) -> Result<(&'a Payment, SignedTx), XrpError> {
+    let payment = Payment::of(&tx.payload)?;
+    if tx.preview != preview::of(payment) {
         return Err(XrpError::Invalid("The XRP payment does not match its preview."));
     }
     let not_owner = XrpError::Invalid("The signing key does not belong to this XRP account.");
@@ -76,10 +81,10 @@ pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, Signe
     if pubkey_address(&pubkey) != payment.from {
         return Err(not_owner);
     }
-    let unsigned = serialize(&payment, &pubkey, None);
-    let digest = sha512_half(SIGNING_PREFIX, &unsigned);
+    let unsigned = serialize(payment, &pubkey, None);
+    let digest = sha512_half(&SIGNING_PREFIX, &unsigned);
     let signature = signer.sign_prehash_der(&digest);
-    let bytes = serialize(&payment, &pubkey, Some(&signature));
+    let bytes = serialize(payment, &pubkey, Some(&signature));
     let txid = TxId::new(CHAIN, txid(&bytes));
     Ok((payment, SignedTx { raw: RawTx::from_bytes(bytes), txid }))
 }
@@ -87,10 +92,11 @@ pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, Signe
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        Amount,
+        Amount, TxPayload,
         test_util::{assert_refused, key_material_of},
     };
     use serde::Deserialize;
+    use serde_json::Value;
 
     use super::*;
 
@@ -138,7 +144,11 @@ mod tests {
             base_reserve_drops: 1_000_000,
             is_activation: false,
         };
-        UnsignedTx { preview: preview::of(&payment), payload: payment.encode() }
+        UnsignedTx {
+            preview: preview::of(&payment),
+            payload: TxPayload::new(payment),
+            replaces: None,
+        }
     }
 
     fn key(vector: &Vector, kind: KeyKind) -> KeyMaterial {
@@ -174,5 +184,32 @@ mod tests {
                 "The signing key does not belong to this XRP account.",
             );
         }
+    }
+
+    #[test]
+    fn a_payment_the_ledger_applied_serializes_to_its_own_hash() {
+        let row: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/payment_creating_account.json"))
+                .unwrap();
+        let applied = &row["tx"];
+        let text = |field: &str| applied[field].as_str().unwrap().to_owned();
+        let number = |field: &str| u32::try_from(applied[field].as_u64().unwrap()).unwrap();
+        let payment = Payment {
+            kind: SendKind::Payment,
+            from: text("Account"),
+            to: text("Destination"),
+            destination_tag: None,
+            amount_drops: text("Amount").parse().unwrap(),
+            fee_drops: text("Fee").parse().unwrap(),
+            sequence: number("Sequence"),
+            first_ledger: number("ledger_index"),
+            last_ledger: number("LastLedgerSequence"),
+            reserve_drops: 0,
+            base_reserve_drops: 1,
+            is_activation: true,
+        };
+        let pubkey = hex::decode(text("SigningPubKey")).unwrap().try_into().unwrap();
+        let signature = hex::decode(text("TxnSignature")).unwrap();
+        assert_eq!(txid(&serialize(&payment, &pubkey, Some(&signature))), text("hash"));
     }
 }

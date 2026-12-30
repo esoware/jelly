@@ -16,20 +16,20 @@ pub enum HealthClass {
     Healthy,
     Unknown,
     Degraded,
-    Quarantined,
 }
 
 const FULL_PERMILLE: u16 = 1000;
 
 const ALPHA_PERMILLE: u16 = 300;
 const HEALTHY_MIN_PERMILLE: u16 = 600;
-const QUARANTINE_AFTER_FAILURES: u32 = 3;
-const QUARANTINE_FOR: Duration = Duration::from_secs(20);
 const DECAY_HALF_LIFE_SECS: i64 = 3600;
 const MAX_HALVINGS: i64 = 16;
 
-const fn latency_tier(health: &EndpointHealth) -> u8 {
-    match health.latency_ms {
+/// Of an untried endpoint. A stored score decays back toward this.
+const BASELINE_PERMILLE: u16 = 750;
+
+const fn latency_tier(latency_ms: Option<u64>) -> u8 {
+    match latency_ms {
         None => 1,
         Some(millis) if millis < 250 => 0,
         Some(millis) if millis < 750 => 1,
@@ -38,20 +38,12 @@ const fn latency_tier(health: &EndpointHealth) -> u8 {
     }
 }
 
-const fn last_seen_unix_secs(health: &EndpointHealth) -> Option<i64> {
-    match (health.last_success_unix_secs, health.last_failure_unix_secs) {
-        (Some(success), Some(failure)) if failure > success => Some(failure),
-        (Some(success), _) => Some(success),
-        (None, failure) => failure,
-    }
-}
-
-/// The record keeps the score as of its last outcome, so the age is counted once.
+/// The record keeps the score as of its last outcome, so the age is counted once. A clock that was
+/// set back leaves a time ahead of it, which counts as old too.
 fn decayed_score(health: &EndpointHealth, now_unix_secs: i64) -> u16 {
-    let age_secs =
-        last_seen_unix_secs(health).map_or(0, |seen| now_unix_secs.saturating_sub(seen).max(0));
+    let age_secs = now_unix_secs.saturating_sub(health.last_seen_unix_secs).saturating_abs();
     let halvings = (age_secs / DECAY_HALF_LIFE_SECS).min(MAX_HALVINGS);
-    let baseline = i64::from(EndpointHealth::BASELINE_PERMILLE);
+    let baseline = i64::from(BASELINE_PERMILLE);
     let distance = (i64::from(health.score_permille) - baseline) / (1 << halvings);
     let score =
         u64::try_from(baseline + distance).expect("lies between the score and the baseline");
@@ -62,13 +54,13 @@ fn decayed_score(health: &EndpointHealth, now_unix_secs: i64) -> u16 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthEntry {
     pub class: HealthClass,
-    pub health: EndpointHealth,
+    pub score_permille: u16,
+    pub latency_ms: Option<u64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Record {
     health: EndpointHealth,
-    quarantine_until_millis: Option<u64>,
     is_touched: bool,
 }
 
@@ -84,27 +76,13 @@ impl HealthTracker {
     }
 
     pub fn record_success(&self, endpoint: &Endpoint, latency: Duration) {
-        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let observed_millis = duration_millis(latency);
-        self.update(endpoint, |record| {
-            let score = u64::from(decayed_score(&record.health, now_unix_secs));
-            record.health.score_permille = clamp_permille(ewma(score, u64::from(FULL_PERMILLE)));
-            record.health.successes += 1;
-            record.health.consecutive_failures = 0;
-            record.health.last_success_unix_secs = Some(now_unix_secs);
-            record.health.latency_ms = Some(
-                record
-                    .health
-                    .latency_ms
-                    .map_or(observed_millis, |previous| ewma(previous, observed_millis)),
-            );
-            record.quarantine_until_millis = None;
+        self.update(endpoint, FULL_PERMILLE, |previous| {
+            Some(previous.map_or(observed_millis, |previous| ewma(previous, observed_millis)))
         });
     }
 
     pub fn record_failure(&self, endpoint: &Endpoint, error: &NetError) {
-        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
-        let now_millis = self.clock.elapsed_millis();
         tracing::debug!(
             target: TARGET,
             chain = endpoint.chain().as_str(),
@@ -112,32 +90,31 @@ impl HealthTracker {
             kind = error.kind().as_str(),
             "endpoint failure"
         );
-        self.update(endpoint, |record| {
-            let score = u64::from(decayed_score(&record.health, now_unix_secs));
-            record.health.score_permille = clamp_permille(ewma(score, 0));
-            record.health.failures += 1;
-            // A restored count can already be at the maximum.
-            record.health.consecutive_failures =
-                record.health.consecutive_failures.saturating_add(1);
-            record.health.last_failure_unix_secs = Some(now_unix_secs);
-            if record.health.consecutive_failures >= QUARANTINE_AFTER_FAILURES {
-                record.quarantine_until_millis = Some(now_millis + duration_millis(QUARANTINE_FOR));
-            }
-        });
+        self.update(endpoint, 0, |previous| previous);
     }
 
-    fn update(&self, endpoint: &Endpoint, change: impl FnOnce(&mut Record)) {
+    fn update(
+        &self,
+        endpoint: &Endpoint,
+        target_permille: u16,
+        latency_ms: impl FnOnce(Option<u64>) -> Option<u64>,
+    ) {
+        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let (before, after) = {
             let mut records = self.records.lock();
-            let record = records
-                .entry(endpoint.chain())
-                .or_default()
-                .entry(endpoint.url().to_owned())
-                .or_default();
-            let before = self.class_of(record);
-            change(record);
-            record.is_touched = true;
-            (before, self.class_of(record))
+            let urls = records.entry(endpoint.chain()).or_default();
+            let known = urls.get(endpoint.url()).map(|record| &record.health);
+            let before = self.class_of(known);
+            let score =
+                known.map_or(BASELINE_PERMILLE, |known| decayed_score(known, now_unix_secs));
+            let health = EndpointHealth {
+                score_permille: clamp_permille(ewma(score.into(), target_permille.into())),
+                latency_ms: latency_ms(known.and_then(|known| known.latency_ms)),
+                last_seen_unix_secs: now_unix_secs,
+            };
+            let after = self.class_of(Some(&health));
+            urls.insert(endpoint.url().to_owned(), Record { health, is_touched: true });
+            (before, after)
         };
         if before != after {
             tracing::debug!(
@@ -151,10 +128,8 @@ impl HealthTracker {
     }
 
     pub fn restore(&self, chain: ChainId, url: impl Into<String>, health: EndpointHealth) {
-        self.records.lock().entry(chain).or_default().insert(
-            url.into(),
-            Record { health, quarantine_until_millis: None, is_touched: false },
-        );
+        let record = Record { health, is_touched: false };
+        self.records.lock().entry(chain).or_default().insert(url.into(), record);
     }
 
     pub fn touched(&self) -> Vec<EndpointHealthRecord> {
@@ -181,21 +156,14 @@ impl HealthTracker {
 
     pub(crate) fn rank(&self, chain: ChainId, url: &str) -> (HealthClass, u8) {
         let records = self.records.lock();
-        records.get(&chain).and_then(|urls| urls.get(url)).map_or_else(
-            || (HealthClass::Unknown, latency_tier(&EndpointHealth::default())),
-            |record| (self.class_of(record), latency_tier(&record.health)),
-        )
+        let health = records.get(&chain).and_then(|urls| urls.get(url)).map(|known| &known.health);
+        (self.class_of(health), latency_tier(health.and_then(|health| health.latency_ms)))
     }
 
-    fn class_of(&self, record: &Record) -> HealthClass {
-        if record.quarantine_until_millis.is_some_and(|until| self.clock.elapsed_millis() < until) {
-            return HealthClass::Quarantined;
-        }
-        if record.health.successes == 0 && record.health.failures == 0 {
-            return HealthClass::Unknown;
-        }
+    fn class_of(&self, health: Option<&EndpointHealth>) -> HealthClass {
+        let Some(health) = health else { return HealthClass::Unknown };
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
-        if decayed_score(&record.health, now_unix_secs) >= HEALTHY_MIN_PERMILLE {
+        if decayed_score(health, now_unix_secs) >= HEALTHY_MIN_PERMILLE {
             HealthClass::Healthy
         } else {
             HealthClass::Degraded
@@ -206,13 +174,12 @@ impl HealthTracker {
     pub fn entry(&self, chain: ChainId, url: &str) -> HealthEntry {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let records = self.records.lock();
-        let record = records.get(&chain).and_then(|urls| urls.get(url));
+        let health = records.get(&chain).and_then(|urls| urls.get(url)).map(|known| &known.health);
         HealthEntry {
-            class: record.map_or(HealthClass::Unknown, |record| self.class_of(record)),
-            health: record.map_or_default(|record| EndpointHealth {
-                score_permille: decayed_score(&record.health, now_unix_secs),
-                ..record.health.clone()
-            }),
+            class: self.class_of(health),
+            score_permille: health
+                .map_or(BASELINE_PERMILLE, |health| decayed_score(health, now_unix_secs)),
+            latency_ms: health.and_then(|health| health.latency_ms),
         }
     }
 }
@@ -235,14 +202,12 @@ mod tests {
 
     #[test]
     fn latency_tiers_are_coarse_enough_not_to_flap() {
-        let tier = |ms: u64| {
-            latency_tier(&EndpointHealth { latency_ms: Some(ms), ..EndpointHealth::default() })
-        };
+        let tier = |ms: u64| latency_tier(Some(ms));
         assert_eq!(tier(10), tier(240));
         assert_eq!(tier(300), tier(700));
         assert!(tier(200) < tier(300));
         assert!(tier(1000) < tier(5000));
-        assert_eq!(latency_tier(&EndpointHealth::default()), 1);
+        assert_eq!(latency_tier(None), 1);
     }
 
     #[test]

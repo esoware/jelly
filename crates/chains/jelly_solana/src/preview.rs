@@ -1,5 +1,4 @@
 use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
-use solana_message::VersionedMessage;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM;
 
 use crate::config::CHAIN;
@@ -35,6 +34,7 @@ pub(crate) fn of(
         from: vec![plan.route.payer.to_string()],
         to: plan.route.recipient.to_string(),
         destination_tag: None,
+        comment: plan.route.memo.clone(),
         amount: Amount::from(plan.amount),
         fee: Amount::from(plan.fee()?),
         rent: plan.token_account_rent.map(|rent| Amount::from(rent.lamports())),
@@ -46,7 +46,6 @@ pub(crate) fn of(
 fn details(plan: &Plan, payload: &SolanaPayload) -> Result<Vec<TxDetail>, SolanaError> {
     let unit_source = match plan.units.source() {
         UnitSource::Simulated => "Measured by simulation",
-        UnitSource::Cached => "Measured earlier this session",
         UnitSource::Compiled => "Fallback estimate",
     };
     let mut details = vec![
@@ -96,20 +95,20 @@ fn token_details(plan: &Plan) -> Vec<TxDetail> {
 }
 
 fn message_details(payload: &SolanaPayload) -> Vec<TxDetail> {
-    let mut details = Vec::new();
-    if let VersionedMessage::V0(message) = payload.message() {
-        details.push(TxDetail::new("Message version", "v0"));
-        details.push(TxDetail::new("Account keys", message.account_keys.len().to_string()));
-        details.extend(program::decode_message(message).into_iter().map(|decoded| {
-            TxDetail::new(
-                format!("Instruction {}", decoded.index),
-                format!("{}: {}", decoded.program, decoded.summary),
-            )
-        }));
-    }
+    let message = &payload.message;
+    let mut details = vec![
+        TxDetail::new("Message version", "legacy"),
+        TxDetail::new("Account keys", message.static_account_keys().len().to_string()),
+    ];
+    details.extend(program::decode_message(message).into_iter().map(|decoded| {
+        TxDetail::new(
+            format!("Instruction {}", decoded.index),
+            format!("{}: {}", decoded.program, decoded.summary),
+        )
+    }));
     details.push(TxDetail::new(
         "Serialized size",
-        format!("{} bytes", sign::signed_size(payload.message_bytes().len())),
+        format!("{} bytes", sign::signed_size(payload.message_bytes.len())),
     ));
     details
 }
@@ -132,6 +131,12 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
             "Rent could not be checked. This estimate uses Jelly's fallback ceiling.",
         ));
     }
+    if plan.has_failed_simulation {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Caution,
+            "A test run of this transfer failed, so the network may refuse it. If funds arrived just now, wait a moment and review it again.",
+        ));
+    }
     if plan.units.is_fallback() {
         warnings.push(TxWarning::new(
             TxWarningKind::Estimated,
@@ -149,11 +154,15 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
     warnings
 }
 
-/// Native only, since the build already refused any token recipient the tokens couldn't
-/// reach. These warn rather than refuse, because a program can be paid on purpose.
+/// These warn rather than refuse, because a program can be paid on purpose. An associated token
+/// account is off the curve itself, so one named as the recipient gets no warning.
 fn recipient_warnings(plan: &Plan) -> Vec<TxWarning> {
     let mut warnings = Vec::new();
-    let Leg::Native = plan.route.leg else { return warnings };
+    if let Leg::Token { destination, .. } = plan.route.leg
+        && destination == plan.route.recipient
+    {
+        return warnings;
+    }
     if let Some(program) = plan.recipient_program.filter(|program| *program != SYSTEM_PROGRAM) {
         warnings.push(TxWarning::new(
             TxWarningKind::AmbiguousAddress,
@@ -173,34 +182,14 @@ fn recipient_warnings(plan: &Plan) -> Vec<TxWarning> {
 
 fn rent_warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
     let mut warnings = Vec::new();
-    let is_native = matches!(plan.route.leg, Leg::Native);
-    if plan.should_send_max && is_native {
+    if plan.should_send_max && matches!(plan.route.leg, Leg::Native) {
         warnings.push(TxWarning::new(
             TxWarningKind::RentExemption,
             "This empties the account. Solana may remove it, but you can fund the same address again.",
         ));
-    } else if remainder > 0 && remainder < plan.account_rent.lamports() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::RentExemption,
-            format!(
-                "This leaves {}, below the {} rent minimum. The network will reject this transfer.",
-                sol_text(remainder),
-                sol_text(plan.account_rent.lamports())
-            ),
-        ));
     }
-    if is_native
-        && !plan.route.has_destination_account
-        && plan.amount < plan.account_rent.lamports()
-    {
-        warnings.push(TxWarning::new(
-            TxWarningKind::RentExemption,
-            format!(
-                "The recipient needs a new account. The network will reject {} because it is below the {} rent minimum.",
-                sol_text(plan.amount),
-                sol_text(plan.account_rent.lamports())
-            ),
-        ));
+    if let Some(shortfall) = plan.rent_shortfall(remainder) {
+        warnings.push(TxWarning::new(TxWarningKind::RentExemption, shortfall));
     }
     warnings
 }

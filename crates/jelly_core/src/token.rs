@@ -33,6 +33,7 @@ wire_enum! {
         XautErc20 => "xaut_erc20",
         PaxgErc20 => "paxg_erc20",
         LinkArbitrum => "link_arbitrum",
+        WbtcArbitrum => "wbtc_arbitrum",
         WethArbitrum => "weth_arbitrum",
         EnaArbitrum => "ena_arbitrum",
         ArbArbitrum => "arb_arbitrum",
@@ -48,6 +49,7 @@ wire_enum! {
         UsdcBase => "usdc_base",
         UsdsBase => "usds_base",
         LinkOptimism => "link_optimism",
+        WbtcOptimism => "wbtc_optimism",
         WethOptimism => "weth_optimism",
         EnaOptimism => "ena_optimism",
         OpOptimism => "op_optimism",
@@ -61,6 +63,7 @@ wire_enum! {
         UsdcBep20 => "usdc_bep20",
         XautBep20 => "xaut_bep20",
         LinkPolygon => "link_polygon",
+        WbtcPolygon => "wbtc_polygon",
         WethPolygon => "weth_polygon",
         UsdtPolygon => "usdt_polygon",
         UsdcPolygon => "usdc_polygon",
@@ -243,6 +246,12 @@ impl TokenId {
                 decimals: 18,
                 contract: "0xf97f4df75117a78c1A5a0DBb814Af92458539FB4",
             },
+            Self::WbtcArbitrum => Deployment {
+                coin: Coin::Wbtc,
+                chain: ChainId::Arbitrum,
+                decimals: 8,
+                contract: "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
+            },
             Self::WethArbitrum => Deployment {
                 coin: Coin::Weth,
                 chain: ChainId::Arbitrum,
@@ -333,6 +342,13 @@ impl TokenId {
                 decimals: 18,
                 contract: "0x350a791Bfc2C21F9Ed5d10980Dad2e2638ffa7f6",
             },
+            // The standard bridge's, not BitGo's LayerZero copy, which few hold.
+            Self::WbtcOptimism => Deployment {
+                coin: Coin::Wbtc,
+                chain: ChainId::Optimism,
+                decimals: 8,
+                contract: "0x68f180fcCe6836688e9084f035309E29Bf0A2095",
+            },
             Self::WethOptimism => Deployment {
                 coin: Coin::Weth,
                 chain: ChainId::Optimism,
@@ -411,6 +427,12 @@ impl TokenId {
                 chain: ChainId::Polygon,
                 decimals: 18,
                 contract: "0x53E0bca35eC356BD5ddDFebbD1Fc0fD03FaBad39",
+            },
+            Self::WbtcPolygon => Deployment {
+                coin: Coin::Wbtc,
+                chain: ChainId::Polygon,
+                decimals: 8,
+                contract: "0x1BFD67037B42Cf73acF2047067bd4F2C47D9BfD6",
             },
             Self::WethPolygon => Deployment {
                 coin: Coin::Weth,
@@ -769,7 +791,7 @@ pub trait TokenReader: Send + Sync + fmt::Debug {
 
 /// Characters that draw nothing or reorder their neighbors, which let one ticker pass for
 /// another. `char::is_control` covers the rest.
-const fn is_invisible(c: char) -> bool {
+pub(crate) const fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'
@@ -787,6 +809,7 @@ const fn is_invisible(c: char) -> bool {
             | '\u{feff}'
             | '\u{ffa0}'
             | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e0fff}'
     )

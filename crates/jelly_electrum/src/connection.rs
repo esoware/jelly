@@ -1,36 +1,51 @@
+use std::collections::HashMap;
+use std::time::Duration;
+
 use bitcoin::consensus::encode::serialize_hex;
-use bitcoin::{BlockHash, ScriptBuf, Transaction, Txid, block};
+use bitcoin::{ScriptBuf, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FeeRate};
 use jelly_net::{NetError, WsSockets};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::{Interval, MissedTickBehavior, interval};
 
 use crate::chain::ElectrumChain;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, FeeReading, HistogramBucket, MempoolInfo, read_btc_per_kvb};
-use crate::header::{header_from_hex, is_linked};
-use crate::history::HistoryEntry;
+use crate::header::{Tip, header_from_hex, is_linked};
+use crate::history::{HistoryEntry, ListedTx, history_of, status_of};
 use crate::method::Method;
 use crate::reject::classify_rejection;
 use crate::rpc_socket::RpcSocket;
 use crate::script_hash::ElectrumScriptHash;
-use crate::tx::{ServedTx, tx_from_bytes};
+use crate::tx::tx_from_bytes;
 use crate::unspent::Unspent;
 use crate::version::{ProtocolVersion, ServerVersion};
 
 const TARGET: &str = "jelly::electrum::connection";
+
+/// Each wake is a whole sync, so a server that pushes without end can't set the pace.
+const WATCH_FLOOR: Duration = Duration::from_secs(2);
 
 pub(crate) struct Connection {
     socket: RpcSocket,
     version: ServerVersion,
     chain: ElectrumChain,
     registration: AsyncMutex<Option<Registration>>,
+    histories: AsyncMutex<HashMap<ScriptBuf, ReadHistory>>,
+}
+
+struct ReadHistory {
+    /// Servers disagree on the order it covers, so it means nothing on another connection.
+    status: Option<String>,
+    entries: Vec<HistoryEntry>,
 }
 
 struct Registration {
     scripts: Vec<ScriptBuf>,
     seen: u64,
+    wakes: Interval,
 }
 
 impl Connection {
@@ -41,7 +56,8 @@ impl Connection {
     ) -> Result<Self, ElectrumError> {
         let socket = RpcSocket::open(sockets.open().await?, sockets.label().clone());
         let version = ServerVersion::negotiate(&socket).await?;
-        Ok(Self { socket, version, chain, registration: AsyncMutex::new(None) })
+        let histories = AsyncMutex::default();
+        Ok(Self { socket, version, chain, registration: AsyncMutex::new(None), histories })
     }
 
     fn label(&self) -> &EndpointLabel {
@@ -60,12 +76,20 @@ impl Connection {
         self.socket.is_live()
     }
 
+    pub(crate) fn send_one_batch_at_a_time(&self) {
+        self.socket.send_one_batch_at_a_time();
+    }
+
+    pub(crate) async fn ping(&self) -> Result<(), ElectrumError> {
+        self.socket.call(Method::Ping, &[(); 0]).await
+    }
+
     /// The protocol has no plain tip read, so this also subscribes the socket to header
-    /// pushes. The header is decoded only to refuse a malformed one.
-    pub(crate) async fn tip_height(&self) -> Result<u32, ElectrumError> {
+    /// pushes.
+    pub(crate) async fn tip(&self) -> Result<Tip, ElectrumError> {
         let wire: TipWire = self.socket.call(Method::HeadersSubscribe, &[(); 0]).await?;
-        self.header(Method::HeadersSubscribe, &wire.hex)?;
-        Ok(wire.height)
+        let header = self.header(Method::HeadersSubscribe, &wire.hex)?;
+        Ok(Tip { height: wire.height, unix_seconds: header.time })
     }
 
     /// Waits without the lock so concurrent callers all wake on the next push.
@@ -73,10 +97,12 @@ impl Connection {
         let seen = {
             let mut registration = self.registration.lock().await;
             let Some(registered) = registration.as_mut() else {
-                self.tip_height().await?;
+                self.tip().await?;
                 self.register_scripts(scripts).await?;
                 let seen = *self.socket.notices().borrow();
-                *registration = Some(Registration { scripts: scripts.to_vec(), seen });
+                let mut wakes = interval(WATCH_FLOOR);
+                wakes.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                *registration = Some(Registration { scripts: scripts.to_vec(), seen, wakes });
                 return Ok(());
             };
             if registered.scripts != scripts {
@@ -90,65 +116,40 @@ impl Connection {
             return Err(ElectrumError::closed(self.label()));
         }
         if let Some(registered) = self.registration.lock().await.as_mut() {
+            registered.wakes.tick().await;
             registered.seen = *notices.borrow();
         }
         if self.is_live() { Ok(()) } else { Err(ElectrumError::closed(self.label())) }
     }
 
-    /// The statuses go unread because the protocol's status hash isn't our history digest.
     /// A refusal is fine, since the header subscription still wakes the watch every block.
     async fn register_scripts(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
-        let statuses: Result<Vec<Option<String>>, ElectrumError> =
-            self.socket.call_many(Method::ScripthashSubscribe, &script_hashes(scripts)).await;
-        match statuses {
-            Ok(_) => Ok(()),
-            Err(
-                error @ (ElectrumError::Rpc { .. }
-                | ElectrumError::Net(NetError::RateLimited { .. })),
-            ) => {
+        match self.statuses(scripts).await {
+            Err(error @ ElectrumError::Net(NetError::RateLimited { .. })) => {
                 tracing::debug!(
                     target: TARGET,
                     %error,
-                    "a script registration was refused; watching headers only"
+                    "the script registrations were refused; watching headers only"
                 );
                 Ok(())
             }
-            Err(other) => Err(other),
+            answered => answered.map(drop),
         }
     }
 
-    /// The headers are the proof, since `server.features` is only a claim. A server whose
-    /// block zero contradicts its own claim looks like a proxy stitching two backends
-    /// together, so it fails too.
+    /// Asking again is allowed, and answers with the status as it is now.
+    async fn statuses(
+        &self,
+        scripts: &[ScriptBuf],
+    ) -> Result<Vec<Result<Option<String>, ElectrumError>>, ElectrumError> {
+        self.socket.call_each(Method::ScripthashSubscribe, &script_hashes(scripts)).await
+    }
+
+    /// The headers are the proof. `server.features` names a genesis too, but that is only a claim.
     pub(crate) async fn prove(&self) -> Result<(), ElectrumError> {
         let heights: Vec<u32> = self.chain.proofs().map(|proof| proof.height).collect();
-        let (features, headers) = tokio::join!(
-            self.socket.call::<_, ServerFeatures>(Method::ServerFeatures, &[(); 0]),
-            self.block_headers(&heights)
-        );
-        let advertised = match features {
-            Ok(features) => features.genesis_hash,
-            Err(error) => {
-                tracing::debug!(
-                    target: TARGET,
-                    endpoint = %self.label(),
-                    %error,
-                    "the server does not answer server.features"
-                );
-                None
-            }
-        };
-        let served_hashes: Vec<BlockHash> =
-            headers?.iter().map(block::Header::block_hash).collect();
-        if let Some(claim) = advertised
-            && !claim.trim().eq_ignore_ascii_case(&served_hashes[0].to_string())
-        {
-            return Err(ElectrumError::protocol(
-                self.label(),
-                Method::ServerFeatures,
-                "the advertised genesis is not the one block zero hashes to",
-            ));
-        }
+        let headers = self.block_headers(&heights).await?;
+        let served_hashes = headers.iter().map(block::Header::block_hash);
         for (proof, found) in self.chain.proofs().zip(served_hashes) {
             if found != proof.hash {
                 return Err(ElectrumError::WrongChain {
@@ -182,11 +183,34 @@ impl Connection {
         Ok(headers)
     }
 
+    /// Asks only for what changed. A busy address's history is megabytes, and a pass asks twice a
+    /// minute.
     pub(crate) async fn histories(
         &self,
         scripts: &[ScriptBuf],
     ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
-        self.socket.call_each(Method::GetHistory, &script_hashes(scripts)).await
+        let mut known = self.histories.lock().await;
+        for (script, status) in scripts.iter().zip(self.statuses(scripts).await?) {
+            if known.get(script).is_some_and(|read| !status.is_ok_and(|now| now == read.status)) {
+                known.remove(script);
+            }
+        }
+        let changed: Vec<ScriptBuf> =
+            scripts.iter().filter(|script| !known.contains_key(*script)).cloned().collect();
+        let answers: Vec<Result<Vec<ListedTx>, ElectrumError>> =
+            self.socket.call_each(Method::GetHistory, &script_hashes(&changed)).await?;
+        let mut answers = answers.into_iter();
+        let histories = scripts.iter().map(|script| {
+            if let Some(read) = known.get(script) {
+                return Ok(read.entries.clone());
+            }
+            let listed = answers.next().expect("one answer for each changed script")?;
+            let entries = history_of(&listed);
+            let read = ReadHistory { status: status_of(&listed), entries: entries.clone() };
+            known.insert(script.clone(), read);
+            Ok(entries)
+        });
+        Ok(histories.collect())
     }
 
     pub(crate) async fn unspents(
@@ -196,20 +220,24 @@ impl Connection {
         self.socket.call_each(Method::ListUnspent, &script_hashes(scripts)).await
     }
 
-    pub(crate) async fn txs(&self, txids: &[Txid]) -> Result<Vec<ServedTx>, ElectrumError> {
+    pub(crate) async fn txs(
+        &self,
+        txids: &[Txid],
+    ) -> Result<Vec<Result<Transaction, ElectrumError>>, ElectrumError> {
         let params: Vec<(Txid,)> = txids.iter().map(|txid| (*txid,)).collect();
-        let hexes: Vec<String> = self.socket.call_many(Method::GetTransaction, &params).await?;
+        let hexes: Vec<Result<String, ElectrumError>> =
+            self.socket.call_each(Method::GetTransaction, &params).await?;
         let mut txs = Vec::with_capacity(hexes.len());
-        for (text, wanted) in hexes.iter().zip(txids) {
-            let served = self.decode_tx(text)?;
-            if served.tx.compute_txid() != *wanted {
+        for (text, wanted) in hexes.into_iter().zip(txids) {
+            let tx = text.and_then(|text| self.decode_tx(&text));
+            if tx.as_ref().is_ok_and(|tx| tx.compute_txid() != *wanted) {
                 return Err(ElectrumError::protocol(
                     self.label(),
                     Method::GetTransaction,
                     "the server answered with a different transaction",
                 ));
             }
-            txs.push(served);
+            txs.push(tx);
         }
         Ok(txs)
     }
@@ -249,11 +277,17 @@ impl Connection {
         target_blocks: u16,
         mode: EstimationMode,
     ) -> Result<Option<FeeRate>, ElectrumError> {
-        let raw: Box<RawValue> = if self.protocol() >= ProtocolVersion::V1_6 {
-            self.socket.call(Method::EstimateFee, &(target_blocks, mode)).await?
-        } else {
-            self.socket.call(Method::EstimateFee, &(target_blocks,)).await?
-        };
+        let answer: Result<Box<RawValue>, ElectrumError> =
+            if self.protocol() >= ProtocolVersion::V1_6 {
+                self.socket.call(Method::EstimateFee, &(target_blocks, mode)).await
+            } else {
+                self.socket.call(Method::EstimateFee, &(target_blocks,)).await
+            };
+        // The protocol's word for no estimate is -1, but electrs sends an error.
+        if matches!(answer, Err(ElectrumError::Rpc { .. })) {
+            return Ok(None);
+        }
+        let raw = answer?;
         read_btc_per_kvb(raw.get()).map(FeeReading::rate).ok_or_else(|| {
             ElectrumError::protocol(
                 self.label(),
@@ -268,15 +302,22 @@ impl Connection {
     }
 
     pub(crate) async fn mempool_info(&self) -> Result<MempoolInfo, ElectrumError> {
-        if self.protocol() < ProtocolVersion::V1_6 {
-            return Err(ElectrumError::MethodUnavailable {
-                endpoint: self.label().clone(),
-                method: Method::MempoolInfo,
-                since: ProtocolVersion::V1_6,
-                negotiated: self.protocol(),
-            });
+        if self.protocol() >= ProtocolVersion::V1_6 {
+            return self.socket.call(Method::MempoolInfo, &[(); 0]).await;
         }
-        self.socket.call(Method::MempoolInfo, &[(); 0]).await
+        let raw: Box<RawValue> = self.socket.call(Method::RelayFee, &[(); 0]).await?;
+        let relay_fee = read_btc_per_kvb(raw.get()).ok_or_else(|| {
+            ElectrumError::protocol(
+                self.label(),
+                Method::RelayFee,
+                "the relay fee is not a number this build can read",
+            )
+        })?;
+        Ok(MempoolInfo {
+            mempool_min_fee: None,
+            min_relay_tx_fee: relay_fee.rate(),
+            incremental_relay_fee: None,
+        })
     }
 
     fn header(&self, method: Method, text: &str) -> Result<block::Header, ElectrumError> {
@@ -289,7 +330,7 @@ impl Connection {
         })
     }
 
-    fn decode_tx(&self, text: &str) -> Result<ServedTx, ElectrumError> {
+    fn decode_tx(&self, text: &str) -> Result<Transaction, ElectrumError> {
         let bytes = hex::decode(text.trim()).map_err(|_| {
             ElectrumError::protocol(
                 self.label(),
@@ -305,13 +346,6 @@ impl Connection {
             )
         })
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct ServerFeatures {
-    /// A string, so a claim that isn't a hash contradicts block zero instead of failing
-    /// the call and going unchecked.
-    genesis_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

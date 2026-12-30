@@ -17,7 +17,8 @@ import { holdsFunds } from "@/lib/portfolio.ts"
 import { addressKeys } from "@/query/address.ts"
 import { moneyKeys, moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { txKeys } from "@/query/tx.ts"
+import { txKeys, txQueries } from "@/query/tx.ts"
+import { walletKeys } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import {
@@ -42,8 +43,9 @@ import { Textarea } from "@/ui/textarea.tsx"
 import { DetailList, MonoWithCopy } from "@/widgets/copyable.tsx"
 import type { DetailRow } from "@/widgets/copyable.tsx"
 import { TypedConfirmDialog } from "@/widgets/dialogs.tsx"
+import { useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
-const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
+const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root, walletKeys.root]
 
 type ScriptChoice = ScriptKind | "default"
 
@@ -131,9 +133,9 @@ export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
     const [script, setScript] = useState<ScriptKind | null>(null)
     const isSubaddress = chainMeta(chain).hasSubaddresses
 
-    const add = useIpcMutation<null>({
+    const add = useIpcMutation<number>({
         mutationFn: () => ipc.addAddress(chain, script, trimmedOrNull(label)),
-        errorTitle: "Could not add the address",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address added",
         onDone: () => {
@@ -164,6 +166,11 @@ export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
     )
 }
 
+const OTHER_WALLET_PATHS: Partial<Record<string, string>> = {
+    "m/44'/501'/0'/0'": "Trust Wallet uses m/44'/501'/0'.",
+    "m/44'/60'/0'/0/0": "The second account of a Ledger is at m/44'/60'/1'/0/0.",
+}
+
 interface CustomPathDialogProps extends DialogStateProps {
     chain: ChainId
 }
@@ -176,7 +183,7 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
 
     const add = useIpcMutation<null>({
         mutationFn: () => ipc.addAddressAt(chain, trimmedPath, script, trimmedOrNull(label)),
-        errorTitle: "Could not add the address",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address added",
         onDone: () => {
@@ -204,7 +211,7 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
             <Field
                 label="Derivation path"
                 error={isRejected ? message : null}
-                hint={`The default path is ${example}.`}
+                hint={`The default path is ${example}. ${OTHER_WALLET_PATHS[example] ?? ""}`}
             >
                 <Input
                     isMono
@@ -242,7 +249,7 @@ export function GenerateKeyDialog({ chain, ...dialog }: GenerateKeyDialogProps) 
 
     const generate = useIpcMutation<null>({
         mutationFn: () => ipc.createImportedAddress(chain, script, trimmedOrNull(label)),
-        errorTitle: "Could not generate the key",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Key generated",
         onDone: () => {
@@ -275,6 +282,11 @@ const IMPORT_KEY_DESCRIPTION =
 const TON_DESCRIPTION =
     "Import a 32-byte Ed25519 seed or a native 24-word TON phrase as a V5R1 wallet. For a BIP-39 seed phrase, restore a wallet instead."
 
+const IMPORT_DESCRIPTIONS: Partial<Record<ChainId, string>> = {
+    ton: TON_DESCRIPTION,
+    xrp: "Import a family seed that starts with s or a 32-byte hex key. Check the address after the import, since some apps make another account from the same seed.",
+}
+
 const KEY_ROWS = 4
 
 interface ImportKeyDialogProps extends DialogStateProps {
@@ -286,6 +298,8 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
     const [keyPassword, setKeyPassword] = useState("")
     const [label, setLabel] = useState("")
     const [script, setScript] = useState<ScriptKind | null>(null)
+
+    useSecretScreen()
 
     const trimmedMaterial = material.trim()
     const isKeystore = trimmedMaterial.startsWith("{") && /"[cC]rypto"/u.test(trimmedMaterial)
@@ -301,7 +315,7 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
                 script,
                 trimmedOrNull(label),
             ),
-        errorTitle: "Could not import the key",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Key imported",
         onDone: () => {
@@ -313,7 +327,8 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
         <FormDialog
             {...dialog}
             title="Import a private key"
-            description={chain === "ton" ? TON_DESCRIPTION : IMPORT_KEY_DESCRIPTION}
+            description={IMPORT_DESCRIPTIONS[chain] ?? IMPORT_KEY_DESCRIPTION}
+            disablePointerDismissal
             submitLabel="Import"
             isSubmitDisabled={trimmedMaterial === ""}
             isBusy={importKey.isPending}
@@ -322,10 +337,14 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
                 importKey.mutate()
             }}
         >
-            <Field label="Private key">
+            <Field
+                label="Private key"
+                hint="Close any screen sharing first. Anyone else who has this key can still spend from its address."
+            >
                 <Textarea
                     rows={KEY_ROWS}
                     autoComplete="off"
+                    spellCheck={false}
                     value={material}
                     onChange={(e) => {
                         setMaterial(e.target.value)
@@ -408,6 +427,7 @@ interface RemoveAddressDialogProps extends DialogStateProps {
 export function RemoveAddressDialog({ row, ...dialog }: RemoveAddressDialogProps) {
     const balances = useQuery(moneyQueries.balances())
     const hasFunds = holdsFunds(balances.data ?? [], [row.id])
+    const hasPendingSend = useQuery(txQueries.pendingSends([row.id])).data === true
     const removal = removalOf(row.source)
 
     const remove = useIpcMutation<null, number>({
@@ -436,6 +456,11 @@ export function RemoveAddressDialog({ row, ...dialog }: RemoveAddressDialogProps
                     {hasFunds ? (
                         <Callout tone="warn" heading="This address still holds funds">
                             Jelly stops tracking them until you add the address back.
+                        </Callout>
+                    ) : null}
+                    {hasPendingSend ? (
+                        <Callout tone="warn" heading="A payment from this address is pending">
+                            It can still go through, but Jelly stops following it.
                         </Callout>
                     ) : null}
                 </DialogBody>
@@ -481,7 +506,7 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
             ipc.deleteKey(variables.addressId, variables.password, variables.confirmation),
         invalidates: ADDRESS_CHANGE_KEYS,
         shouldRefreshOnError: true,
-        errorTitle: "Could not delete the key",
+        errorTitle: null,
         successToast: "Key deleted",
         onDone: () => {
             dialog.onOpenChange(false)
@@ -491,10 +516,9 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
     const row = rows.find((entry) => entry.id === addressId)
     const holders = row === undefined ? [] : keyHolders(rows, row)
     const others = holders.filter((entry) => entry.id !== addressId)
-    const hasFunds = holdsFunds(
-        balances.data ?? [],
-        holders.map((holder) => holder.id),
-    )
+    const holderIds = holders.map((holder) => holder.id)
+    const hasFunds = holdsFunds(balances.data ?? [], holderIds)
+    const hasPendingSend = useQuery(txQueries.pendingSends(holderIds)).data === true
 
     return (
         <TypedConfirmDialog
@@ -505,6 +529,9 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
                     Delete the private key for <Mono value={row?.address ?? ""} />. The seed phrase
                     cannot restore it, so export it first unless you no longer need it.
                     {hasFunds ? " Funds are still held under this key." : null}
+                    {hasPendingSend
+                        ? " A payment from it is still pending, and returns here if it fails."
+                        : null}
                     {others.length > 0 ? (
                         <>
                             {" Its other addresses go with it."}

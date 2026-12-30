@@ -33,7 +33,6 @@ impl From<&EndpointStatus> for EndpointRecord {
 
 /// Includes disabled endpoints, pinned first, then custom, then shipped.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_endpoints(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -46,10 +45,8 @@ pub(crate) async fn list_endpoints(
 
 /// Re-enables a listed URL instead of adding it twice, and leaves its pin alone.
 ///
-/// Plaintext outside loopback needs `should_allow_insecure`. Electrum refuses plaintext even
-/// then.
+/// Plaintext outside loopback needs `should_allow_insecure`.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn add_endpoint(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -67,7 +64,6 @@ pub(crate) async fn add_endpoint(
 
 /// Removes a custom endpoint, or restores a shipped one's defaults.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn delete_endpoint_override(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -80,7 +76,6 @@ pub(crate) async fn delete_endpoint_override(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_endpoint_enabled(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -93,9 +88,8 @@ pub(crate) async fn set_endpoint_enabled(
     .await
 }
 
-/// A pinned endpoint is listed first and tried first among equally healthy ones.
+/// A pinned endpoint is listed first, and a read tries it first unless it failed a moment ago.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_endpoint_pinned(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -110,11 +104,24 @@ pub(crate) async fn set_endpoint_pinned(
 
 /// Checks which network the endpoint serves, or only that a REST service answers.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn probe_endpoint(
     state: State<'_, AppState>,
     chain: ChainId,
     url: String,
 ) -> Result<ProbeReport, IpcError> {
     with_services(&state, async move |services| services.probe_endpoint(chain, &url).await).await
+}
+
+/// Takes the key a [`ProbeReport::KeyChanged`] named, once the user confirmed it.
+#[tauri::command]
+pub(crate) async fn trust_endpoint_key(
+    state: State<'_, AppState>,
+    chain: ChainId,
+    url: String,
+    spki_sha256: String,
+) -> Result<(), IpcError> {
+    with_services(&state, async move |services| {
+        services.trust_endpoint_key(chain, &url, &spki_sha256).await
+    })
+    .await
 }

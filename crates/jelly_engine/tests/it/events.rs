@@ -24,11 +24,11 @@ async fn balance_updates_coalesce_to_the_latest_in_the_window() {
     let sink = test_util::event_sink(&harness.engine);
 
     for units in 1u128..=3 {
-        sink.emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: added.id,
-            asset: asset(),
-            balance: Amount::from_base_units(units),
-        }))
+        sink.emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+            added.id,
+            asset(),
+            Amount::from_base_units(units),
+        )))
         .await;
     }
     sink.emit(WalletEvent::TxDetected(record(added.id, "coalescing-marker"))).await;
@@ -96,19 +96,28 @@ async fn only_the_first_sighting_of_a_transaction_is_announced_as_detected() {
     let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
 
+    let seen = |height: u64| {
+        let mut seen = record(added.id, "seen");
+        seen.height = Some(height);
+        WalletEvent::TxDetected(seen)
+    };
     sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
-    sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
+    sink.emit(seen(100)).await;
     assert_eq!(
         next_sightings(&mut events, 2).await,
         vec![("detected", String::from("seen")), ("updated", String::from("seen"))]
     );
 
-    sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
+    sink.emit(seen(100)).await;
+    sink.emit(seen(101)).await;
     sink.emit(WalletEvent::TxDetected(record(added.id, "new"))).await;
     assert_eq!(
         next_sightings(&mut events, 2).await,
-        vec![("updated", String::from("seen")), ("detected", String::from("new"))]
+        vec![("updated", String::from("seen")), ("detected", String::from("new"))],
+        "a repeat that says nothing new is not announced"
     );
+    test_util::settled(&harness.engine).await;
+    events.try_recv().unwrap_err();
 }
 
 #[tokio::test]
@@ -198,13 +207,7 @@ async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
     sink.emit(WalletEvent::TxDropped(TxId::new(chain, &txid))).await;
     let orphaned = transfer.seen_at(1_700_000_000).outcome(TxOutcome::Unknown).build();
     sink.emit(WalletEvent::TxDetected(orphaned)).await;
-    loop {
-        if let WalletEvent::TxUpdated(record) = events.recv().await.unwrap()
-            && record.txid.value() == txid
-        {
-            break;
-        }
-    }
+    test_util::settled(&harness.engine).await;
 
     let query = TxQuery { chain: Some(chain), txid: Some(txid.clone()), ..TxQuery::default() };
     let page = harness.engine.list_txs(query).await.unwrap();
@@ -267,8 +270,8 @@ async fn bug_deleting_an_address_discards_no_result_of_another_chain() {
     let sink = test_util::event_sink(&harness.engine);
     let balance = Amount::from_base_units(7);
     for update in [
-        BalanceUpdate { address_id: deleted.id, asset: asset(), balance },
-        BalanceUpdate { address_id: kept.id, asset: AssetId::Native(ChainId::Ethereum), balance },
+        BalanceUpdate::new(deleted.id, asset(), balance),
+        BalanceUpdate::new(kept.id, AssetId::Native(ChainId::Ethereum), balance),
     ] {
         sink.emit(WalletEvent::BalanceChanged(update)).await;
     }
@@ -282,27 +285,36 @@ async fn bug_deleting_an_address_discards_no_result_of_another_chain() {
     );
 }
 
+/// Like an Ethereum pass over 400 addresses.
 #[tokio::test]
-async fn a_row_the_database_never_takes_discards_no_result_of_another_chain() {
-    let config = EngineConfig { retry_delay: Duration::from_millis(10), ..test_util::config() };
-    let harness = harness_with(config).await;
-    harness.seed_wallet("poisoned").await;
-    let lied_to = harness.engine.add_address(CHAIN, None, None).await.unwrap();
-    let honest = harness.engine.add_address(ChainId::Ethereum, None, None).await.unwrap();
-
+async fn bug_a_pass_that_states_many_balances_at_once_loses_none() {
+    let harness = harness().await;
+    harness.seed_wallet("many").await;
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
     let sink = test_util::event_sink(&harness.engine);
-    let mut unstorable = record(lied_to.id, "beyond any block");
-    unstorable.height = Some(u64::MAX);
-    sink.emit(WalletEvent::TxDetected(unstorable)).await;
-    let update = BalanceUpdate {
-        address_id: honest.id,
-        asset: AssetId::Native(ChainId::Ethereum),
-        balance: Amount::from_base_units(7),
-    };
-    sink.emit(WalletEvent::BalanceChanged(update)).await;
+    for units in 1..=400 * 19 {
+        let update = BalanceUpdate::new(added.id, asset(), Amount::from_base_units(units));
+        sink.try_emit(WalletEvent::BalanceChanged(update));
+    }
     test_util::settled(&harness.engine).await;
-
     let balances = harness.engine.list_balances().await.unwrap();
-    assert_eq!(balances.iter().map(|row| row.address_id).collect::<Vec<_>>(), [honest.id]);
-    assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
+    assert_eq!(balances[0].amount, Amount::from_base_units(400 * 19), "the last one stated");
+}
+
+#[tokio::test]
+async fn bug_a_balance_stated_again_is_not_announced() {
+    let harness = harness().await;
+    harness.seed_wallet("restated").await;
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let mut events = harness.engine.subscribe();
+    let sink = test_util::event_sink(&harness.engine);
+    for (units, is_news) in [(5, true), (5, false), (6, true), (6, false)] {
+        let balance = Amount::from_base_units(units);
+        let update = BalanceUpdate::new(added.id, asset(), balance);
+        sink.emit(WalletEvent::BalanceChanged(update.clone())).await;
+        test_util::settled(&harness.engine).await;
+        let announced = common::drain(&mut events);
+        let expected = is_news.then_some(WalletEvent::BalanceChanged(update));
+        assert_eq!(announced, Vec::from_iter(expected), "{units}");
+    }
 }

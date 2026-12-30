@@ -1,11 +1,18 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use jelly_core::{ChainId, CoreError, KeyService, ProxySetting, SecretText, SkipReason};
-use jelly_engine::test_util;
-use tokio::time::{pause, sleep};
+use jelly_core::{
+    Amount, AssetId, ChainId, Clock as _, CoreError, CursorBytes, CursorScope, KeyService,
+    ProxySetting, ReservationSlot, ScanStream, SecretText, SkipReason, TxDirection, TxId, TxRecord,
+    WalletEvent,
+};
+use jelly_engine::{PassphraseInput, TxQuery, test_util};
+use jelly_keypair::test_util::TEST_PHRASE;
+use serde_json::Value;
+use tokio::time::{pause, sleep, timeout};
 
-use crate::common::{Harness, harness};
+use crate::common::{Harness, add_synced_address, harness, run_pass};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
@@ -175,21 +182,111 @@ async fn listed_restore_heights(harness: &Harness, wallet_id: i64) -> BTreeMap<C
 
 #[tokio::test]
 async fn a_restore_height_is_remembered_and_rebuilds_the_adapters() {
+    const START: u64 = 1_500_000;
     let harness = harness().await;
     let created = harness.seed_wallet("monero").await;
-    assert!(created.wallet.restore_heights.is_empty());
+    let start = created.wallet.restore_heights[&ChainId::Monero];
+    assert!(start > 1_000_000, "nobody was paid on a new seed before, but it scans from {start}");
 
-    harness.engine.set_restore_height(ChainId::Monero, Some(3_000_000)).await.unwrap();
+    let unreached = harness.engine.set_restore_height(ChainId::Monero, Some(9_000_000)).await;
+    assert!(matches!(unreached, Err(CoreError::InvalidInput { .. })), "{unreached:?}");
+    harness.engine.set_restore_date(ChainId::Monero, 1_600_000_000).await.unwrap();
+    let height = listed_restore_heights(&harness, created.wallet.id).await[&ChainId::Monero];
+    assert!((2_000_000..2_200_000).contains(&height), "September 2020 was not at {height}");
+
+    harness.engine.set_restore_height(ChainId::Monero, Some(START)).await.unwrap();
     let heights = listed_restore_heights(&harness, created.wallet.id).await;
-    assert_eq!(heights, BTreeMap::from([(ChainId::Monero, 3_000_000)]));
+    assert_eq!(heights, BTreeMap::from([(ChainId::Monero, START)]));
     let request = harness.builder.last_request();
-    assert_eq!(request.restore_height(ChainId::Monero), 3_000_000);
+    assert_eq!(request.restore_height(ChainId::Monero), START);
 
     harness.engine.set_restore_height(ChainId::Monero, None).await.unwrap();
     let heights = listed_restore_heights(&harness, created.wallet.id).await;
     assert!(heights.is_empty());
     let request = harness.builder.last_request();
     assert_eq!(request.restore_height(ChainId::Monero), 0);
+}
+
+#[tokio::test]
+async fn a_new_wallet_starts_monero_near_the_tip_and_an_imported_one_does_not() {
+    const BLOCKS_A_MONTH: u64 = 30 * 720;
+    // What monerod's chain can have reached on 1 January 2026, where the test clock stands.
+    const TIP: u64 = 3_577_645;
+    let harness = harness().await;
+    let created = harness.seed_wallet("new").await;
+    let heights = &created.wallet.restore_heights;
+    assert_eq!(heights.keys().collect::<Vec<_>>(), [&ChainId::Monero]);
+    let height = heights[&ChainId::Monero];
+    assert!((TIP - 4 * BLOCKS_A_MONTH..TIP - 2 * BLOCKS_A_MONTH).contains(&height), "{height}");
+    assert_eq!(listed_restore_heights(&harness, created.wallet.id).await, *heights);
+    assert_eq!(harness.builder.last_request().restore_height(ChainId::Monero), height);
+
+    let imported = harness.restore(TEST_PHRASE, PassphraseInput::None).await.unwrap();
+    assert!(imported.restore_heights.is_empty(), "nothing says when its phrase is from");
+}
+
+#[tokio::test]
+async fn bug_a_restore_height_no_block_has_reached_is_refused() {
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Monero]);
+    let created = harness.seed_wallet("monero").await;
+    let set = async |height| harness.engine.set_restore_height(ChainId::Monero, height).await;
+    let stored = async || listed_restore_heights(&harness, created.wallet.id).await;
+
+    let birthday = stored().await;
+    let builds = harness.builder.builds();
+    let refused = set(Some(34_000_000)).await;
+    assert!(
+        matches!(refused, Err(CoreError::InvalidInput { ref detail })
+            if detail == "This block does not exist yet."),
+        "{refused:?}"
+    );
+    assert_eq!(stored().await, birthday, "the height in use stays");
+    assert_eq!(harness.builder.builds(), builds, "the scan goes on");
+    set(Some(3_600_000)).await.expect("nothing says yet how far the chain is");
+
+    harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
+    let state = harness.builder.state(ChainId::Monero);
+    let past = "The newest block Jelly has seen is 3577645.";
+    for (tip, height, refusal) in [
+        (3_577_645, 3_577_645, None),
+        (3_577_645, 3_590_000, Some(past)),
+        // A node that is still syncing.
+        (1_000_000, 3_590_000, None),
+    ] {
+        state.tip.store(tip, Ordering::SeqCst);
+        while test_util::tip_height(&harness.engine, ChainId::Monero) != Some(tip) {
+            run_pass(&harness, ChainId::Monero).await;
+        }
+        let refused = set(Some(height)).await.err().map(|error| error.to_string());
+        assert_eq!(refused.as_deref(), refusal, "{height} at {tip}");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_date_is_kept_as_a_height_from_before_it() {
+    const MARCH_2024: i64 = 1_709_251_200;
+    const BLOCK_THEN: u64 = 3_095_000;
+    let harness = harness().await;
+    let created = harness.seed_wallet("monero").await;
+    harness.engine.set_restore_date(ChainId::Monero, MARCH_2024).await.unwrap();
+    let height = listed_restore_heights(&harness, created.wallet.id).await[&ChainId::Monero];
+    assert!((BLOCK_THEN - 70_000..BLOCK_THEN - 60_000).contains(&height), "{height}");
+
+    // The height for a date a month ahead has a block already, since it leaves room for error.
+    let next_month = harness.clock.now_secs().unwrap() + 30 * 86_400;
+    for date_unix_secs in [2_000_000_000, next_month] {
+        let future = harness.engine.set_restore_date(ChainId::Monero, date_unix_secs).await;
+        assert!(
+            matches!(future, Err(CoreError::InvalidInput { ref detail })
+                if detail == "Enter a date that has passed."),
+            "{date_unix_secs}: {future:?}"
+        );
+    }
+    let unscanned = harness.engine.set_restore_date(ChainId::Bitcoin, MARCH_2024).await;
+    assert!(matches!(unscanned, Err(CoreError::Unsupported(_))), "{unscanned:?}");
+    let stored = listed_restore_heights(&harness, created.wallet.id).await;
+    assert_eq!(stored, BTreeMap::from([(ChainId::Monero, height)]));
 }
 
 #[tokio::test]
@@ -260,4 +357,128 @@ async fn bug_a_poll_interval_saved_during_a_rebuild_takes_effect() {
         ran >= 10,
         "a chain polled every second must run about 20 passes in 20 seconds, not {ran}"
     );
+}
+
+#[tokio::test]
+async fn reading_the_history_again_forgets_how_far_it_got_and_keeps_what_was_sent() {
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Solana]);
+    harness.seed_wallet("again").await;
+    let engine = &harness.engine;
+    let address = engine.add_address(ChainId::Solana, None, None).await.unwrap();
+    let scope = CursorScope::Address(address.id);
+    let cursors = harness.builder.cursors();
+    let read = CursorBytes::copied(b"read");
+    cursors.advance(scope, ScanStream::SolanaSignatures, read).await.unwrap();
+    let sent = CursorBytes::copied(b"sent");
+    cursors.reserve(scope, ReservationSlot::SolanaSends, sent).await.unwrap();
+
+    // The running pass could store its scan again.
+    let state = harness.builder.state(ChainId::Solana);
+    state.should_hang_sync.store(true, Ordering::SeqCst);
+    let handed = state.watch_set_count();
+    engine.sync_now(None).await.unwrap();
+    state.watch_sets_reach(handed + 1).await;
+    let builds = harness.builder.builds();
+    engine.read_history_again(ChainId::Solana).await.unwrap();
+    assert_eq!(harness.builder.builds(), builds + 1);
+    assert!(test_util::stored_scans(engine, &[scope], &ScanStream::ALL).await.is_empty());
+    let slots = [ReservationSlot::SolanaSends];
+    assert_eq!(test_util::stored_reservations(engine, &[scope], &slots).await.len(), 1);
+}
+
+/// From `MetaMask`'s controllers, "does not queue additional updates if first is still running".
+#[tokio::test]
+async fn changing_the_poll_interval_during_a_pass_never_runs_two_at_once() {
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN]);
+    harness.seed_wallet("chains").await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
+    add_synced_address(&harness, CHAIN).await;
+    let state = harness.builder.state(CHAIN);
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    state.should_hang_sync.store(true, Ordering::SeqCst);
+    for poll_secs in [40, 50, 60] {
+        let handed = state.watch_set_count();
+        harness.engine.set_poll_interval(CHAIN, Some(poll_secs)).await.unwrap();
+        state.watch_sets_reach(handed + 1).await;
+    }
+    state.should_hang_sync.store(false, Ordering::SeqCst);
+    harness.engine.set_poll_interval(CHAIN, None).await.unwrap();
+    test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
+    assert_eq!(test_util::sync_passes(&harness.engine, CHAIN), passes + 1);
+    assert_eq!(test_util::last_sync_failure(&harness.engine, CHAIN), None);
+}
+
+#[tokio::test]
+async fn a_new_poll_interval_wakes_a_chain_that_waits_out_the_old_one() {
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN]);
+    harness.seed_wallet("chains").await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    harness.engine.set_poll_interval(CHAIN, Some(86_400)).await.unwrap();
+    test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    harness.engine.set_poll_interval(CHAIN, Some(1)).await.unwrap();
+    pause();
+    let next = test_util::wait_for_pass(&harness.engine, CHAIN, passes);
+    timeout(Duration::from_secs(5), next).await.expect("the day is over early");
+}
+
+const READ: &[u8] =
+    br#"{"version":1,"forwardTo":900,"backfillFrom":0,"nativeBalance":5,"nativeNonce":2,"settledThrough":800,"indexed":true}"#;
+
+#[tokio::test]
+async fn reading_the_history_again_forgets_how_far_it_got_and_keeps_every_row() {
+    let chains = [ChainId::Ethereum, ChainId::Solana, ChainId::Tron];
+    let harness = harness().await;
+    harness.builder.install(&chains);
+    harness.seed_wallet("again").await;
+    let engine = &harness.engine;
+    let mut scopes = Vec::new();
+    for chain in chains {
+        let address = add_synced_address(&harness, chain).await;
+        scopes.push(CursorScope::Address(address.id));
+    }
+    let [ethereum, solana, tron] = scopes.try_into().unwrap();
+    let cursors = harness.builder.cursors();
+    for (scope, stream, cursor) in [
+        (ethereum, ScanStream::EvmLogScan, READ),
+        (solana, ScanStream::SolanaSignatures, b"solana"),
+        (tron, ScanStream::TronTransfers, b"tron"),
+    ] {
+        cursors.advance(scope, stream, CursorBytes::copied(cursor)).await.unwrap();
+    }
+    let held = CursorBytes::copied(b"held");
+    cursors.reserve(solana, ReservationSlot::SolanaSends, held).await.unwrap();
+    let row = TxRecord::builder(
+        AssetId::Native(ChainId::Solana),
+        solana.address_id().unwrap(),
+        TxId::new(ChainId::Solana, "listed"),
+        TxDirection::Incoming,
+        Amount::from_base_units(1),
+    );
+    test_util::event_sink(engine).emit(WalletEvent::TxDetected(row.build())).await;
+    test_util::settled(engine).await;
+
+    let builds = harness.builder.builds();
+    let asked = engine.read_history_again(ChainId::Solana);
+    timeout(Duration::from_secs(1), asked).await.expect("no pass is running").unwrap();
+    assert_eq!(harness.builder.builds(), builds + 1, "an adapter can hold its scans in memory");
+    let stored = async |scope| {
+        let scans = test_util::stored_scans(engine, &[scope], &ScanStream::ALL).await;
+        scans.first().map(|scan| scan.cursor.with_bytes(<[u8]>::to_vec))
+    };
+    assert_eq!(stored(solana).await, None);
+    assert_eq!(stored(tron).await.as_deref(), Some(b"tron".as_slice()), "another chain's");
+    let slots = [ReservationSlot::SolanaSends];
+    assert_eq!(test_util::stored_reservations(engine, &[solana], &slots).await.len(), 1);
+    assert_eq!(engine.list_txs(TxQuery::default()).await.unwrap().rows.len(), 1);
+
+    engine.read_history_again(ChainId::Ethereum).await.unwrap();
+    let kept: Value = serde_json::from_slice(&stored(ethereum).await.unwrap()).unwrap();
+    assert_eq!(kept["nativeBalance"], 5);
+    assert_eq!(kept["nativeNonce"], 2);
+    assert_eq!((&kept["forwardTo"], &kept["backfillFrom"]), (&Value::Null, &Value::Null));
 }

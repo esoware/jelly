@@ -4,7 +4,14 @@ use jelly_store::{ContactEdit, NewContact, StoreError};
 use crate::common;
 
 fn contact(wallet_id: i64, chain: ChainId, address: &str, name: &str) -> NewContact {
-    NewContact { wallet_id, chain, address: address.to_owned(), name: name.to_owned(), note: None }
+    NewContact {
+        wallet_id,
+        chain,
+        address: address.to_owned(),
+        reference: String::new(),
+        name: name.to_owned(),
+        note: None,
+    }
 }
 
 #[tokio::test]
@@ -63,17 +70,24 @@ async fn an_edit_keeps_the_chain_and_refuses_a_duplicate() {
 
     let edit = ContactEdit {
         address: String::from("TMoved"),
+        reference: String::from("4711"),
         name: String::from("Renamed"),
         note: Some(String::from("Exchange")),
     };
     let edited = harness.store.update_contact(wallet.id, first.id, edit).await.unwrap();
     assert_eq!(edited.chain, ChainId::Tron);
     assert_eq!(edited.address, "TMoved");
+    assert_eq!(edited.reference, "4711");
     assert_eq!(edited.name, "Renamed");
     assert_eq!(edited.note.as_deref(), Some("Exchange"));
     assert_eq!(edited.id, first.id);
 
-    let clash = ContactEdit { address: String::from("TTaken"), name: edited.name, note: None };
+    let clash = ContactEdit {
+        address: String::from("TTaken"),
+        reference: String::new(),
+        name: edited.name,
+        note: None,
+    };
     let error =
         harness.store.update_contact(wallet.id, first.id, clash).await.expect_err("a duplicate");
     assert!(matches!(error, StoreError::AlreadyExists { entity: "contact" }), "{error:?}");
@@ -117,8 +131,12 @@ async fn one_wallet_can_neither_see_nor_touch_another_wallets_contacts() {
     assert!(harness.store.list_contacts(stranger.id).await.unwrap().is_empty());
     let read = harness.store.get_contact(stranger.id, kept.id).await;
     assert!(matches!(read, Err(StoreError::NotFound { entity: "contact", .. })), "{read:?}");
-    let edit =
-        ContactEdit { address: String::from("So2"), name: String::from("Stolen"), note: None };
+    let edit = ContactEdit {
+        address: String::from("So2"),
+        reference: String::new(),
+        name: String::from("Stolen"),
+        note: None,
+    };
     let written = harness.store.update_contact(stranger.id, kept.id, edit).await;
     assert!(matches!(written, Err(StoreError::NotFound { entity: "contact", .. })), "{written:?}");
     let removed = harness.store.delete_contact(stranger.id, kept.id).await;

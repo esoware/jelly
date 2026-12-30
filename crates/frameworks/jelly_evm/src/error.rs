@@ -2,13 +2,14 @@ use alloy::primitives::Address;
 use alloy::sol_types;
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError,
-    KeyKind, Rejection,
+    Rejection,
 };
-use jelly_net::{NetError, Outcome, json_rpc_outcome};
+use jelly_net::{NetError, Outcome};
 
 use crate::broadcast::BroadcastRefusal;
 use crate::etherscan::HistoryRefusal;
 use crate::method::Method;
+use crate::units::gwei;
 
 /// No variant carries key material, a URL or a query string, so `Debug` output is
 /// safe to log.
@@ -49,12 +50,24 @@ pub enum EvmError {
     /// The codec's refusal never quotes its input.
     #[error("Enter a valid EVM address. {0}")]
     InvalidAddress(AddressError),
+    #[error(
+        "This address is the token's own contract, and tokens sent to it would be lost. Enter the recipient's address instead."
+    )]
+    OwnContract,
+    #[error("Custom data cannot go with a token. Choose {} instead.", chain.coin().symbol())]
+    DataWithToken { chain: ChainId },
+    #[error(
+        "This token's contract answers with other decimals than when you added it. Remove the token and add it again."
+    )]
+    Rescaled,
     #[error("Enter a 64-digit hexadecimal transaction ID.")]
     NotATxid,
     #[error("Transaction {txid} is not pending in this wallet.")]
     NotOurs { txid: String },
     #[error("Transaction {txid} is already confirmed and cannot be replaced.")]
     AlreadyConfirmed { txid: String },
+    #[error("Nonce {nonce} has already been used, so this transaction can no longer be replaced.")]
+    NonceUsed { nonce: u64 },
     #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
 
@@ -69,13 +82,16 @@ pub enum EvmError {
     #[error("The gas limit of {gas_limit} exceeds the network maximum of {cap_gas}.")]
     GasAboveCap { gas_limit: u64, cap_gas: u64 },
     #[error(
-        "The priority fee of {tip_wei_per_gas} wei per gas exceeds the maximum fee of {cap_wei_per_gas} wei per gas."
+        "The priority fee of {} per gas exceeds the maximum fee of {} per gas.",
+        gwei(*tip_wei_per_gas),
+        gwei(*cap_wei_per_gas)
     )]
     TipAboveCap { tip_wei_per_gas: u128, cap_wei_per_gas: u128 },
     #[error("The value for {field} is too large to calculate the fee.")]
     FeeOverflow { field: &'static str },
     #[error(
-        "To replace nonce {nonce}, set at least {min_max_fee_per_gas} wei per gas for the maximum fee and {min_priority_fee_per_gas} wei per gas for the priority fee."
+        "To replace nonce {nonce}, raise the {}.",
+        least_price(*min_max_fee_per_gas, *min_priority_fee_per_gas)
     )]
     ReplacementUnderpriced { nonce: u64, min_max_fee_per_gas: u128, min_priority_fee_per_gas: u128 },
     #[error(
@@ -92,25 +108,30 @@ pub enum EvmError {
         source: sol_types::Error,
     },
 
-    #[error("the unsigned transaction payload is not readable")]
-    Payload {
-        #[source]
-        source: serde_json::Error,
-    },
+    #[error("the unsigned transaction is not one this build made")]
+    Payload,
 
     #[error("the history api refused the request: {0}")]
     HistoryRefused(HistoryRefusal),
     #[error("the history api answered in a shape this build cannot read")]
     HistoryShape,
 
-    #[error("evm signing needs a secp256k1 key, not {got}")]
-    WrongKeyKind { got: KeyKind },
     #[error("the signing key does not own the sending address")]
     KeyNotOwner,
     #[error("the signature could not be produced")]
     Signing(#[source] KeyError),
-    #[error("the signature carries recovery id {got}, which no typed transaction can encode")]
-    UnencodableRecovery { got: u8 },
+    /// Only where R's x-coordinate is at or above the curve order, about once in 2^128 signatures.
+    #[error("the signature carries a recovery id that no typed transaction can encode")]
+    UnencodableRecovery,
+}
+
+/// BNB Smart Chain's form sets both to one gas price.
+fn least_price(max_fee_wei: u128, tip_wei: u128) -> String {
+    let (max_fee, tip) = (gwei(max_fee_wei), gwei(tip_wei));
+    if max_fee == tip {
+        return format!("gas price to at least {tip}");
+    }
+    format!("fee per gas to at least {max_fee} and the priority fee to at least {tip}")
 }
 
 impl EvmError {
@@ -133,6 +154,14 @@ impl EvmError {
                 if method == Method::GetLogs =>
             {
                 Self::LogWindowTooWide { endpoint }
+            }
+            // A narrower window helps only once no host served this one.
+            NetError::AllFailed { ref attempts, .. }
+                if method == Method::GetLogs
+                    && let Some(refused) =
+                        attempts.iter().find(|attempt| is_range_complaint(&attempt.message)) =>
+            {
+                Self::LogWindowTooWide { endpoint: refused.endpoint.clone() }
             }
             other @ (NetError::Endpoint { .. }
             | NetError::Timeout { .. }
@@ -160,7 +189,7 @@ impl EvmError {
         if method == Method::GetLogs && is_range_complaint(&message) {
             return Self::LogWindowTooWide { endpoint };
         }
-        if is_revert(&message) {
+        if is_revert(code, &message) {
             return Self::Reverted { endpoint, method, message };
         }
         Self::Rpc { endpoint, method, code, message }
@@ -195,9 +224,13 @@ impl EvmError {
             | Self::NotWatched { .. }
             | Self::NotOneSource
             | Self::InvalidAddress(_)
+            | Self::OwnContract
+            | Self::DataWithToken { .. }
+            | Self::Rescaled
             | Self::NotATxid
             | Self::NotOurs { .. }
             | Self::AlreadyConfirmed { .. }
+            | Self::NonceUsed { .. }
             | Self::InsufficientFunds { .. }
             | Self::NotAnInteger { .. }
             | Self::NotHex { .. }
@@ -210,12 +243,11 @@ impl EvmError {
             | Self::WouldFail
             | Self::NoContract { .. }
             | Self::AbiDecode { .. }
-            | Self::Payload { .. }
+            | Self::Payload
             | Self::HistoryShape
-            | Self::WrongKeyKind { .. }
             | Self::KeyNotOwner
             | Self::Signing(_)
-            | Self::UnencodableRecovery { .. } => false,
+            | Self::UnencodableRecovery => false,
         }
     }
 }
@@ -225,7 +257,7 @@ impl From<EvmError> for ChainError {
         match error {
             EvmError::Net(inner) => inner.into(),
             EvmError::Rejected(rejection) => Self::Rejected(rejection),
-            EvmError::Cursor(source) => Self::internal("evm cursor storage", source),
+            EvmError::Cursor(source) => source.into(),
             error @ EvmError::UnreadableState => Self::internal("evm stored state", error),
             EvmError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
@@ -250,9 +282,13 @@ impl From<EvmError> for ChainError {
 
             error @ (EvmError::NotWatched { .. }
             | EvmError::NotOneSource
+            | EvmError::OwnContract
+            | EvmError::DataWithToken { .. }
+            | EvmError::Rescaled
             | EvmError::NotATxid
             | EvmError::NotOurs { .. }
             | EvmError::AlreadyConfirmed { .. }
+            | EvmError::NonceUsed { .. }
             | EvmError::NotAnInteger { .. }
             | EvmError::NotHex { .. }
             | EvmError::IntegerTooWide { .. }
@@ -262,28 +298,25 @@ impl From<EvmError> for ChainError {
             | EvmError::ReplacementUnderpriced { .. }
             | EvmError::WouldFail) => Self::invalid_input(error),
 
-            error @ (EvmError::WrongKeyKind { .. }
-            | EvmError::KeyNotOwner
+            error @ (EvmError::KeyNotOwner
             | EvmError::Signing(_)
-            | EvmError::UnencodableRecovery { .. }) => Self::signing(error),
+            | EvmError::UnencodableRecovery) => Self::signing(error),
 
-            error @ (EvmError::UnwatchedSigner | EvmError::Payload { .. }) => {
+            error @ (EvmError::UnwatchedSigner | EvmError::Payload) => {
                 Self::internal("evm adapter", error)
             }
         }
     }
 }
 
-/// For idempotent reads.
+/// For idempotent reads. The requests are known to be valid, so a refusal of one describes the host.
 pub(crate) fn classify(error: &NetError) -> Outcome {
     match *error {
-        NetError::Rpc { code, ref message, .. } => {
-            if code == GETH_REVERT_CODE || is_revert(message) {
-                Outcome::Fail
-            } else {
-                json_rpc_outcome(code)
-            }
-        }
+        NetError::Rpc { code, ref message, .. } => match code {
+            _ if is_revert(code, message) => Outcome::Fail,
+            -32_602..=-32_600 => Outcome::Skip,
+            _ => Outcome::Rotate,
+        },
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
         | NetError::Protocol { .. }
@@ -300,19 +333,18 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
     }
 }
 
-/// A window complaint or an oversized answer fails at once so the window shrinks, instead of
-/// costing a request per endpoint. OP Labs and `QuickNode` complain with HTTP 413.
+/// For receipts too, since `PublicNode` refuses those with HTTP 403.
 ///
-/// A host that won't serve logs is skipped without a penalty, so it stays up for the balance reads
-/// that follow. Hosts also word limits of their own as invalid params.
+/// A host that won't serve logs, or only fewer blocks of them, is skipped without a penalty, so it
+/// stays up for the balance reads that follow. OP Labs and `QuickNode` complain with HTTP 413.
 pub(crate) fn classify_logs(error: &NetError) -> Outcome {
     match *error {
-        NetError::Rpc { ref message, .. } if is_range_complaint(message) => Outcome::Fail,
-        NetError::Rpc { ref message, .. } if is_log_refusal(message) => Outcome::Skip,
-        NetError::TooLarge { .. } | NetError::Status { status: 413, .. } => Outcome::Fail,
-        NetError::Rpc { code: INVALID_PARAMS_CODE, .. } | NetError::Status { status: 403, .. } => {
+        NetError::Rpc { ref message, .. }
+            if is_range_complaint(message) || is_log_refusal(message) =>
+        {
             Outcome::Skip
         }
+        NetError::TooLarge { .. } | NetError::Status { status: 403 | 413, .. } => Outcome::Skip,
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
         | NetError::Protocol { .. }
@@ -359,7 +391,7 @@ pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
 /// No provider gives this a code. A bare `limit exceeded` doesn't count, because the
 /// BNB Chain data seeds send it for every `eth_getLogs` at any width.
 fn is_range_complaint(message: &str) -> bool {
-    const NEEDLES: [&str; 10] = [
+    const NEEDLES: [&str; 12] = [
         "block range",
         "range is too large",
         "ranges over",
@@ -370,6 +402,9 @@ fn is_range_complaint(message: &str) -> bool {
         "too many results",
         "exceeds max results",
         "up to a 1000 blocks range",
+        // How `jelly_net` words HTTP 413 and an oversized answer.
+        "http 413",
+        "response is larger than",
     ];
     let text = message.to_ascii_lowercase();
     !is_behind_head(&text) && NEEDLES.iter().any(|needle| text.contains(needle))
@@ -390,7 +425,7 @@ fn is_behind_head(lowercase: &str) -> bool {
 }
 
 /// Contracts older than `REVERT` fail on `INVALID` or a bad jump, in geth's or reth's wording.
-fn is_revert(message: &str) -> bool {
+fn is_revert(code: i64, message: &str) -> bool {
     const NEEDLES: [&str; 6] = [
         "execution reverted",
         "gas required exceeds allowance",
@@ -400,12 +435,10 @@ fn is_revert(message: &str) -> bool {
         "evm error: invalidjump",
     ];
     let text = message.to_ascii_lowercase();
-    NEEDLES.iter().any(|needle| text.contains(needle))
+    code == GETH_REVERT_CODE || NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
 const GETH_REVERT_CODE: i64 = 3;
-
-const INVALID_PARAMS_CODE: i64 = -32_602;
 
 #[cfg(test)]
 mod tests {
@@ -462,11 +495,12 @@ mod tests {
     }
 
     #[test]
-    fn the_standard_codes_and_a_revert_stop_a_read_and_anything_else_rotates() {
-        for code in [-32700, -32600, -32601, -32602, 3] {
-            assert_eq!(classify(&rpc(code, "whatever")), Outcome::Fail, "{code}");
+    fn a_revert_stops_a_read_a_refused_request_skips_the_host_and_anything_else_rotates() {
+        assert_eq!(classify(&rpc(3, "whatever")), Outcome::Fail);
+        for code in [-32600, -32601, -32602] {
+            assert_eq!(classify(&rpc(code, "whatever")), Outcome::Skip, "{code}");
         }
-        for code in [-32000, -32005, -32010, -32603, 0] {
+        for code in [-32700, -32000, -32005, -32010, -32603, 0] {
             assert_eq!(classify(&rpc(code, "internal error")), Outcome::Rotate, "{code}");
         }
         assert_eq!(classify(&rpc(-32000, "execution reverted")), Outcome::Fail);
@@ -474,16 +508,16 @@ mod tests {
     }
 
     #[test]
-    fn only_the_log_classifier_stops_the_walk_on_a_window_complaint() {
+    fn only_the_log_classifier_skips_a_host_for_a_window_complaint() {
         let error = rpc(-32005, "query returned more than 10000 results");
         assert_eq!(classify(&error), Outcome::Rotate);
-        assert_eq!(classify_logs(&error), Outcome::Fail);
+        assert_eq!(classify_logs(&error), Outcome::Skip);
     }
 
     #[test]
     fn an_answer_past_the_size_cap_narrows_a_log_window_and_rotates_any_other_read() {
         let oversized = || NetError::TooLarge { endpoint: endpoint(), max_bytes: 1024 };
-        assert_eq!(classify_logs(&oversized()), Outcome::Fail);
+        assert_eq!(classify_logs(&oversized()), Outcome::Skip);
         assert!(EvmError::from_net(Method::GetLogs, oversized()).is_window_too_wide());
 
         assert_eq!(classify(&oversized()), Outcome::Rotate);
@@ -539,9 +573,10 @@ mod tests {
 
     #[test]
     fn a_revert_is_read_from_its_wording() {
-        assert!(is_revert("execution reverted: ERC20: insufficient allowance"));
-        assert!(is_revert("gas required exceeds allowance (30000000)"));
-        assert!(!is_revert("nonce too low"));
+        assert!(is_revert(-32_000, "execution reverted: ERC20: insufficient allowance"));
+        assert!(is_revert(-32_000, "gas required exceeds allowance (30000000)"));
+        assert!(is_revert(3, "VM Exception while processing transaction"), "by its code alone");
+        assert!(!is_revert(-32_000, "nonce too low"));
     }
 
     #[test]
@@ -551,7 +586,7 @@ mod tests {
             EvmError::from_net(Method::GetLogs, refusal()).is_window_too_wide(),
             "the log walk halves its window only for this error"
         );
-        assert_eq!(classify_logs(&refusal()), Outcome::Fail, "so the window shrinks at once");
+        assert_eq!(classify_logs(&refusal()), Outcome::Skip, "another host may serve it");
     }
 
     /// How 48 Club's and Tenderly's public nodes word their own limits.

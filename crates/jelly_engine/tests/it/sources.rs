@@ -4,7 +4,7 @@ use jelly_core::{
 };
 use jelly_engine::{TxEntry, TxQuery, test_util};
 
-use crate::common::{Harness, PASSWORD, detected_so_far, harness, run_pass, secret};
+use crate::common::{Harness, PASSWORD, add_synced_address, detected_so_far, harness, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -18,10 +18,8 @@ async fn wallet(chains: &[ChainId], count: usize) -> (Harness, Vec<Vec<i64>>) {
         test_util::wait_for_pass(&harness.engine, chain, 0).await;
         let mut added = Vec::new();
         for _ in 0..count {
-            let address = harness.engine.add_address(chain, None, None).await;
-            added.push(address.expect("the address is added").id);
+            added.push(add_synced_address(&harness, chain).await.id);
         }
-        run_pass(&harness, chain).await;
         ids.push(added);
     }
     (harness, ids)
@@ -38,11 +36,7 @@ async fn a_send_from_several_addresses_is_signed_by_each_and_recorded_once() {
     let sources = ids[0].clone();
     let prepared = harness.engine.prepare_tx(send(CHAIN, &sources)).await.unwrap();
     assert_eq!(prepared.preview.from.len(), 2);
-    let sent = harness
-        .engine
-        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
-        .await
-        .unwrap();
+    let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await.unwrap();
     assert_eq!(*harness.builder.state(CHAIN).signed_key_counts.lock(), [2]);
 
     let query = TxQuery { txid: Some(sent.value().to_owned()), ..TxQuery::default() };

@@ -2,11 +2,12 @@ use std::slice::from_ref;
 
 use bitcoin::transaction::Version;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, FeeSelection, ScriptKind, TxWarningKind,
-    test_util::{TxRequestBuilder, records},
+    Amount, AssetId, ChainAdapter as _, CursorScope, CursorStore as _, FeeSelection, ScriptKind,
+    TxWarningKind,
+    test_util::{TxRequestBuilder, balances, records},
 };
 use jelly_electrum::Method;
-use jelly_utxo::test_util::{TIP, units};
+use jelly_utxo::test_util::{TIP, cursor_summary, units};
 
 use crate::common::{
     CHANGE_VOUT, DOGECOIN, Harness, Ledger, Setup, Wallet, coinbase_paying, decode, header_vector,
@@ -41,7 +42,7 @@ async fn a_wallet_syncs_through_merge_mined_headers() {
 }
 
 #[tokio::test]
-async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
+async fn the_normal_level_pays_the_recommended_rate_without_asking_for_an_estimate() {
     let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
     harness.serve(Method::EstimateFee, "1.63426479");
     harness.forget_calls();
@@ -55,7 +56,7 @@ async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
     .build();
     let quote = harness.adapter.quote_fee(&request).await.unwrap();
     assert_eq!(quote.custom, Some(FeeSelection::Rate { rate: "1000".to_owned() }));
-    for method in [Method::MempoolInfo, Method::EstimateFee, Method::FeeHistogram] {
+    for method in [Method::EstimateFee, Method::FeeHistogram] {
         assert_eq!(harness.calls(method), 0, "{method}");
     }
 
@@ -87,7 +88,6 @@ async fn a_rate_below_the_recommendation_is_slow_and_below_the_relay_floor_is_re
         "{:?}",
         slow.preview.warnings
     );
-    harness.adapter.pending_tracker().expect("pending").discard(&slow).await.unwrap();
 
     let error = harness
         .adapter
@@ -163,6 +163,34 @@ async fn a_dogecoin_payment_can_be_replaced_at_a_higher_rate() {
     assert!(after.fee >= units(FEE_KOINU), "{}", after.fee);
 }
 
+/// Dogecoin Core's wallet adds 100 koinu/B, ten times what its node asks for.
+#[tokio::test]
+async fn bug_bumping_a_payment_at_the_normal_rate_moves_it_by_a_useful_step() {
+    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
+    let request = harness.request(wallet.theirs.address(), PAYMENT_KOINU, "1000");
+    let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
+    let serve_original = || {
+        harness.queue_transactions(from_ref(&decode(signed.raw.as_bytes())));
+        harness.queue_transactions(from_ref(&wallet.payment));
+    };
+
+    let bump = harness.adapter.fee_bump().expect("dogecoin replaces");
+    serve_original();
+    let quote = bump.quote_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
+    serve_original();
+    let replacement = bump.build_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
+    assert!(replacement.preview.fee >= units(226 * 1_100), "{}", replacement.preview.fee);
+    assert_eq!(quote.fee, replacement.preview.fee);
+    assert!(quote.levels.iter().all(|row| row.fee == quote.fee), "{:?}", quote.levels);
+
+    // The node takes less, so the user can still choose it.
+    let least = FeeSelection::Rate { rate: "1011".to_owned() };
+    serve_original();
+    let replacement = bump.build_bump(&signed.txid, &least).await.unwrap();
+    assert!(replacement.preview.fee < units(226 * 1_020), "{}", replacement.preview.fee);
+}
+
 #[tokio::test]
 async fn a_coinbase_output_waits_two_hundred_forty_blocks() {
     for (confirmations, is_spendable) in [(150u32, false), (239, false), (240, true)] {
@@ -186,8 +214,34 @@ async fn a_coinbase_output_waits_two_hundred_forty_blocks() {
             Ok(_) => assert!(is_spendable, "{confirmations}"),
             Err(error) => {
                 assert!(!is_spendable, "{confirmations}: {error}");
-                assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
+                assert!(error.to_string().contains("more block"), "{error}");
             }
         }
+    }
+}
+
+/// A float holds no odd number of koinu above 2^53, about 90 million DOGE.
+#[tokio::test]
+async fn an_amount_above_what_a_float_holds_stays_exact() {
+    for funded in [9_007_199_254_740_993, 999_999_999_999_999_999] {
+        let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[funded]).await;
+        harness.sync().await.unwrap();
+        let reported = balances(&harness.drain()).last().map(|(_, _, balance)| *balance);
+        assert_eq!(reported, Some(units(funded)));
+        let scope = CursorScope::Address(7);
+        let cursor = harness.cursors.load_scan(scope, DOGECOIN.scan_stream).await.unwrap().unwrap();
+        assert_eq!(cursor.with_bytes(cursor_summary), Some((units(funded), 1)));
+
+        let paid = funded - 500_000_001;
+        let unsigned = harness
+            .adapter
+            .build_tx(&harness.request(wallet.theirs.address(), paid, "1000"))
+            .await
+            .unwrap();
+        assert_eq!(unsigned.preview.amount, units(paid));
+        let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
+        let outputs: Vec<u64> =
+            decode(signed.raw.as_bytes()).output.iter().map(|txout| txout.value.to_sat()).collect();
+        assert_eq!(outputs, [paid, 500_000_001 - FEE_KOINU]);
     }
 }

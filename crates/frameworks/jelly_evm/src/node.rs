@@ -1,21 +1,34 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{Bytes, U256};
 use async_trait::async_trait;
-use jelly_core::EndpointLabel;
-use jelly_net::{HttpEndpoint, JsonRpcBatch, JsonRpcRequest, NetError, Outcome, Pool};
+use jelly_core::{Clock, Deadline, EndpointLabel};
+use jelly_net::{
+    BestAnswer, Endpoint, HttpEndpoint, JsonRpcBatch, JsonRpcRequest, NetError, Outcome, Pool,
+    Standing,
+};
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::{RawValue, to_raw_value};
 
+use crate::abi::{self, MULTICALL3};
+use crate::broadcast::BroadcastRefusal;
 use crate::error::{self, EvmError};
 use crate::method::Method;
 use crate::params::EvmParams;
-use crate::rpc::{FeeHistory, KnownTx, LogEntry, Receipt};
+use crate::rpc::{BlockHead, CallObject, FeeHistory, KnownTx, LogEntry, Receipt};
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Every supported network makes blocks far faster than this.
+const MAX_TIP_AGE_SECS: u64 = 120;
+
+const STUCK_FOR: Duration = Duration::from_mins(10);
 
 #[derive(Debug)]
 pub struct RpcCall {
@@ -23,13 +36,14 @@ pub struct RpcCall {
     params: Box<RawValue>,
     least_height: u64,
     can_be_unknown: bool,
+    should_exist: bool,
 }
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("every parameter list this crate sends is json");
-        Self { method, params, least_height: 0, can_be_unknown: false }
+        Self { method, params, least_height: 0, can_be_unknown: false, should_exist: false }
     }
 
     /// A node short of `least` is passed over. Asked first in a batch, this bounds what the calls
@@ -42,6 +56,12 @@ impl RpcCall {
     #[must_use]
     pub(crate) fn or_unknown(self) -> Self {
         Self { can_be_unknown: true, ..self }
+    }
+
+    /// For what some node must have, so one that answers null is passed over.
+    #[must_use]
+    pub(crate) fn that_exists(self) -> Self {
+        Self { should_exist: true, ..self }
     }
 
     pub const fn method(&self) -> Method {
@@ -64,10 +84,13 @@ impl RpcCall {
             | Method::EstimateGas => reads::<U256>(answer),
             Method::BlockNumber => height_of(answer).is_some(),
             Method::Call => reads::<Bytes>(answer),
-            Method::FeeHistory => reads::<FeeHistory>(answer),
+            // Geth leaves out the base fees when it has no blocks to report.
+            Method::FeeHistory => serde_json::from_str::<FeeHistory>(answer.get())
+                .is_ok_and(|history| !history.base_fee_per_gas.is_empty()),
             Method::GetLogs => reads::<Vec<LogEntry>>(answer),
             Method::GetTransactionReceipt => reads::<Option<Receipt>>(answer),
             Method::GetTransactionByHash => reads::<Option<KnownTx>>(answer),
+            Method::GetBlockByNumber => reads::<Option<BlockHead>>(answer),
             // The node has the bytes by now, whatever it answers.
             Method::SendRawTransaction => true,
         }
@@ -86,6 +109,9 @@ impl RpcCall {
         if is_behind {
             let detail = "it has not reached the block this request needs";
             return Err(NetError::passed_over(endpoint, detail));
+        }
+        if self.should_exist && answer.get() == RawValue::NULL.get() {
+            return Err(NetError::set_aside(endpoint, "it no longer has what this request needs"));
         }
         Ok(answer)
     }
@@ -151,29 +177,77 @@ pub trait EvmNode: Send + Sync + fmt::Debug {
 #[derive(Debug)]
 pub struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
+    clock: Arc<dyn Clock>,
+    /// Endpoints whose newest block was old, and when to stop asking them last.
+    stuck_until: Mutex<HashMap<EndpointLabel, Deadline>>,
 }
 
 impl PooledNode {
-    pub fn new(params: &EvmParams, pool: Arc<Pool<HttpEndpoint>>) -> Result<Self, EvmError> {
+    pub fn new(
+        params: &EvmParams,
+        pool: Arc<Pool<HttpEndpoint>>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, EvmError> {
         let chain = pool.chain();
         if chain != params.chain {
             return Err(EvmError::ForeignChain { chain });
         }
-        Ok(Self { pool })
+        Ok(Self { pool, clock, stuck_until: Mutex::default() })
+    }
+
+    /// An endpoint stuck on an old block goes on answering, and keeps what is sent to it from every
+    /// other node, so it is asked last.
+    fn standing(&self, endpoint: &Endpoint) -> Standing {
+        let until = self.stuck_until.lock().get(endpoint.label()).copied();
+        let is_stuck = until.is_some_and(|until| !until.is_expired(self.clock.as_ref()));
+        if is_stuck { Standing::Fallback } else { Standing::Preferred }
+    }
+
+    /// The height of the first endpoint with a recent block, or the newest of the old ones.
+    async fn tip(&self, height: &RpcCall) -> Result<Answered, EvmError> {
+        let block_time = RpcCall::new(
+            Method::Call,
+            &(CallObject::read(MULTICALL3, abi::block_time_calldata()), BlockNumberOrTag::Latest),
+        );
+        let batch = JsonRpcBatch::new(&[document(1, height)?, document(2, &block_time)?]);
+        let now_secs = u64::try_from(self.clock.now_secs().unwrap_or(0)).unwrap_or(0);
+        let best = BestAnswer::default();
+        let run = async |endpoint: Arc<HttpEndpoint>| {
+            let answers = endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?;
+            let [answer, time] = answers.try_into().expect("`jelly_net` checks the length");
+            let answer = height.checked(endpoint.label(), answer?)?;
+            let answered = Answered::new(endpoint.label().clone(), vec![answer]);
+            let time = time.ok().and_then(|time| {
+                let returned: Bytes = serde_json::from_str(time.get()).ok()?;
+                abi::decode_block_time(&returned)
+            });
+            let is_old = |time: &u64| now_secs.saturating_sub(*time) > MAX_TIP_AGE_SECS;
+            let Some(time) = time.filter(is_old) else { return Ok(answered) };
+            let until = self.clock.deadline_in(STUCK_FOR);
+            self.stuck_until.lock().insert(endpoint.label().clone(), until);
+            Err(best.set_aside(endpoint.label(), time, answered))
+        };
+        let method = height.method();
+        let standing = |endpoint: &Endpoint| self.standing(endpoint);
+        let answered = self.pool.call_ranked(method.as_str(), classify_batch, standing, run).await;
+        let answered = best.settle(answered).map_err(|error| EvmError::from_net(method, error))?;
+        // With every block old, the other reads go to the endpoint with the newest one too.
+        self.stuck_until.lock().remove(answered.endpoint());
+        Ok(answered)
     }
 
     const fn classifier(method: Method) -> fn(&NetError) -> Outcome {
         match method {
-            Method::GetLogs => error::classify_logs,
+            Method::GetLogs | Method::GetTransactionReceipt => error::classify_logs,
             Method::SendRawTransaction => error::classify_broadcast,
             Method::ChainId
             | Method::BlockNumber
+            | Method::GetBlockByNumber
             | Method::GetBalance
             | Method::GetTransactionCount
             | Method::Call
             | Method::EstimateGas
             | Method::FeeHistory
-            | Method::GetTransactionReceipt
             | Method::GetTransactionByHash => error::classify,
         }
     }
@@ -185,14 +259,27 @@ impl PooledNode {
         let run = move |endpoint: Arc<HttpEndpoint>| {
             let request = request.clone();
             async move {
-                let result = endpoint.rpc::<Box<RawValue>>(&request, REQUEST_TIMEOUT).await?;
-                let result = call.checked(endpoint.label(), result)?;
+                let answer = endpoint.rpc::<Box<RawValue>>(&request, REQUEST_TIMEOUT).await;
+                // A host over its limit never passed the bytes on, so another may take them.
+                // Solana's nodes answer the same code when behind, so `jelly_net` leaves it.
+                if let Err(NetError::Rpc { endpoint, code: -32_005 | -32_097, message }) = &answer
+                    && method == Method::SendRawTransaction
+                    && BroadcastRefusal::classify(message) == BroadcastRefusal::Unclassified
+                {
+                    return Err(NetError::rate_limited(endpoint));
+                }
+                let result = call.checked(endpoint.label(), answer?)?;
                 Ok(Answered::new(endpoint.label().clone(), vec![result]))
             }
         };
+        let standing = |endpoint: &Endpoint| self.standing(endpoint);
         let answered = match attempts {
-            Attempts::UntilAnswered => self.pool.call(method.as_str(), classify, run).await,
-            Attempts::Once => self.pool.broadcast_once(method.as_str(), classify, run).await,
+            Attempts::UntilAnswered => {
+                self.pool.call_ranked(method.as_str(), classify, standing, run).await
+            }
+            Attempts::Once => {
+                self.pool.broadcast_once_ranked(method.as_str(), classify, standing, run).await
+            }
         };
         answered.map_err(|error| EvmError::from_net(method, error))
     }
@@ -207,6 +294,9 @@ enum Attempts {
 #[async_trait]
 impl EvmNode for PooledNode {
     async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        if call.method() == Method::BlockNumber {
+            return self.tip(call).await;
+        }
         self.one(call, Attempts::UntilAnswered).await
     }
 
@@ -221,11 +311,14 @@ impl EvmNode for PooledNode {
         let is_log_read = calls.iter().any(|call| call.method() == Method::GetLogs);
         let (method, classify): (Method, fn(&NetError) -> Outcome) = if is_log_read {
             (Method::GetLogs, error::classify_logs)
+        } else if calls.iter().any(|call| call.method() == Method::GetTransactionReceipt) {
+            (Method::GetTransactionReceipt, error::classify_logs)
         } else {
             (calls[0].method(), classify_batch)
         };
+        let standing = |endpoint: &Endpoint| self.standing(endpoint);
         self.pool
-            .call(method.as_str(), classify, move |endpoint: Arc<HttpEndpoint>| {
+            .call_ranked(method.as_str(), classify, standing, move |endpoint: Arc<HttpEndpoint>| {
                 let batch = batch.clone();
                 async move {
                     let answers = endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?;
@@ -267,13 +360,17 @@ fn results_of(
         .collect()
 }
 
-/// Nodes cap the gas of a call differently, so an aggregate one can't finish another may, and
-/// neither is at fault.
+/// Nodes cap the gas of a call differently, so an aggregate one can't finish another may. Behind a
+/// gateway, a node can lack a block that the one beside it has. None of them is at fault.
 fn classify_batch(error: &NetError) -> Outcome {
-    if let NetError::Rpc { message, .. } = error
-        && message.to_ascii_lowercase().contains("out of gas")
-    {
-        return Outcome::Skip;
+    if let NetError::Rpc { message, .. } = error {
+        let text = message.to_ascii_lowercase();
+        if ["out of gas", "header not found", "block not found", "unsupported block number"]
+            .iter()
+            .any(|needle| text.contains(needle))
+        {
+            return Outcome::Skip;
+        }
     }
     error::classify(error)
 }
@@ -284,11 +381,28 @@ fn document(id: u64, call: &RpcCall) -> Result<JsonRpcRequest, EvmError> {
 
 #[cfg(test)]
 mod tests {
-    use alloy::eips::BlockNumberOrTag;
     use alloy::primitives::B256;
-    use jelly_core::test_util::endpoint;
+    use jelly_core::{SystemClock, Transport, test_util::endpoint};
+    use jelly_net::test_util::{LoopbackHttp, http_pool};
 
     use super::*;
+    use crate::fixtures::ETHEREUM;
+
+    #[tokio::test]
+    async fn bug_a_broadcast_one_host_limits_goes_to_the_next() {
+        for code in [-32_005, -32_097] {
+            let limited = LoopbackHttp::json_rpc(move |_, _| Err((code, "limit exceeded")));
+            let taking = LoopbackHttp::json_rpc(|_, _| Ok(B256::ZERO.to_string().into()));
+            let (limited, taking) = (limited.await.unwrap(), taking.await.unwrap());
+            let urls = [limited.url(), taking.url()];
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+            let pool = http_pool(ETHEREUM.chain, Transport::HttpJsonrpc, Arc::clone(&clock), &urls);
+            let node = PooledNode::new(&ETHEREUM, pool, clock).unwrap();
+            let send = RpcCall::new(Method::SendRawTransaction, &("0x02",));
+            let sent = node.broadcast(&send).await;
+            assert!(sent.is_ok(), "{code}: the second host takes it: {sent:?}");
+        }
+    }
 
     #[test]
     fn a_call_serializes_its_parameter_list_once_and_keeps_its_method() {
@@ -326,6 +440,28 @@ mod tests {
             let answer = read(unreadable);
             assert!(matches!(answer, Err(NetError::Protocol { .. })), "{unreadable}: {answer:?}");
         }
+    }
+
+    /// Geth leaves out the base fees when it has no blocks to report.
+    #[test]
+    fn bug_a_fee_history_without_a_base_fee_is_no_price() {
+        let call = RpcCall::new(Method::FeeHistory, &[(); 0]);
+        for body in [
+            r#"{"oldestBlock":"0x0","gasUsedRatio":null}"#,
+            r#"{"oldestBlock":"0x0","gasUsedRatio":null,"baseFeePerGas":null}"#,
+            r#"{"oldestBlock":"0x0","gasUsedRatio":[],"baseFeePerGas":[]}"#,
+        ] {
+            let answer = RawValue::from_string(body.to_owned()).expect("valid json");
+            let checked = call.checked(&endpoint(), answer);
+            assert!(matches!(checked, Err(NetError::Protocol { .. })), "{body}: {checked:?}");
+        }
+    }
+
+    #[test]
+    fn an_arbitrum_node_short_of_the_block_a_balance_is_read_at_is_not_at_fault() {
+        let message = String::from("unsupported block number 401234567");
+        let error = NetError::Rpc { endpoint: endpoint(), code: -32_000, message };
+        assert_eq!(classify_batch(&error), Outcome::Skip);
     }
 
     fn answered(results: &[&str]) -> Answered {

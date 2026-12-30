@@ -28,15 +28,16 @@ const CORE_REFUSALS: &[(&str, RejectionKind, RetryPolicy)] = &[
     ("bad-txns-inputs-missingorspent", RejectionKind::MissingOrSpent, RetryPolicy::DidNotLand),
     ("missing-inputs", RejectionKind::MissingOrSpent, RetryPolicy::DidNotLand),
     ("missing inputs", RejectionKind::MissingOrSpent, RetryPolicy::DidNotLand),
+    ("inputs missing or spent", RejectionKind::MissingOrSpent, RetryPolicy::DidNotLand),
     ("bad-txns-inputs-spent", RejectionKind::MissingOrSpent, RetryPolicy::DidNotLand),
     ("txn-mempool-conflict", RejectionKind::DoubleSpend, RetryPolicy::TryAnotherEndpoint),
     ("replacement-adds-unconfirmed", RejectionKind::DoubleSpend, RetryPolicy::DidNotLand),
     ("too-long-mempool-chain", RejectionKind::TooLongMempoolChain, RetryPolicy::DidNotLand),
     ("too-large-cluster", RejectionKind::TooLongMempoolChain, RetryPolicy::DidNotLand),
     ("dust", RejectionKind::Dust, RetryPolicy::FinalEverywhere),
-    ("non-bip68-final", RejectionKind::StaleReference, RetryPolicy::DidNotLand),
-    ("bad-txns-nonfinal", RejectionKind::StaleReference, RetryPolicy::DidNotLand),
-    ("non-final", RejectionKind::StaleReference, RetryPolicy::DidNotLand),
+    ("non-bip68-final", RejectionKind::NotYetFinal, RetryPolicy::DidNotLand),
+    ("bad-txns-nonfinal", RejectionKind::NotYetFinal, RetryPolicy::DidNotLand),
+    ("non-final", RejectionKind::NotYetFinal, RetryPolicy::DidNotLand),
     (
         "mandatory-script-verify-flag-failed",
         RejectionKind::Unclassified,
@@ -50,14 +51,21 @@ const CORE_REFUSALS: &[(&str, RejectionKind, RetryPolicy)] = &[
     ),
     ("block-script-verify-flag-failed", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("scriptsig-not-pushonly", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("scriptsig-size", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("bad-txns-nonstandard-inputs", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("bad-witness-nonstandard", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("bad-txns-too-many-sigops", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("bad-txns-inputs-duplicate", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("bad-txns-vin-empty", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("bad-txns-vout-empty", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("bad-txns-txouttotal-toolarge", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("bad-txns-inputvalues-outofrange", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("tx decode failed", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+    ("bad-txns-spends-conflicting-tx", RejectionKind::Unclassified, RetryPolicy::DidNotLand),
     ("bad-txns-oversize", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("tx-size", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("bad-txns-in-belowout", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
-    (
-        "bad-txns-premature-spend-of-coinbase",
-        RejectionKind::Unclassified,
-        RetryPolicy::FinalEverywhere,
-    ),
+    ("bad-txns-premature-spend", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("bad-txns-fee-outofrange", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("bad-txns-vout-negative", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("bad-txns-vout-toolarge", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
@@ -65,6 +73,9 @@ const CORE_REFUSALS: &[(&str, RejectionKind, RetryPolicy)] = &[
     ("max-fee-exceeded", RejectionKind::Unclassified, RetryPolicy::TryAnotherEndpoint),
     ("fee exceeds maximum", RejectionKind::Unclassified, RetryPolicy::TryAnotherEndpoint),
 ];
+
+/// What `ElectrumX` and Fulcrum put before the node's reason.
+const PREAMBLE: &str = "the transaction was rejected by network rules.";
 
 const UNEXPLAINED: &str = "the node refused the transaction and gave no reason";
 
@@ -95,7 +106,20 @@ pub(crate) fn classify_rejection(message: &str) -> Rejection {
             return Rejection::new(*kind, *retry, detail);
         }
     }
-    Rejection::new(RejectionKind::Unclassified, RetryPolicy::TryAnotherEndpoint, detail)
+    let retry = if is_bare_refusal(&lower) {
+        RetryPolicy::FinalEverywhere
+    } else {
+        RetryPolicy::TryAnotherEndpoint
+    };
+    Rejection::new(RejectionKind::Unclassified, retry, detail)
+}
+
+/// Two of Core's reasons are plain words, so only a whole message means one. Dogecoin Core puts a
+/// numeric code first, as in `64: version`.
+fn is_bare_refusal(message: &str) -> bool {
+    let reason = message.strip_prefix(PREAMBLE).unwrap_or(message);
+    let code = |letter: char| letter.is_ascii_digit() || matches!(letter, ' ' | ':');
+    matches!(reason.trim_start_matches(code), "version" | "scriptpubkey")
 }
 
 /// Drops the transaction hex `ElectrumX` echoes back.
@@ -118,6 +142,7 @@ mod tests {
     #[derive(Deserialize)]
     struct Vector {
         cases: Vec<Case>,
+        known_elsewhere: Vec<Case>,
         echoed: Echoed,
     }
 
@@ -156,8 +181,9 @@ mod tests {
     fn every_recorded_refusal_classifies_as_recorded() {
         let vector: Vector = serde_json::from_str(REJECT_MESSAGES).expect("the vector parses");
         for (needle, _, _) in CORE_REFUSALS {
+            let mut recorded = vector.cases.iter().chain(&vector.known_elsewhere);
             assert!(
-                vector.cases.iter().any(|case| case.message.to_ascii_lowercase().contains(needle)),
+                recorded.any(|case| case.message.to_ascii_lowercase().contains(needle)),
                 "no recorded refusal carries {needle}"
             );
         }
@@ -166,6 +192,27 @@ mod tests {
             let rejection = classify_rejection(&case.message);
             assert_eq!(rejection.kind, case.kind, "{}", case.message);
             assert_eq!(rejection.retry, case.retry, "{}", case.message);
+        }
+    }
+
+    #[test]
+    fn bug_every_refusal_other_wallets_know_gets_a_deliberate_answer() {
+        let vector: Vector = serde_json::from_str(REJECT_MESSAGES).expect("the vector parses");
+        assert_eq!(vector.known_elsewhere.len(), 67);
+        for case in &vector.known_elsewhere {
+            let reason = &case.message;
+            for message in [
+                reason.clone(),
+                format!("the transaction was rejected by network rules.\n\n{reason}\n[0200000001]"),
+                format!("the transaction was rejected by network rules.\n\n64: {reason}"),
+            ] {
+                let Rejection { kind, retry, .. } = classify_rejection(&message);
+                assert_eq!((kind, retry), (case.kind, case.retry), "{message:?}");
+            }
+        }
+        for message in ["unsupported client version", "bad scriptpubkey", "version 3 parent"] {
+            let retry = classify_rejection(message).retry;
+            assert_eq!(retry, RetryPolicy::TryAnotherEndpoint, "a server's own words: {message}");
         }
     }
 

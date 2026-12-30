@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
@@ -16,7 +17,7 @@ use jelly_core::{
 use jelly_net::{Pool, WsClient, WsSubscription};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::timeout;
+use tokio::time::sleep;
 
 use self::draft::Draft;
 use crate::client::EvmClient;
@@ -30,6 +31,9 @@ use crate::sync::{self, Carried, PassInputs};
 use crate::token::TokenTable;
 use crate::watched::{self, Watched};
 use crate::{address, send, sent_set, sign};
+
+/// How soon a pass looks for a send just made, on a network that mines faster than passes run.
+const EARLY_LOOK: Duration = Duration::from_secs(2);
 
 pub struct EvmAdapter {
     params: &'static EvmParams,
@@ -49,6 +53,7 @@ pub struct EvmAdapter {
     /// Keeps a slow write of an older sent set from overwriting a newer one.
     writing: AsyncMutex<()>,
     is_blocked: AtomicBool,
+    is_hurried: AtomicBool,
 }
 
 impl fmt::Debug for EvmAdapter {
@@ -119,11 +124,10 @@ impl EvmAdapter {
             return Ok(());
         }
         let cursors = self.cursors.as_ref();
-        // Read only to prove they still decode.
-        sync::load_cursors(cursors, &missing)
+        let scans = sync::load_cursors(cursors, &missing)
             .await
             .inspect_err(|error| self.block_if_unreadable(error))?;
-        let restored = sent_set::load(cursors, self.params.chain, watched, &missing)
+        let restored = sent_set::load(cursors, self.params.chain, watched, &missing, &scans)
             .await
             .inspect_err(|error| self.block_if_unreadable(error))?;
         self.ledger.lock().restore(restored);
@@ -203,6 +207,7 @@ impl EvmAdapterBuilder {
             building: AsyncMutex::new(()),
             writing: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
+            is_hurried: AtomicBool::new(false),
         }
     }
 }
@@ -229,8 +234,10 @@ impl ChainAdapter for EvmAdapter {
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut carried = self.pass.lock().await;
         self.ensure_readable()?;
+        if self.is_hurried.swap(false, Ordering::AcqRel) {
+            carried.hurry();
+        }
         let watched = self.watch_set();
-        let cutoff = deadline.cutoff(self.clock.as_ref());
         let inputs = PassInputs {
             params: self.params,
             config: &self.config,
@@ -244,18 +251,24 @@ impl ChainAdapter for EvmAdapter {
             events,
             deadline,
         };
-        let running = sync::run(&inputs, &watched, &mut carried);
-        let Ok(progress) = timeout(cutoff, running).await else {
-            return Err(ChainError::endpoints_down(
-                self.params.chain,
-                "a sync pass inside its deadline",
-                Vec::new(),
-            ));
-        };
+        let progress = sync::run(&inputs, &watched, &mut carried).await;
         Ok(progress.inspect_err(|error| self.block_if_unreadable(error))?)
     }
 
+    fn hurry(&self) {
+        self.is_hurried.store(true, Ordering::Release);
+    }
+
     async fn wait_activity(&self) {
+        if self.pass.lock().await.is_behind {
+            return;
+        }
+        if Duration::from_millis(self.params.block_millis) < self.params.watch_floor
+            && self.clock.now_secs().is_ok_and(|now| self.ledger.lock().has_fresh_send(now))
+        {
+            sleep(EARLY_LOOK).await;
+            return;
+        }
         let Some(pushes) = self.pushes.as_ref() else {
             pending::<()>().await;
             return;
@@ -284,7 +297,7 @@ impl ChainAdapter for EvmAdapter {
         if !self.watch_set().iter().any(|entry| entry.owner == payload.intent().from) {
             return Err(EvmError::UnwatchedSigner.into());
         }
-        let envelope = sign::sign(&payload, key)?;
+        let envelope = sign::sign(payload, key)?;
         let signed = SignedTx {
             raw: RawTx::from_bytes(envelope.raw.to_vec()),
             txid: TxId::new(self.params.chain, envelope.txid.to_string()),
@@ -318,15 +331,16 @@ impl ChainAdapter for EvmAdapter {
             });
         }
 
-        match send::deliver(&self.client, tx).await {
-            Ok(id) => Ok(id),
-            Err(EvmError::Rejected(rejection)) => {
+        match send::deliver(&self.client, tx, txid).await {
+            Ok(()) => Ok(tx.txid.clone()),
+            Err(refused) => {
+                let is_absent = matches!(&refused, EvmError::Net(error) if error.is_unsent())
+                    || matches!(&refused, EvmError::Rejected(rejection) if rejection.retry.proves_absent());
                 let released = {
                     let mut ledger = self.ledger.lock();
                     let entry = ledger.entry(txid).cloned();
-                    entry.filter(|_| ledger.release_refused(txid, rejection.retry))
+                    entry.filter(|_| is_absent && ledger.release_only_attempt(txid))
                 };
-                let refused = EvmError::Rejected(rejection);
                 let Some(released) = released else {
                     return Err(ChainError::unresolved(refused));
                 };
@@ -338,7 +352,6 @@ impl ChainAdapter for EvmAdapter {
                 }
                 Err(refused.into())
             }
-            Err(other) => Err(ChainError::unresolved(other)),
         }
     }
 

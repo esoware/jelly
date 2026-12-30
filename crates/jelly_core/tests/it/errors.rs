@@ -4,7 +4,7 @@ use std::io;
 
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, ErrorCode, PendingTxId, Rejection,
-    RejectionKind, RetryPolicy,
+    RejectionKind, RetryPolicy, TxId,
 };
 
 fn chain_errors() -> Vec<(ChainError, ErrorCode)> {
@@ -60,10 +60,21 @@ fn core_errors() -> Vec<(CoreError, ErrorCode)> {
             CoreError::UnknownPendingTx(PendingTxId::from_bytes([0; PendingTxId::LEN])),
             ErrorCode::UnknownPendingTx,
         ),
+        (
+            CoreError::Unresolved {
+                txid: TxId::new(ChainId::Bitcoin, "ab"),
+                source: Box::new(ChainError::rpc("no answer")),
+            },
+            ErrorCode::Unresolved,
+        ),
         (CoreError::RebuildRequired, ErrorCode::RebuildRequired),
         (CoreError::AddressMismatch { address_id: 3 }, ErrorCode::AddressMismatch),
         (CoreError::storage("open", io::Error::other("disk")), ErrorCode::Storage),
         (CoreError::keychain("read", io::Error::other("locked")), ErrorCode::Keychain),
+        (CoreError::VaultMissing("gone".into()), ErrorCode::VaultMissing),
+        (CoreError::VaultUnreadable("damaged".into()), ErrorCode::VaultUnreadable),
+        (CoreError::VaultTooNew("version 4".into()), ErrorCode::VaultTooNew),
+        (CoreError::MasterKeyMissing("no entry".into()), ErrorCode::MasterKeyMissing),
         (CoreError::internal_without_source("a bug"), ErrorCode::Internal),
         (CoreError::internal("a bug with a cause", io::Error::other("disk")), ErrorCode::Internal),
     ]
@@ -98,7 +109,15 @@ fn a_chain_error_keeps_its_code_when_it_becomes_a_core_error() {
     for (error, expected) in chain_errors() {
         let wrapped = CoreError::from(error);
         assert_eq!(wrapped.code(), expected, "{wrapped}");
+        assert_eq!(ChainError::from(wrapped).code(), expected, "and back again");
     }
+}
+
+#[test]
+fn only_a_storage_failure_stays_one_when_an_adapter_reports_it() {
+    let storage = CoreError::storage("open", io::Error::other("disk"));
+    assert_eq!(ChainError::from(storage).code(), ErrorCode::Storage);
+    assert_eq!(ChainError::from(CoreError::Locked).code(), ErrorCode::Internal);
 }
 
 #[test]

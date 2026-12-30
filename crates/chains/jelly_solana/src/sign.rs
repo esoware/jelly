@@ -1,4 +1,4 @@
-use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId};
+use jelly_core::{KeyMaterial, RawTx, SignedTx, TxId};
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
@@ -18,21 +18,14 @@ pub(crate) const SIGNATURE_OVERHEAD_BYTES: usize = 65;
 /// Ed25519 is deterministic, so re-signing a payload yields the same transaction, not a
 /// second one.
 pub(crate) fn sign(payload: &SolanaPayload, key: &KeyMaterial) -> Result<SignedTx, SolanaError> {
-    if key.kind() != KeyKind::Ed25519Seed {
-        return Err(SolanaError::WrongKeyKind { got: key.kind() });
-    }
-    let required = payload.signatures_required();
-    if required != 1 {
-        return Err(SolanaError::SignerCount { required });
-    }
     let signer = Ed25519Key::try_from(key).map_err(SolanaError::Signing)?;
-    if Pubkey::from(signer.public_bytes()) != payload.payer() {
+    if Pubkey::from(signer.public_bytes()) != payload.payer {
         return Err(SolanaError::KeyNotOwner);
     }
-    let signature = Signature::from(signer.sign(payload.message_bytes()));
+    let signature = Signature::from(signer.sign(&payload.message_bytes));
 
     let transaction =
-        VersionedTransaction { signatures: vec![signature], message: payload.message().clone() };
+        VersionedTransaction { signatures: vec![signature], message: payload.message.clone() };
     let raw = wincode::serialize(&transaction).expect("a transaction serializes into a vec");
     check_size(raw.len())?;
     Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: TxId::new(CHAIN, signature.to_string()) })
@@ -54,11 +47,15 @@ pub(crate) const fn signed_size(message_bytes: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::KeyError;
+    use jelly_core::{KeyError, KeyKind};
     use serde::Deserialize;
+    use solana_hash::Hash;
+    use solana_message::{Message, VersionedMessage};
+    use solana_system_interface::instruction::transfer;
     use zeroize::Zeroizing;
 
     use super::*;
+    use crate::config::NATIVE;
 
     /// Produced by an implementation this crate doesn't link.
     const VECTORS: &str = include_str!("../tests/vectors/signing.json");
@@ -66,6 +63,15 @@ mod tests {
     #[derive(Debug, Deserialize)]
     struct Vectors {
         cases: Vec<Case>,
+        transfer: Transfer,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Transfer {
+        secret: String,
+        recipient: String,
+        lamports: u64,
+        encoded: String,
     }
 
     #[derive(Debug, Deserialize)]
@@ -95,6 +101,32 @@ mod tests {
             assert_eq!(pubkey.to_string(), case.pubkey, "{}", case.name);
             assert_eq!(signature.to_string(), case.signature, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn a_signed_transfer_matches_the_published_bytes() {
+        let vectors: Vectors = serde_json::from_str(VECTORS).expect("the vector file parses");
+        let Transfer { secret, recipient, lamports, encoded } = vectors.transfer;
+        let seed_bytes = bs58::decode(secret).into_vec().expect("the secret is base58");
+        let key = seed_key(&seed_bytes);
+        let payer = Pubkey::from(Ed25519Key::try_from(&key).expect("a key").public_bytes());
+        let to: Pubkey = recipient.parse().expect("the recipient is an address");
+        let instruction = transfer(&payer, &to, lamports);
+        let message = Message::new_with_blockhash(&[instruction], Some(&payer), &Hash::default());
+        let message = VersionedMessage::Legacy(message);
+        let payload = SolanaPayload {
+            message_bytes: message.serialize(),
+            message,
+            payer,
+            expiry_height: 150,
+            asset: NATIVE,
+            amount: lamports,
+            recipient,
+        };
+
+        let signed = sign(&payload, &key).expect("the payer signs");
+        assert_eq!(bs58::encode(signed.raw.as_bytes()).into_string(), encoded);
+        assert_eq!(signed.raw.as_bytes().len(), signed_size(payload.message_bytes.len()));
     }
 
     #[test]

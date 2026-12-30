@@ -113,8 +113,9 @@ pub(crate) struct ScanCursor {
     pub(crate) native_since: Option<u64>,
     /// Oldest first, and only those no transaction has named yet.
     pub(crate) placeholders: Vec<Placeholder>,
-    /// Asset keys of the tokens the user added whose transfers the frontiers cover. A key names
-    /// the scale, and a token added again at another one is a new asset with no records.
+    /// Asset keys of the tokens the frontiers cover that the user added or that were listed after
+    /// 0.5.0. A key names the scale, and a token added again at another one is a new asset with no
+    /// records.
     pub(crate) custom_tokens: Vec<String>,
     pub(crate) newest: Vec<Newest>,
     /// Native transactions `native_balance` already counts that the next indexed read lists again.
@@ -198,6 +199,15 @@ impl ScanCursor {
         })
     }
 
+    /// Reads the whole history again. The judged balance stays, and so do the placeholders, which
+    /// the transactions found again have to replace.
+    pub(crate) const fn rewind(&mut self) {
+        self.forward_to = None;
+        self.backfill_from = None;
+        self.is_indexed = false;
+        self.has_been_unused = false;
+    }
+
     /// Reads the whole history again when `custom_tokens` holds one its earlier reads passed
     /// over. The judged balance stays, since only native coin is judged.
     ///
@@ -205,10 +215,7 @@ impl ScanCursor {
     /// service lists those, so a log walk doesn't start over.
     pub(crate) fn cover(&mut self, custom_tokens: &[String]) {
         if custom_tokens.iter().any(|token| !self.custom_tokens.contains(token)) {
-            self.forward_to = None;
-            self.backfill_from = None;
-            self.is_indexed = false;
-            self.has_been_unused = false;
+            self.rewind();
         } else if custom_tokens.len() < self.custom_tokens.len() {
             self.is_indexed = false;
         }
@@ -433,6 +440,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rewound_cursor_forgets_only_how_far_it_read() {
+        let mut cursor = ScanCursor {
+            native_balance: Some(5),
+            native_nonce: Some(2),
+            settled_through: 18_000_000,
+            native_since: Some(17_000_000),
+            custom_tokens: vec![String::from("first")],
+            ..ScanCursor::default()
+        };
+        cursor.remember(Placeholder { from: 1, at: 2, is_incoming: true, wei: 5 });
+        let unread = cursor.clone();
+        indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
+        cursor.rewind();
+        assert_eq!(cursor, unread);
+    }
+
+    #[test]
     fn a_frontier_past_the_chain_is_forgotten_and_the_backfill_goes_on() {
         let mut cursor = ScanCursor::default();
         cursor.apply(Window { from: 700, to: 9_000, frontier: Frontier::Forward });
@@ -479,6 +503,15 @@ mod tests {
         assert_eq!(cursor.forward_to, Some(9));
         assert!(!cursor.is_indexed);
         assert!(!cursor.has_been_unused);
+    }
+
+    #[test]
+    fn an_address_version_0_5_0_marked_as_unused_keeps_its_mark() {
+        let stored = br#"{"version":1,"forwardTo":9000,"backfillFrom":8000,"nativeBalance":0,"nativeNonce":0,"settledThrough":0,"unused":true}"#;
+        let cursor = ScanCursor::decode(stored).expect("an older cursor still reads");
+        assert_eq!(cursor.forward_to, Some(9_000));
+        assert!(cursor.has_been_unused, "it has no older history to wait for");
+        assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
     }
 
     #[test]

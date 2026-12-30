@@ -12,8 +12,14 @@ pub(crate) enum MoneroPriority {
     Elevated,
 }
 
-/// Must stay at or above the elevated tier, or an honest node's quote is refused.
+/// Monero's `PER_KB_FEE_QUANTIZATION_DECIMALS`, in piconero.
+pub(crate) const FEE_QUANTIZATION_MASK: u64 = 10_000;
+
+/// For a rate the user enters.
 pub(crate) const MAX_PICONERO_PER_WEIGHT: u64 = 100_000_000;
+
+/// wallet2's `MAX_2021_FEES_PER_BYTE`, the most each tier can cost under the fee rules of 2021.
+pub(crate) const TIER_CEILINGS_PICONERO: [u64; 3] = [1_200_000, 4_700_000, 19_000_000];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Chosen {
@@ -196,8 +202,8 @@ pub(crate) fn is_worth_spending(amount_piconero: u64, rate: FeeRate) -> bool {
     u128::from(amount_piconero) > u128::from(rate.per_weight()) * u128::from(input_weight)
 }
 
-/// Expects amounts largest first. The build starts from this count too, so a quote and
-/// its build agree on inputs.
+/// Expects the amounts of a sweep largest first. The build starts from this count too, so a quote
+/// and its build agree on inputs.
 pub(crate) fn inputs_for(
     amounts_piconero: impl IntoIterator<Item = u64>,
     target_piconero: Option<u64>,
@@ -246,7 +252,11 @@ pub(crate) fn quote(
     };
     let levels = FeeLevel::ALL
         .into_iter()
-        .map(|level| LevelFee { level, fee: fee_at(ladder.rate(ladder.priority(level))) })
+        .map(|level| LevelFee {
+            level,
+            fee: fee_at(ladder.rate(ladder.priority(level))),
+            target_blocks: None,
+        })
         .collect();
     let custom = FeeSelection::Rate { rate: rate.per_weight().to_string() };
     FeeQuote { fee, custom: Some(custom), max_amount, levels }

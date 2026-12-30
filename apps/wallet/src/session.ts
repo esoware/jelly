@@ -9,7 +9,7 @@ import { allChains, installCustomTokens } from "@/lib/chain.ts"
 import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { isHiddenAsset } from "@/lib/token.ts"
 import { describeIncomingTx } from "@/lib/tx.ts"
-import { addressQueries } from "@/query/address.ts"
+import { addressKeys, addressQueries } from "@/query/address.ts"
 import { appQueries } from "@/query/app.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactQueries } from "@/query/contact.ts"
@@ -38,6 +38,7 @@ async function prefetchSession(client: QueryClient): Promise<void> {
         client.query(moneyQueries.balances()),
         client.query(moneyQueries.totals()),
         client.query(chainQueries.loading()),
+        client.query(chainQueries.stale()),
         ...allChains().map((chain) => client.query(endpointQueries.list(chain))),
     ])
 
@@ -88,8 +89,9 @@ async function announceIncoming(client: QueryClient, detected: TxDetected): Prom
         }
         const page = await client.query({ ...txQueries.page(query), staleTime: 0, retry: false })
         const entry = page.rows.at(0)
-        if (entry?.direction === "incoming") {
-            notify.success("Incoming transaction", describeIncomingTx(entry, currentPrices()))
+        const description = entry === undefined ? null : describeIncomingTx(entry, currentPrices())
+        if (description !== null) {
+            notify.success("Incoming transaction", description)
         }
     } catch {}
 }
@@ -113,7 +115,10 @@ async function loadStartupStatus(client: QueryClient): Promise<void> {
 
 async function followLockState(router: RegisteredRouter, state: LockState): Promise<void> {
     const routeIds = new Set(router.state.matches.map((match) => match.routeId))
-    if (state.kind === "locked" && routeIds.has("/_unlocked")) {
+    const hasLostSession =
+        state.kind === "locked" &&
+        (routeIds.has("/_unlocked") || (routeIds.has("/setup") && state.reason !== "requested"))
+    if (hasLostSession) {
         await router.navigate({ to: "/unlock", replace: true })
     } else if (state.kind === "unlocked" && routeIds.has("/unlock")) {
         await router.navigate({ to: "/wallet", replace: true })
@@ -152,6 +157,10 @@ function applyLockState(client: QueryClient, router: RegisteredRouter, state: Lo
     }
 
     void client.invalidateQueries({ queryKey: walletKeys.root, refetchType: "none" })
+    client.setQueryData(
+        settingQueries.all().queryKey,
+        (settings) => settings && { ...settings, lastWalletId: state.walletId },
+    )
     startUnlockedSession(client)
     void followLockState(router, state)
 }
@@ -189,19 +198,23 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
         }, INVALIDATE_DEBOUNCE_MS)
     }
 
-    subscribe(events.balanceChanged, () => {
+    subscribe(events.balanceChanged, (chain) => {
         scheduleInvalidation(moneyKeys.root)
+        scheduleInvalidation(addressKeys.root)
+        scheduleInvalidation([...txKeys.quotes, chain])
     })
 
     subscribe(events.txDetected, (detected) => {
         scheduleInvalidation(txKeys.root)
         scheduleInvalidation(moneyKeys.root)
+        scheduleInvalidation(addressQueries.list(detected.txid.chain).queryKey)
         void announceIncoming(client, detected)
     })
 
-    subscribe(events.txUpdated, () => {
+    subscribe(events.txUpdated, (chain) => {
         scheduleInvalidation(txKeys.root)
         scheduleInvalidation(moneyKeys.root)
+        scheduleInvalidation(chain === null ? txKeys.quotes : [...txKeys.quotes, chain])
     })
 
     subscribe(events.txConfirmed, () => {
@@ -210,6 +223,10 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
 
     subscribe(events.loadingChainsChanged, () => {
         scheduleInvalidation(chainQueries.loading().queryKey)
+    })
+
+    subscribe(events.staleChainsChanged, () => {
+        scheduleInvalidation(chainQueries.stale().queryKey)
     })
 
     subscribe(events.startupChanged, recordStartupStatus)

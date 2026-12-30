@@ -1,7 +1,9 @@
-use bitcoin::bech32::segwit;
 use bitcoin::hashes::Hash as _;
 use bitcoin::{PubkeyHash, Script, ScriptBuf, ScriptHash, base58};
 use jelly_core::{AddressError, ChainId};
+
+/// The longest is a Bitcoin Cash script hash address over a 32-byte hash.
+const MAX_LEGACY_CHARS: usize = 50;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Base58Versions {
@@ -40,26 +42,10 @@ impl Legacy {
 }
 
 impl Base58Versions {
-    /// The caller reads the chain's own segwit addresses first, so a string the segwit
-    /// decoder accepts here is another network's.
-    pub fn decode(self, chain: ChainId, value: &str) -> Result<Legacy, AddressError> {
-        if segwit::decode(value).is_ok() {
-            return Err(AddressError::WrongNetwork { chain });
-        }
-        let decoded = base58::decode_check(value).map_err(|error| match error {
-            // The decoder stops at the first invalid byte, so that byte's first occurrence
-            // is its position.
-            base58::Error::Decode(invalid) => {
-                let byte = invalid.invalid_base58_character();
-                let position = value.bytes().position(|candidate| candidate == byte);
-                AddressError::Malformed { chain, position: position.unwrap_or_default() }
-            }
-            base58::Error::TooShort(_) => AddressError::WrongLength { chain },
-            base58::Error::IncorrectChecksum(_) | _ => AddressError::Checksum { chain },
-        })?;
-        let (version, payload) =
-            decoded.split_first().ok_or(AddressError::WrongLength { chain })?;
-        let hash: [u8; 20] = payload.try_into().map_err(|_| AddressError::WrongLength { chain })?;
+    /// `payload` comes from [`decode_base58`].
+    pub fn read(self, chain: ChainId, payload: &[u8]) -> Result<Legacy, AddressError> {
+        let (version, hash) = payload.split_first().ok_or(AddressError::WrongLength { chain })?;
+        let hash: [u8; 20] = hash.try_into().map_err(|_| AddressError::WrongLength { chain })?;
         if *version == self.p2pkh {
             Ok(Legacy::PubkeyHash(PubkeyHash::from_byte_array(hash)))
         } else if *version == self.p2sh || Some(*version) == self.superseded_p2sh {
@@ -80,8 +66,14 @@ impl Base58Versions {
     }
 }
 
-/// Judged by checksum, since about one P2SH address in twenty uses only characters
-/// base32 also has.
-pub fn is_legacy(text: &str) -> bool {
-    base58::decode_check(text).is_ok()
+/// Checks the length first, since base58 decoding is quadratic.
+pub fn decode_base58(chain: ChainId, value: &str) -> Result<Vec<u8>, AddressError> {
+    if value.len() > MAX_LEGACY_CHARS {
+        return Err(AddressError::WrongLength { chain });
+    }
+    base58::decode_check(value).map_err(|error| match error {
+        base58::Error::Decode(_) => AddressError::Malformed { chain },
+        base58::Error::TooShort(_) => AddressError::WrongLength { chain },
+        base58::Error::IncorrectChecksum(_) | _ => AddressError::Checksum { chain },
+    })
 }

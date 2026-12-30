@@ -66,6 +66,10 @@ wire_enum! {
     pub enum FailureKind {
         Connect => "connect",
         Tls => "tls",
+        /// A self-signed server presented another key than the one it was known by.
+        KeyChanged => "key_changed",
+        /// The certificate has expired or isn't valid yet, by this computer's clock.
+        CertificateDates => "certificate_dates",
         Timeout => "timeout",
         Transport => "transport",
         Protocol => "protocol",
@@ -80,7 +84,12 @@ wire_enum! {
 impl FailureKind {
     pub const fn is_unreachable(self) -> bool {
         match self {
-            Self::Connect | Self::Tls | Self::Timeout | Self::Transport => true,
+            Self::Connect
+            | Self::Tls
+            | Self::KeyChanged
+            | Self::CertificateDates
+            | Self::Timeout
+            | Self::Transport => true,
             Self::Protocol
             | Self::MissingData
             | Self::RateLimited
@@ -141,32 +150,11 @@ impl fmt::Debug for EndpointOverride {
 /// Persisted, so it never holds a monotonic-clock value such as a quarantine deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointHealth {
+    /// As of `last_seen_unix_secs`.
     pub score_permille: u16,
-    pub successes: u64,
-    pub failures: u64,
-    pub consecutive_failures: u32,
     pub latency_ms: Option<u64>,
-    pub last_success_unix_secs: Option<i64>,
-    pub last_failure_unix_secs: Option<i64>,
-}
-
-impl EndpointHealth {
-    /// A stored score decays back toward this.
-    pub const BASELINE_PERMILLE: u16 = 750;
-}
-
-impl Default for EndpointHealth {
-    fn default() -> Self {
-        Self {
-            score_permille: Self::BASELINE_PERMILLE,
-            successes: 0,
-            failures: 0,
-            consecutive_failures: 0,
-            latency_ms: None,
-            last_success_unix_secs: None,
-            last_failure_unix_secs: None,
-        }
-    }
+    /// Of its last answer or failure.
+    pub last_seen_unix_secs: i64,
 }
 
 #[derive(Clone, PartialEq, Eq)]

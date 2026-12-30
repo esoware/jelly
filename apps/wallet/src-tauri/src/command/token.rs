@@ -55,14 +55,12 @@ pub(crate) enum LogoSource {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_tokens(state: State<'_, AppState>) -> Result<WalletTokens, IpcError> {
     with_engine(&state, async move |engine| engine.list_tokens().await).await
 }
 
 /// `term` is a name, a ticker, or a contract.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn search_tokens(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -73,7 +71,6 @@ pub(crate) async fn search_tokens(
 
 /// Only for a token the last searches found.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_token_logo(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -87,7 +84,6 @@ pub(crate) async fn get_token_logo(
 
 /// Reads the contract from the chain itself. `name` and `symbol` are what the search called it.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn inspect_token(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -103,7 +99,6 @@ pub(crate) async fn inspect_token(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_token_listing(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -118,7 +113,6 @@ pub(crate) async fn get_token_listing(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn draw_token_logo(
     state: State<'_, AppState>,
     source: LogoSource,
@@ -138,7 +132,6 @@ pub(crate) async fn draw_token_logo(
 /// `logo` is the image of a [`LogoRecord`]. It's drawn again, since the webview could send
 /// anything.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn add_token(
     state: State<'_, AppState>,
     token: CustomToken,
@@ -152,7 +145,6 @@ pub(crate) async fn add_token(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn update_token(
     state: State<'_, AppState>,
     token: CustomToken,
@@ -166,7 +158,6 @@ pub(crate) async fn update_token(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn remove_token(
     state: State<'_, AppState>,
     token: CustomToken,
@@ -175,7 +166,6 @@ pub(crate) async fn remove_token(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_token_hidden(
     state: State<'_, AppState>,
     token: Token,

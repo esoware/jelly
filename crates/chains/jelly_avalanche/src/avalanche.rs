@@ -5,14 +5,14 @@ use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
     TokenId,
 };
-use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
+use jelly_evm::{EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
 
 pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
     chain: ChainId::Avalanche,
     // An accepted block never reorgs, and a node has a receipt only once the block has run.
     settled_confirmations: 1,
-    poll_secs: 8,
+    poll_secs: 6,
     custom_fee: CustomFee::FeeCap,
     // About $2.
     high_fee: Amount::from_base_units(220_000_000_000_000_000),
@@ -45,9 +45,12 @@ pub const PARAMS: EvmParams = EvmParams {
     max_priority_fee_wei: Some(150),
     // Only the block's own limit applies.
     max_tx_gas: None,
+    // The network charges at least half the gas limit, so more than this would raise the fee.
+    new_slot_gas: 20_000,
     // Execution settles at least five seconds after a block runs. The rest covers a
     // public node lagging the one that reported the tip.
     confirmations_target: 10,
+    balance_depth_blocks: None,
     // Every shipped endpoint that serves old logs accepts this width.
     log_window_blocks: 10_000,
     // LINK.e's deployment, the oldest supported contract.
@@ -60,7 +63,6 @@ pub const PARAMS: EvmParams = EvmParams {
 pub const ENTRY: &dyn ChainEntry = &EvmEntry {
     spec: &SPEC,
     params: &PARAMS,
-    codec: &EvmCodec::new(SPEC.chain),
     default_endpoints: include_str!("../endpoints.json"),
 };
 

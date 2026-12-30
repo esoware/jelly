@@ -6,8 +6,8 @@ use jelly_core::{
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
-    Auction, Base58Versions, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoCodec, UtxoEntry,
-    UtxoParams, WifFormat,
+    AddressRefusal, Auction, Base58Versions, BumpMethod, DustRule, FeeMarket, KnownBlock,
+    UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
 };
 
 const FEE_RATE_UNIT: &str = "sat/vB";
@@ -26,6 +26,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     default_script: Some(ScriptKind::P2wpkh),
     settled_confirmations: 6,
     poll_secs: 30,
+    review_secs: 300,
     fee_rate_unit: Some(FEE_RATE_UNIT),
     fee_levels: &FeeLevel::ALL,
     custom_fee: Some(CustomFee::Rate),
@@ -38,11 +39,12 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_address_url: Some("https://mempool.space/address/{address}"),
     transports: &[Transport::ElectrumSsl, Transport::FeeApi],
     can_bump_fee: true,
-    can_cancel: false,
-    can_track_sends: false,
+    can_cancel: true,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
+    has_payment_links: true,
     has_subaddresses: false,
     has_tokens: false,
     needs_account_key: false,
@@ -50,6 +52,20 @@ pub const SPEC: ChainSpec = ChainSpec {
 
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
+    refusals: &[
+        AddressRefusal {
+            prefix: "lnbc",
+            message: "This is a Lightning invoice, which Jelly cannot pay. Ask for a Bitcoin address.",
+        },
+        AddressRefusal {
+            prefix: "lightning:",
+            message: "This is a Lightning invoice, which Jelly cannot pay. Ask for a Bitcoin address.",
+        },
+        AddressRefusal {
+            prefix: "sp1",
+            message: "This is a silent payment address, which Jelly cannot pay. Ask for a regular Bitcoin address.",
+        },
+    ],
     segwit_hrp: Some("bc"),
     base58: Base58Versions { p2pkh: 0x00, p2sh: 0x05, superseded_p2sh: None },
 };
@@ -107,8 +123,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
     coinbase_maturity: 100,
     pegout_maturity: 0,
     address_notes: &[],
-    address_refusals: &[],
-    fee_ceiling: Amount::from_base_units(2_000_000),
+    // Core's `-maxtxfee` default.
+    fee_ceiling: Amount::from_base_units(10_000_000),
     // Core's `consolidatefeerate` of 10 sat/vB.
     long_term_fee_rate: FeeRate::from_sat_per_kwu(2_500),
 };
@@ -116,8 +132,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
 pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
-    wif: WifFormat { version: 0x80, has_script_offsets: true, name: "Bitcoin WIF key" },
-    is_scheme_prefix: false,
+    wif: WifFormat { version: 0x80, has_script_versions: true, name: "Bitcoin WIF key" },
+    xpub_version: [0x04, 0x88, 0xb2, 0x1e],
     default_endpoints: include_str!("../endpoints.json"),
 };
 

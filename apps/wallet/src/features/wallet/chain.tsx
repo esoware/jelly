@@ -10,6 +10,7 @@ import {
     HeroPanel,
     HeroPanelFigures,
     HeroPanelTop,
+    StaleMark,
     useSetShownAsset,
 } from "@/features/wallet/layout.tsx"
 import { CHART_RANGES } from "@/features/wallet/price-scale.ts"
@@ -29,15 +30,15 @@ import {
     customToken,
     shownAsset,
 } from "@/lib/chain.ts"
-import { positionOf } from "@/lib/portfolio.ts"
+import { HELD_LABELS, positionOf } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
-import { useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
+import { useHasUnreadBalances, useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { useVisibleAssets } from "@/query/token.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
-import { FiatAmount } from "@/widgets/amounts.tsx"
+import { CryptoAmount, FiatAmount } from "@/widgets/amounts.tsx"
 import { AssetMenu } from "@/widgets/asset-menu.tsx"
 import { AssetLogo, ChainLogo, assetColors } from "@/widgets/logos.tsx"
 
@@ -64,7 +65,9 @@ function BalancePanel({
 }: BalancePanelProps) {
     const { chain } = holdings
     const position = positionOf(holdings, asset)
-    const text = formatAmount(position.amount, assetDecimals(asset))
+    const amount = holdings.isUnread ? null : position.amount
+    const text = formatAmount(amount, assetDecimals(asset))
+    const hasUnread = useHasUnreadBalances(chain)
 
     return (
         <HeroPanel style={accentStyle(assetColors(asset).color)} className="transition-colors">
@@ -86,7 +89,9 @@ function BalancePanel({
                         asset={asset}
                         onAssetChange={onAssetChange}
                         onOpenChange={onAssetMenuOpenChange}
-                        amountFor={(option) => positionOf(holdings, option).amount}
+                        amountFor={(option) =>
+                            holdings.isUnread ? null : positionOf(holdings, option).amount
+                        }
                         manage={<TokenMenu chain={chain} />}
                         trigger={
                             <Button variant="ghost" size="icon-sm">
@@ -101,12 +106,24 @@ function BalancePanel({
                 <p className="flex min-w-0 items-baseline gap-2">
                     <HeroFigure isLong={text.length > LONG_FIGURE_CHARS}>{text}</HeroFigure>
                     <span className="text-body text-fg-muted">{assetSymbol(asset)}</span>
+                    <StaleMark chain={chain} />
                 </p>
                 <FiatAmount
-                    amount={position.amount}
+                    amount={amount}
                     asset={asset}
                     className="text-body not-data-[stale=true]:text-fg-muted"
                 />
+                {position.held.map((entry) => (
+                    <span key={entry.reason} className="text-caption text-fg-muted">
+                        <CryptoAmount amount={entry.amount} asset={asset} />
+                        {` ${HELD_LABELS[entry.reason]}`}
+                    </span>
+                ))}
+                {hasUnread ? (
+                    <span className="text-caption text-fg-faint">
+                        Some balances have not loaded yet.
+                    </span>
+                ) : null}
             </HeroPanelFigures>
 
             <div className="flex gap-2">

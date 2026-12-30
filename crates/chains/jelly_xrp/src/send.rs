@@ -1,7 +1,7 @@
 use jelly_core::{Clock, FeeSelection, SendAmount, TxRequest};
 
 use crate::address::{XrpDestination, classic_address};
-use crate::client::{AccountRoot, Ledger, NODE_BEHIND, NetworkFee, XrpClient};
+use crate::client::{AccountRoot, Ledger, NetworkFee, XrpClient};
 use crate::config::{MAX_DELETION_FEE_DROPS, MAX_FEE_DROPS, VALIDITY_LEDGERS, XRP};
 use crate::error::XrpError;
 use crate::node::is_current;
@@ -53,7 +53,7 @@ pub(crate) async fn resolve(
     watched: &[Watched],
     request: &TxRequest,
 ) -> Result<Resolved, XrpError> {
-    states.ensure_readable()?;
+    states.sends.ensure_readable()?;
     if request.asset != XRP {
         return Err(XrpError::Invalid("Choose XRP."));
     }
@@ -82,12 +82,15 @@ pub(crate) async fn resolve(
     if from == to {
         return Err(XrpError::Invalid("Choose a different XRP recipient address."));
     }
+    // Before the ledger is read, so a payment that ends meanwhile can't hand out its sequence again.
+    if !states.sends.at(source_id).is_empty() {
+        return Err(XrpError::Busy);
+    }
     let ledger = client.newest_ledger(clock).await?;
     if !is_current(ledger.close_time, clock.now_secs()?) {
-        return Err(NODE_BEHIND);
-    }
-    if states.is_held(source_id) {
-        return Err(XrpError::Busy);
+        return Err(XrpError::Invalid(
+            "The newest XRP ledger does not match this computer's clock. Check the clock, or try another endpoint.",
+        ));
     }
     let kind = send_kind(request)?;
     let (sender, recipient) =
@@ -110,20 +113,20 @@ pub(crate) async fn resolve(
             (ledger.reserve_inc, Some(ledger.reserve_inc), 0)
         }
     };
-    let available_drops = sender.balance_drops()?.saturating_sub(reserve_drops);
+    let balance_drops = sender.balance_drops()?;
+    // rippled lets the fee of a payment come out of the reserve.
+    let sendable_drops = balance_drops.saturating_sub(reserve_drops.max(fee_drops));
     let amount_drops = match request.amount {
         SendAmount::Exact { value } => u64::try_from(value.base_units())
             .map_err(|_| XrpError::Invalid("The XRP amount is too large."))?,
-        SendAmount::Max => available_drops.saturating_sub(fee_drops),
+        SendAmount::Max => sendable_drops,
     };
-    let needed_drops = amount_drops
-        .checked_add(fee_drops)
-        .ok_or(XrpError::Invalid("The XRP amount is too large."))?;
-    if needed_drops > available_drops || amount_drops == 0 {
-        return Err(XrpError::Funds {
-            needed_drops: needed_drops.max(fee_drops + 1),
-            available_drops,
-        });
+    if amount_drops > sendable_drops || amount_drops == 0 {
+        if reserve_drops == 0 || amount_drops > balance_drops {
+            let needed_drops = amount_drops.max(1).saturating_add(fee_drops);
+            return Err(XrpError::Funds { needed_drops, available_drops: balance_drops });
+        }
+        return Err(XrpError::Reserve { reserve_drops, sendable_drops });
     }
     if recipient.is_none() && amount_drops < ledger.reserve_base {
         return Err(XrpError::Invalid(

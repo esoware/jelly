@@ -1,23 +1,25 @@
+use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use jelly_core::{ChainId, ChainSyncProgress, TxId, WalletEvent};
-use jelly_engine::{EngineConfig, TxQuery, test_util};
+use jelly_core::{ChainId, ChainSyncProgress, Clock as _, ErrorCode, TxId, WalletEvent};
+use jelly_engine::{EngineConfig, StaleChain, TxQuery, test_util};
 use tokio::sync::broadcast;
-use tokio::time::{pause, sleep};
+use tokio::time::{pause, sleep, timeout};
 
-use crate::common::{self, Harness, drain, harness, harness_with, next_detected, run_pass};
+use crate::common::{
+    self, Harness, add_synced_address, drain, harness, harness_with, next_detected, run_pass,
+};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 const TIP: u64 = 100;
 
-/// Adds the address only after the unlock's pass finishes, so that pass can't sync it
-/// alongside the one a test kicks.
+/// The new address has had its first pass, so only a test's own kick starts the next one.
 async fn watching(harness: &Harness) -> (i64, i64) {
     harness.builder.install(&[CHAIN]);
     let created = harness.seed_wallet("syncing").await;
     test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
-    let added = harness.engine.add_address(CHAIN, None, None).await.expect("the address is added");
+    let added = add_synced_address(harness, CHAIN).await;
     let state = harness.builder.state(CHAIN);
     state.tip.store(TIP, Ordering::SeqCst);
     state.emit_for(added.id);
@@ -86,8 +88,9 @@ async fn concurrent_kicks_never_stack_a_second_pass() {
     watching(&harness).await;
     let state = harness.builder.state(CHAIN);
     state.should_hang_sync.store(true, Ordering::SeqCst);
+    let handed = state.watch_set_count();
     harness.engine.sync_now(Some(CHAIN)).await.unwrap();
-    state.watch_sets_reach(1).await;
+    state.watch_sets_reach(handed + 1).await;
     pause();
 
     let (first, second) =
@@ -95,7 +98,7 @@ async fn concurrent_kicks_never_stack_a_second_pass() {
     first.unwrap();
     second.unwrap();
     sleep(Duration::from_millis(300)).await;
-    assert_eq!(state.watch_set_count(), 1, "a kick started a pass of its own");
+    assert_eq!(state.watch_set_count(), handed + 1, "a kick started a pass of its own");
 }
 
 /// The pump saves a cursor at the end of its flush window, and a kicked pass starts as soon
@@ -220,7 +223,7 @@ async fn a_watch_set_failure_fails_the_pass_until_one_succeeds() {
             test_util::last_sync_failure(&harness.engine, CHAIN).expect("watch preparation failed");
         assert!(failure.contains("watch set"), "{failure}");
     }
-    assert_eq!(state.sync_count(), 0);
+    assert_eq!(state.sync_count(), 1, "only the pass of the new address");
 
     state.should_fail_watch_set.store(false, Ordering::SeqCst);
     run_pass(&harness, CHAIN).await;
@@ -240,10 +243,8 @@ async fn an_adapter_that_never_returns_is_abandoned() {
 
     run_pass(&harness, CHAIN).await;
 
-    assert_eq!(
-        test_util::last_sync_failure(&harness.engine, CHAIN).as_deref(),
-        Some("the adapter did not return inside its budget")
-    );
+    let failure = test_util::last_sync_failure(&harness.engine, CHAIN).expect("the pass failed");
+    assert!(failure.contains("a pass inside its budget"), "{failure}");
 }
 
 #[tokio::test]
@@ -253,9 +254,10 @@ async fn locking_does_not_wait_for_a_pass_in_flight() {
     let state = harness.builder.state(CHAIN);
     state.should_hang_sync.store(true, Ordering::SeqCst);
 
+    let handed = state.watch_set_count();
     harness.engine.sync_now(Some(CHAIN)).await.unwrap();
     // The adapter takes the watch set just before it hangs.
-    state.watch_sets_reach(1).await;
+    state.watch_sets_reach(handed + 1).await;
 
     harness.engine.lock_wallet().await;
     assert!(!harness.engine.lock_state_now().is_unlocked());
@@ -320,7 +322,7 @@ async fn the_synced_height_survives_a_lock() {
     harness.builder.state(CHAIN).should_hang_sync.store(true, Ordering::SeqCst);
     harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
 
-    assert_eq!(test_util::synced_height(&harness.engine, CHAIN), Some(TIP));
+    assert_eq!(test_util::tip_height(&harness.engine, CHAIN), Some(TIP));
 }
 
 #[tokio::test]
@@ -331,7 +333,7 @@ async fn a_chain_is_loading_until_a_pass_reads_all_its_history() {
     let is_loading_after_a_pass = async |is_behind: bool| {
         harness.builder.state(CHAIN).is_behind.store(is_behind, Ordering::SeqCst);
         run_pass(&harness, CHAIN).await;
-        loading.borrow().contains(&CHAIN)
+        loading.borrow().contains_key(&CHAIN)
     };
 
     assert!(is_loading_after_a_pass(true).await);
@@ -364,7 +366,7 @@ async fn bug_a_chain_still_reading_its_history_is_loading_again_once_the_wallet_
     state.is_behind.store(true, Ordering::SeqCst);
     run_pass(&harness, CHAIN).await;
     let loading = harness.engine.loading_chains();
-    assert!(loading.borrow().contains(&CHAIN), "the pass left history unread");
+    assert!(loading.borrow().contains_key(&CHAIN), "the pass left history unread");
 
     harness.engine.lock_wallet().await;
     state.should_hang_sync.store(true, Ordering::SeqCst);
@@ -372,7 +374,7 @@ async fn bug_a_chain_still_reading_its_history_is_loading_again_once_the_wallet_
     harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
     state.watch_sets_reach(handed + 1).await;
     assert!(
-        loading.borrow().contains(&CHAIN),
+        loading.borrow().contains_key(&CHAIN),
         "no pass has read all of the history yet, so the chain must count as loading"
     );
 }
@@ -389,11 +391,188 @@ async fn bug_progress_left_over_from_a_locked_wallet_hides_no_first_sync_of_the_
     test_util::settled(&harness.engine).await;
 
     harness.builder.state(CHAIN).should_fail_sync.store(true, Ordering::SeqCst);
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
     harness.seed_wallet("second").await;
-    harness.engine.add_address(CHAIN, None, None).await.unwrap();
-    run_pass(&harness, CHAIN).await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
+    add_synced_address(&harness, CHAIN).await;
     assert!(
-        harness.engine.loading_chains().borrow().contains(&CHAIN),
+        harness.engine.loading_chains().borrow().contains_key(&CHAIN),
         "the second wallet never finished a pass, so the chain must count as loading"
     );
+}
+
+#[tokio::test]
+async fn a_chain_that_keeps_failing_is_reported_until_it_recovers() {
+    let harness = harness().await;
+    let (wallet_id, _) = watching(&harness).await;
+    let state = harness.builder.state(CHAIN);
+    let stale = harness.engine.stale_chains();
+    let is_stale = || !stale.borrow().is_empty();
+    let keep_failing = async || {
+        state.should_fail_sync.store(true, Ordering::SeqCst);
+        run_pass(&harness, CHAIN).await;
+        assert!(!is_stale(), "one failed pass shows nothing");
+        run_pass(&harness, CHAIN).await;
+        assert!(is_stale());
+    };
+
+    run_pass(&harness, CHAIN).await;
+    let synced_at = harness.clock.now_secs().unwrap();
+    keep_failing().await;
+    let reported = stale.borrow().clone();
+    assert_eq!(
+        reported,
+        [StaleChain { chain: CHAIN, code: ErrorCode::Rpc, last_synced_unix_secs: Some(synced_at) }]
+    );
+    harness.clock.advance(Duration::from_secs(60));
+    run_pass(&harness, CHAIN).await;
+    assert_eq!(*stale.borrow(), reported, "it still names the last good pass");
+    state.should_fail_sync.store(false, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+    assert!(!is_stale(), "a finished pass clears it");
+
+    keep_failing().await;
+    harness.engine.set_chain_enabled(CHAIN, false).await.unwrap();
+    assert!(!is_stale(), "a chain that is off isn't out of date");
+    state.should_fail_sync.store(false, Ordering::SeqCst);
+    harness.engine.set_chain_enabled(CHAIN, true).await.unwrap();
+    run_pass(&harness, CHAIN).await;
+
+    keep_failing().await;
+    harness.engine.lock_wallet().await;
+    assert!(!is_stale(), "a locked wallet shows no chain");
+    harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
+    assert!(!is_stale());
+}
+
+#[tokio::test]
+async fn bug_a_chain_that_keeps_losing_rows_is_reported_until_they_are_stored() {
+    let config = EngineConfig {
+        write_attempts: NonZeroU32::MIN,
+        event_flush: Duration::from_millis(10),
+        ..test_util::config()
+    };
+    let harness = harness_with(config).await;
+    watching(&harness).await;
+    run_pass(&harness, CHAIN).await;
+    let stale = harness.engine.stale_chains();
+    let codes = || stale.borrow().iter().map(|row| row.code).collect::<Vec<_>>();
+
+    harness.clock.set_broken(true);
+    run_pass(&harness, CHAIN).await;
+    run_pass(&harness, CHAIN).await;
+    assert_eq!(codes(), [ErrorCode::Storage], "the adapter answers, but nothing is stored");
+    harness.clock.set_broken(false);
+    run_pass(&harness, CHAIN).await;
+    assert!(codes().is_empty());
+}
+
+#[tokio::test]
+async fn bug_a_chain_whose_pass_panicked_syncs_again() {
+    const OTHER: ChainId = ChainId::Litecoin;
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN, OTHER]);
+    harness.seed_wallet("syncing").await;
+    for chain in [CHAIN, OTHER] {
+        test_util::wait_for_pass(&harness.engine, chain, 0).await;
+        add_synced_address(&harness, chain).await;
+    }
+    let other = harness.builder.weak(OTHER);
+    harness.builder.state(CHAIN).should_panic_next_sync.store(true, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+    let failure = test_util::last_sync_failure(&harness.engine, CHAIN);
+    assert_eq!(failure.as_deref(), Some("a sync pass panicked"));
+    for chain in [CHAIN, OTHER] {
+        run_pass(&harness, chain).await;
+        assert_eq!(test_util::last_sync_failure(&harness.engine, chain), None);
+    }
+    assert!(other.upgrade().is_some(), "the other chain keeps its adapter");
+}
+
+#[tokio::test]
+async fn bug_a_new_address_and_a_subaddress_paid_elsewhere_are_synced_at_once() {
+    const MONERO: ChainId = ChainId::Monero;
+    let harness = harness().await;
+    harness.builder.install(&[MONERO]);
+    harness.seed_wallet("syncing").await;
+    test_util::wait_for_pass(&harness.engine, MONERO, 0).await;
+    let state = harness.builder.state(MONERO);
+    state.unlisted.lock().push((0, 0..=3));
+    harness.engine.add_address(MONERO, None, None).await.unwrap();
+    // The first pass lists the others, and the second one watches them.
+    state.watch_sets_reach(2).await;
+    assert_eq!(state.last_watch_set.lock().len(), 4);
+}
+
+#[tokio::test]
+async fn a_failing_chain_keeps_its_last_balances_and_history() {
+    let harness = harness().await;
+    let (wallet_id, _) = watching(&harness).await;
+    record_first_row(&harness).await;
+    test_util::settled(&harness.engine).await;
+    let state = harness.builder.state(CHAIN);
+    let shown = async || {
+        let engine = &harness.engine;
+        (
+            engine.list_balances().await.unwrap(),
+            engine.list_balance_totals().await.unwrap(),
+            engine.list_txs(TxQuery::default()).await.unwrap().rows,
+        )
+    };
+    let before = shown().await;
+    assert_eq!((before.0.len(), before.1.len(), before.2.len()), (1, 1, 1));
+
+    state.should_fail_sync.store(true, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+    assert_eq!(shown().await, before);
+    harness.engine.lock_wallet().await;
+    harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
+    run_pass(&harness, CHAIN).await;
+    assert_eq!(shown().await, before);
+
+    state.should_fail_sync.store(false, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+    test_util::settled(&harness.engine).await;
+    let after = shown().await;
+    assert_ne!(after.0, before.0, "the next good pass reports a new balance");
+    assert_ne!(after.1, before.1);
+    assert_eq!(after.2.len(), 2);
+}
+
+#[tokio::test]
+async fn bug_a_payment_keeps_its_confirmations_after_an_unlock_while_history_still_loads() {
+    for is_behind in [false, true] {
+        let harness = harness().await;
+        let (wallet_id, _) = watching(&harness).await;
+        record_first_row(&harness).await;
+        let state = harness.builder.state(CHAIN);
+        state.stop_emitting();
+        state.is_behind.store(is_behind, Ordering::SeqCst);
+        state.tip.store(TIP + 499, Ordering::SeqCst);
+        run_pass(&harness, CHAIN).await;
+
+        // Locking clears the status board, and with no pass finishing only the store can refill it.
+        harness.engine.lock_wallet().await;
+        state.should_hang_sync.store(true, Ordering::SeqCst);
+        let password = common::secret(common::PASSWORD);
+        harness.engine.unlock_wallet(wallet_id, password, None).await.unwrap();
+
+        let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
+        assert_eq!(page.rows[0].confirmations, 500, "still loading: {is_behind}");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_new_address_is_synced_at_once() {
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN]);
+    harness.seed_wallet("syncing").await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_sync.store(true, Ordering::SeqCst);
+
+    harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    pause();
+    timeout(Duration::from_secs(1), state.watch_sets_reach(1)).await.expect("no timer is due");
+    assert!(harness.engine.loading_chains().borrow().contains_key(&CHAIN));
 }

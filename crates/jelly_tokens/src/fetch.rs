@@ -31,8 +31,8 @@ impl Fetch for Network {
     async fn ask(&self, question: &Question) -> Result<String, NetError> {
         let Question { host, path, body } = question;
         let request = match body {
-            Some(body) => HttpRequest::post_json(body, TIMEOUT),
-            None => HttpRequest::get(TIMEOUT),
+            Some(body) => HttpRequest::post_json(body).with_timeout(TIMEOUT),
+            None => HttpRequest::get().with_timeout(TIMEOUT),
         };
         let request = request.with_headers(HEADERS).with_max_bytes(MAX_ANSWER_BYTES);
         let label = EndpointLabel::new("https", host, None);

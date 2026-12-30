@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use jelly_chains::AdapterFactory;
 use jelly_core::{
-    AdapterBuilder, ChainError, ChainId, Clock, CoreError, EndpointHealthRecord, ErrorCode,
-    FiatCurrency, ProxySetting,
+    ChainError, ChainId, Clock, CoreError, EndpointHealthRecord, ErrorCode, FiatCurrency,
+    ProxySetting, SpkiPin, Transport,
 };
 use jelly_engine::{
-    DatabaseRebuilt, EngineConfig, EngineDeps, StartFailure, Started, StartupError, WalletEngine,
+    DatabaseRebuilt, EngineConfig, EngineDeps, LockState, StartFailure, Started, StartupError,
+    WalletEngine,
 };
 use jelly_net::{
     Endpoint, EndpointRegistry, EndpointStatus, NetError, Network, PlaintextPolicy, ProbeReport,
@@ -31,18 +32,11 @@ pub struct ShellConfig {
     pub engine: EngineConfig,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ShellDeps {
     pub data_dir: PathBuf,
     pub clock: Arc<dyn Clock>,
     pub keystore: Arc<dyn MasterKeyStore>,
-}
-
-impl ShellDeps {
-    pub(crate) fn engine_deps(self, builder: Arc<dyn AdapterBuilder>) -> EngineDeps {
-        let Self { data_dir, clock, keystore } = self;
-        EngineDeps { data_dir, clock, keystore, builder, table: jelly_chains::chains() }
-    }
 }
 
 pub struct Services {
@@ -73,11 +67,11 @@ impl Services {
     /// The engine takes the factory, the network takes the engine's TLS pins, and only then
     /// can the factory take the network.
     pub async fn start(config: ShellConfig, deps: ShellDeps) -> Result<Arc<Self>, StartFailure> {
-        let clock = Arc::clone(&deps.clock);
+        let ShellDeps { data_dir, clock, keystore } = deps;
         let adapters = Arc::new(AdapterFactory::new());
+        let checked = Arc::clone(&keystore);
         // A platform credential store can block.
-        let keystore = Arc::clone(&deps.keystore);
-        spawn_blocking(move || keystore.check_available())
+        spawn_blocking(move || checked.check_available())
             .await
             .map_err(|source| StartupError::Failed {
                 context: "checking the credential store",
@@ -87,7 +81,13 @@ impl Services {
             .map_err(|error| StartFailure { error, rebuilt: None })?;
         let Started { engine, rebuilt } = WalletEngine::start(
             config.engine,
-            deps.engine_deps(Arc::<AdapterFactory>::clone(&adapters)),
+            EngineDeps {
+                data_dir,
+                clock: Arc::clone(&clock),
+                keystore,
+                builder: Arc::<AdapterFactory>::clone(&adapters),
+                table: jelly_chains::chains(),
+            },
         )
         .await?;
         if rebuilt.is_some() {
@@ -114,7 +114,12 @@ impl Services {
             let health_records =
                 engine.list_endpoint_health().await.map_err(unreadable_database)?;
             for EndpointHealthRecord { chain, url, health } in health_records {
-                network.health().restore(chain, url, health);
+                // The URL of a removed endpoint can hold an API key.
+                if matches!(network.registry().find(chain, &url), Ok(Some(_))) {
+                    network.health().restore(chain, url, health);
+                } else {
+                    engine.delete_endpoint_health(chain, url).await.map_err(unreadable_database)?;
+                }
             }
             Ok::<_, StartupError>((settings, network))
         }
@@ -140,6 +145,7 @@ impl Services {
         );
         let token_index = TokenIndex::new(Arc::<Network>::clone(&network), jelly_chains::chains());
 
+        let lock_state = engine.lock_state();
         let services = Arc::new(Self {
             engine: Mutex::new(Some(engine)),
             network,
@@ -151,8 +157,14 @@ impl Services {
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
         });
+        // The user can choose a proxy before the first wallet is open, so nothing goes out sooner.
         for price_loop in price_loops {
-            services.spawn(price_loop);
+            let mut lock_state = lock_state.clone();
+            services.spawn(async move {
+                if lock_state.wait_for(LockState::is_unlocked).await.is_ok() {
+                    price_loop.await;
+                }
+            });
         }
         Ok(services)
     }
@@ -162,7 +174,7 @@ impl Services {
     }
 
     pub fn engine(&self) -> Result<WalletEngine, IpcError> {
-        self.engine.lock().clone().ok_or_else(IpcError::shutting_down)
+        self.engine.lock().clone().ok_or_else(|| IpcError::internal("Jelly is shutting down."))
     }
 
     #[cfg(feature = "test-util")]
@@ -193,8 +205,10 @@ impl Services {
     /// The price feed follows the route even while locked.
     pub async fn set_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), IpcError> {
         let _writing = self.proxy_write.lock().await;
-        let prepared =
-            self.network.prepare_proxy(proxy.clone()).map_err(|error| proxy_refused(&error))?;
+        let prepared = self.network.prepare_proxy(proxy.clone()).map_err(|error| {
+            tracing::warn!(target: TARGET, %error, "the outbound route was refused");
+            IpcError::invalid_input("That proxy address cannot be used.")
+        })?;
         self.engine()?.set_proxy(proxy).await?;
         self.network.apply_proxy(prepared);
         Ok(())
@@ -275,6 +289,22 @@ impl Services {
         self.engine()?;
         let endpoint = self.find_listed(chain, url)?;
         Ok(jelly_chains::probe(&self.network, &endpoint).await)
+    }
+
+    /// Pins the very key the user was shown, since the server could present another by now.
+    pub(crate) async fn trust_endpoint_key(
+        &self,
+        chain: ChainId,
+        url: &str,
+        spki_sha256: &str,
+    ) -> Result<(), IpcError> {
+        let endpoint = self.find_listed(chain, url)?;
+        let pin = SpkiPin::parse(spki_sha256)
+            .filter(|_| endpoint.transport() == Transport::ElectrumSsl)
+            .ok_or_else(|| IpcError::invalid_input("That is not a key of this endpoint."))?;
+        let (host, port) = endpoint.host_port();
+        self.engine()?.pin_store().put(chain, host, port, pin);
+        self.endpoints_changed().await
     }
 
     /// Refuses an unlisted URL, so a script in the page can't probe any host, or add one
@@ -360,16 +390,12 @@ fn unreadable_registry(error: NetError) -> IpcError {
     IpcError::from(ChainError::from(error))
 }
 
-pub(crate) fn proxy_refused(error: &NetError) -> IpcError {
-    tracing::warn!(target: TARGET, %error, "the outbound route was refused");
-    IpcError::invalid_input("That proxy address cannot be used.")
-}
-
 #[cfg(test)]
 mod tests {
     use std::io;
     use std::time::Duration;
 
+    use jelly_core::EndpointHealth;
     use jelly_net::UrlRejection;
 
     use super::*;
@@ -388,6 +414,52 @@ mod tests {
         ));
         assert_eq!(broken.code, ErrorCode::Internal.into());
         assert!(!broken.message.contains("line 3"), "the parser's words reached the user");
+    }
+
+    #[tokio::test]
+    async fn the_key_the_user_trusts_replaces_the_pin_of_a_listed_electrum_server_only() {
+        const KEY: &str = "2942cfc28196a6e2b5688567cadecbefda0dfc11eeafe2e5fa3fa1f6fee350b9";
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let (url, plaintext) = ("ssl://node.example.test:50002", PlaintextPolicy::LoopbackOnly);
+        services.trust_endpoint_key(ChainId::Bitcoin, url, KEY).await.unwrap_err();
+        services.add_endpoint(ChainId::Bitcoin, url, plaintext).await.unwrap();
+        services.trust_endpoint_key(ChainId::Bitcoin, url, "2942").await.unwrap_err();
+        services.trust_endpoint_key(ChainId::Bitcoin, url, KEY).await.unwrap();
+        let pins = services.engine().unwrap().pin_store();
+        let pinned = pins.get(ChainId::Bitcoin, "node.example.test", 50002).unwrap();
+        assert_eq!(pinned.to_string(), KEY);
+
+        let web = "https://rpc.example.test";
+        services.add_endpoint(ChainId::Ethereum, web, plaintext).await.unwrap();
+        services.trust_endpoint_key(ChainId::Ethereum, web, KEY).await.unwrap_err();
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bug_a_start_removes_the_health_record_of_an_endpoint_no_longer_listed() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let shipped = services.network.registry().defaults(ChainId::Ethereum).unwrap();
+        let shipped = shipped.endpoints[0].url.clone();
+        let removed = "https://rpc.example.test/v2?api_key=PRIVATEKEY".to_owned();
+        let record = |url: &str| EndpointHealthRecord {
+            chain: ChainId::Ethereum,
+            url: url.to_owned(),
+            health: EndpointHealth {
+                score_permille: 900,
+                latency_ms: None,
+                last_seen_unix_secs: 1_785_000_000,
+            },
+        };
+        let records = vec![record(&shipped), record(&removed)];
+        services.engine().unwrap().put_endpoint_health(records).await.unwrap();
+        services.shutdown().await;
+
+        let reopened = started(directory.path()).await;
+        let stored = reopened.engine().unwrap().list_endpoint_health().await.unwrap();
+        reopened.shutdown().await;
+        assert_eq!(stored, [record(&shipped)]);
     }
 
     #[tokio::test]

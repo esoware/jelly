@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use jelly_core::{
-    ChainId, ChainTable, CoreError, KeyMaterial, PassphrasePolicy, PhraseLength, SecretText,
+    ChainEntry, ChainId, ChainTable, CoreError, KeyError, KeyMaterial, PassphrasePolicy,
+    PhraseLength, SecretText,
 };
 use jelly_keypair::{PathTemplate, Seed};
 use jelly_mnemonic::Mnemonic;
@@ -64,7 +65,15 @@ pub(crate) async fn derive_seed(
     blocking(move || {
         let mnemonic = match source {
             SeedSource::Generate(words) => Mnemonic::generate(words)?,
-            SeedSource::Phrase(phrase) => phrase.with_str(Mnemonic::parse)?,
+            SeedSource::Phrase(phrase) => {
+                phrase.with_str(Mnemonic::parse).map_err(|error| {
+                    // A chain's own phrase fails BIP-39's checksum though nothing is wrong with it.
+                    let is_unread =
+                        matches!(error, KeyError::PhraseChecksum | KeyError::ElectrumSeed);
+                    let chain = is_unread.then(|| chain_of_phrase(&phrase, table)).flatten();
+                    chain.map_or(error, |chain| KeyError::ChainSeedPhrase { chain })
+                })?
+            }
         };
         let phrase = mnemonic.phrase();
         let entropy = mnemonic.with_entropy(|bytes| Zeroizing::new(bytes.to_vec()));
@@ -83,6 +92,15 @@ pub(crate) async fn derive_seed(
         Ok::<_, CoreError>((phrase, NewSeed { secrets, keys }))
     })
     .await
+}
+
+/// The chain that reads `phrase` as a key of its own.
+pub(crate) fn chain_of_phrase(phrase: &SecretText, table: &ChainTable) -> Option<ChainId> {
+    let is_read_by = |entry: &&&dyn ChainEntry| {
+        let read = phrase.with_str(|phrase| entry.import_key(phrase, None));
+        matches!(read, Ok(_) | Err(KeyError::PasswordRequired))
+    };
+    table.entries().iter().find(is_read_by).map(|entry| entry.spec().chain)
 }
 
 pub(crate) async fn provision(
@@ -140,8 +158,13 @@ fn open_seed(
             .ok_or(CoreError::PassphraseRequired)?
             .with_bytes(passphrase_text)?,
         PassphrasePolicy::Prompt => {
-            let value = supplied.ok_or(CoreError::PassphraseRequired)?;
-            Zeroizing::new(value.with_str(str::to_owned))
+            // A wallet whose row was lost is listed as one that prompts.
+            if let Some(stored) = vault.read_first(BlobKind::SeedPassphrase) {
+                stored.with_bytes(passphrase_text)?
+            } else {
+                let value = supplied.ok_or(CoreError::PassphraseRequired)?;
+                Zeroizing::new(value.with_str(str::to_owned))
+            }
         }
     };
     let mnemonic = entropy.with_bytes(Mnemonic::from_entropy)?;

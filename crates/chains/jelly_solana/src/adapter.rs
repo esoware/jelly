@@ -9,22 +9,19 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
     EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxId,
-    TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    TxRequest, Undelivered, UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient};
 use parking_lot::RwLock;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::timeout;
 
 use crate::broadcast::{self, Attempt, Delivery};
 use crate::client::{self, SolanaClient};
 use crate::config::{CHAIN, SolanaConfig};
 use crate::error::SolanaError;
-use crate::fee::UnitCache;
 use crate::node::SolanaNode;
 use crate::payload::SolanaPayload;
 use crate::pending::Tracked;
-use crate::rent::RentCache;
 use crate::send::{self, Inputs, Plan};
 use crate::state::States;
 use crate::sync::{self, PassInputs};
@@ -43,8 +40,6 @@ pub struct SolanaAdapter {
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
     tokens: TokenTable,
-    rent: RentCache,
-    units: UnitCache,
     pass: AsyncMutex<()>,
 }
 
@@ -52,30 +47,37 @@ impl fmt::Debug for SolanaAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SolanaAdapter")
             .field("watched", &self.watch.read().len())
-            .field("in_flight", &self.states.pending_count())
+            .field("in_flight", &self.states.sends.all().len())
             .finish_non_exhaustive()
     }
 }
 
 impl SolanaAdapter {
-    pub fn builder(
+    pub fn new(
         node: Arc<dyn SolanaNode>,
         cursors: Arc<dyn CursorStore>,
         clock: Arc<dyn Clock>,
-    ) -> SolanaAdapterBuilder {
-        SolanaAdapterBuilder {
-            node,
-            cursors,
+        tokens: Vec<CustomToken>,
+        pushes: Option<Arc<Pool<WsClient>>>,
+        config: SolanaConfig,
+    ) -> Self {
+        let client = SolanaClient::new(node, &config);
+        let table = TokenTable::new(&tokens);
+        Self {
+            config,
+            client,
+            states: States::new(cursors, tokens),
+            pushes,
             clock,
-            config: SolanaConfig::default(),
-            pushes: None,
-            tokens: Vec::new(),
+            watch: RwLock::new(Arc::from([])),
+            tokens: table,
+            pass: AsyncMutex::default(),
         }
     }
 
     #[cfg(feature = "test-util")]
     pub fn in_flight(&self) -> usize {
-        self.states.pending_count()
+        self.states.sends.all().len()
     }
 
     fn watch_set(&self) -> Arc<[Watched]> {
@@ -90,57 +92,8 @@ impl SolanaAdapter {
             states: &self.states,
             watched: &watched,
             tokens: &self.tokens,
-            rent: &self.rent,
-            units: &self.units,
         };
         send::resolve(&inputs, request).await
-    }
-}
-
-#[derive(Debug)]
-pub struct SolanaAdapterBuilder {
-    node: Arc<dyn SolanaNode>,
-    cursors: Arc<dyn CursorStore>,
-    clock: Arc<dyn Clock>,
-    config: SolanaConfig,
-    pushes: Option<Arc<Pool<WsClient>>>,
-    tokens: Vec<CustomToken>,
-}
-
-impl SolanaAdapterBuilder {
-    #[cfg(feature = "test-util")]
-    #[must_use]
-    pub const fn config(mut self, config: SolanaConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    #[must_use]
-    pub fn pushes(mut self, pushes: Arc<Pool<WsClient>>) -> Self {
-        self.pushes = Some(pushes);
-        self
-    }
-
-    #[must_use]
-    pub fn tokens(mut self, tokens: Vec<CustomToken>) -> Self {
-        self.tokens = tokens;
-        self
-    }
-
-    pub fn build(self) -> SolanaAdapter {
-        let client = SolanaClient::new(self.node, &self.config);
-        SolanaAdapter {
-            config: self.config,
-            client,
-            states: States::new(self.cursors, self.tokens.clone()),
-            pushes: self.pushes,
-            clock: self.clock,
-            watch: RwLock::new(Arc::from([])),
-            tokens: TokenTable::new(&self.tokens),
-            rent: RentCache::default(),
-            units: UnitCache::default(),
-            pass: AsyncMutex::new(()),
-        }
     }
 }
 
@@ -150,7 +103,7 @@ impl ChainAdapter for SolanaAdapter {
         let _pass = self.pass.lock().await;
         let resolved = watched::resolve(addresses)?;
         let ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
-        self.states.ensure_readable()?;
+        self.states.sends.ensure_readable()?;
         let current = self.watch_set();
         let admitted: Vec<i64> = resolved
             .iter()
@@ -158,6 +111,7 @@ impl ChainAdapter for SolanaAdapter {
             .map(|entry| entry.address_id)
             .collect();
         if !admitted.is_empty() {
+            self.states.sends.load(&admitted).await?;
             self.states.load(&admitted).await?;
         }
         self.states.retain(&ids);
@@ -171,28 +125,18 @@ impl ChainAdapter for SolanaAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let _pass = self.pass.lock().await;
+        self.states.sends.ensure_readable()?;
         let watched = self.watch_set();
         self.states.load(&watched.iter().map(|entry| entry.address_id).collect::<Vec<_>>()).await?;
-        let cutoff = deadline.cutoff(self.clock.as_ref());
-        let running = async {
-            let tokens = self.tokens.load(&self.client).await?;
-            let inputs = PassInputs {
-                client: &self.client,
-                config: &self.config,
-                states: &self.states,
-                tokens: &tokens,
-                clock: self.clock.as_ref(),
-            };
-            sync::run(&inputs, &watched, deadline, events).await
+        let tokens = self.tokens.load(&self.client).await?;
+        let inputs = PassInputs {
+            client: &self.client,
+            config: &self.config,
+            states: &self.states,
+            tokens: &tokens,
+            clock: self.clock.as_ref(),
         };
-        let Ok(progress) = timeout(cutoff, running).await else {
-            return Err(ChainError::endpoints_down(
-                CHAIN,
-                "a sync pass inside its deadline",
-                Vec::new(),
-            ));
-        };
-        Ok(progress?)
+        Ok(sync::run(&inputs, &watched, deadline, events).await?)
     }
 
     /// Public endpoints never answer `logsSubscribe`, so this subscribes to each account
@@ -227,10 +171,10 @@ impl ChainAdapter for SolanaAdapter {
     /// Tracking starts here, the last point with both the signature and the payload in hand.
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
-        let payload = SolanaPayload::decode(tx.payload.as_bytes())?;
-        let signed = sign::sign(&payload, key)?;
-        self.states.ensure_readable()?;
-        let payer = payload.payer();
+        let payload = SolanaPayload::of(tx)?;
+        let signed = sign::sign(payload, key)?;
+        self.states.sends.ensure_readable()?;
+        let payer = payload.payer;
         let address_id = self
             .watch_set()
             .iter()
@@ -239,19 +183,18 @@ impl ChainAdapter for SolanaAdapter {
             .ok_or(SolanaError::PayerNotWatched)?;
         let rent = tx.preview.rent.unwrap_or(Amount::ZERO);
         let charge = tx.preview.fee.base_units().saturating_add(rent.base_units());
-        self.states.track(Tracked {
+        let send = Tracked {
             signature: signed.txid.value().to_owned(),
             address_id,
             payer: payer.to_string(),
-            asset: payload.asset(),
-            amount: payload.amount(),
-            recipient: payload.recipient().to_owned(),
-            expiry_height: payload.expiry_height(),
+            asset: payload.asset,
+            amount: payload.amount,
+            recipient: payload.recipient.clone(),
+            expiry_height: payload.expiry_height,
             charge_lamports: u64::try_from(charge).unwrap_or(u64::MAX),
             raw: BASE64.encode(signed.raw.as_bytes()),
-            is_sent: false,
-        });
-        Ok(signed)
+        };
+        Ok(self.states.sends.track(vec![address_id], send, signed))
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
@@ -259,34 +202,23 @@ impl ChainAdapter for SolanaAdapter {
         if chain != CHAIN {
             return Err(SolanaError::ForeignChain { chain }.into());
         }
-        let signature = tx.txid.value();
-        let first_attempt = self.states.first_attempt(signature);
-        if let Err(error) = self.states.mark_sent(signature).await {
-            return Err(if self.states.can_have_left(&first_attempt) {
-                ChainError::unresolved(error)
-            } else {
-                error.into()
-            });
-        }
-        match broadcast::deliver(&self.client, tx.raw.as_bytes(), signature, Attempt::First).await {
-            Ok(delivery) => {
-                if delivery == Delivery::AlreadyLanded {
-                    tracing::info!(
-                        target: TARGET,
-                        "the network already had this transaction, so the send is done"
-                    );
-                }
-                Ok(tx.txid.clone())
+        let (raw, signature) = (tx.raw.as_bytes(), tx.txid.value());
+        let attempt = async |_send| {
+            let delivered = broadcast::deliver(&self.client, raw, signature, Attempt::First).await;
+            let delivery = delivered.map_err(|error| Undelivered {
+                is_absent: matches!(error, SolanaError::Rejected(_))
+                    || matches!(&error, SolanaError::Net(error) if error.is_unsent()),
+                error: error.into(),
+            })?;
+            if delivery == Delivery::AlreadyLanded {
+                tracing::info!(
+                    target: TARGET,
+                    "the network already had this transaction, so the send is done"
+                );
             }
-            Err(refused @ SolanaError::Rejected(_)) => {
-                match self.states.drop_refused(&first_attempt).await {
-                    Ok(true) => Err(refused.into()),
-                    Ok(false) => Err(ChainError::unresolved(refused)),
-                    Err(error) => Err(ChainError::unresolved(error)),
-                }
-            }
-            Err(other) => Err(ChainError::unresolved(other)),
-        }
+            Ok(())
+        };
+        self.states.sends.submit(tx, attempt).await
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
@@ -302,7 +234,7 @@ impl ChainAdapter for SolanaAdapter {
 impl TokenReader for SolanaAdapter {
     async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
         let mint = address::parse("the token", contract)?;
-        let accounts = self.client.accounts(&[mint, token::metaplex_address(&mint)]).await?;
+        let accounts = self.client.accounts(&[mint, token::metaplex_address(&mint)], None).await?;
         let [mint, metaplex] = accounts.as_slice() else {
             unreachable!("one answer comes back for each address")
         };
@@ -315,8 +247,9 @@ impl TokenReader for SolanaAdapter {
 impl PendingTracker for SolanaAdapter {
     /// Matched by message, because the caller has no signature.
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        let payload = SolanaPayload::decode(tx.payload.as_bytes())?;
-        self.states.forget_unsent(|held| held.is_signed_message(payload.message_bytes()));
+        let payload = SolanaPayload::of(tx)?;
+        let message = &payload.message_bytes;
+        self.states.sends.release_unsent(|held| held.payment.is_signed_message(message));
         Ok(())
     }
 }

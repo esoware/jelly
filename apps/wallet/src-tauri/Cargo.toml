@@ -30,6 +30,7 @@ jelly_tokens       = { workspace = true }
 jelly_vault        = { workspace = true }
 
 base64                       = { workspace = true }
+open                         = { workspace = true }
 parking_lot                  = { workspace = true }
 secrecy                      = { workspace = true }
 serde                        = { workspace = true }
@@ -37,8 +38,6 @@ specta                       = { workspace = true }
 specta-typescript            = { workspace = true, optional = true }
 tauri                        = { workspace = true }
 tauri-plugin-clipboard-manager = { workspace = true }
-tauri-plugin-opener          = { workspace = true }
-tauri-plugin-prevent-default = { workspace = true, features = ["platform-windows"] }
 tauri-plugin-single-instance = { workspace = true }
 tauri-specta                 = { workspace = true }
 thiserror                    = { workspace = true }
@@ -48,6 +47,9 @@ tracing                      = { workspace = true }
 tracing-appender             = { workspace = true }
 tracing-subscriber           = { workspace = true }
 zeroize                      = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 jelly_win32 = { workspace = true }
@@ -59,6 +61,7 @@ jelly_engine = { workspace = true, features = ["test-util"] }
 jelly_net    = { workspace = true, features = ["test-util"] }
 jelly_vault  = { workspace = true, features = ["test-util"] }
 
+rusqlite   = { workspace = true }
 serde_json = { workspace = true }
 tempfile   = { workspace = true }
 tokio      = { workspace = true, features = ["test-util"] }

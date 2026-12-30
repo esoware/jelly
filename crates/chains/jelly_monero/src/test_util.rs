@@ -1,4 +1,4 @@
-use jelly_core::{Amount, Rejection, SignedTx};
+use jelly_core::{Amount, Rejection, RejectionKind, RetryPolicy, SignedTx};
 use monero_interface::{FeeRate, ScannableBlock};
 use monero_wallet::block::Block;
 use monero_wallet::transaction::{Pruned, Transaction};
@@ -6,7 +6,6 @@ use serde::Deserialize;
 
 use crate::adapter::MoneroAdapter;
 use crate::balance::MoneroBalance;
-use crate::broadcast::BroadcastRefusal;
 use crate::fee;
 use crate::sign::{key_images_of, parse_signed};
 use crate::state::timelock_now_secs;
@@ -59,8 +58,8 @@ pub fn key_images(signed: &SignedTx) -> Vec<[u8; 32]> {
     key_images_of(&parse_signed(signed.raw.as_bytes()).expect("the signed bytes decode"))
 }
 
-pub fn refusal(reason: &str) -> Rejection {
-    BroadcastRefusal::classify(reason).into_rejection(reason)
+pub fn refusal(kind: RejectionKind) -> Rejection {
+    Rejection::new(kind, RetryPolicy::DidNotLand, kind.as_str())
 }
 
 pub fn estimated_fee(rate: FeeRate, inputs: usize) -> Amount {

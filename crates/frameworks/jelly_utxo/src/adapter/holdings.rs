@@ -4,8 +4,7 @@ use bitcoin::OutPoint;
 
 use crate::adapter::UtxoAdapter;
 use crate::adapter::watched::Watched;
-use crate::cursor::SyncCursor;
-use crate::error::UtxoError;
+use crate::cursor::CursorPending;
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
 
@@ -20,46 +19,29 @@ pub(super) struct Holdings {
 }
 
 impl UtxoAdapter {
-    pub(super) async fn unsettled(&self) -> Result<Unsettled, UtxoError> {
-        Ok(self.holdings(&[]).await?.unsettled)
+    pub(super) fn unsettled(&self) -> Unsettled {
+        self.holdings(&[]).unsettled
     }
 
-    /// Reads coins, claims, and tip under one lock, so a build never mixes those of two passes.
+    /// Reads coins, sends, and tip under one lock, so a build never mixes those of two passes.
     ///
     /// Leaves out what an unconfirmed transaction pays while a conflicting one could still confirm.
-    pub(super) async fn holdings(&self, sources: &[Watched]) -> Result<Holdings, UtxoError> {
-        let watched = self.watch_set();
-        let unread: Vec<&Watched> = {
-            let state = self.state.read();
-            watched.iter().filter(|entry| !state.has_read(entry.address_id)).collect()
-        };
-        let stored = self.load_cursors(unread).await?;
-
+    pub(super) fn holdings(&self, sources: &[Watched]) -> Holdings {
         let state = self.state.read();
         let mut unsettled = state.unsettled().clone();
-        unsettled.extend(stored.values().flat_map(SyncCursor::pending));
-        let mut tip = state.tip();
-        let mut coins = Vec::new();
-        for source in sources {
-            if let Some(known) = state.spendable(source.address_id, &self.claims) {
-                coins.extend(known);
-                continue;
-            }
-            tip = None;
-            if let Some(cursor) = stored.get(&source.address_id) {
-                coins.extend(self.claims.spendable(&cursor.restore(&source.script)));
-            }
-        }
-        let mut doomed = unsettled.rivals();
-        doomed.extend(self.claims.evicted());
+        let sent: Vec<CursorPending> = self.sent().map(|sent| sent.pending()).collect();
+        unsettled.extend(&sent);
+        let tip = state.tip();
+        let mut coins: Vec<Utxo> =
+            sources.iter().flat_map(|source| state.coins(source.address_id)).cloned().collect();
         drop(state);
 
-        let doomed = unsettled.with_descendants(doomed);
+        let doomed = unsettled.with_descendants(unsettled.rivals());
         coins.retain(|coin| coin.is_confirmed() || !doomed.contains(&coin.outpoint().txid));
         let spent: HashSet<OutPoint> =
             unsettled.iter().flat_map(|tx| &tx.spends).copied().collect();
         let (contested, free) =
             coins.into_iter().partition(|coin| spent.contains(&coin.outpoint()));
-        Ok(Holdings { free, contested, unsettled, tip })
+        Holdings { free, contested, unsettled, tip }
     }
 }

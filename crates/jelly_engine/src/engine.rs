@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use jelly_core::{AdapterBuilder, ChainTable, Clock, CoreError, PinStore, WalletEvent};
 use jelly_store::{Recovered, Store};
-use jelly_vault::MasterKeyStore;
+use jelly_vault::{MasterKeyStore, remove_leftovers};
 use serde::Serialize;
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::spawn_blocking;
@@ -14,11 +14,12 @@ use crate::chains::Chains;
 use crate::config::EngineConfig;
 use crate::error::StartupError;
 use crate::events::Events;
-use crate::pending::PendingTxs;
+use crate::pending::PendingTx;
 use crate::pin::{self, PinCache};
 use crate::pump;
 use crate::session::{LockReason, SessionSlot};
 use crate::settings::{Settings, StoredSettings};
+use crate::wallet::VAULT_DIR;
 
 #[derive(Debug, Clone)]
 pub struct EngineDeps {
@@ -29,8 +30,7 @@ pub struct EngineDeps {
     pub table: &'static ChainTable,
 }
 
-/// The vault files survive, but their wallets are no longer listed, so the user has to be
-/// told.
+/// The vault files survive and are listed again, but nothing else is, so the user has to be told.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,9 +78,8 @@ pub(crate) struct Inner {
     pub(crate) data_dir: PathBuf,
     pub(crate) session: SessionSlot,
     pub(crate) chains: Chains,
-    pub(crate) pending: PendingTxs,
-    /// Serializes a send against adapter rebuilds and locks.
-    pub(crate) sends: Arc<Mutex<()>>,
+    /// Serializes a send against adapter rebuilds and locks, and holds the one under review.
+    pub(crate) sends: Arc<Mutex<Option<PendingTx>>>,
     pub(crate) events: Events,
     pub(crate) tasks: TaskTracker,
     pub(crate) cancel: CancellationToken,
@@ -106,12 +105,16 @@ impl WalletEngine {
         };
         let loaded = async {
             let settings_dir = data_dir.clone();
-            let settings = spawn_blocking(move || Settings::load(&settings_dir)).await.map_err(
-                |source| StartupError::Failed {
-                    context: "loading the settings",
-                    source: Box::new(source),
-                },
-            )??;
+            let settings = spawn_blocking(move || {
+                remove_leftovers(&settings_dir);
+                remove_leftovers(&settings_dir.join(VAULT_DIR));
+                Settings::load(&settings_dir)
+            })
+            .await
+            .map_err(|source| StartupError::Failed {
+                context: "loading the settings",
+                source: Box::new(source),
+            })??;
             let (pins, pin_writes) = pin::load(&store).await?;
             Ok::<_, StartupError>((settings, pins, pin_writes))
         }
@@ -135,14 +138,16 @@ impl WalletEngine {
             data_dir,
             session: SessionSlot::new(auto_lock),
             chains: Chains::default(),
-            pending: PendingTxs::default(),
-            sends: Arc::new(Mutex::new(())),
+            sends: Arc::new(Mutex::new(None)),
             events,
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
         });
 
         let engine = Self { inner };
+        if let Err(error) = engine.list_stray_vaults().await {
+            tracing::warn!(target: "jelly::engine", %error, "could not look for lost wallets");
+        }
         engine.inner.tasks.spawn(pump::run(
             Arc::downgrade(&engine.inner),
             inbound,

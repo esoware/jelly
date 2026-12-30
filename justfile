@@ -63,7 +63,7 @@ check:
 
 # Run the tests, passing args to nextest
 test *args:
-    cargo nextest run --workspace {{ args }}
+    cargo nextest run {{ args }}
 
 # Format Rust and frontend code
 fmt:

@@ -1,11 +1,10 @@
 use async_trait::async_trait;
 use jelly_net::{Endpoint, HttpEndpoint, IDENTITY_TIMEOUT, Identity, IdentityCheck, NetError};
 use serde_json::json;
-use tokio::time::sleep;
 
 use crate::config::is_mainnet;
 use crate::method::Method;
-use crate::node::{REQUEST_SPACING, request};
+use crate::node::request;
 
 #[derive(Debug)]
 pub(crate) struct TonIdentity;
@@ -17,7 +16,6 @@ impl IdentityCheck<HttpEndpoint> for TonIdentity {
         _endpoint: &Endpoint,
         connection: &HttpEndpoint,
     ) -> Result<Identity, NetError> {
-        sleep(REQUEST_SPACING).await;
         let result =
             request(connection, Method::GetMasterchainInfo, &json!({}), IDENTITY_TIMEOUT).await?;
         let Some(is_mainnet) = is_mainnet(&result) else {

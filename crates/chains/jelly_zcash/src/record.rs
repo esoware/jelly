@@ -6,7 +6,7 @@ use zcash_primitives::transaction::coinbase::is_coinbase;
 use zcash_protocol::value::{BalanceError, Zatoshis};
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
-use crate::address::{CODEC, is_pay_to_pubkey, script};
+use crate::address::{address_of, is_pay_to_pubkey, script};
 use crate::client::TxInfo;
 use crate::config::CHAIN;
 use crate::entry::SPEC;
@@ -31,9 +31,15 @@ pub(crate) struct Record {
     expiry_height: Option<u32>,
 }
 
+/// Until then a reorganization can still change which transactions the block holds.
+pub(crate) const fn is_settled(height: u32, tip_height: u32) -> bool {
+    height <= tip_height.saturating_sub(SPEC.settled_confirmations)
+}
+
 impl Record {
     pub(crate) fn from_payment(payment: &Payment, txid: &str) -> Self {
-        let is_self = payment.sources.iter().any(|source| source.address == payment.to);
+        let recipient = script(&payment.to);
+        let is_self = payment.sources.iter().any(|source| script(&source.address) == recipient);
         Self {
             txid: txid.to_owned(),
             direction: if is_self { TxDirection::SelfTransfer } else { TxDirection::Outgoing },
@@ -51,8 +57,7 @@ impl Record {
     }
 
     pub(crate) fn is_settled(&self, tip_height: u32) -> bool {
-        self.height
-            .is_some_and(|height| height <= tip_height.saturating_sub(SPEC.settled_confirmations))
+        self.height.is_some_and(|height| is_settled(height, tip_height))
     }
 
     pub(crate) const fn can_expire(&self) -> bool {
@@ -60,7 +65,7 @@ impl Record {
     }
 
     pub(crate) fn has_expired(&self, tip_height: u32) -> bool {
-        self.expiry_height.is_some_and(|expiry_height| tip_height > expiry_height)
+        self.expiry_height.is_some_and(|expiry_height| is_settled(expiry_height, tip_height))
     }
 
     /// An expired transaction paid no fee. The amount stays what it tried to move.
@@ -141,7 +146,7 @@ pub(crate) fn summarize(
                 is_spender = true;
                 ours_in_zat = add(ours_in_zat, value_zat)?;
             } else if sender.is_none() {
-                sender = CODEC.address_of(&output.script_pubkey().0.0);
+                sender = address_of(&output.script_pubkey().0.0);
             }
             match owner {
                 Some(owner) => {
@@ -163,7 +168,7 @@ pub(crate) fn summarize(
             is_receiver = true;
             ours_out_zat = add(ours_out_zat, value_zat)?;
         } else {
-            let named = CODEC.address_of(&output.script_pubkey().0.0);
+            let named = address_of(&output.script_pubkey().0.0);
             if recipient.is_none() {
                 recipient.clone_from(&named);
             }

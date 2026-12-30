@@ -154,6 +154,32 @@ async fn listing_filters_by_chain() {
     assert_eq!(harness.store.list_addresses(wallet.id, None).await.unwrap().len(), 2);
 }
 
+/// The first one is what Receive shows and Send starts from.
+#[tokio::test]
+async fn bug_addresses_list_in_the_order_they_were_made_with_standalone_keys_last() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "ordered").await;
+    let imported = |address| NewAddress {
+        source: KeySource::Imported { vault_entry: "entry".to_owned() },
+        ..common::new_address(wallet.id, ChainId::Bitcoin, address)
+    };
+    for new in [
+        imported("1legacy"),
+        common::new_address(wallet.id, ChainId::Bitcoin, "bc1qzzz"),
+        common::new_address(wallet.id, ChainId::Bitcoin, "bc1qaaa"),
+        imported("1another"),
+    ] {
+        harness.store.insert_address(new).await.unwrap();
+    }
+
+    let expected = ["bc1qzzz", "bc1qaaa", "1legacy", "1another"];
+    for chain in [Some(ChainId::Bitcoin), None] {
+        let rows = harness.store.list_addresses(wallet.id, chain).await.unwrap();
+        let listed: Vec<&str> = rows.iter().map(|row| row.address.as_str()).collect();
+        assert_eq!(listed, expected, "{chain:?}");
+    }
+}
+
 #[tokio::test]
 async fn deleting_an_address_reports_a_second_attempt_as_missing() {
     let harness = common::harness().await;

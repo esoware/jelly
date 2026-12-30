@@ -176,9 +176,11 @@ async fn a_token_added_and_removed_around_a_failed_walk_leaves_the_fee_on_its_tr
     let mut fees = Vec::new();
     for (tokens, has_failed) in [(&[][..], false), (&[usdd()], true), (&[], false)] {
         let fake = quiet_history(&balances_only(OWNER));
+        let later = paid_transfer_row().replace("1786000000000", "1786000003000");
+        let later = later.replace(r#""txID":"cd""#, r#""txID":"ce""#);
         let next = has_failed.then_some("Fp1");
-        fake.always(Route::NativeHistory, history_page(&[&paid_transfer_row()], next));
-        fake.on_matching(Route::NativeHistory, "fingerprint=Fp1", Answer::Status(429));
+        fake.always(Route::NativeHistory, history_page(&[&paid_transfer_row(), &later], next));
+        fake.on_matching(Route::NativeHistory, "min_timestamp", Answer::Status(429));
         if has_failed {
             fake.always(Route::TokenHistory, Answer::Status(429));
             fake.always(Route::InternalHistory, Answer::Status(429));
@@ -196,9 +198,12 @@ async fn a_token_added_and_removed_around_a_failed_walk_leaves_the_fee_on_its_tr
 
 #[tokio::test]
 async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticker() {
+    let fake = quiet_history(&funded(100_000_000));
+    fake.on_matching(Route::ConstantContract, &view("decimals()"), returned(&word(18)))
+        .on_matching(Route::ConstantContract, &view("decimals()"), returned(&word(6)));
     let harness = Harness::carrying(
         &[usdd()],
-        &quiet_history(&funded(100_000_000)),
+        &fake,
         TronConfig::default(),
         Arc::new(MemoryCursorStore::new()),
     );
@@ -219,4 +224,7 @@ async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticke
         .sign_tx(&unsigned, &[key_material(OWNER_KEY)])
         .expect_err("a token this wallet does not carry");
     assert!(matches!(error, ChainError::Signing(_)), "{error:?}");
+
+    let rescaled = harness.adapter.build_tx(&request(usdd_asset(), RECIPIENT, 1_000)).await;
+    assert!(matches!(rescaled, Err(ChainError::InvalidInput { .. })), "{rescaled:?}");
 }

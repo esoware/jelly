@@ -1,25 +1,27 @@
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::serialize;
-use bitcoin::hashes::Hash as _;
+use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
-    AddressError, Amount, ChainEntry, FeeRate, KeyError, KeyKind, KeyMaterial, ScriptKind,
-    test_util::key_material_of,
+    AddressError, Amount, ChainEntry, FeeRate, KeyError, KeyKind, KeyMaterial, PaymentRequest,
+    ScriptKind, UnsignedTx, test_util::key_material_of,
 };
 use jelly_electrum::{
     Method,
-    test_util::{Answer, FakeElectrum, script_hash},
+    test_util::{ANYTHING_ELSE, Answer, FakeElectrum, script_hash},
 };
 use jelly_keypair::{Secp256k1Key, parse_path, purpose_of, test_util::key_at};
 use serde::Deserialize;
 
-use crate::adapter::UtxoAdapter;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::{Auction, FeeMarket, UtxoParams};
-use crate::payload::UtxoPayload;
+use crate::payload::{Intent, UtxoPayload};
+use crate::prevout::PrevoutMap;
 use crate::script::SpendableScript;
+use crate::sign::sign_tx;
+use crate::utxo::{Origin, Utxo, value_of};
 
 pub const TIP: u32 = 800_000;
 
@@ -48,6 +50,7 @@ struct Vectors {
     derived: Vec<Derived>,
     raw: Vec<Raw>,
     scripts: Vec<ScriptRow>,
+    canonical: Vec<Canonical>,
     invalid: Vec<Invalid>,
     uris: Uris,
 }
@@ -73,6 +76,13 @@ struct ScriptRow {
 }
 
 #[derive(Deserialize)]
+struct Canonical {
+    input: String,
+    output: String,
+    why: String,
+}
+
+#[derive(Deserialize)]
 struct Invalid {
     address: String,
     why: String,
@@ -88,6 +98,7 @@ struct Uris {
 struct AcceptedUri {
     uri: String,
     address: String,
+    amount: Option<Amount>,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +131,7 @@ pub fn assert_address_vectors(
 
     assert_eq!(vectors.scripts.len(), script_count, "the script rows");
     for ScriptRow { address, script_pubkey } in &vectors.scripts {
-        let script = entry.codec().script_pubkey(address).expect("a script row has a script");
+        let script = entry.script_pubkey(address).expect("a script row has a script");
         assert_eq!(hex::encode(script), *script_pubkey, "{address}");
         for spelling in [address.clone(), format!("  {address}  ")] {
             let validated = entry.validate_address(&spelling).expect("a script row validates");
@@ -129,8 +140,15 @@ pub fn assert_address_vectors(
         }
     }
 
+    for Canonical { input, output, why } in &vectors.canonical {
+        let validated = entry.validate_address(input).expect("a canonical row validates");
+        assert_eq!(validated.value(), output, "{input:?}: {why}");
+        let script = entry.script_pubkey(input).expect("the codec reads it too");
+        assert_eq!(entry.script_pubkey(output), Some(script), "{input:?}: {why}");
+    }
     for row in &vectors.invalid {
         assert!(entry.validate_address(&row.address).is_err(), "{}: {}", row.address, row.why);
+        assert_eq!(entry.script_pubkey(&row.address), None, "{}: {}", row.address, row.why);
     }
     for blank in ["", "   "] {
         assert!(entry.validate_address(blank).is_err(), "{blank:?} is not an address");
@@ -138,6 +156,8 @@ pub fn assert_address_vectors(
     for row in &vectors.uris.accepted {
         let paid = entry.validate_address(&row.uri).expect("an accepted request validates");
         assert_eq!(paid.value(), row.address, "{}", row.uri);
+        let wanted = PaymentRequest::to(&row.address).of_coin(row.amount);
+        assert_eq!(entry.payment_request(&row.uri), Ok(wanted), "{}", row.uri);
     }
     for row in &vectors.uris.unsupported {
         assert_eq!(
@@ -234,6 +254,37 @@ pub fn tx_spending_each(spent: &[OutPoint], outputs: &[(ScriptBuf, u64)]) -> Tra
     }
 }
 
+/// `keys` have to own every output of `funding` that `tx` spends.
+pub fn signed_by(
+    params: &UtxoParams,
+    keys: &[&TestKey],
+    funding: &[&Transaction],
+    tx: Transaction,
+) -> Transaction {
+    let prevouts = PrevoutMap::index(funding.iter().copied());
+    let spent: Vec<Utxo> = tx
+        .input
+        .iter()
+        .map(|txin| {
+            let txout = prevouts.get(txin.previous_output).expect("the funding holds it");
+            let script = SpendableScript::new(txout.script_pubkey.clone()).expect("a key owns it");
+            Utxo::new(txin.previous_output, value_of(txout), script, None, Origin::Ordinary)
+        })
+        .collect();
+    let intent = Intent {
+        sources: keys.iter().map(|key| key.address().to_owned()).collect(),
+        to: keys[0].address().to_owned(),
+        donated: Amount::ZERO,
+        replaces: None,
+        pays_for: None,
+    };
+    let unlimited = UtxoParams { fee_ceiling: Amount::MAX, ..*params };
+    let payload = UtxoPayload::assemble(&unlimited, tx, &spent, intent)
+        .expect("the inputs cover the outputs");
+    let materials: Vec<KeyMaterial> = keys.iter().map(|key| key.material()).collect();
+    sign_tx(params, &payload, &materials).expect("the keys own every input")
+}
+
 /// `CashTokens` puts a prefix, here a category and an amount, before the locking script.
 pub fn with_tokens(script: &ScriptBuf) -> ScriptBuf {
     let mut bytes = vec![0xef];
@@ -294,6 +345,24 @@ impl FakeChain {
         self.server.always(Method::GetHistory, Answer::Keyed(answers));
     }
 
+    /// Announces the status of each history, which lets a client skip those it already read.
+    pub fn statuses(&self, by_script: &[(ScriptBuf, Vec<(Txid, i32)>)]) {
+        let status_of = |entries: &[(Txid, i32)]| {
+            let listed: Vec<String> =
+                entries.iter().map(|(txid, height)| format!("{txid}:{height}:")).collect();
+            if listed.is_empty() {
+                "null".to_owned()
+            } else {
+                format!("\"{}\"", sha256::Hash::hash(listed.concat().as_bytes()))
+            }
+        };
+        let answers = by_script
+            .iter()
+            .map(|(script, entries)| (script_hash(script), status_of(entries)))
+            .collect();
+        self.server.always(Method::ScripthashSubscribe, Answer::Keyed(answers));
+    }
+
     pub fn unspent(&self, entries: &[ListedUnspent]) {
         self.server.always(Method::ListUnspent, Answer::Result(unspent_json(entries)));
     }
@@ -306,8 +375,10 @@ impl FakeChain {
         self.server.always(Method::ListUnspent, Answer::Keyed(answers));
     }
 
+    /// Any other is one this server doesn't know.
     pub fn transactions(&self, txs: &[Transaction]) {
-        let by_txid = txs.iter().map(|tx| (tx.compute_txid().to_string(), tx_json(tx))).collect();
+        let known = txs.iter().map(|tx| (tx.compute_txid().to_string(), tx_json(tx)));
+        let by_txid = known.chain([(ANYTHING_ELSE.to_owned(), UNKNOWN_TX.to_owned())]).collect();
         self.server.always(Method::GetTransaction, Answer::Keyed(by_txid));
     }
 
@@ -316,6 +387,9 @@ impl FakeChain {
         self.server.on(Method::GetTransaction, Answer::Each(txs.iter().map(tx_json).collect()));
     }
 }
+
+/// The fake writes this in place of a result, so it ends that field and adds the error.
+pub const UNKNOWN_TX: &str = r#"null,"error":{"code":2,"message":"daemon error: No such mempool or blockchain transaction"}"#;
 
 fn history_json(entries: &[(Txid, i32)]) -> String {
     let items: Vec<String> = entries
@@ -362,8 +436,8 @@ pub struct DecodedPayload {
     pub input_kinds: Vec<ScriptKind>,
 }
 
-pub fn decode_payload(bytes: &[u8]) -> DecodedPayload {
-    let payload = UtxoPayload::decode(bytes).expect("a payload this build made decodes");
+pub fn decode_payload(tx: &UnsignedTx) -> DecodedPayload {
+    let payload: &UtxoPayload = tx.payload.read().expect("a payment this crate built");
     let intent = payload.intent();
     DecodedPayload {
         tx: payload.unsigned_tx().clone(),
@@ -375,14 +449,6 @@ pub fn decode_payload(bytes: &[u8]) -> DecodedPayload {
         pays_for: intent.pays_for,
         input_kinds: payload.inputs().iter().map(|input| input.script.kind().into()).collect(),
     }
-}
-
-pub fn claimed(adapter: &UtxoAdapter) -> Vec<OutPoint> {
-    adapter.claims().claimed()
-}
-
-pub fn claim_owner(adapter: &UtxoAdapter, outpoint: OutPoint) -> Option<Txid> {
-    adapter.claims().owner(outpoint)
 }
 
 pub fn spendable_kind(params: &UtxoParams, address: &str) -> Result<ScriptKind, UtxoError> {

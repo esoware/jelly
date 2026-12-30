@@ -1,28 +1,30 @@
 use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
-use crate::config::CHAIN;
+use crate::config::{CHAIN, TRX};
 use crate::fee::{BandwidthSource, EnergyCost, TxCost};
 use crate::params::ChainParams;
 use crate::payload::Facts;
 use crate::raw::Header;
 use crate::send::Plan;
+use crate::token::TokenTable;
 
 fn trx_text(sun: u64) -> String {
     CHAIN.format_amount(Amount::from(sun))
 }
 
-pub(crate) fn of(plan: &Plan, facts: &Facts) -> TxPreview {
+pub(crate) fn of(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> TxPreview {
     TxPreview {
         chain: CHAIN,
         asset: facts.asset,
         from: vec![facts.owner.to_string()],
         to: facts.recipient.to_string(),
         destination_tag: None,
+        comment: None,
         amount: facts.amount,
         fee: Amount::from(plan.cost.burn_sun),
         rent: None,
         details: details(plan, facts),
-        warnings: warnings(plan, facts),
+        warnings: warnings(plan, facts, tokens),
     }
 }
 
@@ -67,6 +69,12 @@ fn details(plan: &Plan, facts: &Facts) -> Vec<TxDetail> {
         };
         details.push(TxDetail::new("Energy", split));
         details.push(TxDetail::new("Energy charge", energy_charge(&energy, &plan.params)));
+        if energy.penalty > 0 {
+            details.push(TxDetail::new(
+                "Contract surcharge",
+                format!("{} of the energy, and can rise before it confirms", energy.penalty),
+            ));
+        }
     }
     details.push(TxDetail::new("Estimated burn", trx_text(cost.burn_sun)));
     details.push(TxDetail::new("Raw data bytes", plan.payload.raw_data().len().to_string()));
@@ -74,10 +82,20 @@ fn details(plan: &Plan, facts: &Facts) -> Vec<TxDetail> {
     details
 }
 
-fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
+fn warnings(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> Vec<TxWarning> {
     let cost = &plan.cost;
-    let params = &plan.params;
     let mut warnings = Vec::new();
+    let is_to_token = tokens.at(&facts.recipient.to_string()).is_some();
+    if is_to_token || (facts.asset == TRX && plan.recipient.is_contract()) {
+        warnings.push(TxWarning::new(
+            TxWarningKind::LostFunds,
+            if is_to_token {
+                "This recipient is a token contract. Funds sent here may be unrecoverable."
+            } else {
+                "This recipient is a smart contract. TRX sent straight to it may be unrecoverable."
+            },
+        ));
+    }
     if cost.is_activation {
         warnings.push(TxWarning::new(
             TxWarningKind::AccountActivation,
@@ -88,42 +106,9 @@ fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
             ),
         ));
     }
-    if cost.bandwidth.source == BandwidthSource::Burned && !cost.is_activation {
+    if matches!(facts.asset, AssetId::Token(_)) && !plan.recipient.is_activated() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
-            format!(
-                "Neither bandwidth pool covers all {} points. This burns {} instead.",
-                cost.bandwidth.points,
-                trx_text(cost.bandwidth.burn_sun)
-            ),
-        ));
-    }
-    if let Some(energy) = cost.energy {
-        if energy.shortfall > 0 {
-            warnings.push(TxWarning::new(
-                TxWarningKind::Other,
-                format!(
-                    "This needs {} more energy and will burn {} to cover it.",
-                    energy.shortfall,
-                    trx_text(energy.burn_sun)
-                ),
-            ));
-        }
-        if energy.penalty > 0 {
-            warnings.push(TxWarning::new(
-                TxWarningKind::Estimated,
-                format!(
-                    "The contract surcharge accounts for {} of {} energy. It can increase before \
-                     confirmation, raising the cost.",
-                    energy.penalty, energy.needed
-                ),
-            ));
-        }
-    }
-    if matches!(facts.asset, AssetId::Token(_)) {
-        // A token send never reads the recipient's account, so this always shows.
-        warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "Sending {} does not activate {} on TRON. The recipient will also need TRX to move \
                  the tokens.",
@@ -132,7 +117,7 @@ fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
             ),
         ));
     }
-    if !params.is_from_chain {
+    if !plan.params.is_from_chain {
         warnings.push(TxWarning::new(
             TxWarningKind::Estimated,
             "The node did not provide fee prices. This estimate uses Jelly's defaults.",

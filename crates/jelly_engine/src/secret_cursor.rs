@@ -43,7 +43,8 @@ pub(crate) const fn is_secret_slot(slot: ReservationSlot) -> bool {
         | ReservationSlot::SolanaSends
         | ReservationSlot::TronSends
         | ReservationSlot::XrpSends
-        | ReservationSlot::TonSends => false,
+        | ReservationSlot::TonSends
+        | ReservationSlot::UtxoSends => false,
     }
 }
 
@@ -103,6 +104,12 @@ pub(crate) async fn write_secret(
             }
         })
         .await
+}
+
+/// Keeps the reservations, which can hold a payment that is still on its way.
+pub(crate) fn forget_scan(vault: &mut UnlockedVault) -> Result<(), VaultError> {
+    let scan = entry_for(vault, CursorScope::Wallet, ScanStream::MoneroScan.as_str());
+    scan.map_or(Ok(()), |id| vault.remove(id))
 }
 
 /// Every frame must decode and route to its own `(scope, label)` before any secret state

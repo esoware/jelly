@@ -13,7 +13,6 @@ use crate::switch::{wait_until_disabled, wait_until_enabled};
 
 const TARGET: &str = "jelly::prices::tokens";
 
-/// Shares the book with the main poller, which also expires what this one publishes.
 #[derive(Debug)]
 pub(crate) struct TokenPoller {
     feed: PriceFeed,
@@ -122,11 +121,11 @@ mod tests {
     struct TokenFetch {
         asked: Mutex<Vec<String>>,
         is_failing: Mutex<bool>,
+        is_naming_nothing: Mutex<bool>,
         retry_after: Mutex<Option<Duration>>,
         /// How long ago the provider last saw the tokens trade.
         price_age_secs: Mutex<i64>,
         held_answer: Mutex<Option<Arc<Notify>>>,
-        kraken_retry_after: Mutex<Option<Duration>>,
     }
 
     impl TokenFetch {
@@ -138,7 +137,7 @@ mod tests {
     #[async_trait]
     impl Fetch for TokenFetch {
         async fn fetch_quotes(&self, _request: &QuoteRequest) -> Result<String, PriceError> {
-            Err(self.kraken_retry_after.lock().map_or(PriceError::Refused, rate_limited))
+            Err(PriceError::Refused)
         }
 
         async fn fetch_candles(&self, _request: &CandleRequest) -> Result<String, PriceError> {
@@ -157,6 +156,9 @@ mod tests {
             let asked = *self.retry_after.lock();
             if let Some(wait) = asked {
                 return Err(rate_limited(wait));
+            }
+            if *self.is_naming_nothing.lock() {
+                return Ok(r#"{"coins":{}}"#.to_owned());
             }
             let timestamp = now_unix_secs() - *self.price_age_secs.lock();
             let keys = request.url().rsplit_once('/').unwrap().1;
@@ -225,19 +227,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_price_is_as_old_as_the_provider_says_and_one_past_a_day_is_none() {
-        for (age_secs, as_of_unix_secs) in [
-            (3 * 3_600, Some(now_unix_secs() - 3 * 3_600)),
-            (-60, Some(now_unix_secs())),
-            (25 * 3_600, None),
-        ] {
+    async fn a_price_is_as_old_as_the_provider_says() {
+        for (age_secs, as_of_unix_secs) in
+            [(3 * 3_600, now_unix_secs() - 3 * 3_600), (-60, now_unix_secs())]
+        {
             let (prices, tokens, fetch) = started(true);
             *fetch.price_age_secs.lock() = age_secs;
             tokens.send_replace([token(1)].into());
             settle().await;
             let snapshot = prices.snapshot();
             let record = snapshot.get(AssetId::Token(token(1).into()));
-            assert_eq!(record.map(|record| record.as_of_unix_secs), as_of_unix_secs, "{age_secs}");
+            assert_eq!(record.unwrap().as_of_unix_secs, as_of_unix_secs, "{age_secs}");
         }
     }
 
@@ -270,6 +270,23 @@ mod tests {
         advance(Duration::from_mins(15)).await;
         settle().await;
         assert!(fetch.asked() > 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_left_out_of_an_answer_keeps_its_dated_price() {
+        let clock = Arc::new(FakeClock::default());
+        let (prices, tokens, fetch) = started_at(true, Arc::clone(&clock));
+        tokens.send_replace([token(1)].into());
+        settle().await;
+
+        *fetch.is_naming_nothing.lock() = true;
+        clock.advance(Duration::from_mins(16));
+        advance(Duration::from_mins(16)).await;
+        settle().await;
+        assert_eq!(fetch.asked(), 2);
+        let snapshot = prices.snapshot();
+        let record = snapshot.get(AssetId::Token(token(1).into())).expect("the last price stands");
+        assert_eq!(record.as_of_unix_secs, now_unix_secs(), "it is as old as it was");
     }
 
     #[tokio::test(start_paused = true)]
@@ -315,23 +332,5 @@ mod tests {
         answer.notify_one();
         settle().await;
         assert_eq!(fetch.asked(), 1, "a switched-off feed asked about the remaining token");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn bug_a_token_price_past_a_day_is_dropped_while_kraken_asks_to_be_left_alone() {
-        let clock = Arc::new(FakeClock::default());
-        let (prices, tokens, fetch) = started_at(true, Arc::clone(&clock));
-        *fetch.kraken_retry_after.lock() = Some(Duration::from_hours(12));
-        *fetch.price_age_secs.lock() = 20 * 3_600;
-        settle().await;
-        tokens.send_replace([token(1)].into());
-        settle().await;
-        assert_eq!(prices.snapshot().len(), 1, "the token last traded less than a day ago");
-
-        let aging_for = Duration::from_hours(5);
-        clock.advance(aging_for);
-        advance(aging_for).await;
-        settle().await;
-        assert!(prices.snapshot().is_empty(), "a token was shown at a price older than a day");
     }
 }

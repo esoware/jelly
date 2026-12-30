@@ -19,7 +19,7 @@ fn price(
             let paid = value_of(&built.payload.unsigned_tx().output[0]);
             Ok((built.payload.fee(), plan.is_send_max().then_some(paid)))
         }
-        Err(UtxoError::InsufficientFunds { .. } | UtxoError::Unconfirmed { .. })
+        Err(UtxoError::InsufficientFunds { .. } | UtxoError::Held { .. })
             if !plan.is_send_max() =>
         {
             let change = plan.change_script();
@@ -49,13 +49,25 @@ pub(super) fn level_fees(
     fee_context: &FeeContext,
     fee_at: impl Fn(FeeRate) -> Result<Amount, UtxoError>,
 ) -> Vec<LevelFee> {
-    params
+    if !fee_context.is_market_read {
+        return Vec::new();
+    }
+    let mut levels: Vec<LevelFee> = params
         .fee_levels()
         .iter()
         .filter_map(|&level| {
-            fee_at(fee_context.level(level)).ok().map(|fee| LevelFee { level, fee })
+            let fee = fee_at(fee_context.level(level)).ok()?;
+            let target_blocks = fee_context.target_blocks.map(|targets| level.pick(targets));
+            Some(LevelFee { level, fee, target_blocks })
         })
-        .collect()
+        .collect();
+    // Levels that cost the same don't confirm any sooner.
+    if levels.first().map(|slowest| slowest.fee) == levels.last().map(|fastest| fastest.fee) {
+        for row in &mut levels {
+            row.target_blocks = None;
+        }
+    }
+    levels
 }
 
 pub(super) fn custom(rate: FeeRate) -> FeeSelection {

@@ -54,7 +54,6 @@ tokio        = { version = "1.54.1", default-features = false, features = ["rt",
 tokio-util   = { version = "0.7.19", default-features = false, features = ["rt"] }
 async-trait  = "0.1.92"
 parking_lot  = "0.12.5"
-arc-swap     = "1.9.2"
 
 thiserror          = "2.0.21"
 tracing            = "0.1.44"
@@ -66,15 +65,16 @@ secrecy   = "0.10.3"
 subtle    = "2.6.1"
 getrandom = "0.4.3"
 
-sha2             = "0.11.0"
+crc32fast        = "1.5.6"
+sha2             = { version = "0.11.0", features = ["zeroize"] }
 sha3             = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 hmac             = "0.13.0"
 hkdf             = "0.13.0"
 pbkdf2           = { version = "0.13.0", default-features = false, features = ["hmac"] }
 scrypt           = { version = "0.12.0", default-features = false }
-aes              = "0.9.3"
-ctr              = "0.10.1"
-argon2           = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+aes              = { version = "0.9.3", features = ["zeroize"] }
+ctr              = { version = "0.10.1", features = ["zeroize"] }
+argon2           = { version = "0.6.0", default-features = false, features = ["alloc", "parallel", "zeroize"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 
 bs58             = { version = "0.5.1", default-features = false, features = ["std", "check"] }
@@ -84,13 +84,14 @@ url              = "2.5.9"
 percent-encoding = "2.3.2"
 
 unicode-normalization = { version = "0.1.25", default-features = false, features = ["std"] }
+unicode-security      = "0.1.4"
 
 # Without std or alloc, the normalizers that don't wipe and the Vec-returning to_entropy compile out.
 bip39     = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 bitcoin   = { version = "0.32.102", default-features = false, features = ["std", "serde"] }
 secp256k1 = { version = "0.29.1", default-features = false, features = ["std", "recovery"] }
 
-reqwest       = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider", "socks", "gzip", "system-proxy"] }
+reqwest       = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "socks", "gzip", "system-proxy"] }
 # reqwest's system proxy is this matcher, so sockets take the route a request would.
 hyper-util    = { version = "0.1.21", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 rustls        = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -100,7 +101,7 @@ webpki-roots  = "1.0.9"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 futures-util      = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 tempfile = "3.27.0"
 keyring  = { version = "4.2.0", default-features = false, features = ["v1"] }
 
@@ -114,8 +115,8 @@ alloy-sol-types  = { version = "1.7.3", default-features = false, features = ["s
 solana-pubkey                   = { version = "4.4.0", default-features = false, features = ["std", "curve25519", "sha2"] }
 solana-hash                     = { version = "4.7.0", default-features = false, features = ["std", "copy", "decode"] }
 solana-instruction              = { version = "4.0.0", default-features = false, features = ["std"] }
-solana-message                  = { version = "5.1.0", default-features = false, features = ["std", "wincode"] }
-solana-transaction              = { version = "5.1.0", default-features = false, features = ["std", "wincode"] }
+solana-message                  = { version = "6.0.0", default-features = false, features = ["std", "wincode"] }
+solana-transaction              = { version = "6.0.0", default-features = false, features = ["std", "wincode"] }
 solana-signature                = { version = "3.6.0", default-features = false, features = ["std", "wincode"] }
 solana-system-interface         = { version = "3.3.0", default-features = false, features = ["std", "wincode"] }
 solana-compute-budget-interface = { version = "3.1.0", default-features = false, features = ["borsh"] }
@@ -132,45 +133,40 @@ spl-token-2022-interface               = { version = "3.1.2", default-features =
 spl-token-metadata-interface           = { version = "1.0.1", default-features = false }
 spl-associated-token-account-interface = { version = "2.0.0", default-features = false, features = ["borsh"] }
 
-zcash_address     = { version = "=0.15.0", default-features = false, features = ["std"] }
-zcash_primitives  = { version = "=0.32.0", default-features = false, features = ["std"] }
-zcash_protocol    = { version = "=0.12.0", default-features = false, features = ["std"] }
-zcash_transparent = { version = "=0.13.0", default-features = false, features = ["std"] }
-zcash_script      = { version = "=0.7.0", default-features = false }
+zcash_address     = { version = "=0.15.1", default-features = false, features = ["std"] }
+zcash_primitives  = { version = "=0.32.1", default-features = false, features = ["std"] }
+zcash_protocol    = { version = "=0.12.1", default-features = false, features = ["std"] }
+zcash_transparent = { version = "=0.13.1", default-features = false, features = ["std"] }
+zcash_script      = { version = "=0.7.1", default-features = false }
 
-prost       = "0.14.4"
-prost-types = "0.14.4"
-prost-build = "0.14.4"
-protox      = "0.9.1"
+prost = "0.14.4"
 
 # monero-simple-request-rpc stays out because its HTTPS client trusts the platform root store.
 monero-wallet     = "=0.2.0"
 monero-interface  = "=0.2.0"
 monero-address    = "=0.1.0"
 monero-daemon-rpc = "=0.2.0"
+monero-epee       = "=0.2.1"
 rand_core_06      = { package = "rand_core", version = "0.6.4", features = ["getrandom"] }
 curve25519-dalek  = { version = "5.1.0", default-features = false, features = ["precomputed-tables", "zeroize"] }
-monero-ed25519    = { version = "=0.1.0", default-features = false, features = ["std"] }
-# The crates.io monero-seed is an empty placeholder. This rev matches monero-wallet's
-# curve25519-dalek 4 and rand_core 0.6.
-monero-seed       = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1" }
 
+open                          = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 tauri                         = "2.13.0"
 tauri-build                   = "2.8.0"
 tauri-plugin-clipboard-manager = "2.5.0"
-tauri-plugin-opener            = "2.7.3"
-tauri-plugin-prevent-default  = "6.0.1"
 tauri-plugin-single-instance  = "2.5.5"
-specta                        = { version = "=2.0.0-rc.25", features = ["derive"] }
-specta-typescript             = "=0.0.12"
-tauri-specta                  = { version = "=2.0.0-rc.25", features = ["derive", "typescript"] }
+specta                        = { version = "=2.0.0-rc.29", features = ["derive"] }
+specta-typescript             = "=0.0.16"
+tauri-specta                  = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
+windows-registry              = "0.6.1"
+rustix                        = { version = "1.1.5", default-features = false, features = ["std", "process"] }
 windows-version               = "0.1.7"
 raw-window-handle             = { version = "0.6.2", features = ["std"] }
 # Must match tauri's, or the webview controller tauri hands out is a different type.
 webview2-com                  = "0.39.1"
 windows                       = { version = "0.62.2", features = [
     "Foundation", "System", "UI_Composition", "UI_Composition_Desktop", "UI_ViewManagement",
-    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_WinRT",
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
 ] }
 windows-numerics              = "0.3.1"

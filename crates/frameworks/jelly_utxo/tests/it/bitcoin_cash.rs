@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use bitcoin::{ScriptBuf, Transaction};
+use bitcoin::{ScriptBuf, Transaction, transaction::Version};
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, FeeLevel, FeeRate, FeeSelection, ScriptKind,
-    TxDirection, TxWarningKind, WalletEvent,
-    test_util::{MemoryCursorStore, TxRequestBuilder, balances, records},
+    Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainError, ChainId, FeeLevel, FeeRate,
+    FeeSelection, HeldReason, ScriptKind, TxDirection, TxWarningKind, WalletEvent,
+    test_util::{MemoryCursorStore, TxRequestBuilder, balance_updates, balances, records},
 };
 use jelly_electrum::Method;
 use jelly_utxo::{
@@ -16,8 +16,8 @@ use jelly_utxo::{
 };
 
 use crate::common::{
-    BITCOIN, BITCOIN_CASH, FakeFeeApi, Harness, Ledger, Setup, checkpoint_header, decode, drain,
-    every_level_at, payload, synced, watched,
+    BITCOIN, BITCOIN_CASH, CHANGE_VOUT, FakeFeeApi, Harness, Ledger, Setup, checkpoint_header,
+    coinbase_paying, decode, drain, every_level_at, payload, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -87,12 +87,16 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
     assert_eq!(decoded.tx.input.len(), 1);
     assert_eq!(decoded.tx.input[0].previous_output.vout, 0, "only the plain coin leaves");
     assert_eq!(unsigned.preview.amount.checked_add(unsigned.preview.fee), Some(units(FUNDING_SAT)));
+    assert_eq!(unsigned.preview.warnings, []);
 
     let error = harness
         .adapter
         .build_tx(&harness.request(theirs.address(), FUNDING_SAT, "1"))
         .await
         .expect_err("the plain coin cannot cover it and the token coin is held");
+    assert!(error.to_string().contains("on coins that also hold tokens"), "{error}");
+    let more = harness.request(theirs.address(), FUNDING_SAT * 2, "1");
+    let error = harness.adapter.build_tx(&more).await.expect_err("not even both cover it");
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
 }
 
@@ -196,7 +200,7 @@ async fn a_coin_an_slp_message_names_counts_toward_the_balance_and_is_never_spen
         .build_tx(&holding.harness.request(holding.theirs.address(), FUNDING_SAT, "1"))
         .await
         .expect_err("the plain coin cannot cover it and the token coin is held");
-    assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
+    assert!(error.to_string().contains("on coins that also hold tokens"), "{error}");
 }
 
 #[tokio::test]
@@ -285,7 +289,7 @@ async fn a_bitcoin_cash_payment_is_replay_protected_and_final_to_replacement() {
 }
 
 #[tokio::test]
-async fn the_normal_level_pays_the_floor_without_asking_anyone() {
+async fn the_normal_level_pays_the_floor_without_asking_for_a_price() {
     let api =
         Arc::new(FakeFeeApi::answering(every_level_at(FeeRate::from_sat_per_kwu(25_000), None)));
     let (harness, wallet) = synced(
@@ -313,7 +317,7 @@ async fn the_normal_level_pays_the_floor_without_asking_anyone() {
     assert_eq!(quote.custom, Some(FeeSelection::Rate { rate: "1".to_owned() }));
     let levels: Vec<FeeLevel> = quote.levels.iter().map(|row| row.level).collect();
     assert_eq!(levels, [FeeLevel::Normal], "a flat market offers only the normal level");
-    for method in [Method::MempoolInfo, Method::EstimateFee, Method::FeeHistogram] {
+    for method in [Method::EstimateFee, Method::FeeHistogram] {
         assert_eq!(harness.calls(method), 0, "{method}");
     }
     assert_eq!(api.calls(), 0);
@@ -324,4 +328,64 @@ async fn the_normal_level_pays_the_floor_without_asking_anyone() {
         .await
         .expect_err("half the relay floor");
     assert!(error.to_string().contains("sat/B"), "{error}");
+}
+
+#[tokio::test]
+async fn what_cannot_be_spent_is_told_apart_by_its_reason() {
+    let Holding { harness, ours, theirs, payment } =
+        holding(&BITCOIN_CASH, Arc::new(MemoryCursorStore::new())).await;
+    let coinbase = coinbase_paying(ours.script_pubkey(), 3_000, Version::TWO);
+    let source = tx_paying(&[(theirs.script_pubkey(), 9_000)]);
+    let waiting = tx_spending(&source, 0, &[(ours.script_pubkey(), 7_000)]);
+    let ledger = Ledger::new()
+        .known(&source)
+        .confirmed(&payment, MINED_AT)
+        .unspent(&payment, 0, FUNDING_SAT, MINED_AT)
+        .unspent(&payment, 1, TOKEN_DUST_SAT, MINED_AT);
+    let mined = TIP - 98;
+    ledger
+        .confirmed(&coinbase, mined)
+        .unspent(&coinbase, 0, 3_000, mined)
+        .mempool(&waiting)
+        .unconfirmed(&waiting, 0, 7_000)
+        .serve(&harness);
+    harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
+    harness.sync().await.unwrap();
+    let asset = AssetId::Native(ChainId::BitcoinCash);
+    let expected = BalanceUpdate::new(7, asset, units(FUNDING_SAT + TOKEN_DUST_SAT + 10_000))
+        .holding(HeldReason::WithTokens, units(TOKEN_DUST_SAT))
+        .holding(HeldReason::Maturing, units(3_000))
+        .holding(HeldReason::Confirming, units(7_000));
+    assert_eq!(balance_updates(&harness.drain()), [expected]);
+}
+
+/// Electron Cash signs this way by default. A Schnorr signature is always 64 bytes.
+#[tokio::test]
+async fn a_send_another_wallet_signed_with_schnorr_is_recorded_and_its_change_spent() {
+    let (harness, wallet) =
+        synced(Setup::on(&BITCOIN_CASH), ScriptKind::P2pkh, &[FUNDING_SAT]).await;
+    let outputs =
+        [(wallet.theirs.script_pubkey(), PAYMENT_SAT), (wallet.ours.script_pubkey(), 399_000)];
+    let mut send = tx_spending(&wallet.payment, 0, &outputs);
+    let mut signature = [7; 65];
+    signature[64] = 0x41;
+    send.input[0].script_sig =
+        ScriptBuf::builder().push_slice(signature).push_slice(wallet.ours.pubkey()).into_script();
+    Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .mempool(&send)
+        .unconfirmed(&send, CHANGE_VOUT, 399_000)
+        .serve(&harness);
+    harness.sync().await.unwrap();
+
+    let emitted = harness.drain();
+    let recorded: Vec<(String, Amount)> = records(&emitted)
+        .into_iter()
+        .map(|record| (record.txid.value().to_owned(), record.amount))
+        .collect();
+    assert_eq!(recorded, [(send.compute_txid().to_string(), units(PAYMENT_SAT))]);
+    assert_eq!(amounts(&emitted), [units(399_000)]);
+    let next = harness.request(wallet.theirs.address(), PAYMENT_SAT, "1");
+    harness.adapter.build_tx(&next).await.expect("the change is the wallet's own");
 }

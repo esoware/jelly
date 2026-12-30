@@ -30,3 +30,19 @@ pub(crate) fn expiry_at(target_height: u32) -> Result<u32, ZcashError> {
     // the next network upgrade, as zcashd's does.
     Ok(end.map_or(expiry, |end| expiry.min(u32::from(end) - 1)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_payment_can_be_mined_for_fifty_minutes_but_not_past_the_next_upgrade() {
+        // NU6.3 starts at 3428143 and NU7, with three times as many blocks, at 3543405.
+        for (target_height, expiry_blocks) in
+            [(3_428_142, 0), (3_543_364, 40), (3_543_365, 39), (3_543_405, 120)]
+        {
+            let expiry_height = expiry_at(target_height).unwrap();
+            assert_eq!(expiry_height, target_height + expiry_blocks, "{target_height}");
+        }
+    }
+}

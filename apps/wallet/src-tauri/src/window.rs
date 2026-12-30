@@ -1,19 +1,21 @@
 #[cfg(windows)]
 mod backdrop;
 
+use std::sync::atomic::{AtomicI64, Ordering};
 #[cfg(windows)]
 use std::time::Duration;
 
-use jelly_core::wire_enum;
+use jelly_core::{Clock as _, SystemClock, wire_enum};
 use specta::Type;
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
-#[cfg(windows)]
-use tauri::WebviewWindow;
 use tauri::webview::{Color, DownloadEvent, NewWindowResponse};
-use tauri::{App, Manager as _, Url, WebviewWindowBuilder};
+use tauri::{
+    App, Manager as _, Url, WebviewWindow, WebviewWindowBuilder, WindowEvent, async_runtime,
+};
 
 use crate::error::AppError;
+use crate::state::AppState;
 #[cfg(windows)]
 pub(crate) use backdrop::apply as apply_backdrop;
 
@@ -23,6 +25,9 @@ pub(crate) const MAIN_WINDOW: &str = "main";
 
 // Matches `--color-canvas` in `styles/tokens.css`.
 const CANVAS: Color = Color(0x18, 0x18, 0x18, 0xff);
+
+/// A shorter look elsewhere leaves the balances fresh enough.
+const RETURN_AFTER_SECS: i64 = 60;
 
 #[cfg(windows)]
 const CRASH_RELOAD_COOLDOWN: Duration = Duration::from_secs(10);
@@ -103,13 +108,38 @@ pub(crate) fn open_main(app: &App) -> Result<(), AppError> {
         window.set_background_color(Some(CANVAS))?;
     }
     app.manage(backdrop);
+    sync_on_return(&window);
     window.show()?;
     Ok(())
 }
 
+fn sync_on_return(window: &WebviewWindow) {
+    let handle = window.app_handle().clone();
+    // The monotonic clock stands still while macOS and Linux sleep.
+    let now_unix_secs = || SystemClock.now_secs().unwrap_or_default();
+    let left_at_unix_secs = AtomicI64::new(now_unix_secs());
+    window.on_window_event(move |event| {
+        let WindowEvent::Focused(is_focused) = *event else { return };
+        if !is_focused {
+            left_at_unix_secs.store(now_unix_secs(), Ordering::Relaxed);
+            return;
+        }
+        if now_unix_secs() - left_at_unix_secs.load(Ordering::Relaxed) < RETURN_AFTER_SECS {
+            return;
+        }
+        let Some(services) = handle.state::<AppState>().services_now() else { return };
+        let Ok(engine) = services.engine() else { return };
+        // Window events arrive outside the runtime.
+        let runtime = async_runtime::handle();
+        let _entered = runtime.inner().enter();
+        // Refused only while no wallet is open.
+        services.spawn(async move { drop(engine.sync_now(None).await) });
+    });
+}
+
 #[cfg(windows)]
 fn reload_after_crash(window: &WebviewWindow) -> Result<(), AppError> {
-    use jelly_core::{Clock as _, Deadline, SystemClock};
+    use jelly_core::Deadline;
 
     let reloader = window.clone();
     window.with_webview(move |webview| {

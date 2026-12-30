@@ -3,19 +3,22 @@ use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use jelly_core::{ChainId, ErrorCode, PhraseLength, ProxySetting, WalletColor};
-use jelly_engine::{AppSettings, PassphraseInput, StartupError};
+use jelly_engine::{PassphraseInput, StartupError};
 use jelly_lib::{AppState, Services, ShellDeps, StartupStatus};
+use jelly_net::test_util::read_head;
 use jelly_vault::test_util::FailingKeyStore;
-use serde_json::Value;
+use rusqlite::Connection;
+use tokio::time::timeout;
 
 use crate::common::{PASSWORD, config, deps, secret};
 
 #[tokio::test]
 async fn a_command_refuses_with_the_startup_failure_rather_than_a_reason_of_its_own() {
     let directory = tempfile::tempdir().unwrap();
-    let state = AppState::new(deps(directory.path()));
+    let state = AppState::new(directory.path().to_owned());
     assert_eq!(state.status(), StartupStatus::Starting);
 
     let without_keychain =
@@ -24,14 +27,10 @@ async fn a_command_refuses_with_the_startup_failure_rather_than_a_reason_of_its_
     assert!(outcome.is_err(), "a missing credential store is a startup failure");
     state.finish(outcome);
 
-    let StartupStatus::Failed { error, can_repair_proxy, .. } = state.status() else {
+    let StartupStatus::Failed { error, .. } = state.status() else {
         panic!("the status reports the failure");
     };
     assert_eq!(error.code, ErrorCode::Keychain.into());
-    assert!(!can_repair_proxy);
-    let unneeded = state.repair_proxy(None).await.expect_err("there is no failed proxy to repair");
-    assert_eq!(unneeded.code, ErrorCode::InvalidInput.into());
-    assert_eq!(unneeded.message, "Proxy repair is not needed.");
 
     let refused = state.engine().await.expect_err("nothing was built");
     assert_eq!(refused.code, ErrorCode::Keychain.into(), "a command answers the startup failure");
@@ -42,7 +41,7 @@ async fn a_command_refuses_with_the_startup_failure_rather_than_a_reason_of_its_
 #[tokio::test(start_paused = true)]
 async fn a_command_waits_for_startup_instead_of_refusing() {
     let directory = tempfile::tempdir().unwrap();
-    let state = Arc::new(AppState::new(deps(directory.path())));
+    let state = Arc::new(AppState::new(directory.path().to_owned()));
     let waiting = tokio::spawn({
         let state = Arc::clone(&state);
         async move { state.engine().await.map(|_| ()) }
@@ -62,7 +61,7 @@ async fn a_replaced_database_reaches_the_startup_status() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(directory.path().join("jelly.sqlite"), b"this is not a database").unwrap();
 
-    let state = AppState::new(deps(directory.path()));
+    let state = AppState::new(directory.path().to_owned());
     let services = Services::start(config(), deps(directory.path())).await.unwrap();
     state.finish(Ok(Arc::clone(&services)));
 
@@ -91,41 +90,19 @@ async fn a_database_replaced_by_a_start_that_then_fails_is_still_reported() {
     services.shutdown().await;
     fs::write(directory.path().join("jelly.sqlite"), b"this is not a database").unwrap();
 
-    let state = AppState::new(deps(directory.path()));
+    let state = AppState::new(directory.path().to_owned());
     state.finish(Services::start(config(), deps(directory.path())).await);
-    let failed = state.status();
-    assert!(
-        matches!(failed, StartupStatus::Failed { can_repair_proxy: true, rebuilt: Some(_), .. }),
-        "the start stopped at the proxy: {failed:?}"
-    );
+    let StartupStatus::Failed { error, rebuilt: Some(_) } = state.status() else {
+        panic!("the status reports the failure and the replaced database");
+    };
+    assert_eq!(error.code, ErrorCode::InvalidInput.into());
+    assert_eq!(error.message, "The proxy in the settings file cannot be used.");
     let moved_aside: Vec<String> = fs::read_dir(directory.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with("jelly.damaged."))
         .collect();
     assert_eq!(moved_aside.len(), 1, "the damaged database was moved aside: {moved_aside:?}");
-}
-
-#[tokio::test]
-async fn bug_a_database_replaced_by_a_proxy_repair_is_reported() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = Services::start(config(), deps(directory.path())).await.unwrap();
-    let unusable = ProxySetting::Socks5h { url: String::from("nowhere at all") };
-    services.engine().unwrap().set_proxy(Some(unusable)).await.unwrap();
-    services.shutdown().await;
-    let state = AppState::new(deps(directory.path()));
-    state.finish(Services::start(config(), deps(directory.path())).await);
-
-    fs::write(directory.path().join("jelly.sqlite"), b"this is not a database").unwrap();
-    state.repair_proxy(None).await.unwrap();
-    let repaired = state.status();
-    assert!(
-        matches!(repaired, StartupStatus::Failed { rebuilt: Some(_), .. }),
-        "the repair replaced the wallet database and the status hides it: {repaired:?}"
-    );
-
-    let reopened = Services::start(config(), deps(directory.path())).await.unwrap();
-    reopened.shutdown().await;
 }
 
 #[tokio::test]
@@ -173,16 +150,19 @@ async fn a_route_the_client_refuses_is_never_stored() {
     services.shutdown().await;
 }
 
-/// A second shell keeps the file open, since `SQLite` checkpoints on its own when the last
-/// connection closes and would hide a dropped engine.
+/// Another connection keeps the file open, since `SQLite` checkpoints on its own when the last one
+/// closes and would hide a dropped engine.
 #[tokio::test]
 async fn a_startup_failure_after_the_engine_opened_still_checkpoints_the_database() {
     let directory = tempfile::tempdir().unwrap();
-    let running = Services::start(config(), deps(directory.path())).await.unwrap();
+    let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let unusable = ProxySetting::Socks5h { url: String::from("nowhere at all") };
-    running.engine().unwrap().set_proxy(Some(unusable)).await.unwrap();
+    services.engine().unwrap().set_proxy(Some(unusable)).await.unwrap();
+    services.shutdown().await;
+    let other = Connection::open(directory.path().join("jelly.sqlite")).unwrap();
+    other.execute_batch("CREATE TABLE unrelated (id INTEGER)").unwrap();
     let log = directory.path().join("jelly.sqlite-wal");
-    assert!(fs::metadata(&log).unwrap().len() > 0, "the first start's writes are in the log");
+    assert!(fs::metadata(&log).unwrap().len() > 0, "the other connection wrote to the log");
 
     let failed = Services::start(config(), deps(directory.path()))
         .await
@@ -193,8 +173,7 @@ async fn a_startup_failure_after_the_engine_opened_still_checkpoints_the_databas
         0,
         "the failed start left the log for the next open to replay"
     );
-
-    running.shutdown().await;
+    drop(other);
 }
 
 /// An open wallet syncs at once, so its traffic goes to a local proxy that never answers.
@@ -274,83 +253,11 @@ async fn concurrent_proxy_changes_publish_the_last_persisted_route() {
 }
 
 #[tokio::test]
-async fn proxy_repair_saves_offline_and_preserves_unrelated_settings() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = Services::start(config(), deps(directory.path())).await.unwrap();
-    let engine = services.engine().unwrap();
-    engine.set_auto_lock_minutes(7).await.unwrap();
-    engine.set_proxy(Some(ProxySetting::Socks5h { url: "not a proxy".to_owned() })).await.unwrap();
-    let before = engine.app_settings().await;
-    drop(engine);
-    services.shutdown().await;
-
-    let state = AppState::new(deps(directory.path()));
-    state.finish(Services::start(config(), deps(directory.path())).await);
-    assert!(matches!(state.status(), StartupStatus::Failed { can_repair_proxy: true, .. }));
-    let saved_path = directory.path().join("settings.json");
-    let saved = fs::read(&saved_path).unwrap();
-    let refused = state
-        .repair_proxy(Some(ProxySetting::Socks5h { url: String::new() }))
-        .await
-        .expect_err("an empty proxy address cannot be used");
-    assert_eq!(refused.code, ErrorCode::InvalidInput.into());
-    assert_eq!(fs::read(&saved_path).unwrap(), saved);
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let proxy =
-        ProxySetting::Socks5h { url: format!("socks5h://{}", listener.local_addr().unwrap()) };
-    let (first, second) = tokio::join!(
-        state.repair_proxy(Some(ProxySetting::System)),
-        state.repair_proxy(Some(proxy.clone())),
-    );
-    first.unwrap();
-    second.unwrap();
-    state.repair_proxy(Some(proxy.clone())).await.unwrap();
-    let refused = state.engine().await.expect_err("repair does not make services available");
-    assert_eq!(
-        refused.code,
-        ErrorCode::InvalidInput.into(),
-        "commands still answer the startup failure"
-    );
-    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    let mut expected: Value = serde_json::from_slice(&saved).unwrap();
-    expected["proxy"] = serde_json::to_value(&proxy).unwrap();
-    let stored: Value = serde_json::from_slice(&fs::read(&saved_path).unwrap()).unwrap();
-    assert_eq!(stored, expected);
-    let restarted = Services::start(config(), deps(directory.path())).await.unwrap();
-    assert_eq!(
-        restarted.engine().unwrap().app_settings().await,
-        AppSettings { proxy: Some(proxy), ..before }
-    );
-    restarted.shutdown().await;
-}
-
-#[tokio::test]
-async fn proxy_repair_is_unavailable_while_starting_or_ready() {
-    let directory = tempfile::tempdir().unwrap();
-    let state = AppState::new(deps(directory.path()));
-    let starting = state.repair_proxy(None).await.expect_err("nothing has failed while starting");
-    assert_eq!(starting.code, ErrorCode::InvalidInput.into());
-    assert_eq!(starting.message, "Proxy repair is not needed.");
-    let services = Services::start(config(), deps(directory.path())).await.unwrap();
-    state.finish(Ok(Arc::clone(&services)));
-    let ready = state
-        .repair_proxy(Some(ProxySetting::System))
-        .await
-        .expect_err("nothing has failed once ready");
-    assert_eq!(ready.code, ErrorCode::InvalidInput.into());
-    assert_eq!(ready.message, "Proxy repair is not needed.");
-    assert_eq!(services.network().proxy(), None);
-    services.shutdown().await;
-}
-
-#[tokio::test]
 async fn an_unreadable_settings_file_is_not_blamed_on_the_database() {
     let directory = tempfile::tempdir().unwrap();
     fs::create_dir(directory.path().join("settings.json")).unwrap();
 
-    let state = AppState::new(deps(directory.path()));
+    let state = AppState::new(directory.path().to_owned());
     state.finish(Services::start(config(), deps(directory.path())).await);
 
     let StartupStatus::Failed { error, .. } = state.status() else {
@@ -367,7 +274,7 @@ async fn an_unwritable_data_directory_is_not_blamed_on_the_database() {
     fs::write(&occupied, b"a file, not a directory").unwrap();
     let blocked = ShellDeps { data_dir: occupied, ..deps(directory.path()) };
 
-    let state = AppState::new(blocked.clone());
+    let state = AppState::new(blocked.data_dir.clone());
     state.finish(Services::start(config(), blocked).await);
 
     let StartupStatus::Failed { error, .. } = state.status() else {
@@ -382,5 +289,44 @@ async fn shutting_down_twice_is_harmless() {
     let directory = tempfile::tempdir().unwrap();
     let services = Services::start(config(), deps(directory.path())).await.unwrap();
     services.shutdown().await;
+    services.shutdown().await;
+}
+
+#[tokio::test]
+async fn bug_nothing_goes_out_before_the_first_wallet_is_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings = format!(
+        r#"{{"isPriceFeedEnabled":true,"proxy":{{"kind":"http","url":"http://{}"}}}}"#,
+        proxy.local_addr().unwrap()
+    );
+    fs::write(directory.path().join("settings.json"), settings).unwrap();
+    let services = Services::start(config(), deps(directory.path())).await.unwrap();
+    let early = timeout(Duration::from_millis(500), proxy.accept()).await;
+    assert!(early.is_err(), "a request left before the user could choose a proxy");
+
+    let engine = services.engine().unwrap();
+    engine
+        .create_seed_wallet(
+            "first",
+            WalletColor::default(),
+            secret(PASSWORD),
+            PhraseLength::Twelve,
+            PassphraseInput::None,
+        )
+        .await
+        .unwrap();
+    let asks_for_prices = async {
+        loop {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let head = read_head(&mut stream).await.unwrap_or_default();
+            if head.starts_with("CONNECT api.kraken.com:443 ") {
+                return;
+            }
+        }
+    };
+    let asked = timeout(Duration::from_secs(10), asks_for_prices).await;
+    assert!(asked.is_ok(), "an open wallet has prices");
+    drop(engine);
     services.shutdown().await;
 }

@@ -19,7 +19,7 @@ fn every_write_draws_a_fresh_nonce() {
     assert!(seen.insert(field(&fixture, "/aead/nonce")));
 
     for i in 0..5u8 {
-        let id = vault.insert(blob(BlobContent::MoneroScanState, i, 8)).expect("insert");
+        let id = vault.insert(blob(BlobContent::SeedPassphrase, i, 8)).expect("insert");
         assert!(seen.insert(field(&fixture, "/aead/nonce")), "a nonce was drawn twice");
         vault.remove(id).expect("remove");
         assert!(seen.insert(field(&fixture, "/aead/nonce")), "a nonce was drawn twice");

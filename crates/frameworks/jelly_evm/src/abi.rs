@@ -2,7 +2,8 @@ use std::str;
 
 use alloy::primitives::{Address, B256, Bytes, U256, address};
 use alloy::sol;
-use alloy::sol_types::{SolCall as _, SolEvent as _};
+use alloy::sol_types::{SolCall as _, SolEvent as _, SolInterface as _};
+use jelly_core::TxCall;
 
 use crate::error::EvmError;
 
@@ -24,7 +25,8 @@ sol! {
 mod bor {
     alloy::sol! {
         /// Bor's system contract at `0x1010`. It logs every native coin movement,
-        /// internal ones included, with itself as `token`.
+        /// internal ones included, with itself as `token`. Its own `transfer` logs the payment
+        /// once more, with POL's contract on Ethereum as `token`.
         interface IBorNativeToken {
             event LogTransfer(
                 address indexed token,
@@ -37,6 +39,16 @@ mod bor {
                 uint256 output2
             );
         }
+    }
+}
+
+sol! {
+    /// What moves tokens or lets someone else move them. The wallet builds only a transfer.
+    interface ITokenCall {
+        function transfer(address to, uint256 value);
+        function transferFrom(address from, address to, uint256 value);
+        function approve(address spender, uint256 value);
+        function setApprovalForAll(address operator, bool approved);
     }
 }
 
@@ -60,16 +72,19 @@ sol! {
         }
         function aggregate3(Call3[] calldata calls) external payable returns (Call3Result[] memory returnData);
         function getEthBalance(address addr) external view returns (uint256 balance);
+        function getCurrentBlockTimestamp() external view returns (uint256 timestamp);
     }
 }
 
 sol! {
     interface IGasPriceOracle {
         function getL1FeeUpperBound(uint256 unsignedTxSize) external view returns (uint256);
+        function getOperatorFee(uint256 gasUsed) external view returns (uint256);
     }
 }
 
 pub(crate) use IMulticall3::Call3Result;
+pub(crate) use ITokenCall::ITokenCallCalls as TokenCall;
 
 pub(crate) const TRANSFER_TOPIC: B256 = IERC20::Transfer::SIGNATURE_HASH;
 
@@ -105,6 +120,20 @@ pub(crate) fn transfer_calldata(to: Address, value: U256) -> Vec<u8> {
     IERC20::transferCall { to, value }.abi_encode()
 }
 
+/// Validated, because a contract may read an address with other bytes above it differently.
+pub(crate) fn decode_token_call(calldata: &[u8]) -> Option<TokenCall> {
+    TokenCall::abi_decode_validate(calldata).ok()
+}
+
+pub(crate) fn permission_call(calldata: &[u8]) -> Option<TxCall> {
+    let is_granted = match decode_token_call(calldata)? {
+        TokenCall::transfer(_) | TokenCall::transferFrom(_) => return None,
+        TokenCall::approve(call) => !call.value.is_zero(),
+        TokenCall::setApprovalForAll(call) => call.approved,
+    };
+    Some(if is_granted { TxCall::Approval } else { TxCall::Revocation })
+}
+
 pub(crate) fn decimals_calldata() -> Vec<u8> {
     IERC20::decimalsCall {}.abi_encode()
 }
@@ -137,6 +166,16 @@ pub(crate) fn eth_balance_calldata(owner: Address) -> Vec<u8> {
     IMulticall3::getEthBalanceCall { addr: owner }.abi_encode()
 }
 
+pub(crate) fn block_time_calldata() -> Vec<u8> {
+    IMulticall3::getCurrentBlockTimestampCall {}.abi_encode()
+}
+
+/// `None` where the contract isn't deployed.
+pub(crate) fn decode_block_time(returned: &[u8]) -> Option<u64> {
+    let unix_secs = IMulticall3::getCurrentBlockTimestampCall::abi_decode_returns(returned).ok()?;
+    unix_secs.try_into().ok()
+}
+
 pub(crate) fn aggregate3_calldata(calls: Vec<IMulticall3::Call3>) -> Vec<u8> {
     IMulticall3::aggregate3Call { calls }.abi_encode()
 }
@@ -160,6 +199,15 @@ pub(crate) fn l1_fee_upper_bound_calldata(unsigned_tx_size: usize) -> Vec<u8> {
 pub(crate) fn decode_l1_fee(returned: &[u8]) -> Result<U256, EvmError> {
     IGasPriceOracle::getL1FeeUpperBoundCall::abi_decode_returns(returned)
         .map_err(|source| EvmError::AbiDecode { what: "getL1FeeUpperBound", source })
+}
+
+pub(crate) fn operator_fee_calldata(gas: u64) -> Vec<u8> {
+    IGasPriceOracle::getOperatorFeeCall { gasUsed: U256::from(gas) }.abi_encode()
+}
+
+pub(crate) fn decode_operator_fee(returned: &[u8]) -> Result<U256, EvmError> {
+    IGasPriceOracle::getOperatorFeeCall::abi_decode_returns(returned)
+        .map_err(|source| EvmError::AbiDecode { what: "getOperatorFee", source })
 }
 
 pub(crate) fn decode_aggregate3(returned: &[u8]) -> Result<Vec<Call3Result>, EvmError> {
@@ -186,12 +234,14 @@ pub(crate) fn decode_weth9(contract: Address, topics: &[B256], data: &[u8]) -> O
 pub(crate) fn decode_native_transfer(topics: &[B256], data: &[u8]) -> Option<Transfer> {
     let log =
         bor::IBorNativeToken::LogTransfer::decode_raw_log(topics.iter().copied(), data).ok()?;
-    Some(Transfer { from: log.from, to: log.to, value: log.amount })
+    let is_movement = log.token == BOR_NATIVE_TOKEN;
+    is_movement.then_some(Transfer { from: log.from, to: log.to, value: log.amount })
 }
 
 #[cfg(test)]
 mod tests {
     use alloy::hex;
+    use alloy::primitives::keccak256;
 
     use super::*;
 
@@ -201,6 +251,7 @@ mod tests {
         assert_eq!(hex::encode(IERC20::transferCall::SELECTOR), "a9059cbb");
         assert_eq!(hex::encode(IMulticall3::aggregate3Call::SELECTOR), "82ad56cb");
         assert_eq!(hex::encode(IMulticall3::getEthBalanceCall::SELECTOR), "4d2301cc");
+        assert_eq!(hex::encode(IMulticall3::getCurrentBlockTimestampCall::SELECTOR), "0f28c97d");
         assert_eq!(
             hex::encode(TRANSFER_TOPIC),
             "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -222,6 +273,62 @@ mod tests {
              0000000000000000000000005041ed759dd4afc3a72b8192c143f72f4724081a\
              00000000000000000000000000000000000000000000000000000000000f4240"
         );
+    }
+
+    /// `transfer` and `transferFrom` as `MetaMask`'s recipient tests spell them.
+    #[test]
+    fn calls_that_move_tokens_or_let_others_move_them_decode_to_whom_they_name() {
+        const FROM: &str = "0987654321098765432109876543210987654321";
+        const TO: &str = "1234cccccccccccccccccccccccccccccccc9abc";
+        const HUNDRED: &str = "0000000000000000000000000000000000000000000000000000000000000064";
+        let named = |calldata: &[u8]| {
+            let (kind, from, to, value) = match decode_token_call(calldata)? {
+                TokenCall::transfer(call) => ("transfer", None, call.to, call.value),
+                TokenCall::transferFrom(call) => ("transfer", Some(call.from), call.to, call.value),
+                TokenCall::approve(call) => ("approval", None, call.spender, call.value),
+                TokenCall::setApprovalForAll(call) => {
+                    ("approval for all", None, call.operator, U256::from(call.approved))
+                }
+            };
+            Some((kind, from.map(hex::encode), hex::encode(to), value))
+        };
+        let word = |text: &str| format!("{text:0>64}");
+        for (text, kind, from, value) in [
+            (format!("a9059cbb{}{HUNDRED}", word(TO)), "transfer", None, 100),
+            (format!("23b872dd{}{}{HUNDRED}", word(FROM), word(TO)), "transfer", Some(FROM), 100),
+            (format!("095ea7b3{}{HUNDRED}", word(TO)), "approval", None, 100),
+            (format!("a22cb465{}{}", word(TO), word("1")), "approval for all", None, 1),
+        ] {
+            let expected = (kind, from.map(str::to_owned), TO.to_owned(), U256::from(value));
+            let data = hex::decode(&text).expect("hex");
+            assert_eq!(named(&data), Some(expected.clone()), "{text}");
+            for length in 0..data.len() {
+                assert_eq!(named(&data[..length]), None, "{length} bytes of {text}");
+            }
+            let trailed = [data.clone(), vec![0xff; 40]].concat();
+            assert_eq!(named(&trailed), Some(expected), "a contract ignores the rest");
+            let mut dirty = data;
+            dirty[4] = 1;
+            assert_eq!(named(&dirty), None, "a byte above the address in {text}");
+        }
+        assert_eq!(named(&hex::decode("d0e30db0").expect("hex")), None);
+    }
+
+    #[test]
+    fn an_approval_is_told_from_a_transfer_and_from_taking_it_back() {
+        const SPENDER: &str = "1234cccccccccccccccccccccccccccccccc9abc";
+        let call = |selector: &str, word: &str| {
+            hex::decode(format!("{selector}{SPENDER:0>64}{word:0>64}ff")).expect("hex")
+        };
+        for (calldata, expected) in [
+            (call("095ea7b3", "64"), Some(TxCall::Approval)),
+            (call("095ea7b3", "0"), Some(TxCall::Revocation)),
+            (call("a22cb465", "1"), Some(TxCall::Approval)),
+            (call("a22cb465", "0"), Some(TxCall::Revocation)),
+            (call("a9059cbb", "64"), None),
+        ] {
+            assert_eq!(permission_call(&calldata), expected, "a contract ignores the last byte");
+        }
     }
 
     #[test]
@@ -248,6 +355,25 @@ mod tests {
         assert_eq!(decode_label(&word).as_deref(), Some("MKR"));
         for unreadable in [&[][..], &[0xff; 32], &[1; 20]] {
             assert_eq!(decode_label(unreadable), None);
+        }
+    }
+
+    /// The mainnet answers of MATIC and MKR that `MetaMask`'s ERC-20 tests record. A proxy without
+    /// the function answers nothing.
+    #[test]
+    fn a_recorded_symbol_reads_in_either_shape() {
+        for (answered, symbol) in [
+            (
+                "0000000000000000000000000000000000000000000000000000000000000020\
+                 0000000000000000000000000000000000000000000000000000000000000005\
+                 4d41544943000000000000000000000000000000000000000000000000000000",
+                Some("MATIC"),
+            ),
+            ("4d4b520000000000000000000000000000000000000000000000000000000000", Some("MKR")),
+            ("", None),
+        ] {
+            let answered = hex::decode(answered).expect("hex");
+            assert_eq!(decode_label(&answered).as_deref(), symbol);
         }
     }
 
@@ -305,5 +431,16 @@ mod tests {
                 .unwrap();
         assert_eq!(decode_l1_fee(&answered).unwrap(), U256::from(973_558_459u64));
         assert!(decode_l1_fee(&[]).is_err(), "an empty answer is no fee");
+    }
+
+    #[test]
+    fn the_oracle_is_asked_for_the_operator_fee_of_a_gas_limit() {
+        assert_eq!(
+            hex::encode(operator_fee_calldata(21_000)),
+            format!("{}{:064x}", hex::encode(&keccak256("getOperatorFee(uint256)")[..4]), 21_000),
+        );
+        let answered = U256::from(7u64).to_be_bytes::<32>();
+        assert_eq!(decode_operator_fee(&answered).unwrap(), U256::from(7u64));
+        assert!(decode_operator_fee(&[]).is_err(), "an empty answer is no fee");
     }
 }

@@ -4,14 +4,12 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
     FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
-    TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    TxId, TxPayload, TxRequest, Undelivered, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
 
 use crate::client::{Submission, XrpClient};
-use crate::config::CHAIN;
 use crate::error::XrpError;
 use crate::node::XrpNode;
 use crate::payload::{Payment, SendKind};
@@ -68,7 +66,8 @@ impl ChainAdapter for XrpAdapter {
             .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
-        self.states.load(&address_ids, &admitted).await?;
+        self.states.sends.load(&admitted).await?;
+        self.states.sends.retain(&address_ids);
         *self.watch.write() = Arc::from(resolved);
         Ok(())
     }
@@ -80,12 +79,8 @@ impl ChainAdapter for XrpAdapter {
     ) -> Result<ChainSyncProgress, ChainError> {
         let _guard = self.gate.lock().await;
         let watched = self.watch_set();
-        let running =
-            sync::run(&self.client, &self.states, &watched, self.clock.as_ref(), deadline, events);
-        timeout(deadline.cutoff(self.clock.as_ref()), running)
-            .await
-            .map_err(|_| ChainError::endpoints_down(CHAIN, "XRP sync", Vec::new()))?
-            .map_err(ChainError::from)
+        let clock = self.clock.as_ref();
+        Ok(sync::run(&self.client, &self.states, &watched, clock, deadline, events).await?)
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -98,39 +93,44 @@ impl ChainAdapter for XrpAdapter {
             max_amount: (request.amount == SendAmount::Max)
                 .then(|| Amount::from(payment.amount_drops)),
             levels: normal_fee_drops
-                .map(|drops| LevelFee { level: FeeLevel::Normal, fee: Amount::from(drops) })
+                .map(|drops| LevelFee {
+                    level: FeeLevel::Normal,
+                    fee: Amount::from(drops),
+                    target_blocks: None,
+                })
                 .into_iter()
                 .collect(),
         })
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        let _guard = self.gate.lock().await;
         let Resolved { source_id, payment, .. } = self.resolve(request).await?;
-        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
-        self.states.hold(source_id, payment);
-        Ok(tx)
+        if !self.states.sends.hold_alone(source_id, payment.clone()) {
+            return Err(XrpError::Busy.into());
+        }
+        let preview = preview::of(&payment);
+        Ok(UnsignedTx { preview, payload: TxPayload::new(payment), replaces: None })
     }
 
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
-        self.states.ensure_readable()?;
+        self.states.sends.ensure_readable()?;
         let (payment, signed) = sign::sign(tx, key)?;
-        self.states.attach_signed(&payment, &signed)?;
+        self.states.sends.attach_signed(payment, &signed)?;
         Ok(signed)
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
-        let _guard = self.gate.lock().await;
-        self.states.mark_sent(tx).await.map_err(|error| {
-            if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
-        })?;
-        match self.client.submit(&tx.raw).await.map_err(ChainError::unresolved)? {
-            Submission::Accepted => Ok(tx.txid.clone()),
-            Submission::Unresolved => Err(ChainError::unresolved(ChainError::rpc(
-                "the server did not accept the XRP submission",
-            ))),
-        }
+        let attempt = async |payment: Payment| match self.client.submit(&tx.raw, payment.kind).await
+        {
+            Ok(Submission::Accepted) => Ok(()),
+            Ok(Submission::Unresolved) => {
+                let error = ChainError::rpc("the server did not accept the XRP submission");
+                Err(Undelivered { error, is_absent: false })
+            }
+            Err(error) => Err(Undelivered { is_absent: error.is_unsent(), error: error.into() }),
+        };
+        self.states.sends.submit(tx, attempt).await
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
@@ -141,9 +141,8 @@ impl ChainAdapter for XrpAdapter {
 #[async_trait]
 impl PendingTracker for XrpAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        let _guard = self.gate.lock().await;
-        let payment = Payment::decode(&tx.payload)?;
-        self.states.release_unsent(&payment);
+        let payment = Payment::of(&tx.payload)?;
+        self.states.sends.release_unsent(|held| held.payment == *payment);
         Ok(())
     }
 }

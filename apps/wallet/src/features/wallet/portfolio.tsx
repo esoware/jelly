@@ -2,7 +2,8 @@ import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 
-import { TxDayList } from "@/features/wallet/activity.tsx"
+import { ActivityList } from "@/features/wallet/activity.tsx"
+import { SearchInput } from "@/features/wallet/contacts.tsx"
 import { AllocationMark, Donut, allocationSlices } from "@/features/wallet/donut.tsx"
 import {
     HeroFigure,
@@ -10,26 +11,24 @@ import {
     HeroPanel,
     HeroPanelFigures,
     HeroPanelTop,
+    StaleMark,
     useSetShownAsset,
 } from "@/features/wallet/layout.tsx"
-import { TxDetailDialog } from "@/features/wallet/tx-detail.tsx"
-import type { AssetId, FiatCurrency, TxEntry } from "@/ipc/bindings.gen.ts"
+import type { AssetId, FiatCurrency } from "@/ipc/bindings.gen.ts"
 import { assetChain, assetFromKey, assetKey, assetName, chainName } from "@/lib/chain.ts"
 import { formatFiat } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import { allocate, formatShare } from "@/lib/portfolio.ts"
 import type { Allocation, AssetValue } from "@/lib/portfolio.ts"
-import { useHoldings } from "@/query/money.ts"
+import { chainQueries } from "@/query/chain.ts"
+import { useHasUnreadBalances, useHoldings } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
-import { txPageQuery, txQueries } from "@/query/tx.ts"
 import { usePrices } from "@/store.ts"
-import { useDialogPayload } from "@/ui/dialog.tsx"
 import { EmptyState } from "@/ui/empty-state.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { Row } from "@/ui/row.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
 import { CryptoAmount, FiatValue } from "@/widgets/amounts.tsx"
-import { ListStatus } from "@/widgets/list-status.tsx"
 import { AssetLogo, ChainLogo } from "@/widgets/logos.tsx"
 
 const LONG_FIGURE_CHARS = 15
@@ -50,16 +49,26 @@ function priceNote(allocation: Allocation, isPriceFeedEnabled: boolean): string 
         : "Turn on prices in settings to see values."
 }
 
+function emptyTitle(hasUnread: boolean): string {
+    return hasUnread ? "Balances have not loaded yet" : "No holdings yet"
+}
+
 interface SummaryPanelProps {
     allocation: Allocation
     isPriceFeedEnabled: boolean
 }
 
 function SummaryPanel({ allocation, isPriceFeedEnabled }: SummaryPanelProps) {
-    const isKnown = !isUnvalued(allocation)
+    const hasUnread = useHasUnreadBalances()
+    const hasStaleChain = (useQuery(chainQueries.stale()).data ?? []).length > 0
+    const isEmpty = allocation.assets.length === 0
+    const isKnown = !isUnvalued(allocation) && !(isEmpty && hasUnread)
     const text = isKnown ? formatFiat(allocation.total, allocation.currency) : NONE
     const chainCount = new Set(allocation.assets.map((entry) => assetChain(entry.asset))).size
-    const note = priceNote(allocation, isPriceFeedEnabled)
+    const note =
+        hasUnread && !isEmpty
+            ? "Some balances have not loaded yet."
+            : priceNote(allocation, isPriceFeedEnabled)
 
     return (
         <HeroPanel>
@@ -75,15 +84,16 @@ function SummaryPanel({ allocation, isPriceFeedEnabled }: SummaryPanelProps) {
                         <FiatValue
                             value={allocation.total}
                             currency={allocation.currency}
-                            isStale={allocation.isStale}
+                            isStale={allocation.isStale || hasStaleChain}
+                            notice={hasStaleChain ? "Some balances are not up to date." : undefined}
                         />
                     ) : (
                         <span className="text-fg-faint">{text}</span>
                     )}
                 </HeroFigure>
                 <span className="text-body text-fg-muted">
-                    {chainCount === 0
-                        ? "No holdings yet"
+                    {isEmpty
+                        ? emptyTitle(hasUnread)
                         : `Held on ${String(chainCount)} chain${chainCount === 1 ? "" : "s"}`}
                 </span>
                 {note === null ? null : <span className="text-caption text-fg-faint">{note}</span>}
@@ -136,7 +146,10 @@ function HoldingRow({
             <AssetLogo asset={asset} shouldShowChain className="size-8" />
             <span className="flex min-w-0 flex-1 flex-col">
                 <span className="flex items-baseline justify-between gap-2">
-                    <span className="truncate text-body">{assetName(asset)}</span>
+                    <span className="flex min-w-0 items-center gap-1 text-body">
+                        <span className="truncate">{assetName(asset)}</span>
+                        <StaleMark chain={chain} />
+                    </span>
                     {entry.isPriced ? (
                         <FiatValue
                             value={entry.value}
@@ -172,6 +185,7 @@ interface HoldingsPanelProps {
 }
 
 function HoldingsPanel({ allocation, activeKey, onActiveChange, onSelect }: HoldingsPanelProps) {
+    const hasUnread = useHasUnreadBalances()
     return (
         <Panel className="flex-1">
             <PanelHeader title="Holdings" count={allocation.assets.length} />
@@ -179,8 +193,12 @@ function HoldingsPanel({ allocation, activeKey, onActiveChange, onSelect }: Hold
                 {allocation.assets.length === 0 ? (
                     <EmptyState
                         isCompact
-                        title="No holdings yet"
-                        description="Receive coins and they will show up here."
+                        title={emptyTitle(hasUnread)}
+                        description={
+                            hasUnread
+                                ? "Your coins will show up here."
+                                : "Jelly sees only what your addresses hold. Open each chain you use and add an address."
+                        }
                     />
                 ) : (
                     allocation.assets.map((entry) => (
@@ -200,9 +218,13 @@ function HoldingsPanel({ allocation, activeKey, onActiveChange, onSelect }: Hold
     )
 }
 
-function emptyWheelLabel(allocation: Allocation, isPriceFeedEnabled: boolean): string {
+function emptyWheelLabel(
+    allocation: Allocation,
+    hasUnread: boolean,
+    isPriceFeedEnabled: boolean,
+): string {
     if (allocation.assets.length === 0) {
-        return "No holdings yet"
+        return emptyTitle(hasUnread)
     }
     return isPriceFeedEnabled ? "No prices yet" : "Prices are off"
 }
@@ -223,6 +245,7 @@ function AllocationStage({
     isPriceFeedEnabled,
 }: AllocationStageProps) {
     const navigate = useNavigate()
+    const hasUnread = useHasUnreadBalances()
     const slices = allocationSlices(allocation)
     const focused =
         allocation.assets.find((entry) => assetKey(entry.asset) === activeKey) ??
@@ -248,7 +271,7 @@ function AllocationStage({
             >
                 {focused === undefined || isUnvalued(allocation) ? (
                     <span className="mt-2 max-w-3/5 truncate text-body text-fg-muted">
-                        {emptyWheelLabel(allocation, isPriceFeedEnabled)}
+                        {emptyWheelLabel(allocation, hasUnread, isPriceFeedEnabled)}
                     </span>
                 ) : (
                     <>
@@ -264,51 +287,20 @@ function AllocationStage({
                             {chainName(assetChain(focused.asset))}
                         </span>
                         <span className="text-caption text-fg-faint tabular-nums">
-                            {focused.isPriced
-                                ? formatFiat(focused.value, allocation.currency)
-                                : "No price"}
+                            {focused.isPriced ? (
+                                <FiatValue
+                                    value={focused.value}
+                                    currency={allocation.currency}
+                                    isStale={focused.isStale}
+                                />
+                            ) : (
+                                "No price"
+                            )}
                         </span>
                     </>
                 )}
             </Donut>
         </div>
-    )
-}
-
-const SKELETON_ROWS = 4
-
-function RecentActivity() {
-    const page = useQuery(txQueries.page(txPageQuery({ chain: null })))
-    const detail = useDialogPayload<TxEntry>()
-    const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
-    const rows = page.data?.rows ?? []
-
-    return (
-        <PanelBody ref={setScrollArea}>
-            <ListStatus
-                state={page}
-                isEmpty={rows.length === 0}
-                errorTitle="Could not load the activity"
-                emptyTitle="No transactions yet"
-                emptyDescription="Receive something and it will show up here."
-                skeletonRowCount={SKELETON_ROWS}
-            >
-                <TxDayList
-                    rows={rows}
-                    scrollElement={scrollArea}
-                    shouldShowChain
-                    onOpen={(row) => {
-                        detail.show(row)
-                    }}
-                />
-            </ListStatus>
-            <TxDetailDialog
-                key={detail.key}
-                {...detail.props}
-                row={detail.payload}
-                shouldNameNative
-            />
-        </PanelBody>
     )
 }
 
@@ -327,6 +319,7 @@ export function PortfolioView() {
     const saveShownAsset = useSetShownAsset()
     const [activeKey, setActiveKey] = useState<string | null>(null)
     const [board, setBoard] = useState<Board>("allocation")
+    const [search, setSearch] = useState("")
 
     function handleSelect(asset: AssetId): void {
         saveShownAsset.mutate(asset)
@@ -344,7 +337,13 @@ export function PortfolioView() {
                 />
             </div>
             <Panel className="min-w-0 flex-1">
-                <PanelHeader>
+                <PanelHeader
+                    actions={
+                        board === "activity" ? (
+                            <SearchInput value={search} onValueChange={setSearch} />
+                        ) : undefined
+                    }
+                >
                     <Segmented value={board} onValueChange={setBoard} items={BOARDS} />
                 </PanelHeader>
                 {board === "allocation" ? (
@@ -356,7 +355,7 @@ export function PortfolioView() {
                         isPriceFeedEnabled={isPriceFeedEnabled}
                     />
                 ) : (
-                    <RecentActivity />
+                    <ActivityList chain={null} search={search} />
                 )}
             </Panel>
         </>

@@ -2,7 +2,7 @@
 //! exactly the keys of its own version byte.
 
 use jelly_core::{
-    ChainEntry, ChainId, KeyError, KeyKind,
+    AccountKeyFormat, ChainEntry, ChainId, KeyError, KeyKind, ScriptKind,
     test_util::{
         MARKER, MARKER_PHRASE, assert_rejected_without_leak, key_material, key_material_of,
     },
@@ -147,14 +147,14 @@ fn a_key_of_another_curve_is_refused() {
         assert!(
             matches!(
                 entry.export_key(&ed25519),
-                Err(KeyError::WrongKeyKind { chain: refused }) if refused == chain
+                Err(KeyError::WrongKeyKind { got: KeyKind::Ed25519Seed })
             ),
             "{chain}"
         );
         assert!(
             matches!(
                 entry.address(&ed25519, None),
-                Err(KeyError::WrongKeyKind { chain: refused }) if refused == chain
+                Err(KeyError::WrongKeyKind { got: KeyKind::Ed25519Seed })
             ),
             "{chain}"
         );
@@ -177,5 +177,44 @@ fn a_rejected_address_or_key_never_appears_in_its_error() {
             entry.import_key(MARKER_PHRASE, None),
         );
         assert_rejected_without_leak("import_key", &hex_key, entry.import_key(&hex_key, None));
+    }
+}
+
+/// The `zpub` and `ypub` versions are SLIP-132's, and wallet-core writes `dgub` for Dogecoin.
+#[test]
+fn an_account_key_names_the_type_of_its_addresses() {
+    let format = |entry: &dyn ChainEntry, script| match entry.account_key_format(Some(script)) {
+        AccountKeyFormat::Xpub { version } => hex::encode(version),
+        AccountKeyFormat::TaprootDescriptor => String::from("descriptor"),
+    };
+    for entry in [jelly_bitcoin::ENTRY, jelly_litecoin::ENTRY] {
+        assert_eq!(format(entry, ScriptKind::P2wpkh), "04b24746");
+        assert_eq!(format(entry, ScriptKind::P2shP2wpkh), "049d7cb2");
+        assert_eq!(format(entry, ScriptKind::P2tr), "descriptor");
+        assert_eq!(format(entry, ScriptKind::P2pkh), "0488b21e");
+    }
+    assert_eq!(format(jelly_bitcoin_cash::ENTRY, ScriptKind::P2pkh), "0488b21e");
+    assert_eq!(format(jelly_dogecoin::ENTRY, ScriptKind::P2pkh), "02facafd");
+}
+
+/// From BIP-38, the second and fourth for a compressed key.
+#[test]
+fn bug_an_encrypted_paper_wallet_key_is_named_as_one() {
+    for key in [
+        "6PRVWUbkzzsbcVac2qwfssoUJAN1Xhrg6bNk8J7Nzm5H7kxEbn2Nh2ZoGg",
+        "6PYNKZ1EAgYgmQfmNVamxyXVWHzK5s6DGhwP4J5o44cvXdoY7sRzhtpUeo",
+        "6PRNFFkZc2NZ6dJqFfhRoFNMR9Lnyj7dYGrzdgXXVMXcxoKTePPX1dWByq",
+        "6PYLtMnXvfG3oJde97zRyLYFZCYizPU5T3LwgdYJz1fRhh16bU7u6PPmY7",
+    ] {
+        for entry in ENTRIES {
+            let chain = entry.spec().chain;
+            let refused = entry.import_key(&format!(" {key} "), None);
+            assert!(matches!(refused, Err(KeyError::Bip38Key)), "{chain}: {key}");
+            let mut corrupted = key.to_owned();
+            corrupted.pop();
+            corrupted.push('X');
+            let refused = entry.import_key(&corrupted, None);
+            assert!(matches!(refused, Err(KeyError::UnknownFormat)), "{chain}: {corrupted}");
+        }
     }
 }

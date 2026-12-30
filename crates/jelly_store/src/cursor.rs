@@ -2,12 +2,11 @@ use jelly_core::{
     CursorBytes, CursorScope, HeldReservation, ReservationSlot, ScanAdvance, ScanStream,
 };
 use rusqlite::{Row, params};
-use serde_json::Value;
 
 use crate::address::ADDRESS;
 use crate::codec::{self, Column};
 use crate::error::{Classify as _, StoreError};
-use crate::sql::{self, statements};
+use crate::sql::{self, json_array, statements};
 use crate::store::{Reader, Writer};
 
 const SCAN_CURSOR: &str = "scan cursor";
@@ -33,10 +32,6 @@ statements! {
 }
 
 const NAMESPACE: Column = Column::new(SCAN_CURSOR, "namespace");
-
-fn json_array<T: Into<Value>>(values: impl IntoIterator<Item = T>) -> String {
-    values.into_iter().collect::<Value>().to_string()
-}
 
 impl Reader<'_> {
     pub(crate) fn load_scans(

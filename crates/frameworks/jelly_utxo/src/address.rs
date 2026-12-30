@@ -1,16 +1,26 @@
+use std::fmt;
+
 use bitcoin::bech32::primitives::decode::SegwitHrpstringError;
 use bitcoin::bech32::{Fe32, Hrp, segwit};
 use bitcoin::{Script, ScriptBuf, WitnessProgram, WitnessVersion};
-use jelly_core::{Address, AddressCodec, AddressError, ChainId};
+use jelly_core::{Address, AddressError, ChainId};
 
-use crate::legacy::{Base58Versions, Legacy};
+use crate::legacy::{Base58Versions, Legacy, decode_base58};
+use crate::params::AddressRefusal;
 
-/// Above the longest base58 encoding of a 21-byte payload and its checksum.
-const MAX_LEGACY_CHARS: usize = 50;
+pub trait AddressCodec: Send + Sync + fmt::Debug {
+    /// Returns the canonical form.
+    fn validate(&self, value: &str) -> Result<Address, AddressError>;
+
+    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>>;
+
+    fn address_of(&self, script_pubkey: &[u8]) -> Option<String>;
+}
 
 #[derive(Debug)]
 pub struct UtxoCodec {
     pub chain: ChainId,
+    pub refusals: &'static [AddressRefusal],
     /// `None` on a chain without segwit, which reads every segwit address as another
     /// network's.
     pub segwit_hrp: Option<&'static str>,
@@ -55,6 +65,13 @@ impl UtxoCodec {
         if trimmed.is_empty() {
             return Err(AddressError::Empty { chain });
         }
+        // Before any decoding, which can fail with an error that hides what the address is.
+        let lowered = trimmed.to_ascii_lowercase();
+        if let Some(refusal) =
+            self.refusals.iter().find(|refusal| lowered.starts_with(refusal.prefix))
+        {
+            return Err(AddressError::Refused { message: refusal.message });
+        }
         if let Some(hrp) = self.segwit_hrp
             && let Some(error) = segwit_error(chain, hrp, trimmed)
         {
@@ -62,9 +79,6 @@ impl UtxoCodec {
         }
         if let Ok((parsed_hrp, version, program)) = segwit::decode(trimmed) {
             return self.parse_segwit(trimmed, parsed_hrp, version, &program);
-        }
-        if trimmed.len() > MAX_LEGACY_CHARS {
-            return Err(AddressError::WrongLength { chain });
         }
         self.parse_base58(trimmed)
     }
@@ -92,7 +106,7 @@ impl UtxoCodec {
     }
 
     fn parse_base58(&self, value: &str) -> Result<Parsed, AddressError> {
-        let legacy = self.base58.decode(self.chain, value)?;
+        let legacy = self.base58.read(self.chain, &decode_base58(self.chain, value)?)?;
         Ok(Parsed { canonical: value.to_owned(), script: legacy.script_pubkey() })
     }
 }
@@ -107,20 +121,10 @@ fn segwit_error(chain: ChainId, hrp: &str, value: &str) -> Option<AddressError> 
             if !prefix.eq_ignore_ascii_case(hrp) || !rest.starts_with('1') {
                 return None;
             }
-            // The decoder fails unchecked on a character outside the alphabet, a case
-            // change, or nothing after the separator.
-            let mut is_first_letter_upper = None;
-            let broken = value.char_indices().find_map(|(position, character)| {
-                let is_upper = character.is_ascii_uppercase();
-                let is_case_change = character.is_ascii_alphabetic()
-                    && *is_first_letter_upper.get_or_insert(is_upper) != is_upper;
-                let is_outside_alphabet =
-                    position > hrp.len() && Fe32::from_char(character).is_err();
-                (is_case_change || is_outside_alphabet).then_some(position)
-            });
-            match broken {
-                Some(position) => AddressError::Malformed { chain, position },
-                None => AddressError::WrongLength { chain },
+            if rest.len() == 1 {
+                AddressError::WrongLength { chain }
+            } else {
+                AddressError::Malformed { chain }
             }
         }
         SegwitHrpstringError::TooLong(_) => AddressError::WrongLength { chain },

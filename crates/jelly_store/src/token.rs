@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use jelly_core::{AssetId, ChainId, CustomToken, Token, TokenId, TokenLogo};
-use rusqlite::{Row, params};
+use rusqlite::{Connection, Row, params};
 
 use crate::codec::{self, Column};
 use crate::error::{Classify as _, StoreError};
@@ -72,6 +72,26 @@ fn map(row: &Row<'_>) -> Result<TokenRow, StoreError> {
         .map(|(webp, color)| TokenLogo { webp, color });
     let label = TokenLabel { name: row.get("name")?, symbol: row.get("symbol")?, logo };
     Ok(TokenRow { token, label })
+}
+
+/// Files what the user added under the token that this version lists itself, which would otherwise
+/// show and count twice.
+pub(crate) fn adopt_listed(connection: &Connection) -> Result<(), StoreError> {
+    let sql = "SELECT chain, contract, decimals, name, symbol, logo, color FROM custom_tokens";
+    for TokenRow { token, .. } in sql::all(connection, sql, [], map)? {
+        let Some(listed) = TokenId::at(token.chain(), token.contract()) else { continue };
+        let [added, listed] =
+            [token.into(), listed.into()].map(|token| AssetId::Token(token).key());
+        for table in ["txs", "balances", "hidden_assets"] {
+            let sql = format!("UPDATE OR REPLACE {table} SET asset = ?2 WHERE asset = ?1");
+            connection.execute(&sql, params![added, listed])?;
+        }
+        connection.execute(
+            "DELETE FROM custom_tokens WHERE chain = ?1 AND contract = ?2",
+            params![token.chain().as_str(), token.contract()],
+        )?;
+    }
+    Ok(())
 }
 
 impl Reader<'_> {

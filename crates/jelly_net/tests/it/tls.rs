@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{ChainId, FailureKind, PinStore, SpkiPin, Transport, test_util::MemoryPinStore};
-use jelly_net::{Dialer, Endpoint, NetError};
+use jelly_net::{Dialer, Endpoint, NetError, ProbeReport};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
@@ -101,7 +101,7 @@ async fn a_pin_holds_only_for_the_port_it_was_recorded_on() {
     other_server.abort();
 
     assert!(
-        matches!(refused, Err(NetError::Endpoint { kind: FailureKind::Tls, .. })),
+        matches!(refused, Err(NetError::Endpoint { kind: FailureKind::KeyChanged, .. })),
         "{refused:?}"
     );
     assert!(connected.is_ok(), "another port of the host is a first use: {connected:?}");
@@ -142,4 +142,25 @@ async fn bug_a_key_the_server_never_proved_it_holds_is_not_pinned() {
         None,
         "a handshake that failed should leave no pin, because the pin locks out the real server"
     );
+}
+
+#[tokio::test]
+async fn bug_a_changed_key_is_reported_with_its_hash_and_trusted_once_the_user_says_so() {
+    let pins = Arc::new(MemoryPinStore::new());
+    let connect = async |pin: SpkiPin| {
+        let (port, server) =
+            signing_server(V1_KEY, DEFAULT_VERSIONS).await.expect("a loopback tls server");
+        pins.put(ChainId::Bitcoin, "127.0.0.1", port, pin);
+        let connected = connect_recording(Arc::<MemoryPinStore>::clone(&pins), port).await;
+        server.abort();
+        connected
+    };
+    let refused = connect(SpkiPin { sha256: [9; 32] }).await.expect_err("another key is pinned");
+    assert_eq!(refused.kind(), FailureKind::KeyChanged);
+    let label = refused.label().expect("the server's name");
+    let ProbeReport::KeyChanged { spki_sha256 } = ProbeReport::from_failure(label, &refused) else {
+        panic!("a changed key has a result of its own: {refused}");
+    };
+    let presented = SpkiPin::parse(&spki_sha256).expect("32 bytes of hex");
+    connect(presented).await.expect("the user trusts it now");
 }

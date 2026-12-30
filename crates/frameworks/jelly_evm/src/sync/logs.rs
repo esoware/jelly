@@ -1,8 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use alloy::primitives::{Address, B256};
-use jelly_core::WalletEvent;
+use jelly_core::{TxRecord, WalletEvent};
 
+use super::balances::{Sheet, Sheets};
+use super::indexed::RECEIPT_BATCH;
 use super::reorg::{drop_reorganized, positions_of};
 use super::{PassInputs, TARGET, name_placeholder};
 use crate::abi;
@@ -16,6 +18,45 @@ use crate::watched::Watched;
 
 /// Five halvings take a 1,000-block window to the default 32-block floor.
 const MAX_SHRINKS: u8 = 5;
+
+/// Logs can come from a node that trails the one that gave the balances.
+const NEWS_WINDOW_SECS: u64 = 120;
+
+/// The addresses whose logs can hold something new. `news` has the last sheet of each, and the
+/// height its logs have to be read to since that changed.
+///
+/// The others are read now and then, for transfers that cancel out and change no balance.
+pub(super) fn due(
+    inputs: &PassInputs<'_>,
+    watched: &[Watched],
+    sheets: &Sheets,
+    cursors: &BTreeMap<i64, ScanCursor>,
+    news: &mut HashMap<i64, (Sheet, u64)>,
+    tip: u64,
+) -> Vec<Watched> {
+    let params = inputs.params;
+    let sweep_blocks = params.blocks_in(inputs.config.history_sweep.as_secs());
+    let most_unread = sweep_blocks.min(params.log_window_blocks / 2);
+    let mut due = Vec::new();
+    for (entry, sheet) in watched.iter().zip(&sheets.rows) {
+        let (known, read_to) = news.entry(entry.address_id).or_default();
+        if known != sheet {
+            known.clone_from(sheet);
+            *read_to = tip.max(sheets.height) + params.blocks_in(NEWS_WINDOW_SECS);
+        }
+        let cursor = &cursors[&entry.address_id];
+        // Nothing is left to find below the newest blocks of an address nobody has used.
+        let is_quiet = (sheet.is_unused()
+            || cursor.is_backfill_complete(inputs.tokens.first_block(params)))
+            && cursor
+                .forward_to
+                .is_some_and(|done| done >= *read_to && tip.saturating_sub(done) < most_unread);
+        if !is_quiet {
+            due.push(*entry);
+        }
+    }
+    due
+}
 
 #[derive(Debug, Clone)]
 struct Group {
@@ -75,10 +116,11 @@ pub(super) async fn log_history(
     cursors: &mut BTreeMap<i64, ScanCursor>,
     tip: u64,
     mut size: WindowSize,
-) -> WindowSize {
+) -> (WindowSize, bool) {
     let params = inputs.params;
-    let floor = params.backfill_floor;
+    let floor = inputs.tokens.first_block(params);
     let native = params.has_native_transfer_logs.then(|| params.native());
+    let mut is_behind = false;
     for group in groups(watched, cursors) {
         let mut cursor = group.cursor;
         let mut forward_left = inputs.config.max_forward_windows;
@@ -88,6 +130,15 @@ pub(super) async fn log_history(
         // Only the first forward window overlaps, because a reorg can only have
         // moved the blocks the previous pass ended on.
         let mut overlap = params.rescan_overlap_blocks();
+
+        // After time away the walk gets to the newest blocks last, so it shows them first.
+        if cursor.forward_to.is_some_and(|done| tip.saturating_sub(done) > size.blocks())
+            && let Some(newest) = ScanCursor::default().next_forward(tip, size.blocks(), 0)
+            && let Ok(Some((logs, _))) = read_window(inputs, &group.members, newest).await
+        {
+            let records = record::of_logs(inputs.tokens, native, &group.members, &logs, tip);
+            emit(inputs, cursors, &group.members, records).await;
+        }
 
         loop {
             if inputs.is_out_of_time() {
@@ -135,6 +186,8 @@ pub(super) async fn log_history(
                             }
                             // A node short of the window's end leaves the rest to the next pass.
                             forward_left = if reached < window.to { 0 } else { forward_left - 1 };
+                            is_behind |=
+                                reached == window.to && tip - reached > params.log_window_blocks;
                             overlap = 0;
                             let to = cursor.forward_to.map_or(reached, |done| done.max(reached));
                             cursor.apply(Window { to, ..window });
@@ -144,10 +197,7 @@ pub(super) async fn log_history(
                             cursor.apply(window);
                         }
                     }
-                    for mut record in records {
-                        name_placeholder(cursors, &group.members, &mut record);
-                        inputs.events.emit(WalletEvent::TxDetected(record)).await;
-                    }
+                    emit(inputs, cursors, &group.members, records).await;
                 }
                 Err(error) if error.is_window_too_wide() => {
                     is_clean = false;
@@ -185,7 +235,19 @@ pub(super) async fn log_history(
             size = size.grow();
         }
     }
-    size
+    (size, is_behind)
+}
+
+async fn emit(
+    inputs: &PassInputs<'_>,
+    cursors: &mut BTreeMap<i64, ScanCursor>,
+    members: &[Watched],
+    records: Vec<TxRecord>,
+) {
+    for mut record in records {
+        name_placeholder(cursors, members, &mut record);
+        inputs.events.emit(WalletEvent::TxDetected(record)).await;
+    }
 }
 
 /// `None` once the pass is out of time, because a window read in part covers nothing.
@@ -207,6 +269,21 @@ async fn read_window(
         let (found, height) = answer?;
         logs.extend(found);
         reached = reached.min(height);
+    }
+    // Some nodes leave the time out of a log.
+    let undated: BTreeSet<u64> = logs
+        .iter()
+        .filter(|log| log.block_timestamp.is_none())
+        .filter_map(|log| log.block_number)
+        .collect();
+    for heights in undated.into_iter().collect::<Vec<_>>().chunks(RECEIPT_BATCH) {
+        let times = inputs.in_time(inputs.client.block_times(heights)).await;
+        let Some(Ok(times)) = times else { break };
+        for (height, time) in heights.iter().zip(times) {
+            for log in logs.iter_mut().filter(|log| log.block_number == Some(*height)) {
+                log.block_timestamp = log.block_timestamp.or(time);
+            }
+        }
     }
     Ok(Some((logs, reached)))
 }

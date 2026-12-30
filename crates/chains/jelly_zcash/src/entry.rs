@@ -1,15 +1,17 @@
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel,
-    ImportedKey, KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
+    AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey, KeyError,
+    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport, check_requestable,
+    payment_uri,
 };
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, is_secret_hex, wif_decode, wif_encode,
     wif_version,
 };
+use zcash_protocol::value::MAX_MONEY;
 use zeroize::Zeroizing;
 
-use crate::address::{CODEC, pubkey_address};
-use crate::config::CHAIN;
+use crate::address::{self, pubkey_address};
+use crate::config::{CHAIN, DUST_ZAT};
 
 /// zcashd kept Bitcoin's WIF version byte.
 const WIF_VERSION: u8 = 0x80;
@@ -26,6 +28,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     // ZIP 315 waits ten blocks before trusting funds someone else sent.
     settled_confirmations: 10,
     poll_secs: 30,
+    review_secs: 300,
     fee_rate_unit: None,
     fee_levels: &[FeeLevel::Normal],
     custom_fee: Some(CustomFee::Total),
@@ -39,10 +42,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     transports: &[Transport::Blockbook],
     can_bump_fee: false,
     can_cancel: false,
-    can_track_sends: true,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
+    has_payment_links: true,
     has_subaddresses: false,
     has_tokens: false,
     needs_account_key: false,
@@ -58,37 +62,44 @@ impl ChainEntry for ZcashEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
 
-    /// ZIP 321 lets a URI name its payee in an `address` parameter instead of the path.
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
+    /// ZIP 321 lets a URI name its payee in an `address` parameter instead of the path, and numbers
+    /// the parameters of any payment after the first.
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-            return CODEC.validate(value.trim());
+            return Ok(PaymentRequest::to(address::validate(value)?.into_value()));
         };
         let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
-        if uri
-            .params()
-            .any(|(name, _)| !matches!(name.as_ref(), "address" | "amount" | "label" | "message"))
-        {
+        uri.check(CHAIN)?;
+        if uri.param("memo").is_some() || uri.params().any(|(name, _)| name.contains('.')) {
             return Err(unsupported);
         }
-        let mut addresses =
-            uri.params().filter_map(|(name, address)| (name == "address").then_some(address));
-        let target = match (uri.target.is_empty(), addresses.next(), addresses.next()) {
-            (true, Some(address), None) => address.trim(),
-            (false, None, None) => uri.target,
-            _ => return Err(unsupported),
+        let target = match (uri.target, uri.param("address")) {
+            ("", Some(address)) => address.trim(),
+            (target, None) => target,
+            (_, Some(_)) => return Err(unsupported),
         };
         if target.is_empty() {
             return Err(unsupported);
         }
-        CODEC.validate(target)
+        let amount = uri.coins("amount", CHAIN)?;
+        Ok(PaymentRequest::to(address::validate(target)?.into_value()).of_coin(amount))
+    }
+
+    fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
+        check_requestable(CHAIN, amount, Amount::from(DUST_ZAT), Amount::from(MAX_MONEY))?;
+        Ok(format!("zcash:{address}?amount={}", amount.format(CHAIN.native_decimals())))
+    }
+
+    fn script_pubkey(&self, address: &str) -> Option<Vec<u8>> {
+        address::script_pubkey(address)
+    }
+
+    fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
+        address::address_of(script_pubkey)
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {

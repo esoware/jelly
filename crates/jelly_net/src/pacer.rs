@@ -42,6 +42,7 @@ struct Lane {
     last_refill_millis: u64,
     cooldown_until_millis: u64,
     consecutive_failures: u32,
+    last_failure_millis: u64,
     slots: Arc<Semaphore>,
 }
 
@@ -52,6 +53,7 @@ impl Lane {
             last_refill_millis: now_millis,
             cooldown_until_millis: 0,
             consecutive_failures: 0,
+            last_failure_millis: 0,
             slots: Arc::new(Semaphore::new(policy.max_concurrent.min(Semaphore::MAX_PERMITS))),
         }
     }
@@ -74,12 +76,15 @@ impl Lane {
         if cooldown_millis > 0 {
             return Duration::from_millis(cooldown_millis);
         }
+        self.token_wait(policy, now_millis)
+    }
+
+    fn token_wait(&self, policy: &PacerPolicy, now_millis: u64) -> Duration {
         if self.tokens > 0 {
             return Duration::ZERO;
         }
-        let interval_millis = duration_millis(policy.min_interval);
-        let since_millis = now_millis.saturating_sub(self.last_refill_millis);
-        Duration::from_millis(interval_millis - since_millis % interval_millis)
+        let next_millis = self.last_refill_millis + duration_millis(policy.min_interval);
+        Duration::from_millis(next_millis.saturating_sub(now_millis))
     }
 }
 
@@ -93,30 +98,48 @@ pub(crate) struct Refusal {
 #[derive(Debug)]
 pub(crate) struct Pacer {
     policy: PacerPolicy,
+    min_intervals: Mutex<HashMap<String, Duration>>,
     clock: Arc<dyn Clock>,
     lanes: Mutex<HashMap<String, Lane>>,
 }
 
 impl Pacer {
     pub(crate) fn new(policy: PacerPolicy, clock: Arc<dyn Clock>) -> Self {
-        Self { policy, clock, lanes: Mutex::new(HashMap::new()) }
+        Self { policy, min_intervals: Mutex::default(), clock, lanes: Mutex::default() }
+    }
+
+    pub(crate) fn set_min_interval(&self, url: &str, min_interval: Option<Duration>) {
+        let mut min_intervals = self.min_intervals.lock();
+        match min_interval {
+            Some(min_interval) => min_intervals.insert(url.to_owned(), min_interval),
+            None => min_intervals.remove(url),
+        };
+    }
+
+    fn policy_of(&self, url: &str) -> PacerPolicy {
+        match self.min_intervals.lock().get(url) {
+            Some(&min_interval) => PacerPolicy { min_interval, burst: 1, ..self.policy },
+            None => self.policy,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn ready_in(&self, url: &str) -> Duration {
+        let policy = self.policy_of(url);
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
-        let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
-        lane.refill(&self.policy, now_millis);
-        lane.wait(&self.policy, now_millis)
+        let lane = Self::lane(&mut lanes, url, &policy, now_millis);
+        lane.refill(&policy, now_millis);
+        lane.wait(&policy, now_millis)
     }
 
     pub(crate) fn try_acquire(&self, url: &str) -> Result<OwnedSemaphorePermit, Refusal> {
+        let policy = self.policy_of(url);
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
-        let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
-        lane.refill(&self.policy, now_millis);
-        let wait = lane.wait(&self.policy, now_millis);
+        let lane = Self::lane(&mut lanes, url, &policy, now_millis);
+        lane.refill(&policy, now_millis);
+        let wait = lane.wait(&policy, now_millis);
         if wait > Duration::ZERO {
             let is_short_of_tokens =
                 lane.cooldown_until_millis <= now_millis && lane.slots.available_permits() > 0;
@@ -124,32 +147,70 @@ impl Pacer {
         }
         let slot = Arc::clone(&lane.slots)
             .try_acquire_owned()
-            .map_err(|_| Refusal { wait: self.policy.min_interval, is_short_of_tokens: false })?;
+            .map_err(|_| Refusal { wait: policy.min_interval, is_short_of_tokens: false })?;
+        if lane.tokens >= policy.burst {
+            // The interval runs from the request that takes the first token, not from before it.
+            lane.last_refill_millis = now_millis;
+        }
         lane.tokens -= 1;
         Ok(slot)
     }
 
+    /// The turn of another request under a permit already held, and how long it is off. Only an
+    /// endpoint with an interval of its own counts it.
+    pub(crate) fn take_turn(&self, url: &str) -> Duration {
+        let policy = self.policy_of(url);
+        if policy == self.policy {
+            return Duration::ZERO;
+        }
+        let now_millis = self.clock.elapsed_millis();
+        let mut lanes = self.lanes.lock();
+        let lane = Self::lane(&mut lanes, url, &policy, now_millis);
+        lane.refill(&policy, now_millis);
+        let wait = lane.token_wait(&policy, now_millis);
+        lane.tokens = 0;
+        lane.last_refill_millis = now_millis + duration_millis(wait);
+        wait
+    }
+
     /// Leaves a cooldown running, since the request went out before it began.
-    pub(crate) fn record_success(&self, url: &str) {
+    pub(crate) fn record_success(&self, url: &str, started_millis: u64) {
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
-        lane.consecutive_failures = 0;
+        if started_millis >= lane.last_failure_millis {
+            lane.consecutive_failures = 0;
+        }
     }
 
-    /// A request that fails during a cooldown was sent before it began, so the longer wait holds.
-    pub(crate) fn record_failure(&self, url: &str, retry_after: Option<RetryAfter>) {
+    pub(crate) fn forgive(&self, url: &str) {
+        if let Some(lane) = self.lanes.lock().get_mut(url) {
+            lane.consecutive_failures = 0;
+        }
+    }
+
+    /// Whether the failure counts. One incident fails every request in flight, so one that began
+    /// before the last failure adds nothing, though a wait the server named still holds.
+    pub(crate) fn record_failure(
+        &self,
+        url: &str,
+        started_millis: u64,
+        retry_after: Option<RetryAfter>,
+    ) -> bool {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
-        lane.consecutive_failures += 1;
-        let wait = retry_after.map_or_else(
-            || backoff(&self.policy, lane.consecutive_failures),
-            |value| value.resolve(now_unix_secs),
-        );
-        lane.cooldown_until_millis =
-            lane.cooldown_until_millis.max(now_millis.saturating_add(duration_millis(wait)));
+        let mut wait = retry_after.map_or_default(|value| value.resolve(now_unix_secs));
+        let is_counted = started_millis >= lane.last_failure_millis;
+        if is_counted {
+            lane.consecutive_failures += 1;
+            lane.last_failure_millis = now_millis;
+            wait = wait.max(backoff(&self.policy, lane.consecutive_failures));
+        }
+        let wait_millis = duration_millis(wait);
+        lane.cooldown_until_millis = lane.cooldown_until_millis.max(now_millis + wait_millis);
+        is_counted
     }
 
     pub(crate) fn reset(&self) {
@@ -222,7 +283,7 @@ mod tests {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
-        pacer.record_failure(URL, RetryAfter::parse("120"));
+        pacer.record_failure(URL, clock.elapsed_millis(), RetryAfter::parse("120"));
         assert_eq!(pacer.ready_in(URL), Duration::from_secs(120));
 
         clock.advance(Duration::from_secs(119));
@@ -235,16 +296,55 @@ mod tests {
     fn retry_after_as_a_date_resolves_against_the_clock() {
         let clock = Arc::new(FakeClock::new(FakeClock::DEFAULT_UNIX_MILLIS));
         let pacer = pacer(&clock);
-        pacer.record_failure(URL, Some(RetryAfter::AtUnixSecs(1_767_225_660)));
+        pacer.record_failure(
+            URL,
+            clock.elapsed_millis(),
+            Some(RetryAfter::AtUnixSecs(1_767_225_660)),
+        );
         assert_eq!(pacer.ready_in(URL), Duration::from_secs(60));
     }
 
     #[test]
-    fn a_date_already_past_asks_for_no_wait() {
-        let clock = Arc::new(FakeClock::default());
-        let pacer = pacer(&clock);
+    fn bug_a_retry_after_has_a_floor_and_a_ceiling() {
+        let floor = policy().backoff_floor;
+        let ceiling = Duration::from_mins(15);
+        for (header, wait) in [
+            ("0", floor),
+            ("1", Duration::from_secs(1)),
+            ("120", Duration::from_secs(120)),
+            ("86400", ceiling),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", floor),
+            ("Thu, 01 Jan 2099 00:00:00 GMT", ceiling),
+            ("soon", floor),
+        ] {
+            let clock = Arc::new(FakeClock::default());
+            let pacer = pacer(&clock);
+            pacer.record_failure(URL, clock.elapsed_millis(), RetryAfter::parse(header));
+            assert_eq!(pacer.ready_in(URL), wait, "{header}");
+        }
+    }
 
-        pacer.record_failure(URL, Some(RetryAfter::AtUnixSecs(784_111_777)));
+    #[test]
+    fn an_endpoint_with_an_interval_is_never_asked_twice_within_it() {
+        const INTERVAL: Duration = Duration::from_millis(1_100);
+        let clock = Arc::new(FakeClock::default());
+        let pacer = Pacer::new(PacerPolicy::DEFAULT, Arc::<FakeClock>::clone(&clock));
+        drop(pacer.try_acquire(URL).expect("a lane with a burst to spare"));
+        pacer.set_min_interval(URL, Some(INTERVAL));
+        for idle_millis in [0, 1_099, 1_100, 60_050] {
+            clock.advance(INTERVAL + Duration::from_millis(idle_millis));
+            drop(pacer.try_acquire(URL).expect("the lane is idle"));
+            assert_eq!(pacer.ready_in(URL), INTERVAL, "after {idle_millis} idle milliseconds");
+        }
+
+        clock.advance(Duration::from_millis(100));
+        assert_eq!(pacer.take_turn(URL), Duration::from_millis(1_000), "the next turn is taken");
+        assert_eq!(pacer.ready_in(URL), Duration::from_millis(2_100), "and the one after it left");
+
+        pacer.set_min_interval(URL, None);
+        assert_eq!(pacer.take_turn(URL), Duration::ZERO);
+        clock.advance(Duration::from_millis(2_100));
+        drop(pacer.try_acquire(URL).expect("the policy of every other endpoint"));
         assert_eq!(pacer.ready_in(URL), Duration::ZERO);
     }
 
@@ -253,11 +353,11 @@ mod tests {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
-        pacer.record_failure(URL, None);
+        pacer.record_failure(URL, clock.elapsed_millis(), None);
         assert_eq!(pacer.ready_in(URL), policy().backoff_floor);
 
         clock.advance(policy().backoff_floor);
-        pacer.record_success(URL);
+        pacer.record_success(URL, clock.elapsed_millis());
         assert_eq!(pacer.ready_in(URL), Duration::ZERO);
     }
 
@@ -267,25 +367,27 @@ mod tests {
         let pacer = pacer(&clock);
 
         for _ in 0..24u8 {
-            pacer.record_failure(URL, None);
+            pacer.record_failure(URL, clock.elapsed_millis(), None);
         }
         let wait = pacer.ready_in(URL);
         assert!(wait > policy().backoff_floor, "{wait:?}");
         assert!(wait <= policy().backoff_ceiling, "{wait:?}");
     }
 
-    fn rate_limited_with_one_in_flight() -> Pacer {
-        let pacer = Pacer::new(PacerPolicy::DEFAULT, Arc::new(FakeClock::default()));
+    fn rate_limited_with_one_in_flight(clock: &Arc<FakeClock>) -> Pacer {
+        let pacer = Pacer::new(PacerPolicy::DEFAULT, Arc::<FakeClock>::clone(clock));
         let in_flight = [pacer.try_acquire(URL), pacer.try_acquire(URL)];
         assert!(in_flight.iter().all(Result::is_ok), "{in_flight:?}");
-        pacer.record_failure(URL, RetryAfter::parse("120"));
+        clock.advance(Duration::from_millis(50));
+        assert!(pacer.record_failure(URL, 0, RetryAfter::parse("120")));
         pacer
     }
 
     #[test]
     fn bug_an_answer_that_was_already_in_flight_does_not_end_a_retry_after_cooldown() {
-        let pacer = rate_limited_with_one_in_flight();
-        pacer.record_success(URL);
+        let clock = Arc::new(FakeClock::default());
+        let pacer = rate_limited_with_one_in_flight(&clock);
+        pacer.record_success(URL, 0);
 
         assert_eq!(
             pacer.ready_in(URL),
@@ -296,8 +398,9 @@ mod tests {
 
     #[test]
     fn bug_a_failure_that_was_already_in_flight_does_not_shorten_a_retry_after_cooldown() {
-        let pacer = rate_limited_with_one_in_flight();
-        pacer.record_failure(URL, None);
+        let clock = Arc::new(FakeClock::default());
+        let pacer = rate_limited_with_one_in_flight(&clock);
+        pacer.record_failure(URL, 0, None);
 
         let wait = pacer.ready_in(URL);
         assert!(
@@ -307,11 +410,31 @@ mod tests {
     }
 
     #[test]
+    fn bug_what_was_in_flight_at_a_failure_neither_adds_to_the_count_nor_resets_it() {
+        let clock = Arc::new(FakeClock::default());
+        let pacer = pacer(&clock);
+        clock.advance(Duration::from_millis(10));
+        assert!(pacer.record_failure(URL, 0, None));
+        clock.advance(Duration::from_millis(100));
+        for _ in 0..9u8 {
+            assert!(!pacer.record_failure(URL, 0, None), "it began before the first one failed");
+        }
+        assert_eq!(pacer.ready_in(URL), Duration::from_millis(400));
+        assert!(!pacer.record_failure(URL, 0, RetryAfter::parse("60")));
+        assert_eq!(pacer.ready_in(URL), Duration::from_mins(1), "a named wait still holds");
+
+        pacer.record_success(URL, 0);
+        assert_eq!(pacer.lanes.lock()[URL].consecutive_failures, 1);
+        pacer.record_success(URL, clock.elapsed_millis());
+        assert_eq!(pacer.lanes.lock()[URL].consecutive_failures, 0);
+    }
+
+    #[test]
     fn a_reset_forgets_every_endpoint() {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
-        pacer.record_failure(URL, RetryAfter::parse("600"));
+        pacer.record_failure(URL, clock.elapsed_millis(), RetryAfter::parse("600"));
         assert_eq!(pacer.ready_in(URL), Duration::from_secs(600));
         pacer.try_acquire(URL).expect_err("the endpoint is cooling down");
 

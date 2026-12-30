@@ -1,6 +1,6 @@
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, U256};
 use alloy_sol_types::abi::AbiDecoderConfig;
-use alloy_sol_types::{SolCall as _, SolEvent as _, sol};
+use alloy_sol_types::{SolCall as _, sol};
 
 use crate::address;
 use crate::error::TronError;
@@ -12,7 +12,6 @@ sol! {
         function decimals() external view returns (uint256);
         function name() external view returns (string);
         function symbol() external view returns (string);
-        event Transfer(address indexed from, address indexed to, uint256 value);
     }
 }
 
@@ -68,16 +67,6 @@ pub(crate) fn decode_transfer(data: &[u8]) -> Result<(address::Body, u128), Tron
     Ok((address::Body::from_tail(&call.to.into_array()), amount))
 }
 
-pub(crate) fn decode_transfer_log(
-    topics: &[String],
-    data: &str,
-) -> Option<(address::Body, address::Body, U256)> {
-    let topics: Vec<B256> = topics.iter().map(|topic| topic.parse().ok()).collect::<Option<_>>()?;
-    let log = ITRC20::Transfer::decode_raw_log(topics, &returned(data)?).ok()?;
-    let body = |address: Address| address::Body::from_tail(&address.into_array());
-    Some((body(log.from), body(log.to), log.value))
-}
-
 pub(crate) fn decode_balance(word_hex: &str) -> Option<u128> {
     let balance =
         ITRC20::balanceOfCall::abi_decode_returns_with_config(&returned(word_hex)?, STRICT).ok()?;
@@ -92,8 +81,14 @@ pub(crate) fn decode_decimals(word_hex: &str) -> Option<u8> {
     u8::try_from(decimals).ok()
 }
 
+/// A contract copied from one older than ERC-20, such as MKR, answers a zero-padded `bytes32`.
 pub(crate) fn decode_label(returned_hex: &str) -> Option<String> {
-    ITRC20::nameCall::abi_decode_returns(&returned(returned_hex)?).ok()
+    let returned = returned(returned_hex)?;
+    if let Ok(text) = ITRC20::nameCall::abi_decode_returns(&returned) {
+        return Some(text);
+    }
+    let word = str::from_utf8(returned.get(..WORD_BYTES)?).ok()?;
+    word.split('\0').next().map(str::to_owned)
 }
 
 fn returned(text: &str) -> Option<Vec<u8>> {
@@ -121,6 +116,25 @@ mod tests {
             (SYMBOL_SIGNATURE, ITRC20::symbolCall::SELECTOR, "95d89b41"),
         ] {
             assert_eq!(hex::encode(selector), pinned, "{signature}");
+        }
+    }
+
+    #[test]
+    fn bug_a_label_is_read_as_text_or_as_a_padded_word_and_nonsense_as_nothing() {
+        let word = |label: &str| format!("{:0<64}", hex::encode(label));
+        let number = |value: u32| format!("{value:064x}");
+        let text = [number(32), number(10), word("Tether USD")].concat();
+        for (returned, label) in [
+            (text, "Tether USD"),
+            (word("MKR"), "MKR"),
+            (word("Legacy Token"), "Legacy Token"),
+            (word("LEG"), "LEG"),
+            ("00".repeat(32), ""),
+            ("00".repeat(40), ""),
+            (number(4_096), ""),
+            ([number(32), number(4_096)].concat(), ""),
+        ] {
+            assert_eq!(decode_label(&returned).unwrap_or_default(), label, "{returned}");
         }
     }
 

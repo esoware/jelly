@@ -4,18 +4,20 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock as _, RetryPolicy, SignedTx, TxId,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
+    ChainAdapter as _, ChainError, ChainId, Clock as _, RejectionKind, RetryPolicy, SignedTx, TxId,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, detected, endpoint},
 };
 use jelly_tron::{
-    Answered, Request, Route, TronAdapter, TronError, TronNode,
+    Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
     test_util::{OWNER, OWNER_KEY, RECIPIENT},
 };
 use serde_json::Value;
 use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, body_of, funded, key_material, ready, request, sender, watched,
+    Answer, FakeNode, Harness, TRX, body_of, clock_at_head, funded, key_material, pass, ready,
+    request, sender, watched,
 };
 
 async fn signed(harness: &Harness) -> SignedTx {
@@ -106,9 +108,49 @@ async fn a_stale_reference_stops_the_follow_up_too_because_those_bytes_can_never
 }
 
 #[tokio::test]
+async fn bug_a_send_that_reached_no_endpoint_is_over_and_never_sent_later() {
+    let fake = sender().always(Route::BroadcastHex, Answer::Transport);
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
+    let error = harness.adapter.broadcast(&signed).await.expect_err("nothing is up");
+    assert!(!matches!(error, ChainError::Unresolved(_)), "{error:?}");
+    assert_eq!(harness.adapter.in_flight(), 0);
+
+    fake.always(Route::BroadcastHex, Answer::body(r#"{"result":true}"#)).forget_calls();
+    let cursors = Arc::clone(&harness.cursors);
+    let restarted = Harness::carrying(&[], &fake, TronConfig::default(), cursors);
+    restarted.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    for harness in [&harness, &restarted] {
+        let sink = FakeEventSink::new();
+        pass(harness, &sink).await;
+        assert_eq!(detected(&sink.drain()), []);
+        assert_eq!(fake.count(Route::BroadcastHex), 0);
+    }
+}
+
+#[tokio::test]
+async fn bug_a_balance_that_fell_short_is_what_the_refusal_says() {
+    let low = hex::encode("Validate TransferContract error, balance is not sufficient.");
+    let other = hex::encode("Validate TransferContract error, no OwnerAccount.");
+    for (code, message, kind) in [
+        ("BANDWITH_ERROR", "", RejectionKind::InsufficientFunds),
+        ("CONTRACT_VALIDATE_ERROR", low.as_str(), RejectionKind::InsufficientFunds),
+        ("CONTRACT_VALIDATE_ERROR", other.as_str(), RejectionKind::Unclassified),
+    ] {
+        let refusal = format!(r#"{{"result":false,"code":"{code}","message":"{message}"}}"#);
+        let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(&refusal));
+        let harness = ready(&fake).await;
+        let signed = signed(&harness).await;
+        let error = harness.adapter.broadcast(&signed).await.expect_err("a refusal");
+        let ChainError::Rejected(rejection) = error else { panic!("{error:?}") };
+        assert_eq!((rejection.kind, rejection.retry), (kind, RetryPolicy::FinalEverywhere));
+    }
+}
+
+#[tokio::test]
 async fn a_refusal_after_an_attempt_nobody_answered_leaves_the_send_being_followed() {
     let fake = funded(100_000_000)
-        .on(Route::BroadcastHex, Answer::Transport)
+        .on(Route::BroadcastHex, Answer::Status(502))
         .on(Route::BroadcastHex, Answer::body(r#"{"result":false,"code":"TAPOS_ERROR"}"#));
     let harness = ready(&fake).await;
     let signed = signed(&harness).await;
@@ -128,6 +170,14 @@ async fn an_answer_that_explains_nothing_leaves_the_send_being_followed() {
         "{}",
         "<html>",
         r#"{"Error":"internal server error"}"#,
+        "null",
+        "[]",
+        r#""ok""#,
+        r#"{"result":"true"}"#,
+        r#"{"result":1}"#,
+        r#"{"result":false}"#,
+        r#"{"txid":"abc"}"#,
+        r#"{"message":{},"code":42}"#,
     ] {
         let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(refusal));
         let harness = ready(&fake).await;
@@ -145,7 +195,7 @@ async fn a_send_already_out_stays_unresolved_when_another_attempt_cannot_start()
     let adapter = TronAdapter::new(
         fake,
         Arc::<MemoryCursorStore>::clone(&store),
-        Arc::new(FakeClock::default()),
+        Arc::new(clock_at_head()),
         &[],
     );
     adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
@@ -225,7 +275,7 @@ async fn a_signed_transaction_this_adapter_is_not_following_never_goes_out() {
     let signed = signed(&signer).await;
     let stranger = ready(&fake).await;
     let error = stranger.adapter.broadcast(&signed).await.expect_err("no record of this send");
-    assert!(matches!(error, ChainError::Internal { .. }), "{error:?}");
+    assert!(matches!(error, ChainError::Expired), "{error:?}");
     assert_eq!(fake.count(Route::BroadcastHex), 0, "bytes with no record never leave");
 }
 
@@ -335,7 +385,7 @@ async fn a_refused_send_whose_record_cannot_be_removed_is_still_followed() {
     let adapter = TronAdapter::new(
         Arc::<SlowRefusal>::clone(&held),
         Arc::<MemoryCursorStore>::clone(&store),
-        Arc::new(FakeClock::default()),
+        Arc::new(clock_at_head()),
         &[],
     );
     adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
@@ -352,7 +402,7 @@ async fn a_refused_send_whose_record_cannot_be_removed_is_still_followed() {
 }
 
 #[tokio::test]
-async fn bug_a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forwarded() {
+async fn bug_a_pass_leaves_a_send_alone_while_its_first_attempt_is_out() {
     let fake = sender()
         .on(Route::TransactionInfoById, Answer::body("{}"))
         .on(Route::TransactionById, Answer::body("{}"));
@@ -362,7 +412,7 @@ async fn bug_a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forw
         entered: Notify::new(),
         release: Notify::new(),
     });
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let adapter = TronAdapter::new(
         Arc::<SlowRefusal>::clone(&held),
         Arc::new(MemoryCursorStore::new()),
@@ -384,7 +434,73 @@ async fn bug_a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forw
     let (sent, progress) = tokio::join!(adapter.broadcast(&signed), overlapping);
     progress.unwrap();
 
-    assert_eq!(fake.count(Route::BroadcastHex), 1, "the pass resent the bytes");
-    assert!(matches!(sent, Err(ChainError::Unresolved(_))), "a node took the resend: {sent:?}");
+    assert_eq!(fake.count(Route::BroadcastHex), 0, "a node could take what the pass resends");
+    assert!(matches!(sent, Err(ChainError::Rejected(_))), "no node has it: {sent:?}");
+    assert_eq!(adapter.in_flight(), 0);
+}
+
+/// Keeps the first history read waiting until it is let go.
+#[derive(Debug)]
+struct HeldHistory {
+    inner: Arc<FakeNode>,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl TronNode for HeldHistory {
+    async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        if request.route() == Route::NativeHistory {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.call(request).await
+    }
+
+    async fn broadcast(
+        &self,
+        preferred: &Request,
+        fallback: &Request,
+    ) -> Result<Answered, TronError> {
+        self.inner.broadcast(preferred, fallback).await
+    }
+}
+
+#[tokio::test]
+async fn a_payment_leaves_while_a_pass_waits_on_a_request() {
+    let fake = sender();
+    let held = Arc::new(HeldHistory {
+        inner: Arc::clone(&fake),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let clock = Arc::new(clock_at_head());
+    let adapter = TronAdapter::new(
+        Arc::<HeldHistory>::clone(&held),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    let paying = async {
+        held.entered.notified().await;
+        let sent = timeout(Duration::from_secs(5), async {
+            let payment = request(TRX, RECIPIENT, 1_000_000);
+            let discarded = adapter.build_tx(&payment).await.unwrap();
+            adapter.pending_tracker().unwrap().discard(&discarded).await.unwrap();
+            let unsigned = adapter.build_tx(&payment).await.unwrap();
+            let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+            adapter.broadcast(&signed).await.unwrap();
+        })
+        .await;
+        held.release.notify_one();
+        sent
+    };
+    let events = FakeEventSink::new();
+    let deadline = clock.deadline_in(Duration::from_secs(30));
+    let (progress, sent) = tokio::join!(adapter.sync(deadline, &events), paying);
+    sent.expect("the pass holds nothing a payment needs");
+    progress.unwrap();
+    assert_eq!(fake.count(Route::BroadcastHex), 1);
     assert_eq!(adapter.in_flight(), 1);
 }

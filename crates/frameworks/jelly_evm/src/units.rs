@@ -1,5 +1,6 @@
 use alloy::hex;
 use alloy::primitives::U256;
+use jelly_core::Amount;
 
 use crate::error::EvmError;
 
@@ -49,6 +50,10 @@ pub(crate) fn scale_pct_up(field: &'static str, value: u128, pct: u64) -> Result
 
 pub(crate) fn cost(field: &'static str, per_gas: u128, gas: u64) -> Result<u128, EvmError> {
     per_gas.checked_mul(u128::from(gas)).ok_or(EvmError::FeeOverflow { field })
+}
+
+pub(crate) fn gwei(wei: u128) -> String {
+    format!("{} gwei", Amount::from_base_units(wei).format(9))
 }
 
 #[cfg(test)]

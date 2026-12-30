@@ -2,14 +2,14 @@ use jelly_core::{
     AddressError, ChainId, KeyError, KeyKind, KeyMaterial, SecretText,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
-use jelly_keypair::{Bip32Path, PathTemplate, parse_path, test_util::test_seed};
+use jelly_keypair::{Bip32Path, PathTemplate, Seed, parse_path, test_util::test_seed};
 use jelly_tron::{ENTRY, SPEC};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
 const VECTORS_JSON: &str = include_str!("../vectors/addresses.json");
 
-/// No published vector. An independent implementation gives the same address.
+/// The first address of the test seed at the default path.
 const ADDRESS: &str = "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH";
 
 /// The test seed's `MetaMask` default key and its published Ethereum address.
@@ -18,10 +18,19 @@ const ETHEREUM_ADDRESS: &str = "9858effd232b4033e47d90003d41ec34ecaeda94";
 
 #[derive(Deserialize)]
 struct Vectors {
+    published: Vec<Published>,
     raw: Vec<Raw>,
     valid: Vec<String>,
     invalid: Vec<Invalid>,
     keystore: Keystore,
+}
+
+#[derive(Deserialize)]
+struct Published {
+    phrase: String,
+    seed: String,
+    path: String,
+    address: String,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +86,17 @@ fn each_raw_vector_key_gives_and_imports_to_its_recorded_address() {
         let material = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(bytes));
         assert_eq!(address_of(&material), row.address);
         assert_eq!(imported_address(&row.secret), row.address);
+    }
+}
+
+#[test]
+fn each_published_phrase_gives_its_address_at_its_path() {
+    for row in &vectors().published {
+        let bytes = hex::decode(&row.seed).expect("the vector seed is hex");
+        let seed = Seed::from_boxed(Box::new(bytes.try_into().expect("a 64-byte seed")));
+        let path = parse_path(&row.path).expect("the vector path parses");
+        let material = seed.key_material_at(SPEC.key_kind, &path).expect("a derived key");
+        assert_eq!(address_of(&material), row.address, "{} at {}", row.phrase, row.path);
     }
 }
 
@@ -140,11 +160,6 @@ fn payment_uris_refuse_parameters_that_could_change_a_native_payment() {
             Err(AddressError::UnsupportedRequest { chain: ChainId::Tron }),
             "{uri}"
         );
-        assert_eq!(
-            ENTRY.payment_target(&uri),
-            Err(AddressError::UnsupportedRequest { chain: ChainId::Tron }),
-            "{uri}"
-        );
     }
 }
 
@@ -161,7 +176,7 @@ fn a_tron_address_is_the_ethereum_address_behind_its_prefix() {
 fn a_key_of_another_kind_has_no_tron_address() {
     let ed25519 = KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(vec![7; 32]));
     let wrong_kind =
-        |result| matches!(result, Err(KeyError::WrongKeyKind { chain: ChainId::Tron }));
+        |result| matches!(result, Err(KeyError::WrongKeyKind { got: KeyKind::Ed25519Seed }));
     assert!(wrong_kind(ENTRY.address(&ed25519, None).map(|_| ())));
     assert!(wrong_kind(ENTRY.export_key(&ed25519).map(|_| ())));
 }

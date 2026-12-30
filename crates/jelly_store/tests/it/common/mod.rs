@@ -115,7 +115,16 @@ pub(crate) fn record(address_id: i64, txid: &str, timestamp: Option<i64>) -> TxR
 }
 
 pub(crate) const fn group_filter(wallet_id: i64) -> TxGroupFilter {
-    TxGroupFilter { wallet_id, chain: None, asset: None, txid: None, direction: None, cursor: None }
+    TxGroupFilter {
+        wallet_id,
+        chain: None,
+        asset: None,
+        txid: None,
+        direction: None,
+        search: None,
+        party_matches: Vec::new(),
+        cursor: None,
+    }
 }
 
 pub(crate) async fn scan(store: &Store, address_id: i64, stream: ScanStream) -> Option<Vec<u8>> {

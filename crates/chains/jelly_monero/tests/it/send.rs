@@ -3,15 +3,20 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, ErrorCode, FeeLevel,
-    FeeSelection, SendAmount, TokenId, TxWarningKind,
+    FeeSelection, SendAmount, TokenId, TxRequest,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder},
 };
-use jelly_monero::{MoneroConfig, test_util::account_balance};
-use monero_address::{MoneroAddress, Network};
+use jelly_monero::{
+    MoneroConfig,
+    test_util::{account_balance, estimated_fee},
+};
+use monero_address::{MoneroAddress, Network, SubaddressIndex};
+use monero_interface::{FeeRate, ScannableBlock};
 
 use crate::common::{
-    ChainBuilder, FakeNode, Harness, PRIMARY_ID, account, config, fixture_adapter, owned_in,
-    payment, recorded, recorded_block, recorded_height, row,
+    ChainBuilder, FakeNode, Harness, PRIMARY_ID, account, base_chain, config, fixture_adapter,
+    owned_in, payment, recorded, recorded_block, recorded_height, row, stored_sends, stranger,
+    watched,
 };
 
 #[tokio::test]
@@ -24,11 +29,10 @@ async fn a_build_previews_the_transaction_it_will_sign() {
     assert_eq!(unsigned.preview.asset, AssetId::Native(ChainId::Monero));
     assert_eq!(unsigned.preview.to, harness.primary);
     assert!(unsigned.preview.fee > Amount::ZERO);
-    assert!(
-        unsigned.preview.warnings.iter().any(|warning| warning.kind == TxWarningKind::RemoteDecoys),
-        "the preview has to say the ring came from a remote node"
-    );
-    for label in ["Ring size", "Inputs", "Outputs", "Change", "Priority", "Fee rate"] {
+    assert_eq!(unsigned.preview.warnings, [], "it is an ordinary payment");
+    for label in
+        ["Decoy data from", "Ring size", "Inputs", "Outputs", "Change", "Priority", "Fee rate"]
+    {
         assert!(row(&unsigned.preview.details, label).is_some(), "the preview is missing {label}");
     }
 }
@@ -147,7 +151,7 @@ async fn one_output_distribution_serves_every_build_inside_its_window() {
     assert_eq!(
         harness.node.distribution_calls() - before,
         1,
-        "the distribution is tens of megabytes; it is fetched once per window"
+        "the distribution is megabytes; it is fetched once per window"
     );
 
     harness.clock.advance(Duration::from_secs(601));
@@ -202,7 +206,9 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
     for output in owned_in(&recorded, paid.clone(), &[]) {
         fake.register_real(&output);
     }
-    fake.distribute(|block| if block < height { EARLIER_OUTPUTS } else { EARLIER_OUTPUTS + 2 });
+    fake.distribute(
+        move |block| if block < height { EARLIER_OUTPUTS } else { EARLIER_OUTPUTS + 2 },
+    );
     let clock = Arc::new(FakeClock::default());
     let adapter = fixture_adapter(
         Arc::<FakeNode>::clone(&fake),
@@ -257,5 +263,117 @@ async fn a_retry_after_the_ring_node_dropped_chooses_its_ring_from_a_node_that_a
          after {} distribution fetch(es): {:?}",
         harness.node.distribution_calls(),
         retried.err()
+    );
+}
+
+const SUBADDRESS_ID: i64 = 8;
+
+fn slow(mut request: TxRequest) -> TxRequest {
+    request.fee = FeeSelection::Level { level: FeeLevel::Slow };
+    request
+}
+
+/// The primary address holds coins of 10,000 and about 3,500, and (0, 1) one of 5,000.
+async fn two_funded_addresses() -> Harness {
+    let harness = Harness::new().await;
+    let subaddress = harness.account.address(0, 1);
+    let rows =
+        [watched(PRIMARY_ID, 0, 0, &harness.primary), watched(SUBADDRESS_ID, 0, 1, &subaddress)];
+    harness.adapter.set_watch_set(&rows).await.expect("the watch set is taken");
+    let request = slow(payment(&subaddress, 5_000));
+    let unsigned = harness.adapter.build_tx(&request).await.expect("it builds");
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).expect("it signs");
+    let paid = harness.tip + 1;
+    let blocks = base_chain(harness.height).landed(paid, 1, &signed).run(paid + 1, 10, 1).finish();
+    let is_paying = |block: &&ScannableBlock| block.block.number() as u64 == paid;
+    let mined = blocks.iter().find(is_paying).expect("the paying block").clone();
+    let index = SubaddressIndex::new(0, 1).expect("a subaddress");
+    for output in owned_in(&harness.recorded, mined, &[index]) {
+        harness.node.register_real(&output);
+    }
+    harness.node.serve(blocks);
+    harness.node.set_tip(paid + 10);
+    harness.sync().await;
+    harness.clock.advance(Duration::from_secs(601));
+    harness
+}
+
+#[tokio::test]
+async fn bug_a_send_from_a_subaddress_spends_the_coins_of_that_subaddress() {
+    let harness = two_funded_addresses().await;
+    let from_subaddress = |amount| {
+        let mut request = slow(payment(&stranger().address(0, 0), amount));
+        request.from_address_ids = vec![SUBADDRESS_ID];
+        request
+    };
+    let mut sweep = from_subaddress(0);
+    sweep.amount = SendAmount::Max;
+    let quote = harness.adapter.quote_fee(&sweep).await.unwrap();
+    let swept = harness.adapter.build_tx(&sweep).await.unwrap().preview;
+    assert_eq!(
+        swept.amount.checked_add(swept.fee),
+        Some(Amount::from_base_units(5_000)),
+        "Max sends what the chosen address holds and not the rest of the account"
+    );
+    assert_eq!(quote.max_amount, Amount::from_base_units(5_000).checked_sub(quote.fee));
+
+    let covered = harness.adapter.build_tx(&from_subaddress(1_000)).await.unwrap().preview;
+    assert_eq!(covered.warnings, [], "the coin of 5,000 pays, not a larger one elsewhere");
+    let combined = harness.adapter.build_tx(&from_subaddress(6_000)).await.unwrap().preview;
+    assert_eq!(row(&combined.details, "Inputs"), Some("2"));
+    assert!(combined.warnings[0].message.contains("other addresses"), "{:?}", combined.warnings);
+}
+
+#[tokio::test]
+async fn bug_a_payment_leaves_out_coins_worth_less_than_they_cost_to_spend() {
+    let harness = two_funded_addresses().await;
+    // At the fast rate an input costs 10,864, which no coin holds.
+    let mut request = payment(&stranger().address(0, 0), 100);
+    request.fee = FeeSelection::Level { level: FeeLevel::Fast };
+    let asked = harness.node.ring_requests().len();
+    let error = harness.adapter.build_tx(&request).await.expect_err("no coin is worth it");
+    let ChainError::InsufficientFunds { needed, available, .. } = error else {
+        panic!("expected a shortfall, got {error}");
+    };
+    let held = account_balance(&harness.adapter, 0).spendable();
+    assert_eq!((needed, available), (Amount::from_base_units(100 + 24_576), held));
+
+    // At 6 piconero an input costs 4,074, more than the change of 3,500 holds.
+    request.amount = SendAmount::Exact { value: Amount::from_base_units(14_000) };
+    request.fee = FeeSelection::Rate { rate: "6".to_owned() };
+    let error = harness.adapter.build_tx(&request).await.expect_err("two coins fall short");
+    let ChainError::InsufficientFunds { needed, .. } = error else {
+        panic!("expected a shortfall, got {error}");
+    };
+    let two_inputs = estimated_fee(FeeRate::new(6, 1).unwrap(), 2);
+    assert_eq!(needed, Amount::from_base_units(14_000).checked_add(two_inputs).unwrap());
+    assert_eq!(harness.node.ring_requests().len(), asked, "a ring was asked for");
+}
+
+#[tokio::test]
+async fn bug_a_payment_that_cannot_cover_its_fee_asks_no_node_for_a_ring() {
+    let harness = Harness::new().await;
+    let error =
+        harness.adapter.build_tx(&harness.request(Some(19_000))).await.expect_err("too much");
+    let ChainError::InsufficientFunds { needed, available, .. } = error else {
+        panic!("expected a shortfall, got {error}");
+    };
+    // Two inputs weigh 2,215 at four piconero each.
+    assert_eq!((needed, available), (Amount::from_base_units(27_860), Amount::from(20_000)));
+    assert!(harness.node.ring_requests().is_empty(), "a ring was asked for");
+    assert!(stored_sends(&*harness.cursors).await.unwrap().is_none(), "a ring was stored");
+}
+
+#[tokio::test]
+async fn bug_a_maximum_that_leaves_coins_behind_says_how_much() {
+    let harness = Harness::with(MoneroConfig { max_inputs: 1, ..config() }).await;
+    let swept = harness.adapter.build_tx(&harness.request(None)).await.unwrap().preview;
+    let warnings: Vec<&str> =
+        swept.warnings.iter().map(|warning| warning.message.as_str()).collect();
+    assert_eq!(
+        warnings,
+        [
+            "One transaction can't spend every coin, so this leaves 0.00000001 XMR behind. Send the maximum again to move the rest."
+        ]
     );
 }

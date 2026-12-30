@@ -1,7 +1,6 @@
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
 
+use crate::amount::Amount;
 use crate::chain::ChainId;
 
 /// Not serializable. IPC and storage carry the string beside an existing chain field.
@@ -30,30 +29,13 @@ impl Address {
     }
 }
 
-pub trait AddressCodec: Send + Sync + fmt::Debug {
-    /// Returns the canonical form.
-    fn validate(&self, value: &str) -> Result<Address, AddressError>;
-
-    fn script_pubkey(&self, _value: &str) -> Option<Vec<u8>> {
-        None
-    }
-
-    fn address_of(&self, _script_pubkey: &[u8]) -> Option<String> {
-        None
-    }
-}
-
 /// Never carries a fragment of the input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum AddressError {
     #[error("Enter an address for {}.", chain.display_name())]
     Empty { chain: ChainId },
-    #[error(
-        "The {} address has an invalid character at position {}.",
-        chain.display_name(),
-        position + 1
-    )]
-    Malformed { chain: ChainId, position: usize },
+    #[error("The {} address has an invalid character. Check the address.", chain.display_name())]
+    Malformed { chain: ChainId },
     /// Decodes, but the payload is unusable.
     #[error("The {} address is not valid. Check the address.", chain.display_name())]
     Invalid { chain: ChainId },
@@ -63,6 +45,17 @@ pub enum AddressError {
     WrongLength { chain: ChainId },
     #[error("This address is not on the {} network.", chain.display_name())]
     WrongNetwork { chain: ChainId },
+    #[error(
+        "This address belongs to {}{}. Enter an address for {}.",
+        found.display_name(),
+        if *is_shared { " or another chain with the same format" } else { "" },
+        chain.display_name()
+    )]
+    OtherChain { found: ChainId, is_shared: bool, chain: ChainId },
+    #[error("Jelly does not read names. Enter the address itself.")]
+    Name,
+    #[error("{message}")]
+    Refused { message: &'static str },
     #[error("Jelly cannot add tokens on {}.", chain.display_name())]
     NoTokens { chain: ChainId },
     /// A payment URI needs a field Jelly can't send, such as a Solana Pay reference or a
@@ -73,10 +66,17 @@ pub enum AddressError {
     )]
     UnsupportedRequest { chain: ChainId },
     #[error(
-        "This payment request has a comment, and a contact holds only an address. Enter the \
-         address alone and keep the comment in the note."
+        "This {} payment request has an amount that Jelly cannot read. Ask the recipient for a plain address.",
+        chain.display_name()
     )]
-    HasComment,
+    RequestedAmount { chain: ChainId },
+    #[error("Enter an amount from {} to {}.", chain.format_amount(*least), chain.format_amount(*most))]
+    AmountOutOfRange { chain: ChainId, least: Amount, most: Amount },
+    #[error(
+        "Jelly sends only to transparent Zcash addresses. Ask the recipient for one that starts \
+         with t1, t3, or tex1."
+    )]
+    Shielded,
 }
 
 /// Unvalidated text such as `m/84'/0'/0'/0/0`. Parse with `jelly_keypair::parse_path` before use.

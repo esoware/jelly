@@ -1,8 +1,8 @@
 use borsh::BorshDeserialize as _;
 use jelly_core::Amount;
 use solana_compute_budget_interface::{ComputeBudgetInstruction, ID as COMPUTE_BUDGET_PROGRAM};
+use solana_message::VersionedMessage;
 use solana_message::compiled_instruction::CompiledInstruction;
-use solana_message::v0;
 use solana_pubkey::Pubkey;
 use solana_system_interface::instruction::SystemInstruction;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM;
@@ -15,6 +15,7 @@ use spl_token_interface::ID as TOKEN_PROGRAM;
 use spl_token_interface::instruction::TokenInstruction;
 
 use crate::preview::lamports_text;
+use crate::route::MEMO_PROGRAM;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DecodedInstruction {
@@ -24,12 +25,12 @@ pub(crate) struct DecodedInstruction {
 }
 
 /// Decodes the compiled message rather than the intent, so the user reads what gets signed.
-pub(crate) fn decode_message(message: &v0::Message) -> Vec<DecodedInstruction> {
+pub(crate) fn decode_message(message: &VersionedMessage) -> Vec<DecodedInstruction> {
     message
-        .instructions
+        .instructions()
         .iter()
         .enumerate()
-        .map(|(index, instruction)| decode_one(index, instruction, &message.account_keys))
+        .map(|(index, instruction)| decode_one(index, instruction, message.static_account_keys()))
         .collect()
 }
 
@@ -54,6 +55,8 @@ fn decode_one(
             ("Associated token account program", decode_associated_token(data, &accounts))
         }
         Some(id) if id == COMPUTE_BUDGET_PROGRAM => ("Compute budget", decode_compute_budget(data)),
+        // Escaped, so that no character of it can hide or reorder the rest.
+        Some(id) if id == MEMO_PROGRAM => ("Memo", format!("{:?}", String::from_utf8_lossy(data))),
         Some(id) => (
             "Unrecognized program",
             format!("{id}: data length {}, 0x{}", data.len(), hex::encode(data)),
@@ -148,6 +151,9 @@ fn decode_compute_budget(data: &[u8]) -> String {
         Ok(ComputeBudgetInstruction::SetComputeUnitPrice(price)) => {
             format!("set compute unit price to {price} micro-lamports per compute unit")
         }
+        Ok(ComputeBudgetInstruction::SetLoadedAccountsDataSizeLimit(bytes)) => {
+            format!("limit loaded account data to {bytes} bytes")
+        }
         Ok(ComputeBudgetInstruction::Unused) | Err(_) => {
             format!("unreadable compute budget instruction 0x{}", hex::encode(data))
         }
@@ -159,6 +165,7 @@ fn decode_compute_budget(data: &[u8]) -> String {
 mod tests {
     use solana_hash::Hash;
     use solana_instruction::Instruction;
+    use solana_message::Message;
     use solana_system_interface::instruction as system_instruction;
     use spl_associated_token_account_interface::address::get_associated_token_address_with_program_id;
     use spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent;
@@ -171,9 +178,9 @@ mod tests {
     const ONE_SOL: &str = "0200000000ca9a3b00000000";
 
     fn summaries(instructions: &[Instruction]) -> Vec<(&'static str, String)> {
-        let message = v0::Message::try_compile(&OWNER, instructions, &[], Hash::default())
-            .expect("it compiles");
-        decode_message(&message).into_iter().map(|row| (row.program, row.summary)).collect()
+        let message = Message::new_with_blockhash(instructions, Some(&OWNER), &Hash::default());
+        let rows = decode_message(&VersionedMessage::Legacy(message));
+        rows.into_iter().map(|row| (row.program, row.summary)).collect()
     }
 
     #[test]
@@ -223,6 +230,17 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_memo_reads_back_with_nothing_hidden_in_it() {
+        for (memo, read) in [
+            ("Order 7, \u{e9}t\u{e9}", "\"Order 7, \u{e9}t\u{e9}\""),
+            ("a\n\u{202e}b", "\"a\\n\\u{202e}b\""),
+        ] {
+            let instruction = Instruction::new_with_bytes(MEMO_PROGRAM, memo.as_bytes(), vec![]);
+            assert_eq!(summaries(&[instruction]), [("Memo", read.to_owned())]);
+        }
     }
 
     #[test]

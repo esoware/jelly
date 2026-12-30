@@ -1,15 +1,17 @@
 use std::collections::BTreeSet;
-use std::slice::from_ref;
 
 use async_trait::async_trait;
-use bitcoin::Txid;
-use jelly_core::{ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxId, UnsignedTx};
+use bitcoin::{Script, Txid};
+use jelly_core::{
+    ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, HeldSend, TxCancel, TxId, UnsignedTx,
+};
 
 use crate::adapter::UtxoAdapter;
 use crate::adapter::child_paying::ChildPaying;
 use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
 use crate::adapter::replacing::Replacing;
+use crate::adapter::watched::Watched;
 use crate::adapter::{quote, send};
 use crate::build::BuiltTx;
 use crate::cpfp::Unconfirmed;
@@ -54,54 +56,72 @@ impl ResolvedBump {
 impl UtxoAdapter {
     /// A transaction no pass has seen counts as unconfirmed, so this never refuses a
     /// bump that could work.
-    async fn pending_original(&self, txid: &TxId) -> Result<Original, UtxoError> {
+    async fn pending_original(
+        &self,
+        txid: &TxId,
+        watched: &[Watched],
+    ) -> Result<Original, UtxoError> {
         self.ensure_readable()?;
         let parsed = txid.value().parse::<Txid>().map_err(|_| UtxoError::NotATxid)?;
         if self.state.read().confirmations(&parsed) > 0 {
             return Err(UtxoError::AlreadyConfirmed { txid: parsed });
         }
-        self.client.original(parsed).await
+        self.original(parsed, watched).await
     }
 
-    async fn resolve_bump(&self, txid: &TxId) -> Result<ResolvedBump, UtxoError> {
+    /// By the wallet's own copy, if it sent it.
+    async fn original(&self, txid: Txid, watched: &[Watched]) -> Result<Original, UtxoError> {
+        if let Some(held) = self.sends.find(&self.params.txid(txid)).filter(HeldSend::is_sent) {
+            return held.payment.original();
+        }
+        let original = self.client.original(txid).await?;
+        let is_own =
+            |script: &Script| watched.iter().any(|entry| entry.script.script_pubkey() == script);
+        if !original.is_signed(is_own) {
+            return Err(UtxoError::UnsignedOriginal { txid });
+        }
+        Ok(original)
+    }
+
+    async fn resolve_bump(&self, txid: &TxId, is_cancel: bool) -> Result<ResolvedBump, UtxoError> {
         let method =
             self.params.bump_method.ok_or(UtxoError::NoBumpMethod { chain: self.params.chain })?;
-        let original = self.pending_original(txid).await?;
+        let watched = self.watch_set();
+        let original = self.pending_original(txid, &watched).await?;
+        let ancestors = self.unconfirmed_ancestors(&original, &watched).await;
         let bumping = match method {
             BumpMethod::Replace => {
-                let eviction = self.unsettled().await?.eviction(original.txid())?;
+                let eviction = self.unsettled().eviction(original.txid())?;
                 Bumping::Replace(Replacing::resolve(
                     &self.params,
-                    &self.watch_set(),
+                    &watched,
                     original,
                     eviction,
+                    ancestors.unwrap_or_default(),
+                    is_cancel,
                 )?)
             }
             BumpMethod::ChildPaysForParent => {
-                let ancestors = self.unconfirmed_ancestors(&original).await?;
-                Bumping::Child(ChildPaying::resolve(&self.watch_set(), &original, ancestors)?)
+                Bumping::Child(ChildPaying::resolve(&watched, &original, ancestors?)?)
             }
         };
         let fee_context = self.fee_context().await;
         let (floor, sources) = match bumping {
             Bumping::Replace(ref replacing) => {
-                (replacing.min_rate(&fee_context)?, replacing.sources())
+                (replacing.min_level_rate(&self.params, &fee_context)?, replacing.sources())
             }
             Bumping::Child(ref child) => (child.min_rate(), child.sources()),
         };
-        let Holdings { free: mut coins, unsettled, tip, .. } = self.holdings(sources).await?;
+        let Holdings { free: mut coins, unsettled, tip, .. } = self.holdings(sources);
         let evicted = match bumping {
-            Bumping::Replace(ref replacing) => {
-                let evicted = replacing.evicted();
-                evicted.len() - 1 + self.claims.built_on(evicted)
-            }
+            Bumping::Replace(ref replacing) => replacing.evicted().len() - 1,
             Bumping::Child(ref child) => {
                 // No pass has listed the change of a send just made.
                 let change = child.change();
                 if !self.state.read().is_listed(&change.outpoint().txid)
                     && unsettled.spenders(&[change.outpoint()]).is_empty()
                 {
-                    coins.extend(self.claims.spendable(from_ref(change)));
+                    coins.push(change.clone());
                 }
                 0
             }
@@ -110,8 +130,13 @@ impl UtxoAdapter {
         Ok(ResolvedBump { bumping, coins, fee_context, tip_height, floor, evicted, unsettled })
     }
 
-    async fn quote_bump_at(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, UtxoError> {
-        let resolved = self.resolve_bump(txid).await?;
+    async fn quote_bump_at(
+        &self,
+        txid: &TxId,
+        fee: &FeeSelection,
+        is_cancel: bool,
+    ) -> Result<FeeQuote, UtxoError> {
+        let resolved = self.resolve_bump(txid, is_cancel).await?;
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
         let built = resolved.build(&self.params, rate)?;
         let levels = quote::level_fees(&self.params, &resolved.fee_context, |level_rate| {
@@ -125,39 +150,27 @@ impl UtxoAdapter {
         })
     }
 
-    async fn prepare_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, UtxoError> {
-        let resolved = self.resolve_bump(txid).await?;
+    async fn prepare_bump(
+        &self,
+        txid: &TxId,
+        fee: &FeeSelection,
+        is_cancel: bool,
+    ) -> Result<UnsignedTx, UtxoError> {
+        let resolved = self.resolve_bump(txid, is_cancel).await?;
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
         let built = resolved.build(&self.params, rate)?;
-        let payload = &built.payload;
-        let mut unsigned =
-            send::unsigned(&self.params, &built, &resolved.fee_context, resolved.evicted)?;
-        match resolved.bumping {
-            Bumping::Replace(ref replacing) => {
-                let owner = payload.unsigned_txid();
-                let pending = replacing.pending();
-                let rivals =
-                    &resolved.unsettled.conflicts(owner, &pending.spends) - replacing.evicted();
-                unsigned.preview.warnings.extend(rivals.into_iter().map(conflict_warning));
-                // A pass that never sees the original can't settle it as replaced, so
-                // the cursor remembers it. The pass lock keeps a pass from overwriting it.
-                let pass = self.pass.lock().await;
-                let mut stored = self.load_cursors(replacing.sources()).await?;
-                for source in replacing.sources() {
-                    if let Some(cursor) = stored.get_mut(&source.address_id)
-                        && cursor.remember(&pending)
-                    {
-                        self.store_cursor(source.address_id, cursor).await?;
-                    }
-                }
-                self.state.write().remember([&pending]);
-                drop(pass);
-                self.claims.take_over(owner, &payload.outpoints(), &pending.spends);
-                let spenders = resolved.unsettled.spenders(&pending.spends);
-                self.claims.evict(owner, replacing.evicted() | &spenders);
-            }
-            Bumping::Child(_) => {
-                self.claims.claim(payload.unsigned_txid(), &payload.outpoints())?;
+        let mut unsigned = self.unsigned(&built, &resolved.fee_context, resolved.evicted)?;
+        if let Bumping::Replace(ref replacing) = resolved.bumping {
+            let owner = built.payload.unsigned_txid();
+            let sent = replacing.sent(&self.params);
+            let rivals = &resolved.unsettled.conflicts(owner, &sent.spends()) - replacing.evicted();
+            unsigned.preview.warnings.extend(rivals.into_iter().map(conflict_warning));
+            // A pass that never sees the original can't settle it as replaced.
+            if !resolved.unsettled.contains(&sent.txid()) {
+                let sources = replacing.sources().iter().map(|source| source.address_id);
+                let signed = sent.signed();
+                let adopted = self.sends.adopt(sources.collect(), sent, signed).await;
+                adopted.map_err(UtxoError::Cursor)?;
             }
         }
         Ok(unsigned)
@@ -168,6 +181,7 @@ impl UtxoAdapter {
     async fn unconfirmed_ancestors(
         &self,
         original: &Original,
+        watched: &[Watched],
     ) -> Result<Vec<Unconfirmed>, UtxoError> {
         let mut found = Vec::new();
         let mut seen = BTreeSet::from([original.txid()]);
@@ -179,7 +193,7 @@ impl UtxoAdapter {
             if found.len() >= MAX_PACKAGE - 1 {
                 return Err(UtxoError::AncestorLimit { txid: original.txid() });
             }
-            let ancestor = self.client.original(txid).await?;
+            let ancestor = self.original(txid, watched).await?;
             waiting.extend(ancestor.spends().iter().map(|spent| spent.txid));
             found.push(Unconfirmed::from(&ancestor));
         }
@@ -190,13 +204,32 @@ impl UtxoAdapter {
 #[async_trait]
 impl FeeBump for UtxoAdapter {
     async fn quote_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
-        self.quote_bump_at(txid, fee)
+        self.quote_bump_at(txid, fee, false)
             .await
             .map_err(|error| error.into_chain_error(self.params.chain))
     }
 
     async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
-        self.prepare_bump(txid, fee)
+        self.prepare_bump(txid, fee, false)
+            .await
+            .map_err(|error| error.into_chain_error(self.params.chain))
+    }
+}
+
+#[async_trait]
+impl TxCancel for UtxoAdapter {
+    async fn quote_cancel(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
+        self.quote_bump_at(txid, fee, true)
+            .await
+            .map_err(|error| error.into_chain_error(self.params.chain))
+    }
+
+    async fn build_cancel(
+        &self,
+        txid: &TxId,
+        fee: &FeeSelection,
+    ) -> Result<UnsignedTx, ChainError> {
+        self.prepare_bump(txid, fee, true)
             .await
             .map_err(|error| error.into_chain_error(self.params.chain))
     }

@@ -3,6 +3,7 @@
         "derived": "No published vector. Reproduced by bip_utils, an independent implementation, at the chain's SLIP-44 coin type. Derived from the all-abandon BIP-39 phrase.",
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46. The row also reproduces under bip_utils.",
         "scripts": "A derived address and Litecoin's derived script hash re-encoded under Dogecoin's version byte by bip_utils.",
+        "canonical": "A spelling of the P2PKH address of the secp256k1 generator point, by bip_utils.",
         "uris": "Payment requests in the chain's own scheme, and bare addresses. A request in another chain's scheme is refused as the wrong network by the chain table, which these rows do not reach."
     },
     "derived": [
@@ -37,12 +38,45 @@
             "why": "pay-to-script-hash: payable, and no single-key flavor"
         }
     ],
-    "invalid": [],
+    "canonical": [
+        {
+            "input": "  DFpN6QqFfUm3gKNaxN6tNcab1FArL9cZLE  ",
+            "output": "DFpN6QqFfUm3gKNaxN6tNcab1FArL9cZLE",
+            "why": "surrounding whitespace is trimmed"
+        }
+    ],
+    "invalid": [
+        {
+            "address": "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+            "why": "a bitcoin version byte"
+        },
+        {
+            "address": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh",
+            "why": "litecoin segwit, which Dogecoin has no form of"
+        },
+        {
+            "address": "bitcoincash:qp63uahgrxged4z5jswyt5dn5v3lzsem6cy4spdc2h",
+            "why": "a bitcoin cash address"
+        },
+        {
+            "address": "nmUWv71U1dPVE5kkYm3HVUeyD6DmpUR42p",
+            "why": "testnet, which this build never talks to"
+        },
+        {
+            "address": "DFpN6QqFfUm3gKNaxN6tNcab1FArL9cZLF",
+            "why": "the base58check checksum does not match"
+        },
+        {
+            "address": "not an address",
+            "why": "not an encoding at all"
+        }
+    ],
     "uris": {
         "accepted": [
             {
                 "uri": "dogecoin:DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC?amount=100",
-                "address": "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC"
+                "address": "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC",
+                "amount": "10000000000"
             }
         ],
         "unsupported": [

@@ -1,5 +1,5 @@
-//! Windows inherits the directory's permissions and gets no directory sync. A vault's
-//! confidentiality rests on its encryption, not on file permissions.
+//! Windows inherits the directory's permissions. A vault's confidentiality rests on its
+//! encryption, not on file permissions.
 
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
@@ -8,6 +8,9 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 
 use crate::error::VaultError;
+
+const STAGED_PREFIX: &str = ".jelly-";
+const STAGED_SUFFIX: &str = ".tmp";
 
 pub(crate) fn create(destination: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let directory = parent_of(destination);
@@ -19,7 +22,7 @@ pub(crate) fn create(destination: &Path, bytes: &[u8]) -> Result<(), VaultError>
             VaultError::io(destination, error.error)
         }
     })?;
-    sync_dir(directory);
+    sync_rename(destination);
     Ok(())
 }
 
@@ -31,8 +34,21 @@ pub fn replace_file(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&staged, destination).inspect_err(|_| {
         let _ = fs::remove_file(&staged);
     })?;
-    sync_dir(directory);
+    sync_rename(destination);
     Ok(())
+}
+
+/// Best effort. Only a write that never finished leaves one.
+pub fn remove_leftovers(directory: &Path) {
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let is_staged = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(STAGED_PREFIX) && name.ends_with(STAGED_SUFFIX));
+        if is_staged {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub(crate) fn remove_if_present(path: &Path) -> Result<(), VaultError> {
@@ -55,7 +71,7 @@ fn stage(directory: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     directories.create(directory)?;
 
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".jelly-").suffix(".tmp");
+    builder.prefix(STAGED_PREFIX).suffix(STAGED_SUFFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -73,15 +89,18 @@ fn parent_of(path: &Path) -> &Path {
 }
 
 /// Best effort. A failure only risks the rename not surviving an immediate power loss.
-#[cfg(unix)]
-fn sync_dir(directory: &Path) {
-    if let Err(error) = fs::File::open(directory).and_then(|handle| handle.sync_all()) {
-        tracing::warn!(target: "jelly::vault::disk", %error, "couldn't fsync the directory");
+fn sync_rename(destination: &Path) {
+    // Windows can't flush a directory, so this flushes the file under its new name, as PostgreSQL
+    // does.
+    let opened = if cfg!(windows) {
+        fs::File::options().write(true).open(destination)
+    } else {
+        fs::File::open(parent_of(destination))
+    };
+    if let Err(error) = opened.and_then(|handle| handle.sync_all()) {
+        tracing::warn!(target: "jelly::vault::disk", %error, "couldn't flush a rename to the disk");
     }
 }
-
-#[cfg(not(unix))]
-const fn sync_dir(_directory: &Path) {}
 
 #[cfg(test)]
 mod tests {

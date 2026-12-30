@@ -193,13 +193,14 @@ async fn bug_an_account_that_owns_over_a_thousand_objects_cannot_be_deleted() {
 }
 
 #[tokio::test]
-async fn a_deletion_refused_with_a_tec_result_records_failed_with_the_fee_charged() {
+async fn a_deletion_refused_with_a_tec_result_can_still_be_charged_and_records_the_fee() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let tx = adapter.build_tx(&deletion()).await.unwrap();
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     node.state.lock().engine_result = String::from("tecHAS_OBLIGATIONS");
-    adapter.broadcast(&signed).await.unwrap();
+    let refused = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(refused, ChainError::Unresolved(_)), "{refused:?}");
     let mut applied = transaction(signed.txid.value(), "tecHAS_OBLIGATIONS", 10_000_000, 9_800_000);
     applied["TransactionType"] = "AccountDelete".into();
     applied["Fee"] = "200000".into();
@@ -247,4 +248,5 @@ async fn a_deleted_account_reads_as_empty_and_its_history_is_still_read() {
     assert_eq!(record.amount.base_units(), 12_665_795, "the delivered amount");
     assert_eq!(record.fee.map(Amount::base_units), Some(2_000_000));
     assert_eq!(record.counterparty.as_deref(), Some("rf1BiGeXwwQoi8Z2ueFYTEXSwuJYfV2Jpn"));
+    assert_eq!(record.reference.as_deref(), Some("111100"));
 }

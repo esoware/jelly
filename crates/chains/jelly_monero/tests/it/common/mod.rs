@@ -4,7 +4,7 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,14 +15,14 @@ use jelly_core::{
     WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-        balances,
+        balance_updates,
     },
 };
 use jelly_keypair::{PathTemplate, test_util::test_seed};
 pub(crate) use jelly_monero::test_util::{Recorded, recorded, recorded_block};
 use jelly_monero::{
-    BlockSource, BroadcastReply, Distribution, FeeLadder, MoneroAccount, MoneroAdapter,
-    MoneroConfig, MoneroError, MoneroKeys, MoneroNode, SPEC,
+    BroadcastReply, Distribution, FeeLadder, MemPool, MoneroAccount, MoneroAdapter, MoneroConfig,
+    MoneroError, MoneroNode, NodeChoice, SPEC,
 };
 use jelly_net::NetError;
 use monero_address::SubaddressIndex;
@@ -38,9 +38,12 @@ use parking_lot::Mutex;
 use zeroize::Zeroizing;
 
 pub(crate) const ENDPOINT: &str = "https://node.invalid:18081";
+const OTHER_ENDPOINT: &str = "https://other.invalid:18081";
 
-const DISTRIBUTION_BLOCKS: u64 = 8_000;
-const OUTPUTS_PER_BLOCK: u64 = 4;
+/// Four a block, from the recorded one on, which is block 5.
+const fn outputs_through(height: u64) -> u64 {
+    height.saturating_sub(4) * 4
+}
 
 /// Decoy selection draws output ages with a median of about a day and a half and
 /// rejects any older than the chain, so a shorter chain can't fill a ring.
@@ -60,11 +63,27 @@ pub(crate) fn bytes32(value: &str) -> [u8; 32] {
 }
 
 pub(crate) fn account(recorded: &Recorded) -> MoneroAccount {
-    MoneroAccount::from(MoneroKeys::from_spend_bytes(&bytes32(&recorded.spend_key)))
+    MoneroAccount::from_spend_bytes(&bytes32(&recorded.spend_key)).expect("a reduced key")
 }
 
+/// Account `a` of `vectors/monero_seed.json`.
+const STRANGER_SPEND: &str = "8d8c8eeca38ac3b46aa293fd519b3860e96b5f873c12a95e3e1cdeda0bac4903";
+const STRANGER_VIEW: &str = "99c57d1f0f997bc8ca98559a0ccc3fada3899756e63d1516dba58b7e468cfc05";
+
 pub(crate) fn stranger() -> MoneroAccount {
-    MoneroAccount::from(MoneroKeys::from_spend_bytes(&[0x42; 32]))
+    MoneroAccount::from_spend_bytes(&bytes32(STRANGER_SPEND)).expect("a reduced key")
+}
+
+pub(crate) fn paid_to_stranger(
+    block: ScannableBlock,
+    subaddresses: &[SubaddressIndex],
+) -> Vec<WalletOutput> {
+    scanned_with(&stranger(), STRANGER_VIEW, block, subaddresses)
+}
+
+/// The last block a pass read.
+pub(crate) fn synced_height(progress: ChainSyncProgress) -> Option<u64> {
+    progress.tip_height?.checked_sub(progress.blocks_left?)
 }
 
 pub(crate) fn recorded_height(recorded: &Recorded) -> u64 {
@@ -80,13 +99,22 @@ pub(crate) fn owned_in(
     block: ScannableBlock,
     subaddresses: &[SubaddressIndex],
 ) -> Vec<WalletOutput> {
-    let spend = CompressedPoint::from(account(recorded).public_spend())
+    scanned_with(&account(recorded), &recorded.view_key, block, subaddresses)
+}
+
+fn scanned_with(
+    account: &MoneroAccount,
+    view_key: &str,
+    block: ScannableBlock,
+    subaddresses: &[SubaddressIndex],
+) -> Vec<WalletOutput> {
+    let spend = CompressedPoint::from(account.public_spend())
         .decompress()
-        .expect("the fixture's public spend key is a curve point");
+        .expect("a public spend key is a curve point");
     let view = Zeroizing::new(
-        Scalar::read(&mut bytes32(&recorded.view_key).as_slice()).expect("a reduced view key"),
+        Scalar::read(&mut bytes32(view_key).as_slice()).expect("a reduced view key"),
     );
-    let view_pair = ViewPair::new(spend, view).expect("the fixture's keys are a usable view pair");
+    let view_pair = ViewPair::new(spend, view).expect("the keys are a usable view pair");
     let mut scanner = Scanner::new(view_pair);
     for &index in subaddresses {
         scanner.register_subaddress(index);
@@ -203,7 +231,7 @@ impl ChainBuilder {
         self.blocks.push(ScannableBlock {
             block,
             transactions: bodies,
-            output_index_for_first_ringct_output: Some(0),
+            output_index_for_first_ringct_output: Some(outputs_through(height - 1)),
         });
         self
     }
@@ -211,30 +239,51 @@ impl ChainBuilder {
     pub(crate) fn finish(self) -> Vec<ScannableBlock> {
         self.blocks
     }
+
+    pub(crate) fn blocks(&self) -> &[ScannableBlock] {
+        &self.blocks
+    }
+}
+
+type Chain = BTreeMap<u64, ScannableBlock>;
+
+fn chain_of(blocks: Vec<ScannableBlock>) -> Chain {
+    blocks.into_iter().map(|block| (block.block.number() as u64, block)).collect()
 }
 
 pub(crate) struct FakeNode {
     tip: Mutex<u64>,
-    blocks: Mutex<BTreeMap<u64, ScannableBlock>>,
-    distribution: Mutex<Vec<u64>>,
+    blocks: Mutex<Chain>,
+    /// What the node behind [`OTHER_ENDPOINT`] has instead.
+    other_blocks: Mutex<Option<Chain>>,
+    is_distrusted: AtomicBool,
+    outputs_through: Mutex<Box<dyn Fn(u64) -> u64 + Send + Sync>>,
     real_outputs: Mutex<HashMap<u64, [Point; 2]>>,
     published: Mutex<Vec<Vec<u8>>>,
     known_txids: Mutex<HashSet<[u8; 32]>>,
+    /// What only the ring node says it holds.
+    withheld_txids: Mutex<HashSet<[u8; 32]>>,
+    /// A mined transaction leaves it and comes back with a reorganization.
+    pool: Mutex<BTreeMap<[u8; 32], Transaction<Pruned>>>,
     refusal: Mutex<Option<Rejection>>,
     ring_endpoints: Mutex<Vec<String>>,
+    /// The positions of every request, whether or not it was answered.
+    ring_requests: Mutex<Vec<Vec<u64>>>,
     broadcast_endpoints: Mutex<Vec<Option<String>>>,
     known_endpoints: Mutex<Vec<Option<String>>>,
     named_failure: Mutex<Option<FailureKind>>,
+    is_unreachable: AtomicBool,
     has_named_answers_lost: Mutex<bool>,
     missing_members: Mutex<HashSet<u64>>,
     rings_time_out_until: AtomicUsize,
     fee_calls: AtomicUsize,
     distribution_calls: AtomicUsize,
-    block_calls: AtomicUsize,
+    block_endpoints: Mutex<Vec<String>>,
     blocks_served: AtomicUsize,
     before_blocks: Mutex<Option<BlocksHook>>,
     should_time_out: Mutex<Option<BlocksPredicate>>,
     before_broadcast: Mutex<Option<BroadcastHook>>,
+    before_fees: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -260,30 +309,35 @@ impl fmt::Debug for FakeNode {
 
 impl FakeNode {
     pub(crate) fn new(tip: u64) -> Self {
-        let distribution =
-            (0..DISTRIBUTION_BLOCKS).map(|index| (index + 1) * OUTPUTS_PER_BLOCK).collect();
         Self {
             tip: Mutex::new(tip),
             blocks: Mutex::new(BTreeMap::new()),
-            distribution: Mutex::new(distribution),
+            other_blocks: Mutex::new(None),
+            is_distrusted: AtomicBool::new(false),
+            outputs_through: Mutex::new(Box::new(outputs_through)),
             real_outputs: Mutex::new(HashMap::new()),
             published: Mutex::new(Vec::new()),
             known_txids: Mutex::new(HashSet::new()),
+            withheld_txids: Mutex::new(HashSet::new()),
+            pool: Mutex::new(BTreeMap::new()),
             refusal: Mutex::new(None),
             ring_endpoints: Mutex::new(Vec::new()),
+            ring_requests: Mutex::new(Vec::new()),
             broadcast_endpoints: Mutex::new(Vec::new()),
             known_endpoints: Mutex::new(Vec::new()),
             named_failure: Mutex::new(None),
+            is_unreachable: AtomicBool::new(false),
             has_named_answers_lost: Mutex::new(false),
             missing_members: Mutex::new(HashSet::new()),
             rings_time_out_until: AtomicUsize::new(0),
             fee_calls: AtomicUsize::new(0),
             distribution_calls: AtomicUsize::new(0),
-            block_calls: AtomicUsize::new(0),
+            block_endpoints: Mutex::new(Vec::new()),
             blocks_served: AtomicUsize::new(0),
             before_blocks: Mutex::new(None),
             should_time_out: Mutex::new(None),
             before_broadcast: Mutex::new(None),
+            before_fees: Mutex::new(None),
         }
     }
 
@@ -308,11 +362,31 @@ impl FakeNode {
         *self.before_broadcast.lock() = Some(Box::new(hook));
     }
 
+    pub(crate) fn hook_fees(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.before_fees.lock() = Some(Box::new(hook));
+    }
+
     pub(crate) fn serve(&self, blocks: Vec<ScannableBlock>) {
-        let mut guard = self.blocks.lock();
-        guard.clear();
-        for block in blocks {
-            guard.insert(block.block.number() as u64, block);
+        *self.blocks.lock() = chain_of(blocks);
+    }
+
+    pub(crate) fn serve_elsewhere(&self, blocks: Vec<ScannableBlock>) {
+        *self.other_blocks.lock() = Some(chain_of(blocks));
+    }
+
+    fn endpoint_for<'a>(&self, choice: NodeChoice<'a>) -> &'a str {
+        match choice {
+            NodeChoice::Only(url) => url,
+            NodeChoice::AnyBut(ENDPOINT) => OTHER_ENDPOINT,
+            NodeChoice::Any if self.is_distrusted.load(Ordering::SeqCst) => OTHER_ENDPOINT,
+            NodeChoice::Any | NodeChoice::AnyBut(_) => ENDPOINT,
+        }
+    }
+
+    fn read_chain<T>(&self, endpoint: &str, read: impl FnOnce(&Chain) -> T) -> T {
+        match *self.other_blocks.lock() {
+            Some(ref other) if endpoint == OTHER_ENDPOINT => read(other),
+            _ => read(&self.blocks.lock()),
         }
     }
 
@@ -333,14 +407,31 @@ impl FakeNode {
 
     pub(crate) fn forget(&self, txid: &[u8; 32]) {
         self.known_txids.lock().remove(txid);
+        self.withheld_txids.lock().remove(txid);
+        self.pool.lock().remove(txid);
     }
 
-    pub(crate) fn refuse_with(&self, refusal: Option<Rejection>) {
-        *self.refusal.lock() = refusal;
+    /// Every node claims it from now on.
+    pub(crate) fn know(&self, txid: [u8; 32]) {
+        self.known_txids.lock().insert(txid);
+    }
+
+    /// The ring node goes on claiming it, and no other node has it.
+    pub(crate) fn withhold(&self, txid: [u8; 32]) {
+        self.forget(&txid);
+        self.withheld_txids.lock().insert(txid);
+    }
+
+    pub(crate) fn refuse_with(&self, refusal: Rejection) {
+        *self.refusal.lock() = Some(refusal);
     }
 
     pub(crate) fn ring_endpoints(&self) -> Vec<String> {
         self.ring_endpoints.lock().clone()
+    }
+
+    pub(crate) fn ring_requests(&self) -> Vec<Vec<u64>> {
+        self.ring_requests.lock().clone()
     }
 
     pub(crate) fn broadcast_endpoints(&self) -> Vec<Option<String>> {
@@ -355,6 +446,12 @@ impl FakeNode {
         *self.named_failure.lock() = is_unreachable.then_some(FailureKind::Connect);
     }
 
+    /// No node can be offered a transaction.
+    pub(crate) fn set_unreachable(&self) {
+        self.set_named_unreachable(true);
+        self.is_unreachable.store(true, Ordering::SeqCst);
+    }
+
     pub(crate) fn fail_named_with(&self, kind: FailureKind) {
         *self.named_failure.lock() = Some(kind);
     }
@@ -367,8 +464,8 @@ impl FakeNode {
         self.missing_members.lock().insert(position);
     }
 
-    pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64) {
-        *self.distribution.lock() = (0..DISTRIBUTION_BLOCKS).map(outputs_through).collect();
+    pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64 + Send + Sync + 'static) {
+        *self.outputs_through.lock() = Box::new(outputs_through);
     }
 
     pub(crate) fn time_out_rings_until_distribution(&self, count: usize) {
@@ -392,6 +489,7 @@ impl FakeNode {
     fn accept(&self, transaction: &Transaction) {
         self.published.lock().push(transaction.serialize());
         self.known_txids.lock().insert(transaction.hash());
+        self.pool.lock().insert(transaction.hash(), transaction.clone().into());
     }
 
     pub(crate) fn fee_calls(&self) -> usize {
@@ -407,48 +505,71 @@ impl FakeNode {
     }
 
     pub(crate) fn block_calls(&self) -> usize {
-        self.block_calls.load(Ordering::SeqCst)
+        self.block_endpoints.lock().len()
+    }
+
+    pub(crate) fn block_endpoints(&self) -> Vec<String> {
+        self.block_endpoints.lock().clone()
     }
 }
 
 #[async_trait]
 impl MoneroNode for FakeNode {
     async fn tip_height(&self) -> Result<u64, MoneroError> {
-        Ok(*self.tip.lock())
+        let is_other = self.endpoint_for(NodeChoice::Any) == OTHER_ENDPOINT;
+        let other_tip =
+            self.other_blocks.lock().as_ref().and_then(|chain| chain.keys().last().copied());
+        Ok(other_tip.filter(|_| is_other).unwrap_or_else(|| *self.tip.lock()))
     }
 
-    async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {
+    async fn blocks(
+        &self,
+        choice: NodeChoice<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<(Vec<ScannableBlock>, String), MoneroError> {
         let before = self.before_blocks.lock().as_ref().map(|hook| hook(&range));
         if let Some(before) = before {
             before.await;
         }
-        self.block_calls.fetch_add(1, Ordering::SeqCst);
+        let endpoint = self.endpoint_for(choice);
+        self.block_endpoints.lock().push(endpoint.to_owned());
         if self.should_time_out.lock().as_ref().is_some_and(|should| should(&range)) {
             return Err(timed_out());
         }
-        let guard = self.blocks.lock();
-        let blocks: Vec<ScannableBlock> =
-            range.filter_map(|height| guard.get(&height).cloned()).collect();
+        let blocks: Vec<ScannableBlock> = self.read_chain(endpoint, |chain| {
+            range.filter_map(|height| chain.get(&height).cloned()).collect()
+        });
         self.blocks_served.fetch_add(blocks.len(), Ordering::SeqCst);
-        Ok(blocks)
+        Ok((blocks, endpoint.to_owned()))
     }
 
-    async fn blocks_from(
+    async fn block_hashes(
         &self,
-        _source: BlockSource<'_>,
+        choice: NodeChoice<'_>,
         range: RangeInclusive<u64>,
-    ) -> Result<Vec<ScannableBlock>, MoneroError> {
-        self.blocks(range).await
+    ) -> Result<Vec<[u8; 32]>, MoneroError> {
+        let hashes: Option<Vec<[u8; 32]>> = self.read_chain(self.endpoint_for(choice), |chain| {
+            range.map(|height| Some(chain.get(&height)?.block.hash())).collect()
+        });
+        hashes.ok_or_else(timed_out)
+    }
+
+    fn distrust(&self, endpoint: &str) {
+        self.is_distrusted.store(endpoint == ENDPOINT, Ordering::SeqCst);
     }
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
         self.fee_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.before_fees.lock().as_ref() {
+            hook();
+        }
         Ok(FeeLadder::new(RATES, 1).expect("the fake's rates are not zero"))
     }
 
     async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
         self.distribution_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Distribution::new(self.distribution.lock().clone(), height, ENDPOINT))
+        let cumulative = (0..=height).map(&*self.outputs_through.lock()).collect();
+        Ok(Distribution::new(cumulative, height, ENDPOINT))
     }
 
     async fn ring_members(
@@ -456,6 +577,7 @@ impl MoneroNode for FakeNode {
         endpoint: &str,
         indexes: &[u64],
     ) -> Result<Vec<Option<[Point; 2]>>, MoneroError> {
+        self.ring_requests.lock().push(indexes.to_vec());
         if self.distribution_calls() < self.rings_time_out_until.load(Ordering::SeqCst) {
             return Err(timed_out());
         }
@@ -477,15 +599,19 @@ impl MoneroNode for FakeNode {
 
     async fn broadcast(
         &self,
-        endpoint: Option<&str>,
+        choice: NodeChoice<'_>,
         transaction: &Transaction,
     ) -> Result<BroadcastReply, MoneroError> {
+        let endpoint = named(choice);
         self.broadcast_endpoints.lock().push(endpoint.map(str::to_owned));
         let before = self.before_broadcast.lock().as_ref().map(|hook| hook(endpoint));
         if let Some(before) = before {
             before.await;
         }
         self.refuse_named(endpoint)?;
+        if self.is_unreachable.load(Ordering::SeqCst) {
+            return Err(MoneroError::Net(NetError::NoEndpoints { chain: ChainId::Monero }));
+        }
         if endpoint.is_some() && *self.has_named_answers_lost.lock() {
             self.accept(transaction);
             return Err(timed_out());
@@ -498,10 +624,30 @@ impl MoneroNode for FakeNode {
         Ok(BroadcastReply::Accepted)
     }
 
-    async fn is_known(&self, endpoint: Option<&str>, txid: [u8; 32]) -> Result<bool, MoneroError> {
+    async fn is_known(&self, choice: NodeChoice<'_>, txid: [u8; 32]) -> Result<bool, MoneroError> {
+        let endpoint = named(choice);
         self.known_endpoints.lock().push(endpoint.map(str::to_owned));
         self.refuse_named(endpoint)?;
-        Ok(self.known_txids.lock().contains(&txid))
+        let is_withheld = endpoint.is_some() && self.withheld_txids.lock().contains(&txid);
+        Ok(is_withheld || self.known_txids.lock().contains(&txid))
+    }
+
+    async fn pool(&self, known: &HashSet<[u8; 32]>) -> Result<MemPool, MoneroError> {
+        let blocks = self.blocks.lock();
+        let mut pool = self.pool.lock().clone();
+        pool.retain(|txid, _| {
+            !blocks.values().any(|block| block.block.transactions.contains(txid))
+        });
+        let txids = pool.keys().copied().collect();
+        pool.retain(|txid, _| !known.contains(txid));
+        Ok((txids, pool.into_iter().collect()))
+    }
+}
+
+const fn named(choice: NodeChoice<'_>) -> Option<&str> {
+    match choice {
+        NodeChoice::Only(url) => Some(url),
+        NodeChoice::Any | NodeChoice::AnyBut(_) => None,
     }
 }
 
@@ -526,7 +672,6 @@ pub(crate) fn config() -> MoneroConfig {
     MoneroConfig {
         batch_blocks: 500,
         blocks_per_pass: 5_000,
-        reorg_overlap_blocks: 4,
         lookahead_major: 2,
         lookahead_minor: 2,
         checkpoint_interval: Duration::from_secs(0),
@@ -660,11 +805,14 @@ pub(crate) fn row<'a>(details: &'a [TxDetail], label: &str) -> Option<&'a str> {
     details.iter().find(|detail| detail.label == label).map(|detail| detail.value.as_str())
 }
 
+/// What each announcement said is free.
 pub(crate) fn balances_announced(events: &[WalletEvent], address_id: i64) -> Vec<Amount> {
-    balances(events)
-        .into_iter()
-        .filter(|(id, _, _)| *id == address_id)
-        .map(|(_, _, balance)| balance)
+    let updates = balance_updates(events).into_iter();
+    updates
+        .filter(|update| update.address_id == address_id)
+        .map(|update| {
+            update.held.values().fold(update.balance, |free, held| free.saturating_sub(*held))
+        })
         .collect()
 }
 

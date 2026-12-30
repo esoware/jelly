@@ -1,22 +1,40 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::mem::take;
 
-use jelly_core::{ChainId, ChainSyncProgress};
+use jelly_core::{ChainId, ChainSyncProgress, ErrorCode};
 use parking_lot::Mutex;
+use serde::Serialize;
 use tokio::sync::watch;
+
+/// The chains whose history isn't all read yet, with the blocks left to read where a chain is read
+/// block by block.
+pub type LoadingChains = BTreeMap<ChainId, Option<u64>>;
+
+/// A chain that keeps failing to sync, so its balances and history may be out of date.
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleChain {
+    pub chain: ChainId,
+    pub code: ErrorCode,
+    /// `None` when no pass has finished since the wallet was opened.
+    pub last_synced_unix_secs: Option<i64>,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ChainHeights {
-    pub(crate) synced_height: Option<u64>,
     pub(crate) tip_height: Option<u64>,
+    blocks_left: Option<u64>,
     /// A pass can reach the tip with history left unread.
     is_history_complete: bool,
+    last_synced_unix_secs: Option<i64>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct StatusBoard {
     chains: Mutex<BTreeMap<ChainId, ChainHeights>>,
-    loading: watch::Sender<BTreeSet<ChainId>>,
+    loading: watch::Sender<LoadingChains>,
+    stale: watch::Sender<Vec<StaleChain>>,
 }
 
 impl StatusBoard {
@@ -25,26 +43,45 @@ impl StatusBoard {
         self.chains.lock().get(&chain).copied()
     }
 
-    /// The preloaded synced height stands in until the first pass reports a real tip.
+    /// The preloaded tip stands in until the first pass reports a real one.
     /// Without it, a freshly unlocked wallet would show every confirmed transaction as one
     /// block deep.
     pub(crate) fn tips(&self) -> BTreeMap<ChainId, u64> {
         self.chains
             .lock()
             .iter()
-            .filter_map(|(&chain, heights)| {
-                heights.tip_height.or(heights.synced_height).map(|tip| (chain, tip))
-            })
+            .filter_map(|(&chain, heights)| Some((chain, heights.tip_height?)))
             .collect()
     }
 
-    pub(crate) fn loading(&self) -> watch::Receiver<BTreeSet<ChainId>> {
+    pub(crate) fn loading(&self) -> watch::Receiver<LoadingChains> {
         self.loading.subscribe()
     }
 
     pub(crate) fn set_loading(&self, chain: ChainId, is_loading: bool) {
+        let blocks_left = self.chains.lock().get(&chain).and_then(|heights| heights.blocks_left);
         self.loading.send_if_modified(|chains| {
-            if is_loading { chains.insert(chain) } else { chains.remove(&chain) }
+            if is_loading {
+                chains.insert(chain, blocks_left) != Some(blocks_left)
+            } else {
+                chains.remove(&chain).is_some()
+            }
+        });
+    }
+
+    pub(crate) fn stale(&self) -> watch::Receiver<Vec<StaleChain>> {
+        self.stale.subscribe()
+    }
+
+    /// `None` once a pass went well, or for a chain with nothing to sync.
+    pub(crate) fn set_stale(&self, chain: ChainId, code: Option<ErrorCode>) {
+        let last_synced_unix_secs =
+            self.chains.lock().get(&chain).and_then(|heights| heights.last_synced_unix_secs);
+        self.stale.send_if_modified(|stale| {
+            let before = stale.clone();
+            stale.retain(|row| row.chain != chain);
+            stale.extend(code.map(|code| StaleChain { chain, code, last_synced_unix_secs }));
+            *stale != before
         });
     }
 
@@ -61,21 +98,25 @@ impl StatusBoard {
     pub(crate) fn clear(&self) {
         self.chains.lock().clear();
         self.loading.send_if_modified(|chains| !take(chains).is_empty());
+        self.stale.send_if_modified(|chains| !take(chains).is_empty());
     }
 
-    pub(crate) fn preload_height(&self, chain: ChainId, synced: u64) {
+    pub(crate) fn preload_tip(&self, chain: ChainId, tip: u64) {
         self.update(chain, |heights| {
-            if heights.synced_height.is_none() {
-                heights.synced_height = Some(synced);
-            }
+            heights.tip_height.get_or_insert(tip);
         });
     }
 
-    pub(crate) fn record_success(&self, chain: ChainId, progress: ChainSyncProgress) {
+    pub(crate) fn record_success(
+        &self,
+        chain: ChainId,
+        progress: ChainSyncProgress,
+        now_unix_secs: Option<i64>,
+    ) {
+        self.record_progress(progress);
         self.update(chain, |heights| {
-            heights.synced_height = progress.synced_height;
-            heights.tip_height = progress.tip_height;
             heights.is_history_complete = progress.is_history_complete;
+            heights.last_synced_unix_secs = now_unix_secs;
         });
         self.set_loading(chain, !progress.is_history_complete);
     }
@@ -84,13 +125,12 @@ impl StatusBoard {
     /// the previous one stays.
     pub(crate) fn record_progress(&self, progress: ChainSyncProgress) {
         self.update(progress.chain, |heights| {
-            if progress.synced_height.is_some() {
-                heights.synced_height = progress.synced_height;
-            }
-            if progress.tip_height.is_some() {
-                heights.tip_height = progress.tip_height;
-            }
+            heights.tip_height = progress.tip_height.or(heights.tip_height);
+            heights.blocks_left = progress.blocks_left;
         });
+        if self.loading.borrow().contains_key(&progress.chain) {
+            self.set_loading(progress.chain, true);
+        }
     }
 
     fn update(&self, chain: ChainId, change: impl FnOnce(&mut ChainHeights)) {
@@ -105,75 +145,68 @@ mod tests {
     #[test]
     fn a_preloaded_height_stands_in_for_the_tip_until_a_pass_reports_one() {
         let board = StatusBoard::default();
-        board.preload_height(ChainId::Bitcoin, 90);
+        board.preload_tip(ChainId::Bitcoin, 90);
         assert_eq!(board.tips().get(&ChainId::Bitcoin).copied(), Some(90));
 
-        let progress = ChainSyncProgress {
-            chain: ChainId::Bitcoin,
-            synced_height: Some(95),
-            tip_height: Some(96),
-            is_history_complete: true,
-        };
-        board.record_success(ChainId::Bitcoin, progress);
+        let progress = ChainSyncProgress::at_tip(ChainId::Bitcoin, 96, true);
+        board.record_success(ChainId::Bitcoin, progress, None);
         assert_eq!(board.tips().get(&ChainId::Bitcoin).copied(), Some(96));
-    }
-
-    /// An Electrum pass reports no synced height until it finishes.
-    #[test]
-    fn progress_that_states_no_height_leaves_the_last_one_standing() {
-        let board = StatusBoard::default();
-        board.preload_height(ChainId::Bitcoin, 800_000);
-
-        let partway = ChainSyncProgress::at_tip(ChainId::Bitcoin, 800_010, false);
-        board.record_progress(partway);
-
-        let found = board.heights(ChainId::Bitcoin).expect("the heights");
-        assert_eq!(found.synced_height, Some(800_000), "the preloaded height survives");
-        assert_eq!(found.tip_height, Some(800_010));
-
-        // A stated height still wins, even going down, since a rescan from a birthday
-        // restarts lower.
-        board.record_progress(ChainSyncProgress {
-            chain: ChainId::Bitcoin,
-            synced_height: Some(700_000),
-            tip_height: Some(800_011),
-            is_history_complete: false,
-        });
-        let found = board.heights(ChainId::Bitcoin).expect("the heights");
-        assert_eq!(found.synced_height, Some(700_000));
-        assert_eq!(found.tip_height, Some(800_011));
     }
 
     #[test]
     fn a_chain_loads_until_a_pass_finishes_its_history() {
         let board = StatusBoard::default();
         let mut loading = board.loading();
-        board.preload_height(ChainId::Litecoin, 90);
+        board.preload_tip(ChainId::Litecoin, 90);
         board.preload_complete_history(ChainId::Litecoin);
         board.expect_first_pass(ChainId::Litecoin);
         assert!(!loading.has_changed().unwrap(), "an earlier session finished a pass");
 
-        board.expect_first_pass(ChainId::Bitcoin);
-        assert_eq!(*loading.borrow_and_update(), BTreeSet::from([ChainId::Bitcoin]));
+        board.expect_first_pass(ChainId::Monero);
+        assert_eq!(*loading.borrow_and_update(), BTreeMap::from([(ChainId::Monero, None)]));
 
-        let partway = ChainSyncProgress::at_tip(ChainId::Bitcoin, 100, false);
-        board.record_success(ChainId::Bitcoin, partway);
+        let partway = ChainSyncProgress {
+            blocks_left: Some(50),
+            ..ChainSyncProgress::at_tip(ChainId::Monero, 100, false)
+        };
+        board.record_progress(partway);
+        assert_eq!(*loading.borrow_and_update(), BTreeMap::from([(ChainId::Monero, Some(50))]));
+        board.record_success(ChainId::Monero, partway, None);
         assert!(!loading.has_changed().unwrap(), "it was already loading");
 
         let finished = ChainSyncProgress { is_history_complete: true, ..partway };
         board.record_progress(finished);
         assert!(!loading.has_changed().unwrap(), "the pass is still running");
-        board.record_success(ChainId::Bitcoin, finished);
+        board.record_success(ChainId::Monero, finished, None);
         assert!(loading.borrow_and_update().is_empty());
     }
 
     #[test]
     fn clearing_forgets_every_height_and_every_loading_chain() {
         let board = StatusBoard::default();
-        board.preload_height(ChainId::Bitcoin, 90);
+        board.preload_tip(ChainId::Bitcoin, 90);
         board.set_loading(ChainId::Bitcoin, true);
+        board.set_stale(ChainId::Bitcoin, Some(ErrorCode::Rpc));
         board.clear();
         assert!(board.tips().is_empty());
         assert!(board.loading().borrow().is_empty());
+        assert!(board.stale().borrow().is_empty());
+    }
+
+    /// A pass can finish without having read a tip.
+    #[test]
+    fn progress_that_states_no_height_leaves_the_last_one_standing() {
+        let board = StatusBoard::default();
+        let tip = || board.tips().get(&ChainId::Bitcoin).copied();
+        board.preload_tip(ChainId::Bitcoin, 800_000);
+
+        let partway = ChainSyncProgress::at_tip(ChainId::Bitcoin, 800_010, false);
+        board.record_progress(ChainSyncProgress { tip_height: None, ..partway });
+        assert_eq!(tip(), Some(800_000), "the preloaded height survives");
+        // A stated height still wins, even going down.
+        for height in [800_010, 700_000] {
+            board.record_progress(ChainSyncProgress { tip_height: Some(height), ..partway });
+            assert_eq!(tip(), Some(height));
+        }
     }
 }

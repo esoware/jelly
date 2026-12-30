@@ -1,16 +1,17 @@
-use jelly_core::{ChainId, CoreError, DerivationPath, ScriptKind, SecretText};
+use jelly_core::{
+    Amount, ChainId, CoreError, DerivationPath, PaymentRequest, ScriptKind, SecretText,
+};
 use jelly_engine::AddressRecord;
 use secrecy::SecretString;
 use tauri::State;
 
-use crate::command::{open_explorer, with_engine};
+use crate::command::{open_in_browser, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
 const ADDRESS_PLACEHOLDER: &str = "{address}";
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_addresses(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -19,7 +20,6 @@ pub(crate) async fn list_addresses(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn open_address_explorer(chain: ChainId, address: String) -> Result<(), IpcError> {
     let chains = jelly_chains::chains();
     let template = chains
@@ -27,26 +27,24 @@ pub(crate) async fn open_address_explorer(chain: ChainId, address: String) -> Re
         .explorer_address_url
         .ok_or_else(|| IpcError::invalid_input("This chain does not have an address explorer."))?;
     let address = chains.validate_address(chain, &address).map_err(CoreError::from)?;
-    open_explorer(template.replace(ADDRESS_PLACEHOLDER, address.value())).await
+    open_in_browser(template.replace(ADDRESS_PLACEHOLDER, address.value())).await
 }
 
-/// Derives the lowest free index on the script's path.
+/// Derives the lowest free index on the script's path, and answers with the new row's ID.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn add_address(
     state: State<'_, AppState>,
     chain: ChainId,
     script: Option<ScriptKind>,
     label: Option<String>,
-) -> Result<(), IpcError> {
+) -> Result<i64, IpcError> {
     with_engine(&state, async move |engine| {
-        engine.add_address(chain, script, label).await.map(|_| ())
+        engine.add_address(chain, script, label).await.map(|added| added.id)
     })
     .await
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn add_address_at(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -62,7 +60,6 @@ pub(crate) async fn add_address_at(
 
 /// The seed phrase can't restore the new key.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn create_imported_address(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -77,7 +74,6 @@ pub(crate) async fn create_imported_address(
 
 /// `key_password` is the keystore-v3 password. Every other format ignores it.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn import_private_key(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -95,7 +91,6 @@ pub(crate) async fn import_private_key(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_address_label(
     state: State<'_, AppState>,
     address_id: i64,
@@ -107,9 +102,17 @@ pub(crate) async fn set_address_label(
     .await
 }
 
+/// Whether a payment from any of these addresses has not settled yet.
+#[tauri::command]
+pub(crate) async fn has_pending_sends(
+    state: State<'_, AppState>,
+    address_ids: Vec<i64>,
+) -> Result<bool, IpcError> {
+    with_engine(&state, async move |engine| engine.has_pending_sends(&address_ids).await).await
+}
+
 /// Refused for the last address on a standalone key, which only `delete_key` removes.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn delete_address(
     state: State<'_, AppState>,
     address_id: i64,
@@ -118,7 +121,6 @@ pub(crate) async fn delete_address(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn delete_key(
     state: State<'_, AppState>,
     address_id: i64,
@@ -133,15 +135,24 @@ pub(crate) async fn delete_key(
 }
 
 #[tauri::command]
-#[specta::specta]
-pub(crate) async fn validate_address(chain: ChainId, value: String) -> Result<String, IpcError> {
-    let address =
-        jelly_chains::chains().validate_address(chain, &value).map_err(CoreError::from)?;
-    Ok(address.into_value())
+pub(crate) async fn read_payment_request(
+    chain: ChainId,
+    value: String,
+) -> Result<PaymentRequest, IpcError> {
+    Ok(jelly_chains::chains().payment_request(chain, &value).map_err(CoreError::from)?)
+}
+
+/// The link that asks for `amount` of the coin, for a chain with `hasPaymentLinks`.
+#[tauri::command]
+pub(crate) async fn write_payment_link(
+    chain: ChainId,
+    address: String,
+    amount: Amount,
+) -> Result<String, IpcError> {
+    Ok(jelly_chains::chains().payment_link(chain, &address, amount).map_err(CoreError::from)?)
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_xpub(
     state: State<'_, AppState>,
     path: DerivationPath,
@@ -150,7 +161,6 @@ pub(crate) async fn get_xpub(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_xpub_for_address(
     state: State<'_, AppState>,
     address_id: i64,

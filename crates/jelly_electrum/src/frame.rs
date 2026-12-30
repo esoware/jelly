@@ -1,7 +1,7 @@
 use jelly_net::JsonRpcResponse;
 use serde_json::value::RawValue;
 
-const TERMINATOR: u8 = b'\n';
+pub(crate) const TERMINATOR: u8 = b'\n';
 
 /// A null `result` stays `Some(null)`. Reading it as `None` would make the line look
 /// malformed and retire the socket.
@@ -21,43 +21,6 @@ pub(crate) fn parse_frame(line: &[u8]) -> Result<Frame, serde_json::Error> {
     serde_json::from_slice(line).map(Frame::Single)
 }
 
-#[derive(Debug)]
-pub(crate) struct LineReader {
-    buffer: Vec<u8>,
-    scanned_bytes: usize,
-    limit_bytes: usize,
-}
-
-impl LineReader {
-    pub(crate) const fn new(limit_bytes: usize) -> Self {
-        Self { buffer: Vec::new(), scanned_bytes: 0, limit_bytes }
-    }
-
-    pub(crate) fn extend(&mut self, chunk: &[u8]) {
-        self.buffer.extend_from_slice(chunk);
-    }
-
-    pub(crate) fn take_line(&mut self) -> Option<Vec<u8>> {
-        let unscanned = &self.buffer[self.scanned_bytes..];
-        let Some(offset) = unscanned.iter().position(|byte| *byte == TERMINATOR) else {
-            self.scanned_bytes = self.buffer.len();
-            return None;
-        };
-        let position = self.scanned_bytes + offset;
-        self.scanned_bytes = 0;
-        let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        Some(line)
-    }
-
-    pub(crate) const fn is_oversized(&self) -> bool {
-        self.buffer.len() > self.limit_bytes
-    }
-}
-
 pub(crate) fn encode_line(body: &str) -> Vec<u8> {
     let mut line = Vec::with_capacity(body.len() + 1);
     line.extend_from_slice(body.as_bytes());
@@ -70,25 +33,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_carriage_return_before_the_newline_is_dropped() {
-        let mut reader = LineReader::new(64);
-        reader.extend(b"{\"id\":1}\r\n");
-        assert_eq!(reader.take_line().as_deref(), Some(&b"{\"id\":1}"[..]));
-    }
-
-    #[test]
-    fn several_complete_lines_at_once_are_not_oversized_but_an_endless_one_is() {
-        let mut reader = LineReader::new(8);
-        reader.extend(b"aaaa\nbbbb\ncccc\n");
-        assert!(reader.take_line().is_some());
-        while reader.take_line().is_some() {}
-        assert!(!reader.is_oversized());
-
-        reader.extend(b"123456789");
-        assert!(reader.is_oversized());
-    }
-
-    #[test]
     fn a_batch_line_and_a_single_line_parse_differently() {
         let single = parse_frame(b"{\"id\":1,\"result\":7}").expect("an object");
         assert!(matches!(single, Frame::Single(_)));
@@ -97,20 +41,5 @@ mod tests {
             Frame::Single(_) => panic!("an array is a batch"),
         }
         parse_frame(b"not json").unwrap_err();
-    }
-
-    #[test]
-    fn a_line_split_across_many_reads_is_found_once_its_newline_arrives() {
-        let mut reader = LineReader::new(64);
-        for piece in [&b"{\"id\""[..], b":1,", b"\"result\"", b":7}"] {
-            reader.extend(piece);
-            assert!(reader.take_line().is_none());
-        }
-        reader.extend(b"\n{\"id\":2}");
-        assert_eq!(reader.take_line().as_deref(), Some(&b"{\"id\":1,\"result\":7}"[..]));
-        assert!(reader.take_line().is_none());
-        reader.extend(b"\n");
-        assert_eq!(reader.take_line().as_deref(), Some(&b"{\"id\":2}"[..]));
-        assert!(reader.buffer.is_empty());
     }
 }

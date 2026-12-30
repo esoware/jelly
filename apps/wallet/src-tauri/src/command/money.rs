@@ -8,7 +8,6 @@ use crate::error::IpcError;
 use crate::state::AppState;
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_balances(
     state: State<'_, AppState>,
 ) -> Result<Vec<BalanceRecord>, IpcError> {
@@ -16,7 +15,6 @@ pub(crate) async fn list_balances(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_balance_totals(
     state: State<'_, AppState>,
 ) -> Result<Vec<AssetTotal>, IpcError> {
@@ -25,14 +23,12 @@ pub(crate) async fn list_balance_totals(
 
 /// Empty while prices are off.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_prices(state: State<'_, AppState>) -> Result<PriceSnapshot, IpcError> {
     with_services(&state, async move |services| Ok(services.prices().snapshot())).await
 }
 
 /// Empty while prices are off. Each series is added as it loads.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_price_history(
     state: State<'_, AppState>,
 ) -> Result<PriceHistory, IpcError> {
@@ -41,7 +37,6 @@ pub(crate) async fn list_price_history(
 
 /// Fetched on first request and reused while fresh. Fails while prices are off.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_price_chart(
     state: State<'_, AppState>,
     asset: AssetId,

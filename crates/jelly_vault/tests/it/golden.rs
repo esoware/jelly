@@ -8,7 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use jelly_core::KeyKind;
-use jelly_vault::{Argon2Params, BlobContent, BlobKind, test_util::password};
+use jelly_vault::{Argon2Params, BlobContent, BlobKind, UnlockedVault, test_util::password};
 
 use crate::common::{TempVault, blob};
 
@@ -66,19 +66,41 @@ fn regenerate_golden() {
     fs::write(golden("v3.master-key"), hex::encode(key)).expect("write the master key");
 }
 
+fn assert_holds_contents(unlocked: &UnlockedVault) {
+    assert_eq!(unlocked.entry_count(), CONTENTS.len(), "every entry and no other");
+    for (kind, content, byte, length) in CONTENTS {
+        let blob = unlocked.read_first(kind).unwrap_or_else(|| panic!("no {kind} entry"));
+        assert_eq!(blob.content(), content, "{kind}");
+        blob.with_bytes(|bytes| assert_eq!(bytes, vec![byte; length], "{kind}"));
+    }
+}
+
 #[test]
 fn the_committed_vault_still_opens_and_holds_what_it_held() {
     let fixture = staged();
     let unlocked =
         fixture.vault().unlock(&password(PASSWORD)).expect("the golden vault still opens");
 
-    assert_eq!(unlocked.entry_count(), CONTENTS.len());
     assert_eq!(unlocked.kdf_params(), Argon2Params::MINIMUM);
-    for (kind, content, byte, length) in CONTENTS {
-        let blob = unlocked.read_first(kind).unwrap_or_else(|| panic!("no {kind} entry"));
-        assert_eq!(blob.content(), content);
-        blob.with_bytes(|bytes| assert_eq!(bytes, vec![byte; length]));
-    }
+    assert_holds_contents(&unlocked);
+}
+
+/// What release 0.5.0 wrote, once a later one has written both files again.
+#[test]
+fn the_committed_vault_gives_up_its_state_and_nothing_else() {
+    let fixture = staged();
+    let mut unlocked = fixture.vault().unlock(&password(PASSWORD)).expect("unlock");
+    let (id, _) = unlocked.entries_of_kind(BlobKind::MoneroScanState).next().expect("the state");
+    unlocked.replace(id, blob(BlobContent::MoneroScanState, 0x34, 8)).expect("replace");
+    unlocked.replace(id, blob(BlobContent::MoneroScanState, 0x33, 8)).expect("and back");
+    let added = unlocked.insert(blob(BlobContent::SeedPassphrase, 0x44, 8)).expect("insert");
+    unlocked.remove(added).expect("and back");
+    drop(unlocked);
+    assert_holds_contents(&fixture.vault().unlock(&password(PASSWORD)).expect("reopen"));
+
+    fs::remove_file(fixture.path().with_added_extension("state")).expect("the state has a file");
+    let alone = fixture.vault().unlock(&password(PASSWORD)).expect("the vault opens alone");
+    assert_eq!(alone.entry_count(), CONTENTS.len() - 1);
 }
 
 #[test]
@@ -96,6 +118,17 @@ fn the_committed_vault_can_be_rewritten_and_reopened() {
     let reopened = fixture.vault().unlock(&password(PASSWORD)).expect("reopen");
     assert_eq!(reopened.entry_count(), CONTENTS.len() + 1);
     reopened.read(added).expect("read").with_bytes(|bytes| assert_eq!(bytes, vec![0x66; 32]));
+}
+
+/// 0.5.0 kept the scan in the vault file.
+#[test]
+fn bug_a_removed_scan_does_not_come_back_from_the_vault_file() {
+    let fixture = staged();
+    let mut unlocked = fixture.vault().unlock(&password(PASSWORD)).expect("unlock");
+    let (scan, _) = unlocked.entries_of_kind(BlobKind::MoneroScanState).next().expect("a scan");
+    unlocked.remove(scan).expect("remove");
+    let reopened = fixture.vault().unlock(&password(PASSWORD)).expect("reopen");
+    assert!(reopened.read_first(BlobKind::MoneroScanState).is_none());
 }
 
 #[test]

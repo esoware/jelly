@@ -145,6 +145,7 @@ pub(crate) fn sample() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jelly_core::test_util::{assert_reads_any, changed_bytes};
 
     pub(super) fn png(width: u32, height: u32, at: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
         encoded(width, height, ImageFormat::Png, at)
@@ -381,5 +382,15 @@ mod tests {
         };
         let tinted = logo.pixels().find(|pixel| pixel.0[3] >= 128 && !is_ink(pixel));
         assert_eq!(tinted, None, "the only color drawn is {INK:?}");
+    }
+
+    #[test]
+    fn a_changed_logo_is_drawn_or_refused_but_never_panics() {
+        let mark = |x: u32, y: u32| if (x + y) % 9 < 4 { [230, 40, 30, 255] } else { [0; 4] };
+        let formats = [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Gif];
+        let mut logos = formats.map(|format| encoded(24, 24, format, mark)).to_vec();
+        logos.push(include_bytes!("../tests/fixtures/webp_animation.webp").to_vec());
+        logos.push(webp(&[lossy_frame(24)]));
+        assert_reads_any(2_048, changed_bytes(logos), |bytes| drop(draw(&bytes)));
     }
 }

@@ -1,13 +1,22 @@
 import { infiniteQueryOptions, queryOptions, skipToken } from "@tanstack/react-query"
 
-import type { FeeSelection, TxId, TxPage, TxQuery, TxRequest } from "@/ipc/bindings.gen.ts"
+import type {
+    ChainId,
+    FeeSelection,
+    PendingChange,
+    TxId,
+    TxPage,
+    TxQuery,
+    TxRequest,
+} from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
+import { assetChain } from "@/lib/chain.ts"
 
 const QUOTE_STALE_MS = 20_000
 const QUOTE_GC_MS = 60_000
 
 type TxPageFilters = Pick<TxQuery, "chain"> &
-    Partial<Pick<TxQuery, "asset" | "addressId" | "txid" | "direction">>
+    Partial<Pick<TxQuery, "asset" | "addressId" | "txid" | "direction" | "search">>
 
 export function txPageQuery(filters: TxPageFilters): TxQuery {
     return {
@@ -16,25 +25,33 @@ export function txPageQuery(filters: TxPageFilters): TxQuery {
         addressId: filters.addressId ?? null,
         txid: filters.txid ?? null,
         direction: filters.direction ?? null,
+        search: filters.search ?? null,
         cursor: null,
     }
 }
 
 export type QuoteTarget =
     | { kind: "send"; request: TxRequest | null }
-    | { kind: "bump"; txid: TxId }
-    | { kind: "cancel"; txid: TxId }
+    | { kind: "change"; txid: TxId; change: PendingChange }
+
+function quoteChain(target: QuoteTarget): ChainId | null {
+    switch (target.kind) {
+        case "change": {
+            return target.txid.chain
+        }
+        case "send": {
+            return target.request === null ? null : assetChain(target.request.asset)
+        }
+    }
+}
 
 function quoteFn(target: QuoteTarget, fee: FeeSelection | null) {
     if (fee === null) {
         return skipToken
     }
     switch (target.kind) {
-        case "bump": {
-            return () => ipc.quoteBump(target.txid, fee)
-        }
-        case "cancel": {
-            return () => ipc.quoteCancel(target.txid, fee)
+        case "change": {
+            return () => ipc.quoteChange(target.txid, target.change, fee)
         }
         case "send": {
             const { request } = target
@@ -55,6 +72,12 @@ export const txQueries = {
             queryFn: () => ipc.listTxs(query),
         }),
 
+    pendingSends: (addressIds: readonly number[]) =>
+        queryOptions({
+            queryKey: [...txKeys.root, "pending-sends", addressIds] as const,
+            queryFn: () => ipc.hasPendingSends([...addressIds]),
+        }),
+
     stream: (query: TxQuery) =>
         infiniteQueryOptions({
             queryKey: [...txKeys.root, "stream", query] as const,
@@ -66,7 +89,7 @@ export const txQueries = {
 
     quote: (target: QuoteTarget, fee: FeeSelection | null) =>
         queryOptions({
-            queryKey: [...txKeys.quotes, target, fee] as const,
+            queryKey: [...txKeys.quotes, quoteChain(target), target, fee] as const,
             queryFn: quoteFn(target, fee),
             retry: false,
             staleTime: QUOTE_STALE_MS,

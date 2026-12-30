@@ -1,5 +1,5 @@
 use jelly_core::{
-    Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError, KeyKind, Rejection,
+    Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError, Rejection,
 };
 use jelly_net::NetError;
 
@@ -25,8 +25,6 @@ pub enum TronError {
     /// Not `#[from]`, so no other [`CoreError`] gets reported as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),
-    #[error("the signed transaction has no reservation")]
-    Untracked,
     #[error("the pass ran out of time before it could look a transaction up")]
     OutOfTime,
 
@@ -53,10 +51,20 @@ pub enum TronError {
     )]
     KeyCannotSignAlone,
     #[error(
-        "The newest TRON block your endpoints report is too old to send with. Check this \
-         computer's clock, or try another endpoint."
+        "The time of the newest TRON block does not match this computer's clock. Check the clock, \
+         or try another endpoint."
     )]
-    HeadTooOld,
+    ClockMismatch,
+    #[error(
+        "The network expects this transfer to fail, so Jelly will not send it. The token may be \
+         paused or may block one of the addresses."
+    )]
+    WouldFail,
+    #[error(
+        "This token's contract answers with other decimals than when you added it. Remove the token \
+         and add it again, or try another endpoint."
+    )]
+    Rescaled,
     #[error("Enter an amount above zero.")]
     AmountZero,
     #[error("The amount exceeds TRON's limit.")]
@@ -67,8 +75,8 @@ pub enum TronError {
     #[error("The value for {what} exceeds TRON's limit.")]
     Overflow { what: &'static str },
 
-    #[error("the unsigned transaction payload is not one this build produced: {detail}")]
-    Payload { detail: &'static str },
+    #[error("the unsigned transaction is not one this build made")]
+    Payload,
     #[error("a tron transaction could not be decoded")]
     Protobuf(#[from] prost::DecodeError),
     #[error("the transaction is not one this build produced: {detail}")]
@@ -76,8 +84,6 @@ pub enum TronError {
     #[error("the preview does not describe the transaction it was built with")]
     PreviewMismatch,
 
-    #[error("tron signs with secp256k1, not {}", got.as_str())]
-    WrongKeyKind { got: KeyKind },
     #[error("the signing key does not hold the address this transaction spends from")]
     KeyNotOwner,
     #[error("the transaction could not be signed")]
@@ -95,7 +101,7 @@ impl From<TronError> for ChainError {
         match error {
             TronError::Net(inner) => inner.into(),
             TronError::Rejected(rejection) => Self::Rejected(rejection),
-            TronError::Cursor(source) => Self::internal("tron cursor storage", source),
+            TronError::Cursor(source) => source.into(),
             TronError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }
@@ -116,15 +122,16 @@ impl From<TronError> for ChainError {
             | TronError::OwnerNotWatched
             | TronError::TrxToSelf
             | TronError::KeyCannotSignAlone
-            | TronError::HeadTooOld
+            | TronError::ClockMismatch
+            | TronError::WouldFail
+            | TronError::Rescaled
             | TronError::AmountZero
             | TronError::AmountTooLarge
             | TronError::Overflow { .. }) => Self::invalid_input(error),
 
-            error @ (TronError::Payload { .. }
+            error @ (TronError::Payload
             | TronError::Foreign { .. }
             | TronError::PreviewMismatch
-            | TronError::WrongKeyKind { .. }
             | TronError::KeyNotOwner
             | TronError::Signing(_)) => Self::signing(error),
 
@@ -133,7 +140,6 @@ impl From<TronError> for ChainError {
             }
 
             error @ TronError::Protobuf(_) => Self::internal("tron transaction decode", error),
-            error @ TronError::Untracked => Self::internal("tron adapter", error),
         }
     }
 }
@@ -158,10 +164,6 @@ mod tests {
             ChainError::Unsupported(_)
         ));
         assert!(matches!(ChainError::from(TronError::KeyNotOwner), ChainError::Signing(_)));
-        assert!(matches!(
-            ChainError::from(TronError::Untracked),
-            ChainError::Internal { context: "tron adapter", .. }
-        ));
         assert!(matches!(
             ChainError::from(TronError::invalid_address("recipient", "wrong length")),
             ChainError::InvalidAddress(_)

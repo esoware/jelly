@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query"
+import { hashKey, keepPreviousData, useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import type { ReactNode } from "react"
 
@@ -31,7 +31,7 @@ type FeeEstimate =
     | { status: "unquotable" }
     | { status: "estimating" }
     | { status: "quoted"; quote: FeeQuote }
-    | { status: "failed"; message: string; isRefused: boolean }
+    | { status: "failed"; message: string; isRefused: boolean; isUnderfunded: boolean }
 
 interface FeeQuoteState {
     estimate: FeeEstimate
@@ -47,15 +47,20 @@ export function quoteOf(state: FeeQuoteState): FeeQuote | null {
     return state.estimate.status === "quoted" ? state.estimate.quote : null
 }
 
+const QUOTE_DELAY_MS = 400
+
 export function useFeeQuote(
     target: QuoteTarget,
     fee: FeeSelection | null,
-    isEnabled = true,
+    isEnabled: boolean,
 ): FeeQuoteState {
+    const options = txQueries.quote(target, fee)
+    const hash = hashKey(options.queryKey)
+    const isSettled = useSettled(hash, QUOTE_DELAY_MS) === hash
     const result = useQuery({
-        ...txQueries.quote(target, fee),
+        ...options,
         placeholderData: keepPreviousData,
-        enabled: isEnabled,
+        enabled: isEnabled && isSettled,
     })
     const isQuotable = fee !== null && canQuote(target)
     let estimate: FeeEstimate = { status: "unquotable" }
@@ -64,6 +69,7 @@ export function useFeeQuote(
             status: "failed",
             message: describeFailure(result.error),
             isRefused: hasCode(result.error, "invalid_input"),
+            isUnderfunded: hasCode(result.error, "insufficient_funds"),
         }
     } else if (isQuotable) {
         estimate =
@@ -74,7 +80,7 @@ export function useFeeQuote(
     return {
         estimate,
         isCurrent: !result.isPlaceholderData,
-        isFetching: result.isFetching,
+        isFetching: result.isFetching || (isQuotable && !isSettled),
     }
 }
 
@@ -299,8 +305,6 @@ function FeeReadout({ title, chain, state, problem = null, control }: FeeReadout
     )
 }
 
-const QUOTE_DELAY_MS = 400
-
 function customOf(form: FeeForm | null): Parsed<FeeSelection> | null {
     return form === null ? null : buildCustomFee(form)
 }
@@ -327,17 +331,13 @@ function FeeDialog({
     const [editedForm, setEditedForm] = useState(() =>
         fee.kind === "level" ? null : feeForm(chain, fee),
     )
-    const quotedForm = useSettled(editedForm, QUOTE_DELAY_MS)
-    const isSettled = quotedForm === editedForm
     const seedForm = feeForm(chain, levelCustom === null ? null : withEstimatedGas(levelCustom))
     const form = editedForm ?? seedForm
-    const quoted = customOf(quotedForm ?? seedForm)
-    const draftQuote = useFeeQuote(target, quoted?.isOk === true ? quoted.value : null, open)
     const draft = customOf(form)
     const draftFee = draft?.isOk === true ? draft.value : null
+    const draftQuote = useFeeQuote(target, draftFee, open)
     const draftEstimate = draftQuote.estimate
     const isDraftChecked =
-        isSettled &&
         draftQuote.isCurrent &&
         (draftEstimate.status === "quoted" ||
             (draftEstimate.status === "failed" && !draftEstimate.isRefused))
@@ -364,7 +364,7 @@ function FeeDialog({
             <FeeReadout
                 title="Total fee"
                 chain={chain}
-                state={isSettled ? draftQuote : { ...draftQuote, isFetching: true }}
+                state={draftQuote}
                 problem={draft === null || draft.isOk ? null : draft.error}
             />
         </FormDialog>
@@ -407,14 +407,19 @@ function LevelSelect({ chain, fee, quote, onFeeChange, onEdit }: LevelSelectProp
                 </SelectTrigger>
                 <SelectPopup>
                     {feeLevels.map((level) => {
-                        const cost = quoteOf(quote)?.levels.find((row) => row.level === level)?.fee
+                        const cost = quoteOf(quote)?.levels.find((row) => row.level === level)
                         return (
                             <SelectItem
                                 key={level}
                                 value={level}
                                 description={
                                     cost === undefined ? undefined : (
-                                        <CryptoAmount amount={cost} asset={native} />
+                                        <>
+                                            {cost.targetBlocks === null
+                                                ? null
+                                                : `${String(cost.targetBlocks)} block${cost.targetBlocks === 1 ? "" : "s"} · `}
+                                            <CryptoAmount amount={cost.fee} asset={native} />
+                                        </>
                                     )
                                 }
                             >

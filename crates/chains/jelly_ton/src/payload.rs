@@ -1,15 +1,9 @@
-use jelly_core::{Amount, AssetId, Clock, Token, TxPayload};
+use jelly_core::{Amount, AssetId, Clock, Token, UnsignedTx};
 use serde::{Deserialize, Serialize};
-use tonlib_core::types::TonAddress;
 
-use crate::address::TonDestination;
-use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
+use crate::config::CHAIN;
 use crate::error::TonError;
-use crate::jetton;
-use crate::wallet::{Version, ton_wallet};
-
-const INVALID_PAYMENT: TonError =
-    TonError::Invalid("The TON payment is not valid. Build it again.");
+use crate::wallet::Version;
 
 /// Stored in the `ton.sends` reservation, so the field names are a disk format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,53 +75,12 @@ impl Payment {
 
     pub(crate) fn ensure_unexpired(&self, clock: &dyn Clock) -> Result<(), TonError> {
         if clock.now_secs()? >= i64::from(self.valid_until) {
-            return Err(TonError::Invalid("This TON payment has expired. Build it again."));
+            return Err(TonError::Expired);
         }
         Ok(())
     }
 
-    pub(crate) fn validate(&self) -> Result<(), TonError> {
-        let wallet = ton_wallet(&self.pubkey, self.version);
-        let from = TonDestination::parse(&self.from).map_err(|_| INVALID_PAYMENT)?;
-        let to = TonDestination::parse(&self.to).map_err(|_| INVALID_PAYMENT)?;
-        if wallet.address != from.address
-            || from.address == to.address
-            || to.comment.is_some()
-            || self.fee_nanogram == 0
-            || self.fee_nanogram > MAX_FEE_NANOGRAM
-            || self.valid_until == 0
-            || (self.is_deploy && self.seqno != 0)
-            || self.comment().is_some_and(|text| text.len() > MAX_COMMENT_BYTES)
-        {
-            return Err(INVALID_PAYMENT);
-        }
-        match self.transfer {
-            Transfer::Native { amount_nanogram, is_bounceable, .. } => {
-                if to.is_bounceable != Some(is_bounceable) || amount_nanogram == 0 {
-                    return Err(INVALID_PAYMENT);
-                }
-            }
-            Transfer::Jetton { token, ref wallet, amount, attached_nanogram, .. } => {
-                if token.chain() != CHAIN
-                    || attached_nanogram != jetton::attached_nanogram(token)
-                    || amount.is_zero()
-                    || TonAddress::from_hex_str(wallet).is_err()
-                {
-                    return Err(INVALID_PAYMENT);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn encode(&self) -> TxPayload {
-        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payment serializes"))
-    }
-
-    pub(crate) fn decode(payload: &TxPayload) -> Result<Self, TonError> {
-        let payment: Self =
-            serde_json::from_slice(payload.as_bytes()).map_err(|_| INVALID_PAYMENT)?;
-        payment.validate()?;
-        Ok(payment)
+    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, TonError> {
+        tx.payload.read().ok_or(TonError::Invalid("The TON payment is not valid. Build it again."))
     }
 }

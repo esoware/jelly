@@ -23,11 +23,10 @@ pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, TonE
         }
         let pubkey =
             entry.pubkey.ok_or(TonError::Invalid("The TON wallet public key is missing."))?;
-        let TonDestination { address, comment, .. } = TonDestination::parse(entry.address.value())
-            .map_err(|_| TonError::Invalid("The TON source address is not valid."))?;
-        let (None, Some(version)) = (comment, version_at(&pubkey, &address)) else {
-            return Err(mismatch);
-        };
+        let address = TonDestination::parse(entry.address.value())
+            .map_err(|_| TonError::Invalid("The TON source address is not valid."))?
+            .address;
+        let version = version_at(&pubkey, &address).ok_or(mismatch)?;
         watched.push(Watched { address_id: entry.id, address, pubkey, version });
     }
     Ok(watched)
@@ -75,11 +74,13 @@ mod tests {
         assert_refused(&[owner.clone(), keyed(8, ChainId::Tron, &address)], mismatch);
         let keyless = WatchedAddressBuilder::new(8, CHAIN, &address).build();
         assert_refused(&[owner.clone(), keyless], "The TON wallet public key is missing.");
-        assert_refused(
-            &[owner.clone(), keyed(8, CHAIN, "not an address")],
-            "The TON source address is not valid.",
-        );
-        let request = format!("ton://transfer/{address}?text=order");
-        assert_refused(&[owner, keyed(8, CHAIN, &request)], mismatch);
+        for unreadable in ["not an address", &format!("ton://transfer/{address}?text=order")] {
+            assert_refused(
+                &[owner.clone(), keyed(8, CHAIN, unreadable)],
+                "The TON source address is not valid.",
+            );
+        }
+        let foreign = wallet_address(&[8; 32], Version::V5r1);
+        assert_refused(&[owner, keyed(8, CHAIN, &foreign)], mismatch);
     }
 }

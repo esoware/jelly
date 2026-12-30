@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query"
 import { Outlet, useMatch, useNavigate, useParams } from "@tanstack/react-router"
 import { useState } from "react"
 import type { ComponentProps, ReactNode } from "react"
@@ -7,8 +8,10 @@ import type { AssetId, ChainId } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { chainName, withShownAsset } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
+import { describeStaleChain } from "@/lib/failure.ts"
 import { allocate } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
+import { chainQueries } from "@/query/chain.ts"
 import { useHoldings } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { useSettingMutation } from "@/query/setting.ts"
@@ -20,6 +23,7 @@ import { Panel } from "@/ui/panel.tsx"
 import { SegmentedGroup, SegmentedList, SegmentedTab, SegmentedTabs } from "@/ui/segmented.tsx"
 import { Skeleton } from "@/ui/skeleton.tsx"
 import { StepTransition } from "@/ui/step-transition.tsx"
+import { notify } from "@/ui/toast.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
 import { CHAIN_BRANDS, ChainLogo } from "@/widgets/logos.tsx"
 
@@ -50,6 +54,25 @@ export function HeroPanel({ className, ...props }: ComponentProps<"section">) {
     )
 }
 
+interface StaleMarkProps {
+    chain: ChainId
+}
+
+export function StaleMark({ chain }: StaleMarkProps) {
+    const stale = useQuery(chainQueries.stale()).data?.find((entry) => entry.chain === chain)
+    if (stale === undefined) {
+        return null
+    }
+    return (
+        <TooltipText
+            content={`Not up to date. ${describeStaleChain(stale)}`}
+            render={<span className="flex shrink-0 self-center text-warn" />}
+        >
+            <Icon name="warning" className="size-icon-sm" />
+        </TooltipText>
+    )
+}
+
 interface HeroLogoProps {
     chain: ChainId | null
     children: ReactNode
@@ -60,7 +83,11 @@ export function HeroLogo({ chain, children }: HeroLogoProps) {
     const sync = useIpcMutation<ChainId[], ChainId | null>({
         mutationFn: ipc.syncNow,
         errorTitle: "Could not start a sync",
-        successToast: (chains) => (chains.length === 0 ? "No chain to sync" : "Syncing now"),
+        onDone: (chains) => {
+            if (chains.length === 0) {
+                notify.warning("No chain to sync")
+            }
+        },
     })
 
     return (

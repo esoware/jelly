@@ -4,6 +4,7 @@ use jelly_core::{BuildError, BuildRequest, ChainAdapter, Transport};
 use jelly_net::{Endpoint, HttpConnector, NetError, Network, ProbeReport, WsConnector};
 
 use crate::adapter::SolanaAdapter;
+use crate::config::SolanaConfig;
 use crate::entry::SPEC;
 use crate::identity::SolanaIdentity;
 use crate::node::PooledNode;
@@ -15,16 +16,15 @@ pub async fn build(
     let pool = network.primary_pool(&SPEC, rpc_connector(network))?;
     let node = PooledNode::new(pool, Arc::clone(network.clock()));
 
-    let mut builder = SolanaAdapter::builder(
+    let adapter = SolanaAdapter::new(
         Arc::new(node),
         Arc::clone(&request.cursors),
         Arc::clone(network.clock()),
-    )
-    .tokens(request.custom_tokens(SPEC.chain));
-    if let Some(pushes) = network.ws_pool(SPEC.chain, || ws_connector(network))? {
-        builder = builder.pushes(pushes);
-    }
-    Ok(Arc::new(builder.build()))
+        request.custom_tokens(SPEC.chain),
+        network.ws_pool(SPEC.chain, || ws_connector(network))?,
+        SolanaConfig::default(),
+    );
+    Ok(Arc::new(adapter))
 }
 
 pub async fn probe(network: &Network, endpoint: &Endpoint) -> ProbeReport {

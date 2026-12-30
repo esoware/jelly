@@ -91,8 +91,8 @@ impl<'de> Deserialize<'de> for Amount {
 pub enum DecimalError {
     #[error("Enter a value.")]
     Empty,
-    #[error("Enter a digit at position {}.", position + 1)]
-    InvalidDigit { position: usize },
+    #[error("Enter a valid number.")]
+    InvalidDigit,
     #[error("Use only one decimal point.")]
     MultipleDecimalPoints,
     #[error("Enter digits on both sides of the decimal point.")]
@@ -153,10 +153,8 @@ fn scaled_units(text: &str, scale: usize) -> Result<u128, DecimalError> {
     if text.is_empty() {
         return Err(DecimalError::Empty);
     }
-    // Everything before the first invalid character is ASCII, so the byte offset is the position.
-    if let Some((position, _)) = text.char_indices().find(|&(_, c)| !c.is_ascii_digit() && c != '.')
-    {
-        return Err(DecimalError::InvalidDigit { position });
+    if !text.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.') {
+        return Err(DecimalError::InvalidDigit);
     }
     let (integer_part, fraction_part) = match text.split_once('.') {
         None => (text, ""),

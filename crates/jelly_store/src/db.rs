@@ -1,7 +1,7 @@
 //! Each read runs in a deferred transaction, so a history page and its group members see
 //! one snapshot.
 
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,10 +11,13 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use crate::error::StoreError;
-use crate::schema;
+use crate::{schema, token};
 
 pub(crate) const DB_FILE: &str = "jelly.sqlite";
 
+const LOCK_FILE: &str = "jelly.lock";
+/// From before the last migration, in case that one turns out to have written wrong data.
+pub(crate) const COPY_FILE: &str = "jelly.before-update.sqlite";
 const DAMAGED_PREFIX: &str = "jelly.damaged.";
 const DAMAGED_SUFFIX: &str = ".sqlite";
 
@@ -35,6 +38,7 @@ pub enum Recovered {
 pub(crate) struct ReadPool {
     idle: Mutex<Vec<Connection>>,
     path: PathBuf,
+    _lock: File,
 }
 
 impl ReadPool {
@@ -94,11 +98,23 @@ pub(crate) fn open(
 ) -> Result<(Connection, ReadPool, Recovered), StoreError> {
     fs::create_dir_all(directory)
         .map_err(|source| StoreError::Io { context: "creating the data directory", source })?;
+    // Two processes would each rewrite a vault from memory, and one could erase a key that the
+    // other just generated. A file system without locks gets none.
+    let lock = File::create(directory.join(LOCK_FILE))
+        .map_err(|source| StoreError::Io { context: "locking the data directory", source })?;
+    if matches!(lock.try_lock(), Err(TryLockError::WouldBlock)) {
+        return Err(StoreError::Busy);
+    }
     let path = directory.join(DB_FILE);
     // Read now so a broken clock fails the open, not the first write.
     let now_unix_secs = clock.now_secs()?;
 
-    let (mut writer, mut moved_to) = match open_checked(&path) {
+    let opened = match open_checked(&path) {
+        // The check also reports a page that it failed to read just once.
+        Err(StoreError::Corrupt) => open_checked(&path),
+        opened => opened,
+    };
+    let (mut writer, mut moved_to) = match opened {
         Ok(connection) => (connection, None),
         Err(StoreError::Corrupt) => {
             let moved_to = move_damaged_aside(&path, now_unix_secs)?;
@@ -111,7 +127,7 @@ pub(crate) fn open(
         }
         Err(other) => return Err(other),
     };
-    let (version, _) = schema::versions(&writer, schema::MIGRATIONS)?;
+    let (version, supported) = schema::versions(&writer, schema::MIGRATIONS)?;
     if version == 0 && moved_to.is_none() {
         moved_to = last_damaged(directory)?;
     }
@@ -119,11 +135,20 @@ pub(crate) fn open(
     for _ in 0..IDLE_READERS {
         idle.push(open_reader(&path)?);
     }
+    if (1..supported).contains(&version) {
+        let copy = directory.join(COPY_FILE);
+        let _ = fs::remove_file(&copy);
+        if let Err(error) = writer.execute("VACUUM INTO ?1", [copy.to_str()]) {
+            tracing::warn!(target: "jelly::store", %error, "no copy was kept from before an update");
+            let _ = fs::remove_file(&copy);
+        }
+    }
     // Outside the match, so a failed migration isn't taken for a damaged file. Last, because it
     // stamps the file, and a failure past the stamp would leave a rebuild unreported.
     schema::migrate(&mut writer, schema::MIGRATIONS)?;
+    token::adopt_listed(&writer)?;
     let recovered = moved_to.map_or(Recovered::No, |moved_to| Recovered::Rebuilt { moved_to });
-    Ok((writer, ReadPool { idle: Mutex::new(idle), path }, recovered))
+    Ok((writer, ReadPool { idle: Mutex::new(idle), path, _lock: lock }, recovered))
 }
 
 /// Every error path drops the connection so the caller can move the file aside.
@@ -193,6 +218,8 @@ fn open_writer(path: &Path) -> Result<Connection, StoreError> {
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "fullfsync", true)?;
     connection.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
+    // Otherwise a deleted wallet's addresses stay in the file until their pages are used again.
+    connection.pragma_update(None, "secure_delete", true)?;
     Ok(connection)
 }
 

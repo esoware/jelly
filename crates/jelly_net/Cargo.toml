@@ -16,11 +16,9 @@ test-util = ["jelly_core/test-util"]
 [dependencies]
 jelly_core = { workspace = true }
 
-arc-swap          = { workspace = true }
 async-trait       = { workspace = true }
 base64            = { workspace = true }
 futures-util      = { workspace = true }
-hex               = { workspace = true }
 hyper-util        = { workspace = true }
 parking_lot       = { workspace = true }
 percent-encoding  = { workspace = true }
@@ -37,6 +35,9 @@ tokio-tungstenite = { workspace = true }
 tracing           = { workspace = true }
 url               = { workspace = true }
 webpki-roots      = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = { workspace = true }
 
 [dev-dependencies]
 jelly_core = { workspace = true, features = ["test-util"] }

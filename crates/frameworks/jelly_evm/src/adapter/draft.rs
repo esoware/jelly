@@ -1,15 +1,13 @@
 use alloy::consensus::SignableTransaction as _;
 use alloy::primitives::{Address, U256};
-use jelly_core::{
-    AddressError, Amount, AssetId, ChainId, SendAmount, TxRequest, UnsignedTx, duration_millis,
-};
+use jelly_core::{AddressError, Amount, AssetId, ChainId, SendAmount, TxRequest, UnsignedTx};
 use tokio::join;
 
 use super::EvmAdapter;
 use crate::address;
 use crate::client::Preflight;
 use crate::error::EvmError;
-use crate::fee::{FeeMarket, FeePair, GasLimit, GasSource, Overrides};
+use crate::fee::{FeeMarket, FeePair, GasLimit, GasSource, Overrides, StackFees};
 use crate::ledger::{Outgoing, Tracked};
 use crate::payload::{self, Shape};
 use crate::rpc::CallObject;
@@ -30,6 +28,8 @@ pub(super) struct Draft {
     pub(super) at_most: Option<Amount>,
     pub(super) overrides: Overrides,
     pub(super) is_cancel: bool,
+    /// For a replacement whose own estimate reverts.
+    pub(super) original_gas_limit: Option<u64>,
 }
 
 impl Draft {
@@ -47,6 +47,7 @@ impl Draft {
             at_most: None,
             overrides: Overrides::of(request)?,
             is_cancel: false,
+            original_gas_limit: None,
         })
     }
 }
@@ -68,23 +69,46 @@ impl EvmAdapter {
         let from = self.sender(draft.from_address_id)?;
         let to = draft.to.map_err(EvmError::InvalidAddress)?;
         let token = draft.token;
+        if let Some(token) = token {
+            // The data would call the token's contract instead of paying `to`.
+            if overrides.calldata.is_some() {
+                return Err(EvmError::DataWithToken { chain: self.params.chain });
+            }
+            if token.address() == to {
+                return Err(EvmError::OwnContract);
+            }
+            if token.is_custom() && draft.original_gas_limit.is_none() {
+                let facts = self.client.token_facts(token.address()).await?;
+                if facts.is_none_or(|facts| facts.decimals != token.decimals()) {
+                    return Err(EvmError::Rescaled);
+                }
+            }
+        }
+        let (read, market) = self.preflight(from, token, overrides.pins_the_fee()).await?;
 
-        // Nothing may stand in the way of a cancel, which only lowers what the sends take.
-        let has_outgoing =
-            !draft.is_cancel && self.ledger.lock().has_sends_besides(from, overrides.nonce);
-        let (read, market) =
-            self.preflight(from, token, overrides.pins_the_fee(), has_outgoing).await?;
-
-        let ttl_millis = duration_millis(self.config.reservation_ttl);
-        let (nonce, replaces, outgoing) = {
-            let mut ledger = self.ledger.lock();
-            ledger.expire_held(self.clock.elapsed_millis(), ttl_millis);
+        let (nonce, missing_nonce, replaces, outgoing, waits_for) = {
+            let ledger = self.ledger.lock();
+            let mined_nonce = read.mined_nonce;
             let nonce = overrides.nonce.unwrap_or_else(|| ledger.next_nonce(from, read.nonce));
-            let outgoing = match read.mined_nonce {
-                Some(mined_nonce) => ledger.outgoing(from, draft.asset, mined_nonce, nonce)?,
-                None => Outgoing::default(),
+            let first_free = ledger.next_nonce(from, mined_nonce);
+            let missing_nonce =
+                (overrides.nonce.is_none() && first_free < nonce).then_some(first_free);
+            // Nothing may stand in the way of a cancel, which only lowers what the sends take.
+            let outgoing = if draft.is_cancel {
+                Outgoing::default()
+            } else {
+                ledger.outgoing(from, draft.asset, mined_nonce, read.nonce, nonce)?
             };
-            (nonce, ledger.replacement_floor(from, nonce)?, outgoing)
+            let replaces = ledger.replacement_floor(from, nonce)?;
+            // The node asked can trail the one that gave the receipt of another send at this nonce.
+            let has_landed = ledger
+                .outbound(from, None)
+                .any(|(entry, _)| entry.nonce == nonce && entry.landing.is_some());
+            if replaces.is_some() && (nonce < mined_nonce || has_landed) {
+                return Err(EvmError::NonceUsed { nonce });
+            }
+            let waits_for = replaces.and_then(|_| ledger.waits_for(from, nonce, mined_nonce));
+            (nonce, missing_nonce, replaces, outgoing, waits_for)
         };
         let native_wei = read.native_balance_wei.saturating_sub(outgoing.native_wei);
         let holding = read.token.map(|holding| TokenHolding {
@@ -113,27 +137,24 @@ impl EvmAdapter {
         };
         // An estimate of a transfer the balance can't cover only says that it fails.
         if overrides.gas_limit.is_none()
-            && calldata.is_none()
             && let Some(holding) = holding
         {
             send::check_token_funding(draft.asset, provisional, holding)?;
         }
         let shape = Shape::of(token, to, provisional, calldata.as_ref());
-        let gas = self.gas_limit(overrides, from, &shape, native_wei).await?;
+        let (gas, gas_warning) = self.gas_limit(draft, from, &shape, native_wei).await?;
         // The provisional amount is never below the real one, so the sized
         // transaction is never shorter and its L1 fee is an upper bound.
-        let data_fee_wei = if self.params.has_l1_data_fee {
+        let stack_fees = if self.params.has_l1_data_fee {
             let sized = payload::transaction(self.params, nonce, gas.limit(), pair, &shape);
-            self.client.l1_fee_upper_bound(sized.payload_len_for_signature()).await?
+            self.client.stack_fees(sized.payload_len_for_signature(), gas).await?
         } else {
-            0
+            StackFees::default()
         };
-        let native_wei = native_wei.saturating_sub(data_fee_wei.saturating_mul(outgoing.sends));
+        let native_wei =
+            native_wei.saturating_sub(stack_fees.max_wei()?.saturating_mul(outgoing.sends));
 
-        // Calldata replaces the transfer, so no known amount moves.
-        let is_call = calldata.is_some();
         let amount = match draft.amount {
-            _ if is_call => Amount::ZERO,
             SendAmount::Max => {
                 let everything = send::send_max_amount(
                     draft.asset,
@@ -141,7 +162,7 @@ impl EvmAdapter {
                     holding,
                     pair,
                     gas.limit(),
-                    data_fee_wei,
+                    stack_fees,
                 )?;
                 draft.at_most.map_or(everything, |at_most| everything.min(at_most))
             }
@@ -155,18 +176,21 @@ impl EvmAdapter {
             asset: draft.asset,
             token: holding,
             amount,
-            should_send_max: draft.amount == SendAmount::Max && !is_call,
+            should_send_max: draft.amount == SendAmount::Max,
             reduced_from: draft.at_most.filter(|at_most| amount < *at_most),
             nonce,
             is_nonce_pinned: overrides.nonce.is_some(),
+            missing_nonce,
+            waits_for,
             market,
             fee: pair,
             gas,
+            gas_warning,
             calldata,
             native_balance_wei: native_wei,
             replaces,
             is_cancel: draft.is_cancel,
-            data_fee_wei,
+            stack_fees,
         })
     }
 
@@ -178,11 +202,10 @@ impl EvmAdapter {
         from: Address,
         token: Option<TokenMeta>,
         is_fee_pinned: bool,
-        should_count_mined: bool,
     ) -> Result<(Preflight, Option<FeeMarket>), EvmError> {
         let blocks = self.params.fee_history_blocks;
         if !is_fee_pinned {
-            let read = self.client.preflight(from, token, Some(blocks), should_count_mined).await?;
+            let read = self.client.preflight(from, token, Some(blocks)).await?;
             let market = read
                 .fees
                 .as_ref()
@@ -190,10 +213,8 @@ impl EvmAdapter {
                 .transpose()?;
             return Ok((read, market));
         }
-        let (read, history) = join!(
-            self.client.preflight(from, token, None, should_count_mined),
-            self.client.fee_history(blocks)
-        );
+        let (read, history) =
+            join!(self.client.preflight(from, token, None), self.client.fee_history(blocks));
         let market = history.and_then(|history| FeeMarket::from_history(&history, self.params));
         if let Err(error) = &market {
             tracing::warn!(
@@ -209,36 +230,44 @@ impl EvmAdapter {
     /// transfer larger than the sender holds.
     async fn gas_limit(
         &self,
-        overrides: &Overrides,
+        draft: &Draft,
         from: Address,
         shape: &Shape,
         native_balance_wei: u128,
-    ) -> Result<GasLimit, EvmError> {
-        if let Some(limit) = overrides.gas_limit {
-            return GasLimit::new(limit, GasSource::UserOverride, self.params);
-        }
+    ) -> Result<(GasLimit, Option<String>), EvmError> {
         let call = CallObject {
             from: Some(from),
             to: shape.to,
             value: (shape.value > 0).then(|| U256::from(shape.value.min(native_balance_wei))),
             input: shape.input.clone(),
         };
-        let estimate = self.client.estimate_gas(&call).await.map_err(|error| {
-            if matches!(error, EvmError::Reverted { .. }) { EvmError::WouldFail } else { error }
-        })?;
-        GasLimit::estimated(estimate, self.params)
+        let by_hand = draft.overrides.gas_limit;
+        let estimate = self.client.estimate_gas(&call).await;
+        let warning = match (by_hand, &estimate) {
+            (Some(limit), Ok(needed)) if limit < *needed => Some(format!(
+                "The network expects this to need {needed} gas. With a limit of {limit}, it is likely to fail and still cost its fee."
+            )),
+            (_, Err(EvmError::Reverted { .. })) => Some(String::from(
+                "The network expects this transaction to fail. It would still cost its fee.",
+            )),
+            _ => None,
+        };
+        let gas = match (by_hand, estimate) {
+            (Some(limit), _) => GasLimit::new(limit, GasSource::UserOverride, self.params),
+            (None, Err(EvmError::Reverted { .. })) => {
+                let limit = draft.original_gas_limit.ok_or(EvmError::WouldFail)?;
+                GasLimit::new(limit, GasSource::Estimated, self.params)
+            }
+            (None, estimate) => GasLimit::estimated(estimate?, draft.token.is_some(), self.params),
+        }?;
+        Ok((gas, warning))
     }
 
     pub(super) async fn prepare(&self, draft: &Draft) -> Result<UnsignedTx, EvmError> {
         let _building = self.building.lock().await;
         let plan = self.resolve(draft).await?;
         let unsigned = send::build(&plan, &self.tokens)?;
-        self.ledger.lock().hold(Tracked::held(
-            plan.intent(),
-            plan.nonce,
-            plan.fee,
-            self.clock.elapsed_millis(),
-        ));
+        self.ledger.lock().hold(Tracked::held(plan.intent(), plan.nonce, plan.fee));
         Ok(unsigned)
     }
 }

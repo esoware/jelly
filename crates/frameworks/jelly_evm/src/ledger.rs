@@ -1,8 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::mem;
+use std::collections::BTreeMap;
 
 use alloy::primitives::{Address, B256, Bytes};
-use jelly_core::{Amount, AssetId, RetryPolicy};
+use jelly_core::{Amount, AssetId};
 
 use crate::error::EvmError;
 use crate::fee::FeePair;
@@ -10,12 +9,10 @@ use crate::payload::Intent;
 use crate::rpc::{Landing, Receipt};
 use crate::sign::Envelope;
 
-const TARGET: &str = "jelly::evm::ledger";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum State {
     /// Never stored, because a held slot means nothing after a restart.
-    Held { since_millis: u64 },
+    Held,
     Signed {
         envelope: Envelope,
         /// Times the bytes went out, or may have.
@@ -45,7 +42,7 @@ pub(crate) struct Tracked {
 }
 
 impl Tracked {
-    pub(crate) const fn held(intent: Intent, nonce: u64, fee: FeePair, now_millis: u64) -> Self {
+    pub(crate) const fn held(intent: Intent, nonce: u64, fee: FeePair) -> Self {
         let Intent { from, asset, to, amount, is_send_max } = intent;
         Self {
             from,
@@ -58,7 +55,7 @@ impl Tracked {
             calldata: None,
             signed_unix_secs: None,
             unmined_height: None,
-            state: State::Held { since_millis: now_millis },
+            state: State::Held,
             landing: None,
         }
     }
@@ -72,19 +69,19 @@ impl Tracked {
         envelope: Envelope,
     ) -> Self {
         let state = State::Signed { envelope, attempts: 0 };
-        Self { calldata, signed_unix_secs, state, ..Self::held(intent, nonce, fee, 0) }
+        Self { calldata, signed_unix_secs, state, ..Self::held(intent, nonce, fee) }
     }
 
     pub(crate) const fn txid(&self) -> Option<B256> {
         match self.state {
-            State::Held { .. } => None,
+            State::Held => None,
             State::Signed { ref envelope, .. } => Some(envelope.txid),
         }
     }
 
     pub(crate) const fn sent(&self) -> Option<&Envelope> {
         match self.state {
-            State::Held { .. } | State::Signed { attempts: 0, .. } => None,
+            State::Held | State::Signed { attempts: 0, .. } => None,
             State::Signed { ref envelope, .. } => Some(envelope),
         }
     }
@@ -133,7 +130,7 @@ pub(crate) struct Outgoing {
 pub(crate) struct Restored {
     pub(crate) entries: Vec<Tracked>,
     pub(crate) settled: Vec<Settled>,
-    pub(crate) gaps: Vec<(Address, u64)>,
+    pub(crate) settled_to: Vec<(Address, u64)>,
 }
 
 /// A sent slot stays held until a receipt or a definite refusal settles it, because a
@@ -142,71 +139,62 @@ pub(crate) struct Restored {
 pub(crate) struct Ledger {
     entries: Vec<Tracked>,
     settled: Vec<Settled>,
-    /// Released slots below one the same sender still holds. A send above a missing
-    /// nonce never gets mined, so the next build fills these first.
-    given_back: Vec<(Address, u64)>,
-    /// Slots below a stored send that nothing sent held. Another wallet may have filled one
-    /// since, so only a node that counts up to it makes it a gap.
-    restored_gaps: Vec<(Address, u64)>,
     /// The nonce after each sender's highest settled one, which a node that trails the chain
-    /// still counts as free. Never stored, so a restart clears one a deep reorg made wrong.
+    /// still counts as free.
     settled_to: BTreeMap<Address, u64>,
 }
 
 impl Ledger {
     pub(crate) const fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-            settled: Vec::new(),
-            given_back: Vec::new(),
-            restored_gaps: Vec::new(),
-            settled_to: BTreeMap::new(),
-        }
+        Self { entries: Vec::new(), settled: Vec::new(), settled_to: BTreeMap::new() }
     }
 
     pub(crate) const fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// The node's pending count misses slots held here but unsent. Only a slot this
-    /// ledger released or stored as open counts as a gap, because a node that trails the
-    /// chain reports a count below nonces already mined.
+    /// Fills a hole below the sends it holds, whoever left it, because none of them is mined
+    /// before that.
     pub(crate) fn next_nonce(&self, from: Address, node_pending: u64) -> u64 {
-        let holds = |nonce: u64| self.entries.iter().any(|entry| entry.holds(from, nonce));
-        let unused = self.settled_to.get(&from).copied().unwrap_or(0).max(node_pending);
-        let past_held = self
-            .entries
-            .iter()
-            .filter(|entry| entry.from == from)
-            .map(|entry| entry.nonce.saturating_add(1))
-            .max()
-            .unwrap_or(0);
-        let first_free = (unused..=past_held).find(|&nonce| !holds(nonce));
-        let restored = self.restored_gaps.iter().filter(|&&(_, gap)| first_free == Some(gap));
-        self.given_back
-            .iter()
-            .chain(restored)
-            .filter(|&&(sender, gap)| sender == from && gap >= unused && !holds(gap))
-            .map(|&(_, gap)| gap)
-            .fold(unused.max(past_held), u64::min)
+        (self.settled_to(from).max(node_pending)..=u64::MAX)
+            .find(|&nonce| !self.entries.iter().any(|entry| entry.holds(from, nonce)))
+            .unwrap_or(u64::MAX)
     }
 
-    pub(crate) fn has_sends_besides(&self, from: Address, nonce: Option<u64>) -> bool {
-        self.outbound(from, None).any(|(entry, _)| Some(entry.nonce) != nonce)
+    pub(crate) fn settled_to(&self, from: Address) -> u64 {
+        self.settled_to.get(&from).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn waits_for(&self, from: Address, nonce: u64, mined_nonce: u64) -> Option<u64> {
+        self.outbound(from, None)
+            .filter(|(entry, _)| {
+                (mined_nonce..nonce).contains(&entry.nonce) && entry.landing.is_none()
+            })
+            .map(|(entry, _)| entry.nonce)
+            .min()
     }
 
     /// The balance already reflects the sends below `mined_nonce`. Only one transaction can take
     /// a nonce, so each nonce counts for the dearest of its sends.
+    ///
+    /// One above both `nonce` and the first nonce that nothing fills can't be mined, so it takes
+    /// nothing.
     pub(crate) fn outgoing(
         &self,
         from: Address,
         asset: AssetId,
         mined_nonce: u64,
-        replaced_nonce: u64,
+        node_pending: u64,
+        nonce: u64,
     ) -> Result<Outgoing, EvmError> {
+        let mut hole = self.next_nonce(from, node_pending);
+        if hole == nonce {
+            hole = self.next_nonce(from, nonce.saturating_add(1));
+        }
+        let reachable = mined_nonce..=hole.max(nonce);
         let mut by_nonce: BTreeMap<u64, (u128, u128)> = BTreeMap::new();
         for (entry, envelope) in self.outbound(from, None) {
-            if entry.nonce < mined_nonce || entry.nonce == replaced_nonce {
+            if !reachable.contains(&entry.nonce) || entry.nonce == nonce {
                 continue;
             }
             let is_payment = entry.calldata.is_none() && entry.to != from;
@@ -246,8 +234,6 @@ impl Ledger {
     }
 
     pub(crate) fn hold(&mut self, entry: Tracked) {
-        self.given_back.retain(|&slot| slot != (entry.from, entry.nonce));
-        self.restored_gaps.retain(|&slot| slot != (entry.from, entry.nonce));
         self.entries.push(entry);
     }
 
@@ -285,32 +271,26 @@ impl Ledger {
     }
 
     pub(crate) fn release_held(&mut self, from: Address, nonce: u64) {
-        let before = self.entries.len();
         self.entries.retain(|entry| entry.is_sent() || !entry.holds(from, nonce));
-        if self.entries.len() < before {
-            self.give_back(from, nonce);
-        }
     }
 
-    /// A refusal speaks for one attempt. Geth refuses a transaction already mined as "nonce
-    /// too low", so it proves nothing about the others.
-    pub(crate) fn release_refused(&mut self, txid: B256, retry: RetryPolicy) -> bool {
+    /// For an attempt that left the send in no mempool, which proves nothing about the others.
+    pub(crate) fn release_only_attempt(&mut self, txid: B256) -> bool {
         let is_only_attempt = self
             .entry(txid)
             .is_some_and(|entry| matches!(entry.state, State::Signed { attempts: 1, .. }));
-        is_only_attempt && retry.proves_absent() && self.release(txid)
+        is_only_attempt && self.release(txid)
     }
 
     pub(crate) fn release(&mut self, txid: B256) -> bool {
         let Some(index) = self.entries.iter().position(|entry| entry.txid() == Some(txid)) else {
             return false;
         };
-        let released = self.entries.remove(index);
-        self.give_back(released.from, released.nonce);
+        self.entries.remove(index);
         true
     }
 
-    /// The nonce is spent with or without `receipt`, so the slot isn't given back.
+    /// The nonce is spent with or without `receipt`.
     pub(crate) fn retire(
         &mut self,
         txid: B256,
@@ -366,44 +346,9 @@ impl Ledger {
         self.settled.len() < before
     }
 
-    fn give_back(&mut self, from: Address, nonce: u64) {
-        let slot = (from, nonce);
-        let is_still_held = self.entries.iter().any(|entry| (entry.from, entry.nonce) == slot);
-        if !is_still_held && !self.given_back.contains(&slot) {
-            self.given_back.push(slot);
-        }
-        let entries = &self.entries;
-        self.given_back.retain(|&(sender, gap)| {
-            entries.iter().any(|entry| entry.from == sender && entry.nonce > gap)
-        });
-    }
-
-    pub(crate) fn expire_held(&mut self, now_millis: u64, ttl_millis: u64) {
-        let (kept, expired): (Vec<Tracked>, Vec<Tracked>) =
-            mem::take(&mut self.entries).into_iter().partition(|entry| match entry.state {
-                State::Held { since_millis } => {
-                    now_millis.saturating_sub(since_millis) < ttl_millis
-                }
-                State::Signed { .. } => true,
-            });
-        self.entries = kept;
-        for entry in &expired {
-            self.give_back(entry.from, entry.nonce);
-        }
-        if !expired.is_empty() {
-            tracing::debug!(
-                target: TARGET,
-                dropped = expired.len(),
-                "released nonce slots no send claimed"
-            );
-        }
-    }
-
     pub(crate) fn retain_senders(&mut self, senders: &[Address]) {
         self.entries.retain(|entry| senders.contains(&entry.from));
         self.settled.retain(|entry| senders.contains(&entry.tracked.from));
-        self.given_back.retain(|(sender, _)| senders.contains(sender));
-        self.restored_gaps.retain(|(sender, _)| senders.contains(sender));
         self.settled_to.retain(|sender, _| senders.contains(sender));
     }
 
@@ -414,6 +359,16 @@ impl Ledger {
                 entry.sent().map(|envelope| InFlight { txid: envelope.txid, from: entry.from })
             })
             .collect()
+    }
+
+    pub(crate) fn has_fresh_send(&self, now_unix_secs: i64) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.is_sent()
+                && entry.landing.is_none()
+                && entry
+                    .signed_unix_secs
+                    .is_some_and(|signed| (0..12).contains(&now_unix_secs.saturating_sub(signed)))
+        })
     }
 
     pub(crate) fn was_sent(&self, txid: B256) -> bool {
@@ -458,37 +413,18 @@ impl Ledger {
                 {
                     Some((entry, envelope))
                 }
-                State::Held { .. } | State::Signed { .. } => None,
+                State::Held | State::Signed { .. } => None,
             }
         })
     }
 
-    /// A build that holds a nonce is gone after a restart, so that nonce counts as a gap.
-    pub(crate) fn gaps_below_outbound(
-        &self,
-        from: Address,
-        reserving: Option<B256>,
-    ) -> Vec<(Address, u64)> {
-        let filled: BTreeSet<u64> =
-            self.outbound(from, reserving).map(|(entry, _)| entry.nonce).collect();
-        let Some(&highest) = filled.last() else { return Vec::new() };
-        let held = self.entries.iter().map(|entry| (entry.from, entry.nonce));
-        let gaps: BTreeSet<(Address, u64)> = held
-            .chain(self.given_back.iter().chain(&self.restored_gaps).copied())
-            .filter(|&(sender, nonce)| {
-                sender == from && nonce < highest && !filled.contains(&nonce)
-            })
-            .collect();
-        gaps.into_iter().collect()
-    }
-
-    pub(crate) fn restore(&mut self, Restored { entries, settled, gaps }: Restored) {
+    pub(crate) fn restore(&mut self, Restored { entries, settled, settled_to }: Restored) {
+        self.settled_to.extend(settled_to);
         for entry in settled {
             if !self.settled.iter().any(|known| known.txid == entry.txid) {
                 self.settle(entry);
             }
         }
-        self.restored_gaps.extend(gaps);
         for entry in entries {
             if self.entries.iter().any(|known| known.txid() == entry.txid()) {
                 continue;
@@ -547,6 +483,30 @@ mod tests {
         assert_eq!(ledger.next_nonce(owner, 20), 20, "a node that moved on wins");
     }
 
+    /// The table of `MetaMask`'s nonce tracker.
+    #[test]
+    fn the_next_nonce_is_the_first_one_from_the_count_on_that_no_send_holds() {
+        let owner = address(1);
+        for (held_nonces, settled_to, count, next) in [
+            (3..=31, 0, 3, 32),
+            (6..=8, 0, 6, 9),
+            (0..=1, 0, 5, 5),
+            (0..=4, 0, 3, 5),
+            (64..=73, 0, 64, 74),
+            (5..=9, 0, 0, 0),
+            (100..=100, 10, 50, 50),
+            (12..=14, 12, 7, 15),
+        ] {
+            let mut ledger = Ledger::new();
+            ledger.settled_to.insert(owner, settled_to);
+            for nonce in held_nonces.clone() {
+                ledger.hold(held(owner, nonce, 1_000));
+            }
+            assert_eq!(ledger.next_nonce(owner, count), next, "{held_nonces:?} at {count}");
+        }
+        assert_eq!(Ledger::new().next_nonce(owner, 0), 0);
+    }
+
     #[test]
     fn a_slot_given_back_below_a_held_one_is_filled_first() {
         let mut ledger = Ledger::new();
@@ -554,7 +514,7 @@ mod tests {
         for nonce in [5, 6, 7] {
             ledger.hold(held(owner, nonce, 1_000));
         }
-        assert_eq!(ledger.next_nonce(owner, 2), 8, "a node that trails the chain leaves no gap");
+        assert_eq!(ledger.next_nonce(owner, 2), 2, "none of the three is mined before it");
 
         ledger.release_held(owner, 6);
         assert_eq!(ledger.len(), 2);
@@ -587,7 +547,7 @@ mod tests {
         let owner = address(1);
         for (cap, tip) in [(2_000, 10), (1_000, 500)] {
             let fee = FeePair::new(cap, tip).expect("a pair");
-            ledger.hold(Tracked::held(payment(owner, owner), 5, fee, 0));
+            ledger.hold(Tracked::held(payment(owner, owner), 5, fee));
         }
 
         let floor = ledger.replacement_floor(owner, 5).expect("a floor").expect("occupied");
@@ -626,51 +586,23 @@ mod tests {
     }
 
     #[test]
-    fn only_a_refusal_proving_the_send_is_in_no_mempool_releases_a_sent_slot() {
-        let txid = txid_of(4);
-        let mut ledger = sent_ledger(4);
-        assert_eq!(ledger.watching().len(), 1);
-        for retry in [RetryPolicy::AlreadyLanded, RetryPolicy::TryAnotherEndpoint] {
-            assert!(!ledger.release_refused(txid, retry), "{retry:?}");
-            assert_eq!(ledger.len(), 1);
-        }
-        for retry in [RetryPolicy::DidNotLand, RetryPolicy::FinalEverywhere] {
-            let mut ledger = sent_ledger(4);
-            assert!(ledger.release_refused(txid, retry), "{retry:?}");
-            assert_eq!(ledger.len(), 0, "{retry:?}");
-        }
-    }
-
-    #[test]
-    fn a_signed_unsent_slot_does_not_expire_or_become_available_to_another_build() {
+    fn a_signed_unsent_slot_does_not_become_available_to_another_build() {
         let mut ledger = Ledger::new();
         let owner = address(1);
-        let txid = txid_of(3);
         ledger.record_signed(signed(owner, 5, 1_000, 3));
-
-        ledger.expire_held(2_000, 1_000);
-        assert_eq!(ledger.len(), 1, "a signed slot outlives the timeout");
         assert_eq!(ledger.next_nonce(owner, 5), 6);
-        ledger.mark_sent(txid);
-        assert_eq!(ledger.watching(), vec![InFlight { txid, from: owner }]);
+        ledger.mark_sent(txid_of(3));
+        assert_eq!(ledger.watching(), vec![InFlight { txid: txid_of(3), from: owner }]);
     }
 
     #[test]
-    fn a_held_slot_expires_and_a_sent_one_does_not() {
-        let mut ledger = Ledger::new();
-        let owner = address(1);
-        ledger.hold(held(owner, 5, 1_000));
-        let txid = txid_of(1);
-        ledger.record_signed(signed(owner, 6, 1_000, 1));
-        ledger.mark_sent(txid);
-
-        ledger.expire_held(500, 1_000);
-        assert_eq!(ledger.len(), 2, "inside the window nothing goes");
-        ledger.expire_held(2_000, 1_000);
-        assert_eq!(ledger.len(), 1);
-        assert_eq!(ledger.next_nonce(owner, 0), 5, "the expired slot is a gap below the sent one");
-        ledger.hold(held(owner, 5, 1_000));
-        assert_eq!(ledger.next_nonce(owner, 0), 7, "the sent slot still holds its nonce");
+    fn a_slot_is_released_only_after_a_single_attempt() {
+        let txid = txid_of(4);
+        assert!(sent_ledger(4).release_only_attempt(txid));
+        let mut sent_twice = sent_ledger(4);
+        sent_twice.mark_sent(txid);
+        assert!(!sent_twice.release_only_attempt(txid), "the first one may have landed");
+        assert_eq!(sent_twice.watching().len(), 1);
     }
 
     #[test]

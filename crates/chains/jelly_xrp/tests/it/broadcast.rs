@@ -48,3 +48,23 @@ async fn bug_a_broadcast_stopped_by_a_failed_write_stops_blocking_the_account() 
          {error:?}, but building it again failed with {next:?}"
     );
 }
+
+#[tokio::test]
+async fn a_payment_no_endpoint_was_offered_is_dropped_and_never_sent() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    node.state.lock().is_unreachable = true;
+    let refused = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(refused, ChainError::EndpointsDown { .. }), "{refused:?}");
+    node.state.lock().is_unreachable = false;
+    let restarted = node.adapter().await;
+    for adapter in [&adapter, &restarted] {
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        assert!(sink.detected().is_empty());
+        adapter.build_tx(&request()).await.unwrap();
+    }
+    assert!(node.state.lock().submissions.is_empty());
+}

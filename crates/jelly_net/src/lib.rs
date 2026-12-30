@@ -33,14 +33,14 @@ pub use crate::health::HealthEntry;
 pub use crate::health::{HealthClass, HealthTracker};
 pub use crate::http::{HttpClient, HttpConnector, HttpEndpoint, HttpRequest, HttpResponse};
 pub use crate::jsonrpc::{
-    JsonRpcBatch, JsonRpcError, JsonRpcRequest, JsonRpcResponse, json_rpc_decode, json_rpc_outcome,
-    unparsed,
+    JsonRpcBatch, JsonRpcError, JsonRpcRequest, JsonRpcResponse, json_rpc_decode, unparsed,
 };
 pub use crate::link::PublicLink;
 pub use crate::network::{Network, PreparedProxy};
 pub use crate::pacer::PacerPolicy;
 pub use crate::pool::{BestAnswer, Outcome, Pool, Standing, TimeoutPolicy};
 pub use crate::probe::{ProbeFailure, ProbeReport, probe, probe_reachable};
+pub use crate::proxy::{RouteKind, SystemRoute};
 pub use crate::registry::{EndpointRegistry, EndpointStatus};
 pub use crate::retry_after::RetryAfter;
 pub use crate::runtime::NetRuntime;

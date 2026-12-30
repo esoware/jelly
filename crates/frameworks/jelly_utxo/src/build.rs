@@ -4,12 +4,12 @@ use bitcoin::{Script, ScriptBuf, Transaction, TxIn, TxOut, Witness};
 use jelly_core::{FeeRate, SendAmount};
 
 use crate::error::UtxoError;
+use crate::fee;
 use crate::params::UtxoParams;
 use crate::payload::{Intent, UtxoPayload};
 use crate::script::SpendableScript;
 use crate::select::{LeftOut, SelectionRequest, select_coins};
 use crate::utxo::{Utxo, tx_out};
-use crate::{fee, weight};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Source<'a> {
@@ -56,7 +56,6 @@ pub(crate) fn build_tx(
     request: &BuildRequest<'_>,
 ) -> Result<BuiltTx, UtxoError> {
     fee::check_relay_floor(params, request.fee_rate, request.relay_floor)?;
-    let change = &request.sources[0];
 
     if let SendAmount::Exact { value } = request.amount {
         let dust = params.dust_threshold(request.to_script);
@@ -65,12 +64,6 @@ pub(crate) fn build_tx(
         }
     }
 
-    let selectable: Vec<Utxo> = request
-        .coins
-        .iter()
-        .filter(|coin| coin.is_selectable(params, request.tip_height))
-        .cloned()
-        .collect();
     let selection = select_coins(
         params,
         &SelectionRequest {
@@ -78,25 +71,28 @@ pub(crate) fn build_tx(
             fee_rate: request.fee_rate,
             long_term_fee_rate: params.long_term_fee_rate,
             recipient_script_pubkey: request.to_script,
-            change_script: change.script,
+            change_script: request.sources[0].script,
+            tip_height: request.tip_height,
         },
-        &selectable,
+        request.coins,
     )?;
 
     let mut outputs = vec![tx_out(selection.recipient_value, request.to_script.to_owned())?];
+    let mut sources = request.sources.clone();
     if let Some(value) = selection.change {
-        outputs.push(tx_out(value, change.script.script_pubkey().to_owned())?);
+        let script_pubkey = selection.inputs[0].script_pubkey();
+        outputs.push(tx_out(value, script_pubkey.to_owned())?);
+        // The review tells the change apart by the first source.
+        sources.sort_by_key(|source| source.script.script_pubkey() != script_pubkey);
     }
 
     let tx = assemble(params, &selection.inputs, outputs, request.tip_height)?;
-    weight::check_standard_weight(selection.weight, selection.inputs.len())?;
-    fee::check_fee_ceiling(params, selection.fee)?;
-
     let payload = UtxoPayload::assemble(
+        params,
         tx,
         &selection.inputs,
-        &Intent {
-            sources: participants(&request.sources, &selection.inputs, selection.change.is_some()),
+        Intent {
+            sources: participants(&sources, &selection.inputs, selection.change.is_some()),
             to: request.to.to_owned(),
             donated: selection.donated,
             replaces: None,

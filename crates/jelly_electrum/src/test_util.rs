@@ -11,19 +11,18 @@ use jelly_core::EndpointLabel;
 use jelly_net::{Connect, Endpoint, Identity, NetError, Socket, WsSockets};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, duplex};
 use tokio::task::JoinSet;
 
 use crate::chain::ElectrumChain;
 use crate::client::ElectrumClient;
 use crate::error::ElectrumError;
-use crate::frame::{LineReader, encode_line};
+use crate::frame::{TERMINATOR, encode_line};
 use crate::method::Method;
 use crate::script_hash::ElectrumScriptHash;
 
 const DEFAULT_SERVER_VERSION: &str = r#"["Fulcrum 1.12.0","1.6"]"#;
 const DEFAULT_PIPE_CAPACITY_BYTES: usize = 65_536;
-const READ_CHUNK_BYTES: usize = 4096;
 
 pub fn bitcoin_genesis() -> BlockHash {
     genesis_block(Network::Bitcoin).block_hash()
@@ -61,12 +60,23 @@ fn foreign_header() -> block::Header {
     header
 }
 
+/// The key of [`Answer::Keyed`] for any other first parameter.
+pub const ANYTHING_ELSE: &str = "*";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Result(String),
     Each(Vec<String>),
     Keyed(BTreeMap<String, String>),
-    Error { code: i64, message: String },
+    Error {
+        code: i64,
+        message: String,
+    },
+    /// One error with a null id for the whole line, as Fulcrum sends to a batch past its limits.
+    Unnamed {
+        code: i64,
+        message: String,
+    },
     Deferred(String),
     Silence,
     HangUp,
@@ -106,7 +116,7 @@ impl FakeElectrum {
     pub fn new() -> Self {
         let standing_answers = HashMap::from([
             (Method::ServerVersion, Answer::Result(DEFAULT_SERVER_VERSION.to_owned())),
-            (Method::ServerFeatures, Answer::Result("{}".to_owned())),
+            (Method::Ping, Answer::Result("null".to_owned())),
             (Method::BlockHeader, Answer::Result(format!("\"{}\"", bitcoin_genesis_header()))),
         ]);
         Self {
@@ -144,10 +154,6 @@ impl FakeElectrum {
     pub fn serves_bitcoin(&self) {
         let header = bitcoin_genesis_header();
         self.on(Method::BlockHeader, Answer::Result(format!("\"{header}\"")));
-        self.always(
-            Method::ServerFeatures,
-            Answer::Result(format!(r#"{{"genesis_hash":"{}"}}"#, bitcoin_genesis())),
-        );
     }
 
     pub fn push_notification(&self, method: Method, params: &str) {
@@ -251,6 +257,9 @@ impl FakeElectrum {
         if answer == Answer::HangUp {
             return Reply::HangUp;
         }
+        if let Answer::Unnamed { code, ref message } = answer {
+            return Reply::Now(failure(None, code, message));
+        }
         let is_deferred = matches!(answer, Answer::Deferred(_));
         let Some(elements) = elements(&ids, &keys, &answer) else {
             return Reply::Nothing;
@@ -317,7 +326,7 @@ enum Reply {
 
 fn elements(ids: &[u64], keys: &[Option<String>], answer: &Answer) -> Option<Vec<(u64, String)>> {
     match *answer {
-        Answer::Silence | Answer::HangUp => None,
+        Answer::Silence | Answer::HangUp | Answer::Unnamed { .. } => None,
         Answer::Result(ref json) | Answer::Deferred(ref json) => {
             Some(ids.iter().map(|id| (*id, success(*id, json))).collect())
         }
@@ -328,13 +337,13 @@ fn elements(ids: &[u64], keys: &[Option<String>], answer: &Answer) -> Option<Vec
             ids.iter()
                 .zip(keys)
                 .filter_map(|(id, key)| {
-                    let json = by_key.get(key.as_ref()?)?;
+                    let json = by_key.get(key.as_ref()?).or_else(|| by_key.get(ANYTHING_ELSE))?;
                     Some((*id, success(*id, json)))
                 })
                 .collect(),
         ),
         Answer::Error { code, ref message } => {
-            Some(ids.iter().map(|id| (*id, failure(*id, code, message))).collect())
+            Some(ids.iter().map(|id| (*id, failure(Some(*id), code, message))).collect())
         }
     }
 }
@@ -348,7 +357,7 @@ fn within_max_send(elements: Vec<(u64, String)>, max_send_bytes: usize) -> Vec<S
             if sent_bytes <= max_send_bytes {
                 return text;
             }
-            failure(id, -32600, &format!("response too large (over {max_send_bytes} bytes"))
+            failure(Some(id), -32600, &format!("response too large (over {max_send_bytes} bytes"))
         })
         .collect()
 }
@@ -357,47 +366,43 @@ fn success(id: u64, json: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{json}}}"#)
 }
 
-fn failure(id: u64, code: i64, message: &str) -> String {
+fn failure(id: Option<u64>, code: i64, message: &str) -> String {
+    let id = id.map_or_else(|| "null".to_owned(), |id| id.to_string());
     format!(
         r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":{}}}}}"#,
         serde_json::to_string(message).expect("a string serializes")
     )
 }
 
-async fn serve(state: Weak<State>, mut stream: DuplexStream) {
-    let mut lines = LineReader::new(usize::MAX);
-    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+async fn serve(state: Weak<State>, stream: DuplexStream) {
+    let mut stream = BufReader::new(stream);
     let mut held: Option<String> = None;
 
     loop {
-        let read_bytes = match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
-            Ok(read_bytes) => read_bytes,
-        };
-        lines.extend(&chunk[..read_bytes]);
-
-        while let Some(line) = lines.take_line() {
-            let Some(fake) = state.upgrade().map(|state| FakeElectrum { state }) else { return };
-            let mut replies: Vec<String> = Vec::new();
-            match fake.respond(&line) {
-                Reply::Nothing => {}
-                Reply::HangUp => return,
-                Reply::Now(text) => {
+        let mut line = Vec::new();
+        let is_read = stream.read_until(TERMINATOR, &mut line).await.is_ok();
+        if !is_read || !line.ends_with(&[TERMINATOR]) {
+            return;
+        }
+        let Some(fake) = state.upgrade().map(|state| FakeElectrum { state }) else { return };
+        let mut replies: Vec<String> = Vec::new();
+        match fake.respond(&line) {
+            Reply::Nothing => {}
+            Reply::HangUp => return,
+            Reply::Now(text) => {
+                replies.push(text);
+                if let Some(text) = held.take() {
                     replies.push(text);
-                    if let Some(text) = held.take() {
-                        replies.push(text);
-                    }
                 }
-                Reply::Later(text) => held = Some(text),
             }
-            replies.extend(fake.take_notifications());
-            drop(fake);
-            for text in replies {
-                if stream.write_all(&encode_line(&text)).await.is_err()
-                    || stream.flush().await.is_err()
-                {
-                    return;
-                }
+            Reply::Later(text) => held = Some(text),
+        }
+        replies.extend(fake.take_notifications());
+        drop(fake);
+        for text in replies {
+            if stream.write_all(&encode_line(&text)).await.is_err() || stream.flush().await.is_err()
+            {
+                return;
             }
         }
     }

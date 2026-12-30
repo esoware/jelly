@@ -2,10 +2,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use alloy::consensus::TxEip1559;
 use alloy::primitives::Address;
 use async_trait::async_trait;
 use jelly_core::{
     BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainSpec, Clock, Deadline, SystemClock,
+    UnsignedTx,
     test_util::{FakeEventSink, MemoryPinStore, WatchedAddressBuilder, build_request, endpoint},
 };
 use jelly_net::{
@@ -15,12 +17,12 @@ use jelly_net::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use crate::address::EvmCodec;
 use crate::entry::EvmEntry;
 use crate::error::EvmError;
 use crate::etherscan;
 use crate::history::{HistoryApi, HistoryPage, InternalRow, NativeRow, TokenRow};
 use crate::params::EvmParams;
+use crate::payload::EvmPayload;
 
 /// The address the all-abandon test phrase derives at `m/44'/60'/0'/0/0`.
 pub const PAYEE: &str = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94";
@@ -61,6 +63,10 @@ impl FakeHistory {
 
     pub fn refuse(&self, body: &str) {
         *self.refusal.lock() = Some(body.to_owned());
+    }
+
+    pub fn accept(&self) {
+        *self.refusal.lock() = None;
     }
 
     pub fn reads(&self) -> Vec<(Address, u64)> {
@@ -105,7 +111,9 @@ impl HistoryApi for FakeHistory {
         _clock: &dyn Clock,
     ) -> Result<HistoryPage<NativeRow>, EvmError> {
         self.read(address, start_block)?;
-        Ok(self.page(self.native.lock().clone()))
+        let mut rows = self.native.lock().clone();
+        rows.retain(|row| row.block_number >= start_block);
+        Ok(self.page(rows))
     }
 
     async fn tokens(
@@ -198,7 +206,6 @@ pub async fn assert_one_pass_lists(
     let entry: &dyn ChainEntry = Box::leak(Box::new(EvmEntry {
         spec,
         params,
-        codec: Box::leak(Box::new(EvmCodec::new(spec.chain))),
         default_endpoints: endpoints.to_string().leak(),
     }));
     let network = Network::start(
@@ -221,4 +228,9 @@ pub async fn assert_one_pass_lists(
     let txids: Vec<String> =
         events.records().iter().map(|record| record.txid.value().to_owned()).collect();
     assert_eq!(txids, [payment.txid], "the history should hold the payment the service lists");
+}
+
+/// What a signature will cover.
+pub fn unsigned_tx(tx: &UnsignedTx) -> TxEip1559 {
+    tx.payload.read::<EvmPayload>().expect("a payment this crate built").tx().clone()
 }

@@ -5,11 +5,9 @@ use jelly_core::{Amount, AssetId, Backoff, Clock, Deadline, TokenNews, TxDirecti
 
 use crate::config::TRX;
 use crate::cursor::{Stream, StreamCursor};
-use crate::history::NativeRow;
-use crate::rpc::TransactionInfo;
 
 /// The indexer usually lists a transfer within a few blocks of the balance showing it. A move
-/// unexplained for longer may never be a transfer, such as staking, so the rereads take over.
+/// unexplained for longer may never be a transfer, such as a reward, so the rereads take over.
 const NEWS_WINDOW: Duration = Duration::from_secs(60);
 
 /// The wait doubles from here up to the sweep.
@@ -36,29 +34,12 @@ pub(crate) struct Gate {
     token_news: TokenNews,
     rereads: HashMap<Stream, Reread>,
     pub(crate) reported: HashMap<Stream, Reported>,
-    pub(crate) lookups: HashMap<Stream, Lookups>,
 }
 
-/// Kept across passes, so a page whose lookups outlast one pass is finished by the next ones.
-#[derive(Debug, Default)]
-pub(crate) struct Lookups {
-    /// Only of settled transactions.
-    pub(crate) receipts: HashMap<String, TransactionInfo>,
-    /// `None` for one the sender's history doesn't list.
-    pub(crate) parents: HashMap<String, Option<NativeRow>>,
-}
-
-impl Lookups {
-    pub(crate) fn forget(&mut self, txid: &str) {
-        self.receipts.remove(txid);
-        self.parents.remove(txid);
-    }
-}
-
-/// Forward rows a stream reported placed, which a walk skips when it reads them again.
+/// Rows a stream reported placed, which a walk skips when it reads them again.
 ///
-/// They hold only while the stored cursor is the one written after them. The engine refuses or
-/// forgets a cursor when it drops the rows before it, and those rows must be reported again.
+/// They hold only while the stored cursor is the one written after them. The engine refuses a
+/// cursor when it drops the rows before it, and those rows must be reported again.
 #[derive(Debug, Default)]
 pub(crate) struct Reported {
     written: Option<StreamCursor>,
@@ -86,8 +67,8 @@ impl Reported {
             return;
         }
         self.timestamps_by_txid.extend(fresh);
-        if let Some(frontier_millis) = written.newest_millis {
-            self.timestamps_by_txid.retain(|_, millis| *millis >= frontier_millis);
+        if let Some(from_millis) = written.from_millis {
+            self.timestamps_by_txid.retain(|_, millis| *millis >= from_millis);
         }
         self.written = Some(written);
     }
@@ -135,7 +116,6 @@ impl Gate {
         };
         is_news
             || !cursor.is_complete
-            || cursor.resume.is_some()
             || self.rereads.get(&stream).is_none_or(|reread| reread.backoff.is_due(clock))
     }
 
@@ -170,7 +150,6 @@ impl Gate {
     }
 }
 
-/// Forward walks only. The backfill reads history older than the balances the last pass saw.
 #[derive(Debug, Default)]
 pub(crate) struct Explained {
     moved: BTreeMap<AssetId, i128>,
@@ -366,15 +345,15 @@ mod tests {
 
     #[test]
     fn reported_rows_hold_only_while_the_store_keeps_the_cursor_written_after_them() {
-        let cursor_at = |frontier_millis: i64| StreamCursor {
-            newest_millis: Some(frontier_millis),
+        let cursor_at = |from_millis: i64| StreamCursor {
+            from_millis: Some(from_millis),
             ..StreamCursor::default()
         };
         let mut reported = Reported::default();
         reported
             .add(cursor_at(10), HashMap::from([(String::from("aa"), 10), (String::from("bb"), 9)]));
         assert!(reported.contains("aa"));
-        assert!(!reported.contains("bb"), "a row below the frontier is never read again");
+        assert!(!reported.contains("bb"), "a row below the cursor is never read again");
 
         reported.forget_unless_stored(&cursor_at(10));
         assert!(reported.contains("aa"));

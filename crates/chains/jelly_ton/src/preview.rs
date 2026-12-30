@@ -7,14 +7,12 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     let mut details = vec![
         TxDetail::new("Wallet contract", payment.version.name()),
         TxDetail::new("Sequence", payment.seqno.to_string()),
+        TxDetail::new("Network fee", "Estimated, since TON charges what running the payment costs"),
     ];
-    let mut warnings = vec![TxWarning::new(
-        TxWarningKind::Estimated,
-        "The network fee is an estimate. TON charges the actual execution and storage fees.",
-    )];
+    let mut warnings = Vec::new();
     if payment.is_deploy {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             "This payment also deploys your wallet contract. Its deployment fee is included in the estimate.",
         ));
     }
@@ -31,22 +29,19 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
                 ));
             }
         }
-        Transfer::Jetton { ref token, attached_nanogram, .. } => {
+        Transfer::Jetton { token, attached_nanogram, .. } => {
             details.push(TxDetail::new("Token contract", token.contract()));
             let attached = CHAIN.format_amount(Amount::from(attached_nanogram));
-            warnings.push(TxWarning::new(
-                TxWarningKind::Estimated,
-                format!(
-                    "The fee includes {attached} for the token wallets. What they do not spend comes back to you."
-                ),
+            details.push(TxDetail::new(
+                "Part of the fee for the token wallets",
+                format!("{attached}, and what they do not spend comes back"),
             ));
-            details.push(TxDetail::new("Gas for the token wallets", attached));
         }
     }
     match payment.comment() {
         Some(comment) => details.push(TxDetail::new("Comment", comment)),
         None => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::MissingMemo,
             "No comment is included. Some exchanges require a comment to credit your deposit.",
         )),
     }
@@ -56,6 +51,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
         from: vec![payment.from.clone()],
         to: payment.to.clone(),
         destination_tag: None,
+        comment: payment.comment().map(str::to_owned),
         amount: payment.amount(),
         fee: Amount::from(payment.cost_nanogram()),
         rent: None,

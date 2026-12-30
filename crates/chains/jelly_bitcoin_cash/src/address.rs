@@ -1,9 +1,9 @@
-use bitcoin::bech32::Fe32;
+use bitcoin::bech32::{Fe32, segwit};
 use bitcoin::hashes::Hash as _;
 use bitcoin::opcodes::all::{OP_EQUAL, OP_HASH256};
-use bitcoin::{PubkeyHash, Script, ScriptBuf, ScriptHash, base58};
-use jelly_core::{Address, AddressCodec, AddressError, ChainId};
-use jelly_utxo::{Base58Versions, Legacy, is_legacy};
+use bitcoin::{PubkeyHash, Script, ScriptBuf, ScriptHash};
+use jelly_core::{Address, AddressError, ChainId};
+use jelly_utxo::{AddressCodec, Base58Versions, Legacy, decode_base58};
 
 use crate::bitcoin_cash::SPEC;
 use crate::cashaddr::{self, CashAddr};
@@ -13,6 +13,10 @@ const CHAIN: ChainId = SPEC.chain;
 const PREFIX: &str = SPEC.uri_scheme;
 
 const LEGACY: Base58Versions = Base58Versions { p2pkh: 0x00, p2sh: 0x05, superseded_p2sh: None };
+
+/// Bitcoin's own form, which usually wraps segwit there. On Bitcoin Cash only a miner can spend
+/// that.
+const P2SH_REFUSAL: &str = "This 3... address is usually a Bitcoin address, and Bitcoin Cash sent to one usually can't be recovered. Ask the recipient for their bitcoincash: address.";
 
 /// A token-aware type pays the same script as its plain twin. It only tells a token
 /// wallet that the recipient accepts `CashTokens`.
@@ -53,10 +57,15 @@ fn parse(value: &str) -> Result<Parsed, AddressError> {
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
-    if !is_legacy(trimmed) && (trimmed.contains(':') || is_bare_cashaddr(trimmed)) {
-        parse_cashaddr(trimmed)
-    } else {
-        parse_legacy(trimmed)
+    match decode_base58(CHAIN, trimmed) {
+        // Not before the checksum, since another chain's address can start with a 3 too.
+        Ok(_) if trimmed.starts_with('3') => Err(AddressError::Refused { message: P2SH_REFUSAL }),
+        Ok(payload) => parse_legacy(trimmed, &payload),
+        Err(_) if trimmed.contains(':') || is_bare_cashaddr(trimmed) => parse_cashaddr(trimmed),
+        Err(_) if segwit::decode(trimmed).is_ok() => {
+            Err(AddressError::WrongNetwork { chain: CHAIN })
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -72,9 +81,8 @@ fn is_bare_cashaddr(text: &str) -> bool {
 
 fn parse_cashaddr(value: &str) -> Result<Parsed, AddressError> {
     let decoded = CashAddr::decode(value, PREFIX).map_err(|error| match error {
-        cashaddr::Error::InvalidCharacter { position }
-        | cashaddr::Error::MixedCase { position } => {
-            AddressError::Malformed { chain: CHAIN, position }
+        cashaddr::Error::InvalidCharacter | cashaddr::Error::MixedCase => {
+            AddressError::Malformed { chain: CHAIN }
         }
         cashaddr::Error::Checksum => AddressError::Checksum { chain: CHAIN },
         cashaddr::Error::Length => AddressError::WrongLength { chain: CHAIN },
@@ -104,22 +112,15 @@ fn parse_cashaddr(value: &str) -> Result<Parsed, AddressError> {
     Ok(Parsed { canonical: decoded.encode(), script })
 }
 
-fn parse_legacy(value: &str) -> Result<Parsed, AddressError> {
-    if let Some(hash) = legacy_p2sh32_hash(value) {
-        return Ok(Parsed { canonical: value.to_owned(), script: p2sh32_script(hash) });
-    }
-    let legacy = LEGACY.decode(CHAIN, value)?;
-    Ok(Parsed { canonical: value.to_owned(), script: legacy.script_pubkey() })
-}
-
-/// Bitcoin Cash Node's `DecodeLegacyAddr` takes 32 bytes under the script hash version too.
-fn legacy_p2sh32_hash(value: &str) -> Option<[u8; 32]> {
-    let decoded = base58::decode_check(value).ok()?;
-    let (&version, hash) = decoded.split_first()?;
-    if version != LEGACY.p2sh {
-        return None;
-    }
-    hash.try_into().ok()
+fn parse_legacy(value: &str, payload: &[u8]) -> Result<Parsed, AddressError> {
+    // Bitcoin Cash Node's `DecodeLegacyAddr` takes 32 bytes under the script hash version too.
+    let long_hash =
+        payload.strip_prefix(&[LEGACY.p2sh]).and_then(|hash| <[u8; 32]>::try_from(hash).ok());
+    let script = match long_hash {
+        Some(hash) => p2sh32_script(hash),
+        None => LEGACY.read(CHAIN, payload)?.script_pubkey(),
+    };
+    Ok(Parsed { canonical: value.to_owned(), script })
 }
 
 /// P2SH32, which Bitcoin Cash added in May 2023.

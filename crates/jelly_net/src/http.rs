@@ -1,6 +1,4 @@
-use std::error::Error as StdError;
 use std::fmt;
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +13,9 @@ use url::Url;
 use crate::connect::{Connect, Identity, IdentityCheck};
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
-use crate::jsonrpc::{JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch};
+use crate::jsonrpc::{
+    JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch, json_rpc_refusal,
+};
 use crate::proxy::HttpRoute;
 use crate::public_dns::PublicResolver;
 use crate::retry_after::RetryAfter;
@@ -26,6 +26,9 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const USER_AGENT: &str = "jelly";
 
 const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Longer than any attempt of a pool, which is what ends a request with no timeout of its own.
+const DEFAULT_TIMEOUT: Duration = Duration::from_mins(1);
 
 #[derive(Clone)]
 pub struct HttpClient {
@@ -71,7 +74,7 @@ impl HttpClient {
 
     pub(crate) fn routed(route: HttpRoute) -> Result<Self, NetError> {
         let unbuilt = |source| NetError::config("the http client could not be built", source);
-        let inner = route.apply(Self::builder()?)?.build().map_err(unbuilt)?;
+        let inner = route.apply(Self::builder()?).build().map_err(unbuilt)?;
         let public =
             Self::builder()?.no_proxy().dns_resolver(PublicResolver).build().map_err(unbuilt)?;
         Ok(Self { inner, public, route })
@@ -192,28 +195,34 @@ impl fmt::Debug for HttpRequest<'_> {
 }
 
 impl<'a> HttpRequest<'a> {
-    pub const fn get(timeout: Duration) -> Self {
+    pub const fn get() -> Self {
         Self {
             method: HttpMethod::Get,
             body: None,
             headers: &[],
-            timeout,
+            timeout: DEFAULT_TIMEOUT,
             max_bytes: DEFAULT_MAX_BYTES,
         }
     }
 
-    pub const fn post_json(body: &'a str, timeout: Duration) -> Self {
-        Self::post_bytes("application/json", body.as_bytes(), timeout)
+    pub const fn post_json(body: &'a str) -> Self {
+        Self::post_bytes("application/json", body.as_bytes())
     }
 
-    pub const fn post_bytes(content_type: &'static str, body: &'a [u8], timeout: Duration) -> Self {
+    pub const fn post_bytes(content_type: &'static str, body: &'a [u8]) -> Self {
         Self {
             method: HttpMethod::Post,
             body: Some(HttpBody { content_type, bytes: body }),
             headers: &[],
-            timeout,
+            timeout: DEFAULT_TIMEOUT,
             max_bytes: DEFAULT_MAX_BYTES,
         }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.timeout = timeout.into().unwrap_or(DEFAULT_TIMEOUT);
+        self
     }
 
     #[must_use]
@@ -251,6 +260,17 @@ impl HttpResponse {
         String::from_utf8(body).map_err(|_| NetError::protocol(&label, "the response is not utf-8"))
     }
 
+    /// Some hosts send a JSON-RPC error under an HTTP status of its own, such as Pocket Network's
+    /// 500 for what a node refused. The statuses left out say more than such a body would.
+    fn into_rpc_body(self) -> Result<String, NetError> {
+        if !matches!(self.status, 200..300 | 413 | 429 | 503)
+            && let Some(error) = json_rpc_refusal(&self.label, &self.body)
+        {
+            return Err(error);
+        }
+        self.into_body()
+    }
+
     fn into_success(self) -> Result<(EndpointLabel, Vec<u8>), NetError> {
         match self.status {
             200..300 => Ok((self.label, self.body)),
@@ -268,6 +288,10 @@ pub struct HttpEndpoint {
 impl HttpEndpoint {
     pub const fn new(client: HttpClient, endpoint: Endpoint) -> Self {
         Self { client, endpoint }
+    }
+
+    pub const fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
     }
 
     pub const fn label(&self) -> &EndpointLabel {
@@ -295,11 +319,10 @@ impl HttpEndpoint {
     pub async fn rpc<T: DeserializeOwned>(
         &self,
         request: &JsonRpcRequest,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<T, NetError> {
-        let body =
-            self.send("", HttpRequest::post_json(request.as_str(), timeout)).await?.into_body()?;
-        json_rpc_decode(self.label(), &body)
+        let request = HttpRequest::post_json(request.as_str()).with_timeout(timeout);
+        json_rpc_decode(self.label(), &self.send("", request).await?.into_rpc_body()?)
     }
 
     /// A call's own error stays with its element. A rate limit is the endpoint's, so it fails the
@@ -307,10 +330,10 @@ impl HttpEndpoint {
     pub async fn rpc_batch(
         &self,
         batch: &JsonRpcBatch,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<Vec<Result<Box<RawValue>, NetError>>, NetError> {
-        let body =
-            self.send("", HttpRequest::post_json(batch.as_str(), timeout)).await?.into_body()?;
+        let request = HttpRequest::post_json(batch.as_str()).with_timeout(timeout);
+        let body = self.send("", request).await?.into_rpc_body()?;
         let borrowed = json_rpc_decode_batch(self.label(), &body, batch.ids())?;
         Ok(borrowed.into_iter().map(|answer| answer.map(RawValue::to_owned)).collect())
     }
@@ -346,31 +369,12 @@ impl Connect<HttpEndpoint> for HttpConnector {
 /// A connect timeout is a connect failure before it is a timeout, since nothing was sent.
 fn transport_error(label: &EndpointLabel, timeout: Duration, source: reqwest::Error) -> NetError {
     let kind = if source.is_connect() {
-        if is_tls_failure(&source) { FailureKind::Tls } else { FailureKind::Connect }
+        // reqwest reports a failed TLS handshake as a connect failure.
+        tls::failure_kind(&source).unwrap_or(FailureKind::Connect)
     } else if source.is_timeout() {
         return NetError::timed_out(label, timeout);
-    } else if source.is_decode() || source.is_body() {
-        FailureKind::Protocol
     } else {
         FailureKind::Transport
     };
     NetError::endpoint(label, kind, source.without_url())
-}
-
-/// reqwest reports a failed TLS handshake as a connect failure.
-///
-/// The rustls error sits inside `io::Error` wrappers whose `source` skips it, so each is
-/// opened with `get_ref`.
-fn is_tls_failure(error: &reqwest::Error) -> bool {
-    let mut cause: Option<&(dyn StdError + 'static)> = Some(error);
-    while let Some(current) = cause {
-        if current.is::<rustls::Error>() {
-            return true;
-        }
-        cause = match current.downcast_ref::<io::Error>().and_then(io::Error::get_ref) {
-            Some(wrapped) => Some(wrapped),
-            None => current.source(),
-        };
-    }
-    false
 }

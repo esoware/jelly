@@ -1,24 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::mem::take;
+use std::mem::{replace, take};
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use jelly_core::{
-    AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError, CustomToken,
+    AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError, CursorScope,
+    CustomToken, ScanAdvance, ScanStream,
 };
-use jelly_store::{ChainStatePatch, ChainStateRow, Patch};
-use parking_lot::Mutex;
-use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use jelly_store::{ChainStatePatch, ChainStateRow, Patch, SyncBatch};
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::WalletEngine;
 use crate::session::Session;
-use crate::status::StatusBoard;
+use crate::status::{LoadingChains, StaleChain, StatusBoard};
 use crate::sync::ChainLoop;
 
 const TARGET: &str = "jelly::engine::chains";
@@ -35,6 +35,9 @@ struct BuildPlan {
 #[derive(Debug, Default)]
 pub(crate) struct ChainSlot {
     kick: Notify,
+    /// Held by a running pass, and by whatever paused it.
+    pub(crate) turn: Arc<AsyncMutex<()>>,
+    pub(crate) interrupt: Notify,
     /// The tip the last confirmation refresh counted from. The board's tip can't stand in,
     /// because in-flight progress moves it before the pass that found the block returns.
     announced_tip: Mutex<Option<u64>>,
@@ -43,8 +46,15 @@ pub(crate) struct ChainSlot {
 }
 
 impl ChainSlot {
-    fn kick(&self) {
+    pub(crate) fn kick(&self) {
         self.kick.notify_one();
+    }
+
+    /// Ends the running pass and holds back the next one, since some adapters make a send wait for
+    /// the pass, which can take minutes.
+    pub(crate) async fn pause(&self) -> OwnedMutexGuard<()> {
+        self.interrupt.notify_waiters();
+        Arc::clone(&self.turn).lock_owned().await
     }
 
     fn preload_announced_tip(&self, tip: u64) {
@@ -101,7 +111,7 @@ impl PassLog {
 
 #[derive(Debug, Default)]
 pub(crate) struct Chains {
-    adapters: ArcSwap<AdapterSet>,
+    adapters: RwLock<Arc<AdapterSet>>,
     slots: Mutex<HashMap<ChainId, Arc<ChainSlot>>>,
     supervision: Mutex<BTreeMap<ChainId, CancellationToken>>,
     rebuild: AsyncMutex<()>,
@@ -132,7 +142,7 @@ impl Chains {
     }
 
     pub(crate) fn adapters(&self) -> Arc<AdapterSet> {
-        self.adapters.load_full()
+        Arc::clone(&self.adapters.read())
     }
 
     pub(crate) fn slot(&self, chain: ChainId) -> Arc<ChainSlot> {
@@ -145,7 +155,7 @@ impl Chains {
         for running in previous.into_values() {
             running.cancel();
         }
-        self.adapters.store(Arc::default());
+        let _retired = take(&mut *self.adapters.write());
         self.slots.lock().clear();
         self.outdated.lock().clear();
         self.show_tokens(BTreeSet::new());
@@ -185,9 +195,14 @@ impl WalletEngine {
         Ok(enabled_chains(&states))
     }
 
-    /// The chains whose history isn't all read yet. Empty while locked.
-    pub fn loading_chains(&self) -> watch::Receiver<BTreeSet<ChainId>> {
+    /// Empty while locked.
+    pub fn loading_chains(&self) -> watch::Receiver<LoadingChains> {
         self.inner.chains.status.loading()
+    }
+
+    /// Empty while locked.
+    pub fn stale_chains(&self) -> watch::Receiver<Vec<StaleChain>> {
+        self.inner.chains.status.stale()
     }
 
     pub async fn set_chain_enabled(
@@ -231,12 +246,68 @@ impl WalletEngine {
         height: Option<u64>,
     ) -> Result<(), CoreError> {
         let session = self.require_session().await?;
+        let now_unix_secs = self.inner.clock.now_secs().ok();
+        let reached =
+            now_unix_secs.and_then(|now| self.inner.table.entry(chain).height_range_at(now));
+        if let Some((height, reached)) = height.zip(reached) {
+            // A node that is still syncing reports an old tip.
+            let tip = self.inner.chains.status.tips().get(&chain).copied();
+            let tip = tip.filter(|tip| tip >= reached.start());
+            if height > tip.unwrap_or_else(|| *reached.end()) {
+                return Err(CoreError::invalid_input(tip.map_or_else(
+                    || String::from("This block does not exist yet."),
+                    |tip| format!("The newest block Jelly has seen is {tip}."),
+                )));
+            }
+        }
         let patch = ChainStatePatch {
             restore_height: Patch::set_or_clear(height),
             ..ChainStatePatch::default()
         };
         self.inner.store.set_chain_state(session.wallet_id(), chain, patch).await?;
         self.rebuild_chains(&[chain]).await
+    }
+
+    pub async fn set_restore_date(
+        &self,
+        chain: ChainId,
+        first_used_unix_secs: i64,
+    ) -> Result<(), CoreError> {
+        let range = self.inner.table.entry(chain).height_range_at(first_used_unix_secs);
+        let range =
+            range.ok_or(CoreError::Unsupported("this chain is not scanned from a height"))?;
+        if self.inner.clock.now_secs().is_ok_and(|now| first_used_unix_secs > now) {
+            return Err(CoreError::invalid_input("Enter a date that has passed."));
+        }
+        self.set_restore_height(chain, Some(*range.start())).await
+    }
+
+    pub async fn read_history_again(&self, chain: ChainId) -> Result<(), CoreError> {
+        let session = self.require_session().await?;
+        // The old adapter would store its scans again, so its loop ends first.
+        let running = self.inner.chains.supervision.lock().remove(&chain);
+        if let Some(running) = running {
+            running.cancel();
+        }
+        drop(self.inner.chains.slot(chain).pause().await);
+        let forgetting = async {
+            self.inner.events.settled().await?;
+            let store = &self.inner.store;
+            let rows = store.list_addresses(session.wallet_id(), Some(chain)).await?;
+            let address_ids: Vec<i64> = rows.into_iter().map(|row| row.id).collect();
+            let scopes = address_ids.iter().copied().map(CursorScope::Address).collect();
+            let entry = self.inner.table.entry(chain);
+            let scans = store.load_scans(scopes, ScanStream::ALL.to_vec()).await?;
+            let rewound = scans.into_iter().filter_map(|scan| {
+                entry.rewind_scan(&scan.cursor).map(|cursor| ScanAdvance { cursor, ..scan })
+            });
+            let batch = SyncBatch { scans: rewound.collect(), ..SyncBatch::default() };
+            store.forget_reconstructible_scans(address_ids).await?;
+            store.apply_sync_batch(batch).await?;
+            Ok::<_, CoreError>(())
+        };
+        let forgotten = forgetting.await;
+        self.rebuild_chains(&[chain]).await.and(forgotten)
     }
 
     /// Only wakes the loops and never spawns a pass, so passes can't stack.
@@ -250,6 +321,9 @@ impl WalletEngine {
             None => self.inner.chains.adapters().built(),
         };
         for &chain in &chains {
+            if let Ok(adapter) = self.adapter(chain) {
+                adapter.hurry();
+            }
             self.inner.chains.slot(chain).kick();
         }
         Ok(chains)
@@ -302,7 +376,10 @@ impl WalletEngine {
         self.inner.session.while_current(&session, || {
             set.adopt(&self.inner.chains.adapters(), &plan.kept);
             let set = Arc::new(set);
-            self.inner.chains.adapters.store(Arc::clone(&set));
+            let _replaced = replace(&mut *self.inner.chains.adapters.write(), Arc::clone(&set));
+            for chain in ChainId::ALL.into_iter().filter(|chain| set.adapter(*chain).is_none()) {
+                self.inner.chains.status.set_stale(chain, None);
+            }
             self.preload_progress(&states);
             self.start_sync_tasks(&set, &plan.kept, &poll_overrides(&states), &session);
         })?;
@@ -342,7 +419,7 @@ impl WalletEngine {
     fn preload_progress(&self, states: &[ChainStateRow]) {
         for state in states {
             if let Some(height) = state.synced_height {
-                self.inner.chains.status.preload_height(state.chain, height);
+                self.inner.chains.status.preload_tip(state.chain, height);
                 self.inner.chains.slot(state.chain).preload_announced_tip(height);
             }
             if state.is_history_complete {

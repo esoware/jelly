@@ -1,5 +1,6 @@
 import type { AddressRecord } from "@/ipc/bindings.gen.ts"
 import { copyToClipboard } from "@/ipc/client.ts"
+import { addressName } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { Button } from "@/ui/button.tsx"
@@ -15,9 +16,7 @@ interface AddressOptionProps {
 export function AddressOption({ row, className }: AddressOptionProps) {
     return (
         <span className={appendClassName("flex min-w-0 gap-1", className)}>
-            {row.label === null ? null : (
-                <span className="max-w-1/2 shrink-0 truncate">{row.label}</span>
-            )}
+            <span className="max-w-1/2 shrink-0 truncate">{addressName(row)}</span>
             <MiddleTruncate value={row.address} hasTooltip={false} />
         </span>
     )

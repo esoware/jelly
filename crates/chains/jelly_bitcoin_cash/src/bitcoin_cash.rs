@@ -20,6 +20,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     default_script: Some(ScriptKind::P2pkh),
     settled_confirmations: 6,
     poll_secs: 30,
+    review_secs: 300,
     fee_rate_unit: Some(FEE_RATE_UNIT),
     fee_levels: &[FeeLevel::Normal],
     custom_fee: Some(CustomFee::Rate),
@@ -34,10 +35,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     transports: &[Transport::ElectrumSsl],
     can_bump_fee: false,
     can_cancel: false,
-    can_track_sends: false,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
+    has_payment_links: true,
     has_subaddresses: false,
     has_tokens: false,
     needs_account_key: false,
@@ -91,17 +93,10 @@ pub const PARAMS: UtxoParams = UtxoParams {
     block_interval_seconds: 60,
     coinbase_maturity: 100,
     pegout_maturity: 0,
-    address_notes: &[
-        AddressNote {
-            prefix: "1",
-            message: "This legacy 1... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
-        },
-        AddressNote {
-            prefix: "3",
-            message: "This legacy 3... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
-        },
-    ],
-    address_refusals: &[],
+    address_notes: &[AddressNote {
+        prefix: "1",
+        message: "This legacy 1... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
+    }],
     fee_ceiling: Amount::from_base_units(2_000_000),
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250),
 };
@@ -110,8 +105,8 @@ pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
     // Electron Cash also writes Bitcoin's version byte.
-    wif: WifFormat { version: 0x80, has_script_offsets: true, name: "Bitcoin WIF key" },
-    is_scheme_prefix: true,
+    wif: WifFormat { version: 0x80, has_script_versions: true, name: "Bitcoin WIF key" },
+    xpub_version: [0x04, 0x88, 0xb2, 0x1e],
     default_endpoints: include_str!("../endpoints.json"),
 };
 

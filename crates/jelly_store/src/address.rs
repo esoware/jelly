@@ -35,14 +35,12 @@ statements! {
 
     GET = concat!("SELECT ", columns!(), " FROM addresses WHERE id = ?1");
 
-    /// The unique index on `(wallet_id, chain, address)` supplies this order.
+    /// Sorted in Rust, since no index supplies the order.
     LIST =
         concat!(
             "SELECT ",
             columns!(),
-            " FROM addresses \
-             WHERE wallet_id = ?1 AND (?2 IS NULL OR chain = ?2) \
-             ORDER BY chain ASC, address ASC",
+            " FROM addresses WHERE wallet_id = ?1 AND (?2 IS NULL OR chain = ?2)",
         );
 
     SET_LABEL = concat!("UPDATE addresses SET label = ?2 WHERE id = ?1 RETURNING ", columns!());
@@ -140,12 +138,19 @@ impl Reader<'_> {
             .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
     }
 
+    /// The first of a chain is the one the wallet offers, so a standalone key, which the seed
+    /// phrase can't restore, comes last.
     pub(crate) fn list_addresses(
         &self,
         wallet_id: i64,
         chain: Option<ChainId>,
     ) -> Result<Vec<AddressRow>, StoreError> {
-        sql::all(self.connection, LIST, params![wallet_id, chain.map(ChainId::as_str)], map)
+        let mut rows =
+            sql::all(self.connection, LIST, params![wallet_id, chain.map(ChainId::as_str)], map)?;
+        rows.sort_by_key(|row| {
+            (row.chain, matches!(row.source, KeySource::Imported { .. }), row.id)
+        });
+        Ok(rows)
     }
 }
 

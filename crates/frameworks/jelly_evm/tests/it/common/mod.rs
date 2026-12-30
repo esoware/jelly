@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alloy::hex;
-use alloy::primitives::U256;
+use alloy::primitives::{U256, keccak256};
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainEntry, ChainError, ChainId, ChainSyncProgress, Clock,
@@ -195,6 +195,13 @@ pub(crate) fn aggregate_rows(rows: &[(bool, Vec<u8>)]) -> String {
     format!("\"0x{}\"", hex::encode(encode_call3_results(rows)))
 }
 
+/// How the contract of a token the user added answers before each send of it.
+pub(crate) fn token_facts(decimals: u8) -> Answer {
+    let word = |value: u8| (true, pad(U256::from(value)));
+    let mute = (false, Vec::new());
+    Answer::ok(&aggregate_rows(&[word(decimals), word(0), mute.clone(), mute]))
+}
+
 /// Encoded by hand because the crate's decoder is under test.
 fn encode_call3_results(rows: &[(bool, Vec<u8>)]) -> Vec<u8> {
     let mut encoded = pad(U256::from(32u64));
@@ -227,8 +234,13 @@ fn pad(value: U256) -> Vec<u8> {
 #[derive(Debug, Clone)]
 pub(crate) enum Answer {
     Result(String),
-    Error { code: i64, message: String },
+    Error {
+        code: i64,
+        message: String,
+    },
     Unreachable,
+    /// No endpoint was offered the call.
+    Unsent,
 }
 
 impl Answer {
@@ -254,12 +266,17 @@ pub(crate) struct FakeNode {
     calls: Mutex<Vec<Call>>,
     batches: AtomicUsize,
     delay: Mutex<Option<Duration>>,
+    /// An OP Stack network's, zero on each of them today.
+    operator_wei_per_gas: Mutex<u128>,
 }
 
 impl FakeNode {
     pub(crate) fn new() -> Arc<Self> {
         let node = Arc::new(Self::default());
         node.always(Method::GetTransactionCount, Answer::ok(&quantity(0)));
+        node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
+        node.always(Method::GetBlockByNumber, Answer::ok("null"));
+        node.always(Method::GetTransactionReceipt, Answer::ok("null"));
         node
     }
 
@@ -271,6 +288,10 @@ impl FakeNode {
     pub(crate) fn always(&self, method: Method, answer: Answer) -> &Self {
         self.standing.lock().insert(method, answer);
         self
+    }
+
+    pub(crate) fn charge_operator_fee(&self, wei_per_gas: u128) {
+        *self.operator_wei_per_gas.lock() = wei_per_gas;
     }
 
     pub(crate) fn quiet(&self, balances: &[Option<u128>]) -> &Self {
@@ -319,6 +340,10 @@ impl FakeNode {
         self.calls
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
+        if let Some((_, argument)) = call.params().get().split_once(&operator_fee_selector()) {
+            let gas = u128::from_str_radix(&argument[..64], 16).expect("a gas amount");
+            return Ok(raw(&word(gas * *self.operator_wei_per_gas.lock())));
+        }
         match self.take(call.method()) {
             Answer::Result(json) if json.contains(ASKED_TXID) => {
                 let [asked]: [String; 1] =
@@ -332,10 +357,23 @@ impl FakeNode {
             )),
             Answer::Unreachable => Err(EvmError::from_net(
                 call.method(),
+                NetError::AllFailed {
+                    chain: ChainId::Ethereum,
+                    operation: "a scripted call",
+                    attempts: Vec::new(),
+                    has_sent: true,
+                },
+            )),
+            Answer::Unsent => Err(EvmError::from_net(
+                call.method(),
                 NetError::NoEndpoints { chain: ChainId::Ethereum },
             )),
         }
     }
+}
+
+pub(crate) fn operator_fee_selector() -> String {
+    format!("0x{}", hex::encode(&keccak256("getOperatorFee(uint256)")[..4]))
 }
 
 fn raw(json: &str) -> Box<RawValue> {

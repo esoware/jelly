@@ -12,7 +12,7 @@ use jelly_core::{
 use jelly_store::NewAddress;
 use jelly_vault::Argon2Params;
 
-use crate::pending::{self, PreparedTx};
+use crate::pending::PreparedTx;
 use crate::{EngineConfig, WalletEngine, wallet};
 
 /// [`Argon2Params::MINIMUM`] is the lowest profile the vault accepts, so a fixture can't
@@ -120,7 +120,7 @@ pub fn event_sink(engine: &WalletEngine) -> Arc<dyn EventSink> {
 
 /// Returns once everything queued before the call is written or given up.
 pub async fn settled(engine: &WalletEngine) {
-    engine.inner.events.settled().await;
+    engine.inner.events.settled().await.expect("the engine is running");
 }
 
 pub fn cursors(engine: &WalletEngine, wallet_id: i64) -> Arc<dyn CursorStore> {
@@ -152,15 +152,9 @@ pub fn last_sync_failure(engine: &WalletEngine, chain: ChainId) -> Option<String
     engine.inner.chains.slot(chain).passes.last_failure()
 }
 
-pub fn synced_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
-    engine.inner.chains.status.heights(chain)?.synced_height
-}
-
 pub fn tip_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
     engine.inner.chains.status.heights(chain)?.tip_height
 }
-
-pub const PENDING_TTL: Duration = pending::PENDING_TTL;
 
 pub async fn list_pending_txs(engine: &WalletEngine) -> Result<Vec<PreparedTx>, CoreError> {
     engine.list_pending_txs().await

@@ -1,21 +1,29 @@
 use std::fmt;
+use std::mem::replace;
 use std::sync::Arc;
+use std::time::Duration;
 
-use arc_swap::ArcSwap;
-use jelly_core::{BuildError, ChainId, ChainSpec, Clock, PinStore, ProxySetting, Transport};
+use jelly_core::{
+    BuildError, ChainId, ChainSpec, Clock, PinStore, ProxySetting, Transport, random_bytes,
+};
+use parking_lot::RwLock;
 
 use crate::connect::{Connect, NoIdentity};
 use crate::dialer::Dialer;
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, EndpointOrigin};
 use crate::error::NetError;
 use crate::health::HealthTracker;
 use crate::http::{CONNECT_TIMEOUT, HttpClient, HttpConnector, HttpEndpoint};
 use crate::pool::Pool;
+use crate::proxy::PROXIED_CONNECT_TIMEOUT;
 use crate::registry::{ChainEntries, EndpointRegistry};
 use crate::runtime::NetRuntime;
 use crate::ws::{WsClient, WsConnector};
 
 const TARGET: &str = "jelly::net::network";
+
+/// Keyless Routescan allows two requests a second, and a free Etherscan key three.
+const HISTORY_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct PreparedProxy {
     http: HttpClient,
@@ -34,13 +42,13 @@ pub struct Network {
     runtime: Arc<NetRuntime>,
     registry: Arc<EndpointRegistry>,
     pins: Arc<dyn PinStore>,
-    egress: ArcSwap<PreparedProxy>,
+    egress: RwLock<Arc<PreparedProxy>>,
 }
 
 impl fmt::Debug for Network {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Network")
-            .field("is_proxied", &self.egress.load().proxy.is_some())
+            .field("is_proxied", &self.egress.read().proxy.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -57,7 +65,7 @@ impl Network {
             runtime: NetRuntime::new(clock),
             registry: Arc::new(EndpointRegistry::new(chains)),
             pins,
-            egress: ArcSwap::from_pointee(PreparedProxy { http, proxy }),
+            egress: RwLock::new(Arc::new(PreparedProxy { http, proxy })),
         }))
     }
 
@@ -74,17 +82,18 @@ impl Network {
     }
 
     pub fn http(&self) -> HttpClient {
-        self.egress.load().http.clone()
+        self.egress.read().http.clone()
     }
 
     pub fn proxy(&self) -> Option<ProxySetting> {
-        self.egress.load().proxy.clone()
+        self.egress.read().proxy.clone()
     }
 
     /// Lets the caller persist the setting before any traffic uses it.
     pub fn prepare_proxy(&self, proxy: Option<ProxySetting>) -> Result<PreparedProxy, NetError> {
-        let current = self.egress.load();
-        let http = if current.proxy == proxy {
+        let current = self.egress();
+        // A client keeps the system proxy it was built with.
+        let http = if current.proxy == proxy && proxy != Some(ProxySetting::System) {
             current.http.clone()
         } else {
             HttpClient::new(proxy.as_ref())?
@@ -94,28 +103,45 @@ impl Network {
 
     /// Pools built before this keep the old route until rebuilt.
     pub fn apply_proxy(&self, prepared: PreparedProxy) {
-        if self.egress.load().proxy == prepared.proxy {
-            return;
+        let prepared = Arc::new(prepared);
+        let replaced = replace(&mut *self.egress.write(), Arc::clone(&prepared));
+        if replaced.proxy != prepared.proxy {
+            self.runtime.pacer().reset();
         }
-        self.egress.store(Arc::new(prepared));
-        self.runtime.pacer().reset();
     }
 
     pub fn with_proxy(&self, proxy: Option<ProxySetting>) -> Result<Self, NetError> {
+        let current = self.egress();
+        let prepared = Arc::new(self.prepare_proxy(proxy)?);
+        // The system proxy may have changed since the shared client was built.
+        if prepared.proxy == current.proxy {
+            let mut shared = self.egress.write();
+            if Arc::ptr_eq(&shared, &current) {
+                *shared = Arc::clone(&prepared);
+            }
+        }
         Ok(Self {
             runtime: Arc::clone(&self.runtime),
             registry: Arc::clone(&self.registry),
             pins: Arc::clone(&self.pins),
-            egress: ArcSwap::from_pointee(self.prepare_proxy(proxy)?),
+            egress: RwLock::new(prepared),
         })
     }
 
+    fn egress(&self) -> Arc<PreparedProxy> {
+        Arc::clone(&self.egress.read())
+    }
+
+    fn connect_timeout(&self) -> Duration {
+        if self.proxy().is_some() { PROXIED_CONNECT_TIMEOUT } else { CONNECT_TIMEOUT }
+    }
+
     pub fn ws_dialer(&self) -> Result<Dialer, NetError> {
-        Dialer::ca_validated(self.proxy(), CONNECT_TIMEOUT)
+        Dialer::ca_validated(self.proxy(), self.connect_timeout())
     }
 
     pub fn electrum_dialer(&self, chain: ChainId) -> Result<Dialer, NetError> {
-        Dialer::pinned(Arc::clone(&self.pins), chain, self.proxy(), CONNECT_TIMEOUT)
+        Dialer::pinned(Arc::clone(&self.pins), chain, self.proxy(), self.connect_timeout())
     }
 
     pub fn primary_pool<C, K>(
@@ -128,9 +154,18 @@ impl Network {
         K: Connect<C> + 'static,
     {
         let transport = spec.primary_transport();
-        let endpoints = self.registry().enabled(spec.chain, transport)?;
+        let mut endpoints = self.registry().enabled(spec.chain, transport)?;
         if endpoints.is_empty() {
             return Err(BuildError::NoEndpoints { chain: spec.chain, transport });
+        }
+        for entry in &self.registry().defaults(spec.chain)?.endpoints {
+            if let Some(millis) = entry.min_interval_millis {
+                let interval = Duration::from_millis(millis);
+                self.runtime.pacer().set_min_interval(&entry.url, Some(interval));
+            }
+        }
+        if matches!(transport, Transport::ElectrumSsl | Transport::MoneroRpc) {
+            shuffle_shipped(&mut endpoints);
         }
         Ok(Arc::new(self.runtime.pool(spec.chain, transport, Arc::new(connector), endpoints)))
     }
@@ -173,7 +208,87 @@ impl Network {
             );
             return Ok(None);
         }
+        if transport == Transport::HistoryApi {
+            for endpoint in &endpoints {
+                self.runtime.pacer().set_min_interval(endpoint.url(), Some(HISTORY_INTERVAL));
+            }
+        }
         let connector = build_connector()?;
         Ok(Some(Arc::new(self.runtime.pool(chain, transport, Arc::new(connector), endpoints))))
+    }
+}
+
+/// Or every wallet would ask the server listed first. The user's own rows stay ahead, in order.
+fn shuffle_shipped(endpoints: &mut [Endpoint]) {
+    endpoints.sort_by_cached_key(|endpoint| {
+        (endpoint.origin() == EndpointOrigin::Default)
+            .then(|| random_bytes::<8>().ok().map(|bytes| *bytes))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use hyper_util::client::proxy::matcher::Matcher;
+    use jelly_core::EndpointLabel;
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::http::HttpRequest;
+    use crate::proxy::HttpRoute;
+    use crate::test_util::direct_network;
+
+    #[tokio::test]
+    async fn bug_a_system_proxy_that_is_saved_again_is_read_again() {
+        let old_proxy = TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
+        let address = old_proxy.local_addr().expect("a bound address");
+        let stale = Matcher::builder().all(format!("http://{address}")).build();
+        let http = HttpClient::routed(HttpRoute::System(Arc::new(stale.into()))).expect("a client");
+        let network = direct_network(&[]);
+        let proxy = Some(ProxySetting::System);
+        for is_rebuild in [false, true] {
+            network.apply_proxy(PreparedProxy { http: http.clone(), proxy: proxy.clone() });
+            if is_rebuild {
+                network.with_proxy(proxy.clone()).expect("a route");
+            } else {
+                network.apply_proxy(network.prepare_proxy(proxy.clone()).expect("a route"));
+            }
+
+            let label = EndpointLabel::new("http", "target.invalid", None);
+            let request = HttpRequest::get().with_timeout(Duration::from_secs(1));
+            let http = network.http();
+            tokio::select! {
+                _ = http.send_to(&label, "http://target.invalid", request) => {}
+                _ = old_proxy.accept() => panic!("the old proxy was asked"),
+            }
+        }
+    }
+
+    #[test]
+    fn bug_a_connection_through_a_proxy_gets_longer_than_a_direct_one() {
+        let direct = direct_network(&[]);
+        let socks = ProxySetting::Socks5h { url: "127.0.0.1:9050".to_owned() };
+        let proxied = direct.with_proxy(Some(socks)).expect("a route");
+        assert!(proxied.connect_timeout() > direct.connect_timeout());
+    }
+
+    #[test]
+    fn bug_wallets_start_at_different_shipped_servers() {
+        let row = |url: &str, origin| {
+            let parsed = Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, url);
+            parsed.expect("a url").with_origin(origin)
+        };
+        let own = row("ssl://own.invalid:50002", EndpointOrigin::User);
+        let shipped = ["ssl://a.invalid:50002", "ssl://b.invalid:50002"];
+        let mut endpoints = vec![own.clone()];
+        endpoints.extend(shipped.map(|url| row(url, EndpointOrigin::Default)));
+        let mut firsts = BTreeSet::new();
+        for _ in 0..100 {
+            shuffle_shipped(&mut endpoints);
+            assert_eq!(endpoints[0], own);
+            firsts.insert(endpoints[1].url().to_owned());
+        }
+        assert_eq!(firsts, BTreeSet::from(shipped.map(ToOwned::to_owned)));
     }
 }

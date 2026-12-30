@@ -1,25 +1,25 @@
 use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 use monero_address::AddressType;
 
-use crate::config::MoneroConfig;
 use crate::fee::{MoneroPriority, PAYMENT_AND_CHANGE};
 use crate::params::{ASSET, CHAIN, FEE_RATE_UNIT, RING_LEN};
 use crate::send::{Built, Plan};
 
 const STALE_SCAN_WARN_BLOCKS: u64 = 720;
 
-pub(crate) fn of(config: &MoneroConfig, plan: &Plan, built: &Built, ring_height: u64) -> TxPreview {
+pub(crate) fn of(plan: &Plan, built: &Built, ring_height: u64) -> TxPreview {
     TxPreview {
         chain: CHAIN,
         asset: ASSET,
         from: vec![plan.from.clone()],
         to: plan.recipient.to_string(),
         destination_tag: None,
+        comment: None,
         amount: Amount::from(built.sent_piconero),
         fee: Amount::from(built.fee_piconero),
         rent: None,
         details: details(plan, built, ring_height),
-        warnings: warnings(config, plan, built),
+        warnings: warnings(plan, built),
     }
 }
 
@@ -45,6 +45,7 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
         ),
         TxDetail::new("Fee rate", format!("{} {FEE_RATE_UNIT}", plan.rate.per_weight())),
         TxDetail::new("Decoys chosen at height", ring_height.to_string()),
+        TxDetail::new("Decoy data from", "The connected node, which can weaken your privacy"),
         TxDetail::new("Address type", address_type),
     ];
     // wallet2's names. This can differ from the level, as when the normal level finds
@@ -57,28 +58,19 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
         };
         details.push(TxDetail::new("Priority", priority));
     }
+    for (label, amount) in [
+        ("Still locked", plan.balance.locked()),
+        ("Set aside for pending sends", plan.balance.reserved()),
+    ] {
+        if !amount.is_zero() {
+            details.push(TxDetail::new(label, CHAIN.format_amount(amount)));
+        }
+    }
     details
 }
 
-fn warnings(config: &MoneroConfig, plan: &Plan, built: &Built) -> Vec<TxWarning> {
-    let mut warnings = vec![TxWarning::new(
-        TxWarningKind::RemoteDecoys,
-        "A remote node supplies the decoy data. A malicious node can influence decoy selection and weaken your privacy.",
-    )];
-    let locked = plan.balance.locked();
-    if locked > Amount::ZERO {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Other,
-            format!("{} is still locked and cannot be spent yet.", CHAIN.format_amount(locked)),
-        ));
-    }
-    let reserved = plan.balance.reserved();
-    if reserved > Amount::ZERO {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Other,
-            format!("Pending sends have reserved {}.", CHAIN.format_amount(reserved)),
-        ));
-    }
+fn warnings(plan: &Plan, built: &Built) -> Vec<TxWarning> {
+    let mut warnings = Vec::new();
     if plan.scan_gap > STALE_SCAN_WARN_BLOCKS {
         warnings.push(TxWarning::new(
             TxWarningKind::Estimated,
@@ -88,24 +80,25 @@ fn warnings(config: &MoneroConfig, plan: &Plan, built: &Built) -> Vec<TxWarning>
             ),
         ));
     }
-    if plan.recipient.payment_id().is_some() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Other,
-            "This integrated address includes a payment ID. Integrated addresses are deprecated. Use a subaddress when possible.",
-        ));
-    }
     if built.change_piconero == 0 && plan.target_piconero.is_some() {
         warnings.push(TxWarning::new(
             TxWarningKind::DroppedChange,
             "This payment uses the selected coins exactly and leaves no change.",
         ));
     }
-    if built.input_count >= config.max_inputs {
+    let mut spent = plan.candidates.iter().take(built.input_count);
+    if spent.any(|coin| coin.subaddress() != plan.subaddress) {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
+            "The chosen address does not cover this alone, so it also spends coins of other addresses in this account. That can show others that all of them are yours.",
+        ));
+    }
+    if plan.target_piconero.is_none() && !plan.left_out.is_zero() {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Note,
             format!(
-                "This uses the maximum of {} inputs. Split larger payments into separate sends.",
-                config.max_inputs
+                "One transaction can't spend every coin, so this leaves {} behind. Send the maximum again to move the rest.",
+                CHAIN.format_amount(plan.left_out)
             ),
         ));
     }

@@ -3,18 +3,16 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jelly_core::{
     Address, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken,
-    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx, Token,
-    TokenFacts, TokenReader, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx, TokenFacts,
+    TokenReader, TxId, TxPayload, TxRequest, Undelivered, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
 
 use crate::address::TonDestination;
 use crate::client::TonClient;
-use crate::config::CHAIN;
 use crate::error::TonError;
-use crate::jetton::LISTED;
+use crate::jetton::{LISTED, listed_wallet};
 use crate::node::TonNode;
 use crate::payload::Payment;
 use crate::preview;
@@ -77,7 +75,8 @@ impl ChainAdapter for TonAdapter {
             .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
-        self.states.load(&address_ids, &admitted).await?;
+        self.states.sends.load(&admitted).await?;
+        self.states.sends.retain(&address_ids);
         *self.watch.write() = Arc::from(resolved);
         Ok(())
     }
@@ -89,12 +88,8 @@ impl ChainAdapter for TonAdapter {
     ) -> Result<ChainSyncProgress, ChainError> {
         let _guard = self.gate.lock().await;
         let watched = self.watch_set();
-        let running =
-            sync::run(&self.client, &self.states, &watched, self.clock.as_ref(), deadline, events);
-        timeout(deadline.cutoff(self.clock.as_ref()), running)
-            .await
-            .map_err(|_| ChainError::endpoints_down(CHAIN, "TON sync", Vec::new()))?
-            .map_err(ChainError::from)
+        let clock = self.clock.as_ref();
+        Ok(sync::run(&self.client, &self.states, &watched, clock, deadline, events).await?)
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -108,30 +103,38 @@ impl ChainAdapter for TonAdapter {
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        let _guard = self.gate.lock().await;
         let (source_id, payment) = self.resolve(request).await?;
-        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
-        self.states.hold(source_id, payment);
+        let tx = UnsignedTx {
+            preview: preview::of(&payment),
+            payload: TxPayload::new(payment.clone()),
+            replaces: None,
+        };
+        if !self.states.sends.hold_alone(source_id, payment) {
+            return Err(TonError::Busy.into());
+        }
         Ok(tx)
     }
 
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
-        self.states.ensure_readable()?;
-        let payment = Payment::decode(&tx.payload)?;
+        let payment = Payment::of(tx)?;
         payment.ensure_unexpired(self.clock.as_ref())?;
-        let signed = sign::sign(&payment, &tx.preview, key)?;
-        self.states.attach_signed(&payment, &signed)?;
+        let signed = sign::sign(payment, &tx.preview, key)?;
+        self.states.sends.attach_signed(payment, &signed)?;
         Ok(signed)
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
-        let _guard = self.gate.lock().await;
-        self.states.mark_sent(tx, self.clock.as_ref()).await.map_err(|error| {
-            if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
-        })?;
-        self.client.broadcast(&tx.raw).await.map_err(ChainError::unresolved)?;
-        Ok(tx.txid.clone())
+        let attempt = async |payment: Payment| {
+            if let Err(error) = payment.ensure_unexpired(self.clock.as_ref()) {
+                return Err(Undelivered { error: error.into(), is_absent: true });
+            }
+            self.client.broadcast(&tx.raw).await.map_err(|error| Undelivered {
+                is_absent: matches!(&error, TonError::Net(error) if error.is_unsent()),
+                error: error.into(),
+            })
+        };
+        self.states.sends.submit(tx, attempt).await
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
@@ -147,7 +150,6 @@ impl ChainAdapter for TonAdapter {
     }
 }
 
-/// Takes no gate, since it reads no sync state.
 #[async_trait]
 impl TokenReader for TonAdapter {
     async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
@@ -159,41 +161,40 @@ impl TokenReader for TonAdapter {
 #[async_trait]
 impl PendingTracker for TonAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        let _guard = self.gate.lock().await;
-        let payment = Payment::decode(&tx.payload)?;
-        self.states.release_unsent(&payment);
+        let payment = Payment::of(tx)?;
+        self.states.sends.release_unsent(|held| held.payment == *payment);
         Ok(())
     }
 }
 
-/// Takes no gate, since it reads no sync state.
-///
 /// A wallet that only ever received jettons has no Gram history, so its deployed jetton
 /// wallet is the only sign of use. Calls are paced, so the probe stops at the first sign.
 #[async_trait]
 impl ScriptProbe for TonAdapter {
     async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError> {
         let mut used = Vec::new();
+        let mut failure = None;
         for address in addresses {
             let invalid = TonError::Invalid("The TON address is not valid.");
             let owner = TonDestination::parse(address.value()).map_err(|_| invalid)?.address;
-            let mut is_used = self.client.is_used(&owner).await?;
-            let mut failed_lookup = None;
-            for token in LISTED.map(Token::Listed) {
-                if is_used {
-                    break;
-                }
-                match self.client.jetton_wallet_address(token, &owner, None).await {
-                    Ok(wallet) => is_used = self.client.is_used(&wallet).await?,
-                    Err(error) => failed_lookup = Some(error),
-                }
+            let mut accounts = vec![owner.clone()];
+            for token in LISTED {
+                accounts.push(listed_wallet(token, &owner)?);
             }
-            if is_used {
-                used.push(address.clone());
-            } else if let Some(error) = failed_lookup {
-                return Err(error.into());
+            for account in accounts {
+                match self.client.is_used(&account).await {
+                    Ok(true) => {
+                        used.push(address.clone());
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(error) => failure = Some(error),
+                }
             }
         }
-        Ok(used)
+        match failure {
+            Some(error) if used.is_empty() => Err(error.into()),
+            Some(_) | None => Ok(used),
+        }
     }
 }

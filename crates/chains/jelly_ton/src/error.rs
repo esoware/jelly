@@ -9,6 +9,8 @@ pub enum TonError {
     Net(#[from] NetError),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("the TON payment expired before it was sent")]
+    Expired,
     #[error("the TON node returned an invalid response")]
     Protocol,
     /// The node ran it, and the contract refused or answered something else.
@@ -36,6 +38,7 @@ impl From<TonError> for ChainError {
     fn from(error: TonError) -> Self {
         match error {
             TonError::Net(source) => source.into(),
+            TonError::Expired => Self::Expired,
             error @ (TonError::Invalid(_) | TonError::Busy) => Self::invalid_input(error),
             error @ (TonError::Protocol
             | TonError::MethodFailed
@@ -45,7 +48,7 @@ impl From<TonError> for ChainError {
                 Self::InsufficientFunds { asset, needed, available }
             }
             TonError::Key(source) => Self::internal("TON key operation failed", source),
-            TonError::Storage(source) => Self::internal("TON state storage failed", source),
+            TonError::Storage(source) => source.into(),
             TonError::Clock(source) => Self::internal("TON clock", source),
             TonError::Internal(context) => Self::internal_without_source(context),
         }

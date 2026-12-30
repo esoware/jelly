@@ -5,7 +5,7 @@ use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
     TokenId,
 };
-use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
+use jelly_evm::{EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
 
 pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
@@ -49,10 +49,13 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 20,
     // Builders skip a transaction tipping under about 0.1 gwei.
     min_priority_fee_wei: 100_000_000,
-    max_priority_fee_wei: None,
+    max_priority_fee_wei: Some(100_000_000_000),
     max_tx_gas: Some(16_777_216),
+    // EIP-8037's price, charged from 26 January 2027 on.
+    new_slot_gas: 97_920,
     // Covers a short reorg and a public node lagging the one that reported the tip.
     confirmations_target: 12,
+    balance_depth_blocks: None,
     log_window_blocks: 1_000,
     // LINK's deployment, the oldest supported contract.
     backfill_floor: 4_281_611,
@@ -64,7 +67,6 @@ pub const PARAMS: EvmParams = EvmParams {
 pub const ENTRY: &dyn ChainEntry = &EvmEntry {
     spec: &SPEC,
     params: &PARAMS,
-    codec: &EvmCodec::new(SPEC.chain),
     default_endpoints: include_str!("../endpoints.json"),
 };
 

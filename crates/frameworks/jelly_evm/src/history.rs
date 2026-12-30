@@ -2,7 +2,7 @@ use std::fmt;
 
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
-use jelly_core::{Clock, Deadline};
+use jelly_core::{Clock, Deadline, TxCall};
 use serde::Deserialize;
 
 use crate::error::EvmError;
@@ -83,6 +83,8 @@ pub struct NativeRow {
     #[serde(rename = "timeStamp", deserialize_with = "text::decimal")]
     pub timestamp: i64,
     pub hash: B256,
+    #[serde(default, deserialize_with = "text::optional_decimal")]
+    pub nonce: Option<u64>,
     pub from: Address,
     #[serde(default, deserialize_with = "text::address")]
     pub to: Option<Address>,
@@ -94,6 +96,8 @@ pub struct NativeRow {
     pub gas_price: Option<u128>,
     #[serde(rename = "isError", default, deserialize_with = "text::flag")]
     pub is_failed: bool,
+    #[serde(rename = "input", default, deserialize_with = "text::permission")]
+    pub call: Option<TxCall>,
 }
 
 impl HistoryRow for NativeRow {
@@ -164,9 +168,12 @@ impl HistoryRow for InternalRow {
 mod text {
     use std::str::FromStr;
 
-    use alloy::primitives::Address;
+    use alloy::primitives::{Address, hex};
+    use jelly_core::TxCall;
     use serde::de::Error as _;
     use serde::{Deserialize as _, Deserializer};
+
+    use crate::abi;
 
     pub(super) fn decimal<'de, D: Deserializer<'de>, T: FromStr>(
         deserializer: D,
@@ -180,6 +187,13 @@ mod text {
     ) -> Result<Option<T>, D::Error> {
         let raw = Option::<&str>::deserialize(deserializer)?;
         Ok(raw.and_then(|raw| raw.trim().parse().ok()))
+    }
+
+    pub(super) fn permission<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<TxCall>, D::Error> {
+        let raw = Option::<&str>::deserialize(deserializer)?;
+        Ok(raw.and_then(|raw| abi::permission_call(&hex::decode(raw.trim()).ok()?)))
     }
 
     pub(super) fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {

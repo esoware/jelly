@@ -4,14 +4,14 @@
 use alloy::hex;
 use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
+use crate::abi::{self, TokenCall};
 use crate::error::EvmError;
-use crate::fee::{FeeMarket, GasSource};
+use crate::fee::{FeeMarket, GasSource, OperatorFee, StackFees};
 use crate::params::EvmParams;
 use crate::payload::EvmPayload;
 use crate::send::Plan;
 use crate::token::{TokenHolding, TokenTable};
-
-const GWEI_DECIMALS: u8 = 9;
+use crate::units::{self, gwei};
 
 pub(crate) fn of(
     plan: &Plan,
@@ -78,10 +78,18 @@ pub(crate) fn of(
         details.push(TxDetail::new("Token contract", token.address().to_string()));
         details.push(TxDetail::new("Token decimals", token.decimals().to_string()));
     }
+    let StackFees { l1_data_wei, operator: OperatorFee { expected_wei: operator_wei, .. } } =
+        plan.stack_fees;
     if params.has_l1_data_fee {
         details.push(TxDetail::new(
             "L1 data fee",
-            format!("{} ({} wei)", coins(plan.data_fee_wei, params), plan.data_fee_wei),
+            format!("{} ({l1_data_wei} wei)", coins(l1_data_wei, params)),
+        ));
+    }
+    if operator_wei > 0 {
+        details.push(TxDetail::new(
+            "Operator fee",
+            format!("{} ({operator_wei} wei)", coins(operator_wei, params)),
         ));
     }
     let expected_fee_wei = plan.expected_fee_wei()?;
@@ -116,6 +124,7 @@ pub(crate) fn of(
         from: vec![plan.from.to_string()],
         to: plan.to.to_string(),
         destination_tag: None,
+        comment: None,
         amount: plan.amount,
         fee: Amount::from_base_units(expected_fee_wei),
         rent: None,
@@ -161,42 +170,60 @@ fn warnings(
             ),
         ));
     }
-    if let Some(base_fee_per_gas) = plan.market.map(FeeMarket::base_fee_per_gas)
-        && plan.fee.max_fee_per_gas() < base_fee_per_gas
-    {
+    if let Some(missing) = plan.missing_nonce {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             format!(
-                "The maximum fee of {} per gas is below the current base fee of {}. The transaction waits until the base fee drops.",
-                gwei(plan.fee.max_fee_per_gas()),
-                gwei(base_fee_per_gas)
+                "This transaction cannot confirm before one at nonce {missing}, which this wallet did not send."
             ),
         ));
     }
-    if plan.calldata.is_some() {
+    if let Some(earlier) = plan.waits_for {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
-            "Custom calldata overrides the transfer shown above. Check the data before signing.",
+            TxWarningKind::Caution,
+            format!(
+                "An earlier transaction, at nonce {earlier}, is still pending. This one cannot confirm before it, so speed up that one first."
+            ),
         ));
     }
-    if plan.amount.is_zero() && !plan.is_cancel {
-        warnings.push(TxWarning::new(TxWarningKind::Other, "The transfer amount is zero."));
+    if let Some(base_fee) = plan.market.map(FeeMarket::base_fee_per_gas)
+        && let Ok(paid) = plan.fee.expected_cost_wei(1, base_fee)
+        && let least = base_fee.saturating_add(params.min_priority_fee_wei)
+        && paid < least
+    {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Caution,
+            format!(
+                "This pays {} per gas. The network asks for {} now, so the transaction may wait until fees drop.",
+                gwei(paid),
+                gwei(least)
+            ),
+        ));
+    }
+    if let Some(warning) = &plan.gas_warning {
+        warnings.push(TxWarning::new(TxWarningKind::Caution, warning.clone()));
+    }
+    if let Some(calldata) = &plan.calldata {
+        warnings.push(calldata_warning(plan, tokens, calldata));
+    }
+    if plan.amount.is_zero() && plan.calldata.is_none() && !plan.is_cancel {
+        warnings.push(TxWarning::new(TxWarningKind::Caution, "The transfer amount is zero."));
     }
     if plan.to == plan.from && !plan.is_cancel {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             "You are sending to the same address. You will still pay gas.",
         ));
     }
     if tokens.at(plan.to).is_some() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::LostFunds,
             "This recipient is a token contract. Funds sent here may be unrecoverable.",
         ));
     }
     if plan.is_nonce_pinned && plan.replaces.is_none() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             format!(
                 "You set nonce {} manually. A used nonce cannot confirm. A higher nonce must wait for earlier transactions.",
                 plan.nonce
@@ -205,7 +232,7 @@ fn warnings(
     }
     if plan.should_send_max && plan.token.is_none() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "At the maximum gas fee, this leaves {} and costs {} in fees.",
                 coins(left_wei, params),
@@ -214,7 +241,7 @@ fn warnings(
         ));
     } else if left_wei < worst_case_fee_wei {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "This leaves {}, less than the {} fee. You may need more funds to send again.",
                 coins(left_wei, params),
@@ -224,15 +251,53 @@ fn warnings(
     }
     if plan.token.is_some() && plan.should_send_max {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!("Sending all tokens still requires {} for gas.", params.symbol()),
         ));
     }
     warnings
 }
 
-fn gwei(wei: u128) -> String {
-    format!("{} gwei", Amount::from_base_units(wei).format(GWEI_DECIMALS))
+/// Names whom the pasted data pays, or lets spend, which nobody reads out of its hex.
+fn calldata_warning(plan: &Plan, tokens: &TokenTable, calldata: &[u8]) -> TxWarning {
+    let token = tokens.at(plan.to);
+    let symbol = token.map_or("this contract's token", |token| token.asset().symbol());
+    let amount = |value| match (units::to_u128("amount", value), token) {
+        (Ok(units), Some(token)) => {
+            format!("{} {symbol}", Amount::from_base_units(units).format(token.decimals()))
+        }
+        (Ok(units), None) => format!("{units} units of {symbol}"),
+        (Err(_), _) => format!("an unlimited amount of {symbol}"),
+    };
+    let message = match abi::decode_token_call(calldata) {
+        Some(TokenCall::transfer(call)) => {
+            format!("The custom data sends {} to {}.", amount(call.value), call.to)
+        }
+        Some(TokenCall::transferFrom(call)) => {
+            format!(
+                "The custom data sends {} from {} to {}.",
+                amount(call.value),
+                call.from,
+                call.to
+            )
+        }
+        Some(TokenCall::approve(call)) if !call.value.is_zero() => format!(
+            "The custom data lets {} spend {} from your address, now or later, until you revoke it.",
+            call.spender,
+            amount(call.value)
+        ),
+        Some(TokenCall::setApprovalForAll(call)) if call.approved => format!(
+            "The custom data lets {} take every token of this contract from your address, now or later, until you revoke it.",
+            call.operator
+        ),
+        None | Some(TokenCall::approve(_) | TokenCall::setApprovalForAll(_)) => {
+            return TxWarning::new(
+                TxWarningKind::Caution,
+                "This also calls the recipient's contract with your custom data. Check the data before signing.",
+            );
+        }
+    };
+    TxWarning::new(TxWarningKind::LostFunds, message)
 }
 
 fn coins(wei: u128, params: &EvmParams) -> String {

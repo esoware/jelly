@@ -6,6 +6,8 @@ export const ZERO_AMOUNT = 0n
 
 export const U128_MAX = (1n << 128n) - 1n
 
+const EXPONENT_SHAPE = /^[\d._]+e[+-]?\d+$/iu
+
 const DECIMAL_SHAPE = /^(?<whole>[0-9_]*)(?:\.(?<fraction>[0-9]*))?$/u
 
 const TRAILING_ZEROS = /0+$/u
@@ -30,14 +32,14 @@ function tooManyDecimals(decimals: number): string {
 }
 
 export function toBaseUnits(input: string, decimals: number): Parsed<Amount> {
-    const text = input.trim()
+    const text = input.replaceAll(/\p{Cf}/gu, "").trim()
     if (text === "") {
         return invalid("Enter an amount.")
     }
     if (text.startsWith("-")) {
         return invalid("Enter a positive amount.")
     }
-    if (text.includes("e") || text.includes("E")) {
+    if (EXPONENT_SHAPE.test(text)) {
         return invalid("Enter the full number without exponent notation.")
     }
     if (text.includes(",")) {

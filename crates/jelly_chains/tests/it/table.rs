@@ -1,5 +1,8 @@
 use jelly_chains::chains;
-use jelly_core::{AddressError, ChainId, KeyError, KeyKind, TokenId, test_util::key_material};
+use jelly_core::{
+    AddressError, Amount, ChainId, KeyError, KeyKind, PaymentRequest, TokenId,
+    test_util::key_material,
+};
 use jelly_keypair::test_util::BIP84_WIF;
 
 /// The all-abandon BIP-39 test phrase at `m/44'/60'/0'/0/0`.
@@ -40,6 +43,98 @@ fn every_listed_contract_is_spelled_as_its_chain_spells_it_and_reads_as_an_addre
         assert_eq!(spelled, contract, "{token:?}");
         assert!(chains().spec(chain).explorer_address_url.is_some(), "{chain:?}");
         chains().validate_address(chain, contract).expect("the explorer takes the contract");
+    }
+}
+
+/// From the token selection test of mytonwallet, `src/global/selectors/transfer.test.ts`.
+#[test]
+fn an_address_is_accepted_by_its_own_family_and_named_by_every_other_chain() {
+    const EVM: [ChainId; 7] = [
+        ChainId::Ethereum,
+        ChainId::Arbitrum,
+        ChainId::Base,
+        ChainId::Optimism,
+        ChainId::Bsc,
+        ChainId::Polygon,
+        ChainId::Avalanche,
+    ];
+    let cases: [(&str, &[ChainId]); 6] = [
+        ("TBvwz11CKdgBymTtF7Q6UfhGWQyEqNrodT", &[ChainId::Tron]),
+        ("1BoatSLRHtKNngkdXEeobR76b53LETtpyT", &[ChainId::Bitcoin, ChainId::BitcoinCash]),
+        ("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq", &[ChainId::Bitcoin]),
+        ("0x742d35Cc6634C0532925a3b844Bc454e4438f44e", &EVM),
+        ("35YT7tt9edJbroEKaC3T3XY4cLNWKtVzmyTEfW8LHPEA", &[ChainId::Solana]),
+        ("EQAIsixsrb93f9kDyplo_bK5OdgW5r0WCcIJZdGOUG1B282S", &[ChainId::Ton]),
+    ];
+    for (address, family) in cases {
+        for chain in ChainId::ALL {
+            let checked = chains().validate_address(chain, address);
+            if family.contains(&chain) {
+                checked.unwrap_or_else(|error| panic!("{address} on {chain:?}: {error}"));
+                continue;
+            }
+            let expected =
+                AddressError::OtherChain { found: family[0], is_shared: family.len() > 1, chain };
+            assert_eq!(checked.unwrap_err().to_string(), expected.to_string(), "{chain:?}");
+        }
+    }
+}
+
+#[test]
+fn a_contract_of_another_chain_is_named() {
+    let refused = |chain, contract| chains().token_contract(chain, contract).unwrap_err();
+    assert_eq!(
+        refused(ChainId::Ethereum, TokenId::UsdtTrc20.contract()).to_string(),
+        "This address belongs to TRON. Enter an address for Ethereum."
+    );
+    assert_eq!(
+        refused(ChainId::Tron, TokenId::UsdtErc20.contract()).to_string(),
+        "This address belongs to Ethereum or another chain with the same format. Enter an address for TRON."
+    );
+    let coins = [
+        (ChainId::Solana, "So11111111111111111111111111111111111111112"),
+        (ChainId::Polygon, "0x0000000000000000000000000000000000001010"),
+    ];
+    for (chain, coin) in coins {
+        assert_eq!(refused(chain, coin).to_string(), AddressError::Invalid { chain }.to_string());
+    }
+}
+
+#[test]
+fn marks_that_draw_nothing_are_dropped_only_around_an_address() {
+    for chain in ChainId::ALL {
+        let address = default_address(chain).unwrap();
+        let expected = chains().validate_address(chain, &address).unwrap();
+        for pasted in [
+            format!("\u{200b}{address}"),
+            format!("\u{202a}{address}\u{202c} "),
+            format!(" \u{200e}{address}\u{feff}"),
+        ] {
+            let checked = chains().validate_address(chain, &pasted);
+            assert_eq!(checked.expect("the marks are dropped"), expected, "{chain:?}");
+        }
+        let (start, end) = address.split_at(address.len() / 2);
+        chains()
+            .validate_address(chain, &format!("{start}\u{200b}{end}"))
+            .expect_err("a mark inside the address");
+    }
+    let contract = TokenId::UsdcErc20.contract();
+    let pasted = format!("\u{2066}{contract}\u{2069}");
+    assert_eq!(chains().token_contract(ChainId::Ethereum, &pasted).unwrap(), contract);
+}
+
+#[test]
+fn a_name_is_refused_as_a_name() {
+    for chain in ChainId::ALL {
+        for name in ["vitalik.eth", "alice.ton", "alice.sol", "donate.getmonero.org"] {
+            let refused = chains().payment_request(chain, name);
+            assert!(
+                matches!(refused, Err(KeyError::Address(AddressError::Name))),
+                "{name} on {chain:?}: {refused:?}"
+            );
+        }
+        let link = chains().payment_request(chain, "https://example.com/pay?to=1");
+        assert!(!matches!(link, Err(KeyError::Address(AddressError::Name))), "{link:?}");
     }
 }
 
@@ -137,17 +232,29 @@ fn bare_hex_imports_to_a_valid_address_on_every_chain_that_holds_standalone_keys
 }
 
 #[test]
-fn a_send_keeps_the_payment_request_only_where_the_adapter_reads_it() {
+fn a_payment_link_is_read_whole_on_the_chain_it_is_for() {
     const TON_ADDRESS: &str = "UQDv2YSmlrlLH3hLNOVxC8FcQf4F9eGNs4vb2zKma4txo6i3";
     let request = format!(" ton://transfer/{TON_ADDRESS}?text=order%207 ");
-    assert_eq!(chains().payment_target(ChainId::Ton, &request).unwrap(), request.trim());
-    assert_eq!(chains().payment_target(ChainId::Ton, TON_ADDRESS).unwrap(), TON_ADDRESS);
+    let read = chains().payment_request(ChainId::Ton, &request).unwrap();
+    let comment = Some(String::from("order 7"));
+    assert_eq!(read, PaymentRequest { comment, ..PaymentRequest::to(TON_ADDRESS) });
 
     let lowercase = ETHEREUM_ADDRESS.to_ascii_lowercase();
-    let uri = format!("ethereum:{lowercase}?value=1");
-    assert_eq!(chains().payment_target(ChainId::Ethereum, &uri).unwrap(), ETHEREUM_ADDRESS);
+    let read =
+        chains().payment_request(ChainId::Ethereum, &format!("ethereum:{lowercase}?value=1"));
+    let amount = Some(Amount::from_base_units(1));
+    assert_eq!(read.unwrap(), PaymentRequest::to(ETHEREUM_ADDRESS).of_coin(amount));
     assert!(matches!(
-        chains().payment_target(ChainId::Ethereum, "bitcoin:bc1q"),
+        chains().payment_request(ChainId::Ethereum, "bitcoin:bc1q"),
         Err(KeyError::Address(AddressError::WrongNetwork { chain: ChainId::Ethereum }))
     ));
+}
+
+#[test]
+fn a_plain_address_asks_for_no_asset_on_any_chain() {
+    for chain in ChainId::ALL {
+        let address = default_address(chain).unwrap();
+        let read = chains().payment_request(chain, &address).unwrap();
+        assert_eq!(read, PaymentRequest::to(address), "{chain:?}");
+    }
 }

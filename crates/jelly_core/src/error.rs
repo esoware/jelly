@@ -9,7 +9,8 @@ use crate::chain::ChainId;
 use crate::endpoint::EndpointAttempt;
 use crate::random::EntropyError;
 use crate::script::ScriptKind;
-use crate::txid::PendingTxId;
+use crate::secret::KeyKind;
+use crate::txid::{PendingTxId, TxId};
 use crate::wire_enum;
 
 pub type BoxedSource = Box<dyn StdError + Send + Sync>;
@@ -24,6 +25,10 @@ pub enum ChainError {
     /// The transaction may have landed or may still land, so paying again could pay twice.
     #[error("unresolved broadcast: {0}")]
     Unresolved(#[source] Box<Self>),
+    /// The network stopped taking the transaction before any endpoint was offered it, so building
+    /// it again can't pay twice.
+    #[error("the transaction expired before it was sent")]
+    Expired,
     #[error("rpc: {0}")]
     Rpc(#[source] BoxedSource),
     #[error("invalid address: {0}")]
@@ -43,6 +48,12 @@ pub enum ChainError {
     },
     #[error("{} speaks protocol v{version}, which is newer than this build", chain.display_name())]
     ProtocolTooNew { chain: ChainId, version: String },
+    #[error("storage: {context}")]
+    Storage {
+        context: &'static str,
+        #[source]
+        source: BoxedSource,
+    },
     #[error("internal: {context}")]
     Internal {
         context: &'static str,
@@ -102,6 +113,7 @@ impl ChainError {
             Self::EndpointsDown { .. } => ErrorCode::EndpointsDown,
             Self::Rejected(_) => ErrorCode::Rejected,
             Self::Unresolved(_) => ErrorCode::Unresolved,
+            Self::Expired => ErrorCode::RebuildRequired,
             Self::Rpc(_) => ErrorCode::Rpc,
             Self::InvalidAddress(_) => ErrorCode::InvalidAddress,
             Self::InsufficientFunds { .. } => ErrorCode::InsufficientFunds,
@@ -109,8 +121,22 @@ impl ChainError {
             Self::Unsupported(_) => ErrorCode::Unsupported,
             Self::InvalidInput { .. } => ErrorCode::InvalidInput,
             Self::ProtocolTooNew { .. } => ErrorCode::ProtocolTooNew,
+            Self::Storage { .. } => ErrorCode::Storage,
             Self::Internal { .. } => ErrorCode::Internal,
         }
+    }
+}
+
+/// What the [`crate::CursorStore`] answered an adapter.
+impl From<CoreError> for ChainError {
+    fn from(error: CoreError) -> Self {
+        if let CoreError::Chain(error) = error {
+            return error;
+        }
+        if let CoreError::Storage { context, source } = error {
+            return Self::Storage { context, source };
+        }
+        Self::internal("an adapter's stored state", error)
     }
 }
 
@@ -151,6 +177,8 @@ wire_enum! {
         ReplacementUnderpriced => "replacement_underpriced",
         GasTooLow => "gas_too_low",
         StaleReference => "stale_reference",
+        /// It names a block the node hasn't seen yet.
+        NotYetFinal => "not_yet_final",
         Reverted => "reverted",
         Unclassified => "unclassified",
     }
@@ -205,6 +233,9 @@ pub enum CoreError {
     UnknownPendingTx(PendingTxId),
     #[error("the transaction is stale and must be rebuilt before it can be signed")]
     RebuildRequired,
+    /// The payment may have landed or may still land, so paying again could pay twice.
+    #[error("unresolved broadcast of {}: {source}", txid.value())]
+    Unresolved { txid: TxId, source: Box<ChainError> },
     #[error("address {address_id} does not match the key it was derived from")]
     AddressMismatch { address_id: i64 },
     #[error(transparent)]
@@ -221,6 +252,16 @@ pub enum CoreError {
         #[source]
         source: BoxedSource,
     },
+    #[error("the vault file is missing")]
+    VaultMissing(#[source] BoxedSource),
+    #[error("the vault file is unreadable")]
+    VaultUnreadable(#[source] BoxedSource),
+    #[error("the vault file is from a newer build")]
+    VaultTooNew(#[source] BoxedSource),
+    /// The keychain answered, so this isn't [`CoreError::Keychain`]. No password opens the vault
+    /// without the key.
+    #[error("the keychain holds no master key for the vault")]
+    MasterKeyMissing(#[source] BoxedSource),
     #[error("internal: {context}")]
     Internal {
         context: &'static str,
@@ -268,10 +309,15 @@ impl CoreError {
             Self::ConfirmationRequired { .. } => ErrorCode::ConfirmationRequired,
             Self::UnknownPendingTx(_) => ErrorCode::UnknownPendingTx,
             Self::RebuildRequired => ErrorCode::RebuildRequired,
+            Self::Unresolved { .. } => ErrorCode::Unresolved,
             Self::AddressMismatch { .. } => ErrorCode::AddressMismatch,
             Self::Chain(error) => error.code(),
             Self::Storage { .. } => ErrorCode::Storage,
             Self::Keychain { .. } => ErrorCode::Keychain,
+            Self::VaultMissing(_) => ErrorCode::VaultMissing,
+            Self::VaultUnreadable(_) => ErrorCode::VaultUnreadable,
+            Self::VaultTooNew(_) => ErrorCode::VaultTooNew,
+            Self::MasterKeyMissing(_) => ErrorCode::MasterKeyMissing,
             Self::Internal { .. } => ErrorCode::Internal,
         }
     }
@@ -291,6 +337,19 @@ pub enum KeyError {
     UnknownWord { index: usize },
     #[error("The seed phrase checksum is incorrect. Check the words and their order.")]
     PhraseChecksum,
+    /// One mistyped phrase in 128 matches too, so the words can still be wrong.
+    #[error(
+        "These words are not a wallet's seed phrase, but they match a {0} one. Check them, or \
+         create a wallet and import them as a key on {0}.",
+        chain.display_name()
+    )]
+    ChainSeedPhrase { chain: ChainId },
+    /// One mistyped phrase in 215 matches too.
+    #[error(
+        "This looks like an Electrum seed, which Jelly cannot restore. Send its coins from \
+         Electrum to an address in Jelly."
+    )]
+    ElectrumSeed,
     #[error("Entropy must be 16, 20, 24, 28 or 32 bytes. This has {got}.")]
     InvalidEntropyLength { got: usize },
 
@@ -313,8 +372,8 @@ pub enum KeyError {
     InvalidSecretKey,
     #[error("The public key is invalid for this curve.")]
     InvalidPublicKey,
-    #[error("This key is not a {} key.", chain.display_name())]
-    WrongKeyKind { chain: ChainId },
+    #[error("This key is for another chain.")]
+    WrongKeyKind { got: KeyKind },
 
     #[error(transparent)]
     Address(#[from] AddressError),
@@ -333,8 +392,20 @@ pub enum KeyError {
     LooksLikeAddress,
     #[error("This is a seed phrase, not a private key. Restore it as a wallet instead.")]
     SeedPhrase,
-    #[error("Jelly does not support uncompressed private keys.")]
+    #[error(
+        "Jelly does not support uncompressed private keys. Use a wallet that does to send the \
+         funds to an address in Jelly."
+    )]
     UncompressedKey,
+    #[error("The secret's checksum is incorrect. Check its characters and their order.")]
+    SecretChecksum,
+    #[error("This secret opens an Ed25519 account, which Jelly does not support on {}.", chain.display_name())]
+    Ed25519Unsupported { chain: ChainId },
+    #[error(
+        "This key is encrypted with BIP-38, which Jelly does not support. Use a wallet that does \
+         to send the funds to an address in Jelly."
+    )]
+    Bip38Key,
     #[error("Enter the password for this encrypted key.")]
     PasswordRequired,
     #[error("The password is incorrect.")]
@@ -385,6 +456,8 @@ impl From<KeyError> for CoreError {
             | KeyError::TonSeedWordCount { .. }
             | KeyError::UnknownWord { .. }
             | KeyError::PhraseChecksum
+            | KeyError::ChainSeedPhrase { .. }
+            | KeyError::ElectrumSeed
             | KeyError::InvalidEntropyLength { .. }
             | KeyError::Derivation
             | KeyError::InvalidKeyLength { .. }
@@ -399,6 +472,9 @@ impl From<KeyError> for CoreError {
             | KeyError::LooksLikeAddress
             | KeyError::SeedPhrase
             | KeyError::UncompressedKey
+            | KeyError::SecretChecksum
+            | KeyError::Ed25519Unsupported { .. }
+            | KeyError::Bip38Key
             | KeyError::PasswordRequired
             | KeyError::WrongChain { .. }
             | KeyError::KeystoreMalformed
@@ -436,6 +512,10 @@ wire_enum! {
         AddressMismatch => "address_mismatch",
         Storage => "storage",
         Keychain => "keychain",
+        VaultMissing => "vault_missing",
+        VaultUnreadable => "vault_unreadable",
+        VaultTooNew => "vault_too_new",
+        MasterKeyMissing => "master_key_missing",
         Internal => "internal",
     }
 }

@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window"
-import { writeText } from "@tauri-apps/plugin-clipboard-manager"
+import { writeSecret, writeText } from "@tauri-apps/plugin-clipboard-manager"
 
 import { commands } from "@/ipc/bindings.gen.ts"
 import type {
@@ -52,126 +52,43 @@ export function hasCode(error: unknown, code: IpcErrorCode): boolean {
     return error instanceof IpcError && error.code === code
 }
 
-type IpcResult<T> = { status: "ok"; data: T } | { status: "error"; error: unknown }
-
 const sessionLostListeners = new Set<() => void>()
 
 export function onSessionLost(listener: () => void): void {
     sessionLostListeners.add(listener)
 }
 
-function unwrapped<A extends unknown[], T>(
-    command: (...args: A) => Promise<IpcResult<T>>,
-): (...args: A) => Promise<T> {
+type Command = (...args: never[]) => Promise<unknown>
+
+function withIpcErrors(command: Command): Command {
+    const argumentCount = command.length - 1
     return async (...args) => {
-        const result = await command(...args).catch((error: unknown) => {
-            throw new IpcError("transport", String(error), null, { cause: error })
-        })
-        if (result.status === "ok") {
-            return result.data
-        }
-        const error = errorFromPayload(result.error)
-        if (error.code === "locked") {
-            for (const listener of sessionLostListeners) {
-                listener()
+        args.splice(argumentCount)
+        try {
+            return await command(...args)
+        } catch (error) {
+            const failure =
+                error instanceof Error
+                    ? new IpcError("transport", String(error), null, { cause: error })
+                    : errorFromPayload(error)
+            if (failure.code === "locked") {
+                for (const listener of sessionLostListeners) {
+                    listener()
+                }
             }
+            throw failure
         }
-        throw error
     }
 }
 
-export const ipc = {
-    listWallets: unwrapped(commands.listWallets),
-    createSeedWallet: unwrapped(commands.createSeedWallet),
-    importSeedWallet: unwrapped(commands.importSeedWallet),
-    unlockWallet: unwrapped(commands.unlockWallet),
-    lockWallet: unwrapped(commands.lockWallet),
-    changePassword: unwrapped(commands.changePassword),
-    updateWallet: unwrapped(commands.updateWallet),
-    deleteWallet: unwrapped(commands.deleteWallet),
-    getLockState: unwrapped(commands.getLockState),
-    touchSession: unwrapped(commands.touchSession),
-    listAddresses: unwrapped(commands.listAddresses),
-    openAddressExplorer: unwrapped(commands.openAddressExplorer),
-    addAddress: unwrapped(commands.addAddress),
-    addAddressAt: unwrapped(commands.addAddressAt),
-    createImportedAddress: unwrapped(commands.createImportedAddress),
-    importPrivateKey: unwrapped(commands.importPrivateKey),
-    setAddressLabel: unwrapped(commands.setAddressLabel),
-    deleteAddress: unwrapped(commands.deleteAddress),
-    deleteKey: unwrapped(commands.deleteKey),
-    validateAddress: unwrapped(commands.validateAddress),
-    getXpub: unwrapped(commands.getXpub),
-    getXpubForAddress: unwrapped(commands.getXpubForAddress),
-    listContacts: unwrapped(commands.listContacts),
-    addContact: unwrapped(commands.addContact),
-    updateContact: unwrapped(commands.updateContact),
-    deleteContact: unwrapped(commands.deleteContact),
-    listTokens: unwrapped(commands.listTokens),
-    searchTokens: unwrapped(commands.searchTokens),
-    getTokenLogo: unwrapped(commands.getTokenLogo),
-    inspectToken: unwrapped(commands.inspectToken),
-    getTokenListing: unwrapped(commands.getTokenListing),
-    drawTokenLogo: unwrapped(commands.drawTokenLogo),
-    addToken: unwrapped(commands.addToken),
-    updateToken: unwrapped(commands.updateToken),
-    removeToken: unwrapped(commands.removeToken),
-    setTokenHidden: unwrapped(commands.setTokenHidden),
-    exportSeedPhrase: unwrapped(commands.exportSeedPhrase),
-    exportSeedPassphrase: unwrapped(commands.exportSeedPassphrase),
-    exportSeedEntropyHex: unwrapped(commands.exportSeedEntropyHex),
-    exportAccountSeed: unwrapped(commands.exportAccountSeed),
-    exportPrivateKey: unwrapped(commands.exportPrivateKey),
-    setSecretScreen: unwrapped(commands.setSecretScreen),
-    quoteFees: unwrapped(commands.quoteFees),
-    prepareTx: unwrapped(commands.prepareTx),
-    submitTx: unwrapped(commands.submitTx),
-    quoteBump: unwrapped(commands.quoteBump),
-    bumpFee: unwrapped(commands.bumpFee),
-    quoteCancel: unwrapped(commands.quoteCancel),
-    cancelTx: unwrapped(commands.cancelTx),
-    deletePendingTx: unwrapped(commands.deletePendingTx),
-    listTxs: unwrapped(commands.listTxs),
-    openTxExplorer: unwrapped(commands.openTxExplorer),
-    listBalances: unwrapped(commands.listBalances),
-    listBalanceTotals: unwrapped(commands.listBalanceTotals),
-    listPrices: unwrapped(commands.listPrices),
-    listPriceHistory: unwrapped(commands.listPriceHistory),
-    getPriceChart: unwrapped(commands.getPriceChart),
-    syncNow: unwrapped(commands.syncNow),
-    listEnabledChains: unwrapped(commands.listEnabledChains),
-    listLoadingChains: unwrapped(commands.listLoadingChains),
-    setChainEnabled: unwrapped(commands.setChainEnabled),
-    setPollInterval: unwrapped(commands.setPollInterval),
-    setRestoreHeight: unwrapped(commands.setRestoreHeight),
-    listEndpoints: unwrapped(commands.listEndpoints),
-    addEndpoint: unwrapped(commands.addEndpoint),
-    deleteEndpointOverride: unwrapped(commands.deleteEndpointOverride),
-    setEndpointEnabled: unwrapped(commands.setEndpointEnabled),
-    setEndpointPinned: unwrapped(commands.setEndpointPinned),
-    probeEndpoint: unwrapped(commands.probeEndpoint),
-    getSettings: unwrapped(commands.getSettings),
-    setEtherscanApiKey: unwrapped(commands.setEtherscanApiKey),
-    setTrongridApiKey: unwrapped(commands.setTrongridApiKey),
-    setAutoLockMinutes: unwrapped(commands.setAutoLockMinutes),
-    setPriceFeedEnabled: unwrapped(commands.setPriceFeedEnabled),
-    setPriceChartEnabled: unwrapped(commands.setPriceChartEnabled),
-    setFiatCurrency: unwrapped(commands.setFiatCurrency),
-    setAmountEntry: unwrapped(commands.setAmountEntry),
-    setProxy: unwrapped(commands.setProxy),
-    setBackdrop: unwrapped(commands.setBackdrop),
-    setReducedMotionEnabled: unwrapped(commands.setReducedMotionEnabled),
-    setShownAsset: unwrapped(commands.setShownAsset),
-    getAppVersion: unwrapped(commands.getAppVersion),
-    getDataDir: unwrapped(commands.getDataDir),
-    getStartupStatus: unwrapped(commands.getStartupStatus),
-    repairProxy: unwrapped(commands.repairProxy),
-    getWindowBackdrop: unwrapped(commands.getWindowBackdrop),
-    getWindowControls: unwrapped(commands.getWindowControls),
-    listChainMetadata: unwrapped(commands.listChainMetadata),
-    listCoinMetadata: unwrapped(commands.listCoinMetadata),
-    listAssetMetadata: unwrapped(commands.listAssetMetadata),
-} satisfies Record<keyof typeof commands, unknown>
+function wrapAll<T extends Record<string, Command>>(table: T): T
+function wrapAll(table: Record<string, Command>): Record<string, Command> {
+    return Object.fromEntries(
+        Object.entries(table).map(([name, command]) => [name, withIpcErrors(command)]),
+    )
+}
+
+export const ipc = wrapAll(commands)
 
 export function attempt(action: string, call: () => Promise<unknown>): void {
     async function run(): Promise<void> {
@@ -198,9 +115,13 @@ export function subscribe<T>(channel: EventChannel<T>, listener: (payload: T) =>
     )
 }
 
+const writeSensitive = navigator.userAgent.includes("Linux")
+    ? writeSecret
+    : (value: string) => navigator.clipboard.writeText(value)
+
 export async function copyToClipboard(value: string, isSensitive = false): Promise<boolean> {
     try {
-        await (isSensitive ? navigator.clipboard.writeText(value) : writeText(value))
+        await (isSensitive ? writeSensitive(value) : writeText(value))
         return true
     } catch {
         return false

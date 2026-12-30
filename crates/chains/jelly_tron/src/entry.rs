@@ -1,11 +1,11 @@
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError,
-    KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
+    Address, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
+    KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport, payment_uri,
 };
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
 
-use crate::address::{Body, CODEC};
+use crate::address::{self, Body};
 use crate::config::CHAIN;
 
 pub const SPEC: ChainSpec = ChainSpec {
@@ -18,6 +18,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     // Solidified once 19 of the 27 super representatives confirm it, about 57 seconds.
     settled_confirmations: 19,
     poll_secs: 12,
+    review_secs: 300,
     fee_rate_unit: None,
     fee_levels: &[],
     custom_fee: None,
@@ -31,10 +32,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     transports: &[Transport::TronHttp],
     can_bump_fee: false,
     can_cancel: false,
-    can_track_sends: true,
+    can_reread_history: true,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
+    has_payment_links: false,
     has_subaddresses: false,
     has_tokens: true,
     needs_account_key: false,
@@ -50,31 +52,28 @@ impl ChainEntry for TronEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
 
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        let target = match payment_uri(SPEC.uri_scheme, value) {
-            Some(uri) => {
-                if uri.params().any(|(name, _)| name != "amount") {
-                    return Err(AddressError::UnsupportedRequest { chain: CHAIN });
-                }
-                uri.target
-            }
-            None => value.trim(),
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
+            return Ok(PaymentRequest::to(address::validate(value)?.into_value()));
         };
-        CODEC.validate(target)
+        uri.check(CHAIN)?;
+        // Another name can stand for a token, which an ignored one would turn into TRX.
+        if uri.params().any(|(name, _)| !name.eq_ignore_ascii_case("amount")) {
+            return Err(AddressError::UnsupportedRequest { chain: CHAIN });
+        }
+        let address = address::validate(uri.target)?.into_value();
+        Ok(PaymentRequest::to(address).of_coin(uri.coins("amount", CHAIN)?))
+    }
+
+    fn token_contract(&self, value: &str) -> Result<String, AddressError> {
+        address::validate(value).map(Address::into_value)
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
-        if key.kind() != KeyKind::Secp256k1 {
-            return Err(KeyError::WrongKeyKind { chain: CHAIN });
-        }
         Ok(Body::from_key(&Secp256k1Key::try_from(key)?).to_string())
     }
 
@@ -91,6 +90,6 @@ impl ChainEntry for TronEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        export_web3_key(key, CHAIN)
+        export_web3_key(key)
     }
 }

@@ -31,7 +31,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::address::CODEC;
+    use crate::address;
 
     const OWNER: &str = "rfxdLwsZnoespnTDDb1Xhvbc8EFNdztaoq";
 
@@ -52,7 +52,7 @@ mod tests {
             "The XRP source address is not valid.",
         );
         let untagged_only = "An XRP source must be an untagged mainnet account.";
-        let tagged = CODEC.validate(&format!("xrpl:{OWNER}?dt=0")).unwrap().into_value();
+        let tagged = address::validate(&format!("xrpl:{OWNER}?dt=0")).unwrap().into_value();
         let tagged = WatchedAddressBuilder::new(8, CHAIN, &tagged).build();
         assert_refused(&resolve(&[owner.clone(), tagged]).unwrap_err().into(), untagged_only);
         let foreign = WatchedAddressBuilder::new(8, ChainId::Bitcoin, OWNER).build();

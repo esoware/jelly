@@ -18,4 +18,10 @@ export const chainQueries = {
             queryKey: [...chainKeys.root, "loading"] as const,
             queryFn: () => ipc.listLoadingChains(),
         }),
+
+    stale: () =>
+        queryOptions({
+            queryKey: [...chainKeys.root, "stale"] as const,
+            queryFn: () => ipc.listStaleChains(),
+        }),
 }

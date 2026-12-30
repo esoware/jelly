@@ -6,6 +6,8 @@ pub struct DefaultEndpoint {
     pub url: String,
     pub transport: Transport,
     pub note: Option<String>,
+    /// For a host that takes requests from a caller without a key only this far apart.
+    pub min_interval_millis: Option<u64>,
 }
 
 /// A chain's `endpoints.json`.

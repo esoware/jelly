@@ -6,9 +6,14 @@
     schedule: ["* * * * 1"],
     minimumReleaseAge: "1 day",
     rangeStrategy: "bump",
+    toolSettings: {
+        minimumReleaseAgeExcludeSecurityUpdates: true,
+    },
     lockFileMaintenance: {
         enabled: true,
         commitMessageAction: "Refresh lock files",
+        // Renovate knows no age for a refresh, so its check would stay pending.
+        minimumReleaseAge: null,
     },
     prBodyTemplate: "{{{table}}}{{{warnings}}}{{{notes}}}{{{controls}}}",
     packageRules: [
@@ -19,12 +24,6 @@
         // A runner image sets the system libraries the build links, so it moves by hand.
         {
             matchDatasources: ["github-runners"],
-            enabled: false,
-        },
-        // Cargo has no release-age check, so this would move every indirect crate to its newest release.
-        {
-            matchManagers: ["cargo"],
-            matchUpdateTypes: ["lockFileMaintenance"],
             enabled: false,
         },
         {

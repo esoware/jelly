@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, EndpointAttempt, ErrorCode, Rejection,
-    RejectionKind, RetryPolicy, SkipReason, wire_enum,
+    RejectionKind, SkipReason, wire_enum,
 };
 use jelly_engine::StartupError;
 use serde::Serialize;
@@ -53,7 +53,7 @@ pub enum IpcErrorDetail {
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
     NoAdapter { chain: ChainId, reason: Option<SkipReason> },
     EndpointsDown { chain: ChainId, attempts: Vec<EndpointAttempt> },
-    Rejected { rejection: RejectionKind, retry: RetryPolicy },
+    Rejected { rejection: RejectionKind },
     ProtocolTooNew { chain: ChainId, version: String },
     SchemaTooNew { found: u32, supported: u32 },
 }
@@ -92,10 +92,6 @@ impl IpcError {
     pub(crate) fn internal(message: &'static str) -> Self {
         Self::new(ErrorCode::Internal.into(), message)
     }
-
-    pub(crate) fn shutting_down() -> Self {
-        Self::internal("Jelly is shutting down.")
-    }
 }
 
 impl From<CoreError> for IpcError {
@@ -109,8 +105,8 @@ impl From<CoreError> for IpcError {
             CoreError::Chain(ChainError::EndpointsDown { chain, attempts, .. }) => {
                 Some(IpcErrorDetail::EndpointsDown { chain, attempts })
             }
-            CoreError::Chain(ChainError::Rejected(Rejection { kind, retry, .. })) => {
-                Some(IpcErrorDetail::Rejected { rejection: kind, retry })
+            CoreError::Chain(ChainError::Rejected(Rejection { kind, .. })) => {
+                Some(IpcErrorDetail::Rejected { rejection: kind })
             }
             CoreError::Chain(ChainError::InsufficientFunds { asset, needed, available }) => {
                 Some(IpcErrorDetail::InsufficientFunds { asset, needed, available })
@@ -121,8 +117,11 @@ impl From<CoreError> for IpcError {
             CoreError::NoAdapter { chain, reason } => {
                 Some(IpcErrorDetail::NoAdapter { chain, reason })
             }
-            CoreError::Chain(
+            CoreError::Unresolved { .. }
+            | CoreError::Chain(
                 ChainError::Unresolved(_)
+                | ChainError::Expired
+                | ChainError::Storage { .. }
                 | ChainError::Rpc(_)
                 | ChainError::InvalidAddress(_)
                 | ChainError::Signing(_)
@@ -142,6 +141,10 @@ impl From<CoreError> for IpcError {
             | CoreError::AddressMismatch { .. }
             | CoreError::Storage { .. }
             | CoreError::Keychain { .. }
+            | CoreError::VaultMissing(_)
+            | CoreError::VaultUnreadable(_)
+            | CoreError::VaultTooNew(_)
+            | CoreError::MasterKeyMissing(_)
             | CoreError::Internal { .. } => None,
         };
         Self { code, message: String::from(GENERIC_MESSAGE), detail: detail.map(Box::new) }
@@ -162,12 +165,11 @@ impl From<StartupError> for IpcError {
                 (ErrorCode::Storage.into(), Some(IpcErrorDetail::SchemaTooNew { found, supported }))
             }
             StartupError::KeychainUnavailable => (ErrorCode::Keychain.into(), None),
-            StartupError::DatabaseLocked | StartupError::Corrupt => {
-                (ErrorCode::Storage.into(), None)
-            }
             // The frontend shows the message only for `InvalidInput`, and its text for `Storage`
             // can't name what failed.
-            StartupError::SettingsInvalid { .. }
+            StartupError::DatabaseLocked
+            | StartupError::Corrupt
+            | StartupError::SettingsInvalid { .. }
             | StartupError::NetworkSettings { .. }
             | StartupError::DataDirUnwritable { .. }
             | StartupError::Failed { .. } => (ErrorCode::InvalidInput.into(), None),

@@ -3,15 +3,19 @@ import type {
     FailureKind,
     IpcErrorDetail,
     RejectionKind,
-    RetryPolicy,
     SkipReason,
+    StaleChain,
 } from "@/ipc/bindings.gen.ts"
 import { IpcError } from "@/ipc/client.ts"
 import { chainName, formatAssetAmount } from "@/lib/chain.ts"
+import { formatTimestamp } from "@/lib/format.ts"
 
 const MAX_LISTED_ATTEMPTS = 3
 
 const INTERNAL_FAILURE = "Jelly encountered an internal error."
+
+export const UNRESOLVED_MESSAGE =
+    "The transaction may still go through. Check Activity before you send it again."
 
 const CODE_MESSAGES: Record<IpcError["code"], string> = {
     starting: "Jelly is still starting.",
@@ -32,12 +36,19 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
     unknown_pending_tx: "This transaction is no longer ready to send. Review it again.",
     rebuild_required: "The transaction expired. Review it again before sending.",
     rejected: "The network refused the transaction.",
-    unresolved: "The transaction may still go through. Check Activity before you send it again.",
+    unresolved: UNRESOLVED_MESSAGE,
     signing: "The transaction could not be signed.",
     protocol_too_new: "Update Jelly to use this endpoint's protocol.",
     address_mismatch: "The key does not match the saved address.",
     storage: "Jelly could not access its files.",
     keychain: "Jelly could not access the system keychain.",
+    vault_missing:
+        "The file with this wallet's keys is missing. Put a copy back, or delete this wallet and restore it from its seed phrase.",
+    vault_unreadable:
+        "The file with this wallet's keys is damaged. Put a copy in its place, or delete this wallet and restore it from its seed phrase.",
+    vault_too_new: "A newer version of Jelly saved this wallet. Update Jelly to open it.",
+    master_key_missing:
+        "The system keychain has no entry for this wallet, so no password opens it on this computer. Restore it from its seed phrase.",
     prices_unavailable: "Prices are unavailable right now.",
     token_search_unavailable: "Token search did not answer. Try again, or paste the contract.",
     panic: INTERNAL_FAILURE,
@@ -49,6 +60,8 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
 const ATTEMPT_FAILURES: Record<FailureKind, string> = {
     connect: "could not be reached",
     tls: "could not establish a secure connection",
+    key_changed: "has a new key",
+    certificate_dates: "has a certificate that is not valid today",
     timeout: "timed out",
     transport: "dropped the connection",
     protocol: "returned an unreadable response",
@@ -73,6 +86,7 @@ const REJECTION_MESSAGES: Record<RejectionKind, string> = {
     replacement_underpriced: "Increase the fee further to replace the earlier transaction.",
     gas_too_low: "The gas limit is too low for this transaction.",
     stale_reference: "The transaction refers to an expired block.",
+    not_yet_final: "The server has not seen the newest block yet.",
     reverted: "The contract rejected this transaction.",
     unclassified: "The network refused the transaction.",
 }
@@ -81,13 +95,6 @@ const SKIP_MESSAGES: Record<SkipReason, (name: string) => string> = {
     no_endpoints: (name) => `No ${name} endpoint is available. Check your endpoint settings.`,
     no_keys: (name) => `This wallet holds no key for ${name}.`,
     build_failed: (name) => `Jelly could not set up ${name}. Check your network settings.`,
-}
-
-const RETRY_MESSAGES: Record<RetryPolicy, string> = {
-    did_not_land: "Nothing was sent. Review the transaction and try again.",
-    final_everywhere: "The transaction must change before you retry.",
-    try_another_endpoint: "Another endpoint may still accept it.",
-    already_landed: "Do not send it again.",
 }
 
 function describeAttempts(attempts: readonly EndpointAttempt[]): string {
@@ -111,7 +118,7 @@ function describeDetail(detail: IpcErrorDetail): string {
             return `Jelly could not reach ${chainName(detail.chain)}. Endpoint failures: ${describeAttempts(detail.attempts)}.`
         }
         case "rejected": {
-            return `${REJECTION_MESSAGES[detail.rejection]} ${RETRY_MESSAGES[detail.retry]}`
+            return REJECTION_MESSAGES[detail.rejection]
         }
         case "no_adapter": {
             const name = chainName(detail.chain)
@@ -139,4 +146,11 @@ export function describeFailure(error: unknown): string {
         return error.message
     }
     return CODE_MESSAGES[error.code]
+}
+
+export function describeStaleChain({ code, lastSyncedUnixSecs }: StaleChain): string {
+    const reason = CODE_MESSAGES[code]
+    return lastSyncedUnixSecs === null
+        ? reason
+        : `${reason} It last synced on ${formatTimestamp(lastSyncedUnixSecs)}.`
 }

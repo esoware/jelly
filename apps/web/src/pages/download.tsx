@@ -107,6 +107,27 @@ export function DownloadPage() {
                 </section>
             ))}
 
+            <section className="space-y-2 rounded-xl bg-surface p-6 text-pretty md:p-8">
+                <h2 className="text-title">Check your download</h2>
+                <p>
+                    Jelly is not signed by a publisher your system knows, so a file someone tampered
+                    with shows the same warning. Before you open the file, compare its hash with the
+                    one in{" "}
+                    <a
+                        href={`${RELEASES_URL}/latest/download/SHA256SUMS`}
+                        {...NEW_TAB}
+                        className="text-accent-text underline underline-offset-4"
+                    >
+                        SHA256SUMS
+                    </a>
+                    . Get-FileHash prints it on Windows, shasum -a 256 on macOS, and sha256sum on
+                    Linux. The GitHub CLI also proves that our workflow built the file:
+                </p>
+                <p className="font-mono text-caption">
+                    gh attestation verify &lt;file&gt; --repo esoware/jelly
+                </p>
+            </section>
+
             <p className="pt-5 text-center text-fg-muted">
                 Older versions are on the{" "}
                 <a

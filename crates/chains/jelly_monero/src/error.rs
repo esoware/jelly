@@ -42,6 +42,8 @@ pub enum MoneroError {
     ScanTask,
     #[error("monero block {height} a node served does not scan")]
     UnscannableBlock { height: u64 },
+    #[error("two monero nodes follow different chains")]
+    ChainSplit,
 
     #[error("{} is not monero", chain.display_name())]
     ForeignChain { chain: ChainId },
@@ -75,8 +77,8 @@ pub enum MoneroError {
     #[error("ring selection failed")]
     Decoys,
 
-    #[error("that unsigned transaction cannot be read: {detail}")]
-    Payload { detail: &'static str },
+    #[error("the unsigned transaction is not one this build made")]
+    Payload,
     #[error("the ring was chosen {age} blocks ago, past the limit of {maximum}")]
     PayloadStale { age: u64, maximum: u64 },
     #[error("that unsigned transaction belongs to another monero account")]
@@ -128,6 +130,7 @@ impl MoneroError {
             | Self::TooLargeToPersist { .. }
             | Self::ScanTask
             | Self::UnscannableBlock { .. }
+            | Self::ChainSplit
             | Self::ForeignChain { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignFeeSelection
@@ -142,7 +145,7 @@ impl MoneroError {
             | Self::TooManyInputs { .. }
             | Self::HeightOutOfRange { .. }
             | Self::Decoys
-            | Self::Payload { .. }
+            | Self::Payload
             | Self::PayloadStale { .. }
             | Self::PayloadForeignAccount
             | Self::SignedTx { .. }
@@ -171,6 +174,7 @@ impl MoneroError {
             | Self::TooLargeToPersist { .. }
             | Self::ScanTask
             | Self::UnscannableBlock { .. }
+            | Self::ChainSplit
             | Self::ForeignChain { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignFeeSelection
@@ -184,7 +188,7 @@ impl MoneroError {
             | Self::InsufficientFunds { .. }
             | Self::TooManyInputs { .. }
             | Self::HeightOutOfRange { .. }
-            | Self::Payload { .. }
+            | Self::Payload
             | Self::PayloadStale { .. }
             | Self::PayloadForeignAccount
             | Self::SignedTx { .. }
@@ -230,7 +234,7 @@ impl From<MoneroError> for ChainError {
         match error {
             MoneroError::Net(inner) => inner.into(),
             MoneroError::Rejected(rejection) => Self::Rejected(rejection),
-            MoneroError::Cursor(source) => Self::internal("monero wallet state storage", source),
+            MoneroError::Cursor(source) => source.into(),
             MoneroError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }
@@ -250,6 +254,7 @@ impl From<MoneroError> for ChainError {
             | MoneroError::FeeCeiling { .. }
             | MoneroError::HeightOutOfRange { .. }
             | MoneroError::UnscannableBlock { .. }
+            | MoneroError::ChainSplit
             | MoneroError::Decoys) => Self::rpc(error),
 
             error @ (MoneroError::ForeignChain { .. } | MoneroError::ForeignAsset { .. }) => {
@@ -271,7 +276,7 @@ impl From<MoneroError> for ChainError {
             | MoneroError::WrongKeyKind { .. }
             | MoneroError::WrongKeyLength { .. }
             | MoneroError::KeyNotOwner
-            | MoneroError::Payload { .. }
+            | MoneroError::Payload
             | MoneroError::PayloadStale { .. }
             | MoneroError::PayloadForeignAccount
             | MoneroError::SignedTx { .. }

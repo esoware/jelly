@@ -7,7 +7,7 @@ use crate::utxo::{sum, value_of};
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PrevoutMap {
-    known: HashMap<OutPoint, TxOut>,
+    pub(crate) known: HashMap<OutPoint, TxOut>,
 }
 
 impl PrevoutMap {

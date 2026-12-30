@@ -72,7 +72,7 @@ function EditWalletDialog({ wallet, ...dialog }: EditWalletDialogProps) {
         mutationFn: () => ipc.updateWallet(wallet.id, trimmedName, color),
         invalidates: [walletKeys.root],
         successToast: "Wallet updated",
-        errorTitle: "Could not update the wallet",
+        errorTitle: null,
         onDone: () => {
             dialog.onOpenChange(false)
         },

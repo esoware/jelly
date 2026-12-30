@@ -2,7 +2,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{Amount, AssetId, TxDetection, TxDirection, TxId, TxOutcome, TxRecord};
+use jelly_core::{
+    Amount, AssetId, TxCall, TxDetection, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder,
+};
 
 use crate::abi;
 use crate::history::{InternalRow, NativeRow, TokenRow};
@@ -30,15 +32,9 @@ pub(crate) fn of_receipt(
         Execution::Unknown => TxOutcome::Unknown,
     };
     let moved = if outcome == TxOutcome::Failed { Amount::ZERO } else { tracked.amount };
-    let mut record = TxRecord::builder(
-        tracked.asset,
-        address_id,
-        TxId::new(tracked.asset.chain(), receipt.transaction_hash.to_string()),
-        sent_direction(tracked),
-        moved,
-    )
-    .counterparty(tracked.to.to_string())
-    .outcome(outcome);
+    let mut record = sent_by(tracked, address_id, receipt.transaction_hash, moved)
+        .call(tracked.calldata.as_ref().and_then(|data| abi::permission_call(data)))
+        .outcome(outcome);
     if let Some(fee) = receipt.fee_wei() {
         record = record.fee(Amount::from_base_units(fee));
     }
@@ -77,21 +73,23 @@ pub(crate) fn of_own_income(
 /// The zero fee is written out, because a stored row keeps its old fee when a record
 /// names none.
 pub(crate) fn of_replaced(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecord {
-    TxRecord::builder(
-        tracked.asset,
-        address_id,
-        TxId::new(tracked.asset.chain(), txid.to_string()),
-        sent_direction(tracked),
-        Amount::ZERO,
-    )
-    .counterparty(tracked.to.to_string())
-    .outcome(TxOutcome::Replaced)
-    .fee(Amount::ZERO)
-    .build()
+    sent_by(tracked, address_id, txid, Amount::ZERO)
+        .outcome(TxOutcome::Replaced)
+        .fee(Amount::ZERO)
+        .build()
 }
 
-fn sent_direction(tracked: &Tracked) -> TxDirection {
-    if tracked.to == tracked.from { TxDirection::SelfTransfer } else { TxDirection::Outgoing }
+/// For a send whose broadcast may never have been recorded.
+pub(crate) fn of_sent(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecord {
+    sent_by(tracked, address_id, txid, tracked.amount).outcome(TxOutcome::Unknown).build()
+}
+
+fn sent_by(tracked: &Tracked, address_id: i64, txid: B256, amount: Amount) -> TxRecordBuilder {
+    let direction =
+        if tracked.to == tracked.from { TxDirection::SelfTransfer } else { TxDirection::Outgoing };
+    let txid = TxId::new(tracked.asset.chain(), txid.to_string());
+    TxRecord::builder(tracked.asset, address_id, txid, direction, amount)
+        .counterparty(tracked.to.to_string())
 }
 
 /// The unknown outcome marks it as a placeholder, which the store drops once a transaction
@@ -102,6 +100,7 @@ pub(crate) fn of_balance_delta(
     previous: u128,
     current: u128,
     tip: u64,
+    seen_unix_secs: Option<i64>,
 ) -> TxRecord {
     let direction = if current > previous { TxDirection::Incoming } else { TxDirection::Outgoing };
     let delta = current.abs_diff(previous);
@@ -114,7 +113,7 @@ pub(crate) fn of_balance_delta(
     )
     .detection(TxDetection::BalanceDelta)
     .outcome(TxOutcome::Unknown)
-    .confirmed_at(tip, None, tip)
+    .confirmed_at(tip, seen_unix_secs, tip)
     .build()
 }
 
@@ -153,6 +152,7 @@ struct Moved {
     is_too_wide: bool,
     is_creation: bool,
     is_failed: bool,
+    call: Option<TxCall>,
 }
 
 type Moves = BTreeMap<(i64, AssetId, B256), Moved>;
@@ -171,6 +171,7 @@ impl Moved {
             is_too_wide: false,
             is_creation: false,
             is_failed: false,
+            call: None,
         }
     }
 
@@ -225,7 +226,8 @@ impl Moved {
             TxId::new(asset.chain(), txid.to_string()),
             direction,
             Amount::from_base_units(amount),
-        );
+        )
+        .call(self.call);
         if self.is_failed {
             record = record.outcome(TxOutcome::Failed);
         }
@@ -362,6 +364,7 @@ pub(crate) fn of_native(
         moved.add(row.from, row.to, value);
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
         moved.is_failed |= row.is_failed;
+        moved.call = row.call.filter(|_| is_from_me);
         if is_from_me && moved.fee.is_none() {
             moved.fee = sender_fee(receipt_fee_wei, row.hash, row.gas_price, row.gas_used);
         }
@@ -467,7 +470,7 @@ fn sender_fee(
 mod tests {
     use std::slice::from_ref;
 
-    use alloy::primitives::{Bytes, U256};
+    use alloy::primitives::{Bytes, U256, address};
     use jelly_core::{ChainId, TokenId};
 
     use super::*;
@@ -514,12 +517,14 @@ mod tests {
             block_number: 100,
             timestamp: 1_700_000_000,
             hash: B256::repeat_byte(hash),
+            nonce: None,
             from,
             to,
             value,
             gas_used: Some(21_000),
             gas_price: Some(10),
             is_failed: false,
+            call: None,
         }
     }
 
@@ -762,6 +767,58 @@ mod tests {
         assert_eq!(token.txid, of_asset(POL).txid);
     }
 
+    /// The three `LogTransfer` logs of Polygon transaction `0x514f7908...`, a `transfer` of 1 POL
+    /// through `0x1010`. The contract names its token on Ethereum in the last one.
+    fn sent_through_the_contract(payer: Address, payee: Address) -> [LogEntry; 3] {
+        const ON_ETHEREUM: Address = address!("0x7D1AfA7B718fb893dB30A3aBc0Cfc608AaCfeBB0");
+        const POL_WEI: u128 = 1_000_000_000_000_000_000;
+        let contract = abi::BOR_NATIVE_TOKEN;
+        let mut logs = [
+            native_log(payer, contract, POL_WEI, 1),
+            native_log(contract, payee, POL_WEI, 2),
+            native_log(payer, payee, POL_WEI, 3),
+        ];
+        logs[2].topics[1] = ON_ETHEREUM.into_word();
+        logs.map(|log| LogEntry { transaction_hash: Some(B256::repeat_byte(9)), ..log })
+    }
+
+    #[test]
+    fn bug_coin_sent_through_the_native_token_contract_is_counted_once() {
+        let payer = address!("0xaA8f1bD14a1BA4128d1533201F3a7708b5Bff6D2");
+        let payee = address!("0xBb46f27BbAacf97Dc08542EB4b2452fA5156dD96");
+        for (owner, to, direction) in [
+            (payee, payee, TxDirection::Incoming),
+            (payer, payee, TxDirection::Outgoing),
+            (payer, payer, TxDirection::SelfTransfer),
+        ] {
+            let members = [Watched { address_id: 1, owner }];
+            let logs = sent_through_the_contract(payer, to);
+            let records = of_logs(&polygon_tokens(), Some(POL), &members, &logs, 100);
+            let [record] = records.as_slice() else { panic!("one record: {records:?}") };
+            assert_eq!(record.direction, direction);
+            assert_eq!(
+                record.amount.base_units(),
+                1_000_000_000_000_000_000,
+                "{direction:?}: one POL moved"
+            );
+        }
+    }
+
+    /// How coin comes in from and goes out to the bridge.
+    #[test]
+    fn a_movement_between_the_owner_and_the_native_token_contract_alone_still_counts() {
+        let contract = abi::BOR_NATIVE_TOKEN;
+        for (from, to, direction) in [
+            (contract, address(1), TxDirection::Incoming),
+            (address(1), contract, TxDirection::Outgoing),
+        ] {
+            let logs = [native_log(from, to, 7_000, 3)];
+            let records = of_logs(&polygon_tokens(), Some(POL), &[watched(1, 1)], &logs, 100);
+            let [record] = records.as_slice() else { panic!("one record: {records:?}") };
+            assert_eq!((record.direction, record.amount.base_units()), (direction, 7_000));
+        }
+    }
+
     #[test]
     fn a_native_log_that_does_not_decode_or_names_no_watched_address_is_dropped() {
         let members = vec![watched(1, 1)];
@@ -911,15 +968,15 @@ mod tests {
     fn a_delta_record_says_it_only_saw_a_balance_change() {
         let entry = watched(7, 1);
         let asset = AssetId::Native(ChainId::Ethereum);
-        let up = of_balance_delta(&entry, asset, 100, 300, 42);
+        let up = of_balance_delta(&entry, asset, 100, 300, 42, Some(9));
         assert_eq!(up.direction, TxDirection::Incoming);
         assert_eq!(up.amount.base_units(), 200);
         assert_eq!(up.detection, TxDetection::BalanceDelta);
         assert_eq!(up.outcome, TxOutcome::Unknown);
         assert_eq!(up.height, Some(42));
-        assert_eq!(up.confirmations, 1);
+        assert_eq!((up.confirmations, up.timestamp), (1, Some(9)));
 
-        let down = of_balance_delta(&entry, asset, 300, 100, 42);
+        let down = of_balance_delta(&entry, asset, 300, 100, 42, None);
         assert_eq!(down.direction, TxDirection::Outgoing);
         assert_eq!(down.amount.base_units(), 200);
         assert_eq!(up.txid.value(), format!("delta:{}:42", address(1)));

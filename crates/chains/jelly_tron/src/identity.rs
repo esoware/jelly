@@ -19,7 +19,7 @@ impl IdentityCheck<HttpEndpoint> for TronIdentity {
         _endpoint: &Endpoint,
         connection: &HttpEndpoint,
     ) -> Result<Identity, NetError> {
-        let request = HttpRequest::post_json(r#"{"num":0}"#, IDENTITY_TIMEOUT);
+        let request = HttpRequest::post_json(r#"{"num":0}"#).with_timeout(IDENTITY_TIMEOUT);
         let body = connection.send("/wallet/getblockbynum", request).await?.into_body()?;
         verdict(connection.label(), &body)
     }

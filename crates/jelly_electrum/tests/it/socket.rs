@@ -182,13 +182,63 @@ mod batching {
     #[tokio::test]
     async fn a_batch_answered_with_errors_fails_with_the_server_error() {
         let fake = FakeElectrum::new();
+        let client = fake.client().await.expect("the fake negotiates");
+        client.verify_identity().await.expect("the socket is proved");
+        fake.always(Method::BlockHeader, Answer::Error { code: -32600, message: "no".to_owned() });
+        let error = client.block_headers(&[0, 2]).await.expect_err("the batch fails");
+        assert!(matches!(error, ElectrumError::Rpc { code: -32600, .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn bug_a_transaction_a_server_lacks_costs_no_other() {
+        let known = tx();
+        let lacking = Txid::from_byte_array([1; 32]);
+        let fake = FakeElectrum::new();
+        let unknown = r#"null,"error":{"code":2,"message":"daemon error"}"#;
         fake.always(
             Method::GetTransaction,
-            Answer::Error { code: -32600, message: "no".to_owned() },
+            Answer::Keyed(BTreeMap::from([
+                (known.compute_txid().to_string(), quoted(&serialize_hex(&known))),
+                (lacking.to_string(), unknown.to_owned()),
+            ])),
         );
         let client = fake.client().await.expect("the fake negotiates");
-        let error = client.txs(&[tx().compute_txid(); 2]).await.expect_err("the batch fails");
-        assert!(matches!(error, ElectrumError::Rpc { code: -32600, .. }), "{error}");
+        let fetched = client.txs(&[lacking, known.compute_txid()]).await.expect("an answer");
+        assert!(matches!(&fetched[..], [Err(ElectrumError::Rpc { .. }), Ok(tx)] if *tx == known));
+    }
+
+    fn two_batches() -> Vec<ScriptBuf> {
+        (0..40).map(|seed| ScriptBuf::from_bytes(vec![seed; 22])).collect()
+    }
+
+    /// The fake holds a deferred answer back until the next request comes in.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_batch_does_not_wait_for_the_answer_to_the_first() {
+        let fake = FakeElectrum::new();
+        fake.on(Method::ListUnspent, Answer::Deferred("[]".to_owned()));
+        fake.always(Method::ListUnspent, Answer::Result("[]".to_owned()));
+        let client = fake.client().await.expect("the fake negotiates");
+        client.unspents(&two_batches()).await.expect("both batches are answered");
+        assert_eq!(fake.sockets_opened(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_server_that_refuses_two_batches_at_once_is_asked_for_one_at_a_time() {
+        let fake = FakeElectrum::new();
+        fake.on(Method::ListUnspent, Answer::Silence);
+        let message = "Batch limit exceeded".to_owned();
+        // This one could mean either batch.
+        fake.on(Method::ListUnspent, Answer::Unnamed { code: 4, message });
+        fake.always(Method::ListUnspent, Answer::Result("[]".to_owned()));
+        let client = fake.client().await.expect("the fake negotiates");
+        let unspents = client.unspents(&two_batches()).await.expect("one after the other");
+        assert!(unspents.len() == 40 && unspents.iter().all(Result::is_ok), "{unspents:?}");
+        assert_eq!(fake.sockets_opened(), 2);
+
+        // A held answer never comes when nothing follows, so this shows that the second one waits.
+        fake.on(Method::ListUnspent, Answer::Deferred("[]".to_owned()));
+        let error = client.unspents(&two_batches()).await.expect_err("the first is never answered");
+        assert!(matches!(error, ElectrumError::Timeout { .. }), "{error}");
     }
 
     #[tokio::test]
@@ -283,7 +333,7 @@ mod batching {
 
         let fetched = client.txs(&txids).await;
         assert!(
-            fetched.as_ref().is_ok_and(|served| served.len() == txids.len()),
+            fetched.as_ref().is_ok_and(|served| served.iter().flatten().count() == txids.len()),
             "expected all {} transactions, each answer about {largest} bytes, to be fetched from an \
              ElectrumX server whose limit is {ELECTRUMX_MAX_SEND} bytes per response, but the \
              fetch ended with {:?}",
@@ -308,7 +358,7 @@ mod batching {
 
         let fetched = client.txs(&[tx().compute_txid(); 2]).await;
         assert!(
-            fetched.as_ref().is_ok_and(|served| served.len() == 2),
+            fetched.as_ref().is_ok_and(|served| served.iter().flatten().count() == 2),
             "expected both transactions from an electrs server that refused only to answer them on \
              one line, but the fetch ended with {fetched:?}"
         );

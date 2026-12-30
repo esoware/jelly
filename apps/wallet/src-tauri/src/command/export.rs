@@ -9,7 +9,6 @@ use crate::state::AppState;
 /// Takes the wallet password even while the wallet is open. The frontend must protect the
 /// window while it shows the phrase.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn export_seed_phrase(
     state: State<'_, AppState>,
     password: String,
@@ -22,7 +21,6 @@ pub(crate) async fn export_seed_phrase(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn export_seed_passphrase(
     state: State<'_, AppState>,
     password: String,
@@ -35,7 +33,6 @@ pub(crate) async fn export_seed_passphrase(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn export_seed_entropy_hex(
     state: State<'_, AppState>,
     password: String,
@@ -48,7 +45,6 @@ pub(crate) async fn export_seed_entropy_hex(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn export_account_seed(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -62,7 +58,6 @@ pub(crate) async fn export_account_seed(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn export_private_key(
     state: State<'_, AppState>,
     address_id: i64,
@@ -76,12 +71,10 @@ pub(crate) async fn export_private_key(
 }
 
 /// The component that shows the secret turns protection off on cleanup.
+// Not async, so the window is protected before this answers.
 #[tauri::command]
-#[specta::specta]
-pub(crate) async fn set_secret_screen(
-    window: WebviewWindow,
-    is_protected: bool,
-) -> Result<(), IpcError> {
+#[expect(clippy::needless_pass_by_value, reason = "Tauri passes a command its window by value")]
+pub(crate) fn set_secret_screen(window: WebviewWindow, is_protected: bool) -> Result<(), IpcError> {
     window.set_content_protected(is_protected).map_err(|error| {
         tracing::warn!(target: TARGET, %error, is_protected, "screen capture protection was refused");
         IpcError::internal("The window could not change screen capture protection.")

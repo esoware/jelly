@@ -16,6 +16,9 @@ use crate::secret_cursor::{is_secret_scan, is_secret_slot, read_secrets, write_s
 /// them and vault progress right after. `reserve` must be durable before the broadcast,
 /// so it's never buffered.
 ///
+/// It waits for the rows emitted before it, and refuses if any was dropped since the scope was read,
+/// since that one can say how a payment ended that the new payload leaves out.
+///
 /// A read waits for the advances queued before it, so a pass never starts from a cursor the
 /// pass before it replaced.
 ///
@@ -34,6 +37,18 @@ impl CursorRouter {
     fn engine(&self) -> Result<Arc<Inner>, CoreError> {
         self.engine.upgrade().ok_or(CoreError::Locked)
     }
+
+    /// A pass reads the scan of a scope before it reports any payment of it.
+    async fn ensure_stored(&self, inner: &Inner, scopes: &[CursorScope]) -> Result<(), CoreError> {
+        let losses_at_read = self
+            .losses_at_read
+            .lock()
+            .iter()
+            .filter(|((scope, _), _)| scopes.contains(scope))
+            .map(|(_, &losses)| losses)
+            .min();
+        inner.events.stored_since(losses_at_read.unwrap_or_else(|| inner.events.losses())).await
+    }
 }
 
 #[async_trait]
@@ -47,7 +62,7 @@ impl CursorStore for CursorRouter {
             return Ok(Vec::new());
         }
         let inner = self.engine()?;
-        inner.events.settled().await;
+        inner.events.settled().await?;
         let losses = inner.events.losses();
         let (secret, plain): (Vec<ScanStream>, Vec<ScanStream>) =
             streams.iter().copied().partition(|&stream| is_secret_scan(stream));
@@ -131,6 +146,7 @@ impl CursorStore for CursorRouter {
         payload: CursorBytes,
     ) -> Result<(), CoreError> {
         let inner = self.engine()?;
+        self.ensure_stored(&inner, &[scope]).await?;
         if is_secret_slot(slot) {
             return write_secret(&inner, self.wallet_id, scope, slot.as_str(), &payload).await;
         }
@@ -146,6 +162,8 @@ impl CursorStore for CursorRouter {
                 "secret reservations can't be written together",
             ));
         }
+        let scopes: Vec<CursorScope> = reservations.iter().map(|row| row.scope).collect();
+        self.ensure_stored(&inner, &scopes).await?;
         Ok(inner.store.reserve_all(reservations).await?)
     }
 }

@@ -305,16 +305,10 @@ const otherSections: Section[] = [
         text: readRepoFile("packages/branding/fonts/cascadia-mono-license.txt"),
     },
     {
-        title: "LGPL-3.0-only",
-        intro: USED_BY,
-        components: ["TRON protocol definitions from java-tron GreatVoyage-v4.8.2"],
-        text: readRepoFile("crates/chains/jelly_tron/proto/COPYING.LESSER"),
-    },
-    {
         title: "GPL-3.0-only",
         intro: GPL_INTRO,
         components: [],
-        text: readRepoFile("crates/chains/jelly_tron/proto/COPYING"),
+        text: readRepoFile("apps/wallet/licenses/gpl-3.0.txt"),
     },
     { title: "Chain and token logos", intro: LOGOS_INTRO, components: [], text: null },
 ]

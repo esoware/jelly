@@ -64,7 +64,7 @@ impl FeeApi for MempoolFeeApi {
 }
 
 async fn read(endpoint: &HttpEndpoint, route: &str) -> Result<RecommendedFees, NetError> {
-    let request = HttpRequest::get(FEE_API_TIMEOUT).with_max_bytes(MAX_ANSWER_BYTES);
+    let request = HttpRequest::get().with_timeout(FEE_API_TIMEOUT).with_max_bytes(MAX_ANSWER_BYTES);
     let body = endpoint.send(route, request).await?.into_bytes()?;
     serde_json::from_slice(&body).map_err(|source| {
         unparsed(endpoint.label(), &source, "the recommended-fee answer is not readable")

@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use alloy::primitives::{B256, U256};
-use jelly_core::{Amount, BalanceUpdate, Clock, Deadline, WalletEvent};
+use jelly_core::{Amount, AssetId, BalanceUpdate, Clock, Deadline, HeldReason, WalletEvent};
 
 use super::indexed::Indexed;
 use super::sends::{Credit, Spend};
@@ -118,6 +118,7 @@ pub(super) async fn read_sheets(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
     tip: u64,
+    missing_until: &mut Option<Deadline>,
 ) -> Result<Sheets, EvmError> {
     let table = inputs.tokens.all();
     let mut reads = Vec::with_capacity(watched.len() * (table.len() + 2));
@@ -128,7 +129,16 @@ pub(super) async fn read_sheets(
         }
         reads.push(BalanceRead::Nonce { owner: entry.owner });
     }
-    let (answers, height) = inputs.client.balances(&reads).await?;
+    let at = inputs.params.balance_depth_blocks.map(|depth| tip.saturating_sub(depth));
+    let until = *missing_until.get_or_insert_with(|| inputs.clock.deadline_in(OUTDATED_WINDOW));
+    let mut read = inputs.client.balances(&reads, at).await;
+    if read.is_ok() {
+        *missing_until = None;
+    } else if at.is_some() && until.is_expired(inputs.clock) {
+        // One endpoint can report a height that no chain has.
+        read = inputs.client.balances(&reads, None).await;
+    }
+    let (answers, height) = read?;
     let mut answers = answers.into_iter();
     let mut next = || answers.next().expect("the balance read answers every read");
     let rows = watched
@@ -164,8 +174,8 @@ pub(super) struct Unexplained {
     pub(super) since: u64,
 }
 
-fn is_outdated(cursor: &ScanCursor, sheet: &Sheet, height: u64) -> bool {
-    cursor.native_since.is_some_and(|since| height < since)
+fn is_outdated(cursor: &ScanCursor, sheet: &Sheet, height: u64, reported: Option<u64>) -> bool {
+    cursor.native_since.max(reported).is_some_and(|since| height < since)
         || cursor.native_nonce.zip(sheet.nonce).is_some_and(|(judged, now)| now < judged)
 }
 
@@ -184,12 +194,13 @@ pub(super) fn judge_balances(
 ) -> Vec<Unexplained> {
     let table = inputs.tokens.all();
     let native_asset = inputs.params.native();
-    let Carried { expected, outdated_until, .. } = carried;
+    let Carried { expected, outdated_until, reported_since, .. } = carried;
     let mut unexplained = Vec::new();
 
     for (entry, sheet) in watched.iter().zip(&sheets.rows) {
         let cursor = cursors.entry(entry.address_id).or_default();
-        if is_outdated(cursor, sheet, sheets.height) {
+        let reported = reported_since.get(&entry.address_id).copied();
+        if is_outdated(cursor, sheet, sheets.height, reported) {
             let until = outdated_until
                 .entry(entry.address_id)
                 .or_insert_with(|| inputs.clock.deadline_in(OUTDATED_WINDOW));
@@ -199,12 +210,24 @@ pub(super) fn judge_balances(
         } else {
             outdated_until.remove(&entry.address_id);
         }
+        reported_since.insert(entry.address_id, sheets.since);
+        let report = |asset: AssetId, balance: u128| {
+            // The nonce of the same sheet says which sends its balances count already.
+            let outgoing = sheet.nonce.and_then(|mined| {
+                inputs.ledger.lock().outgoing(entry.owner, asset, mined, mined, u64::MAX).ok()
+            });
+            let outgoing = outgoing.unwrap_or_default();
+            let sending = match asset {
+                AssetId::Native(_) => outgoing.native_wei,
+                AssetId::Token(_) => outgoing.token_units,
+            };
+            inputs.events.try_emit(WalletEvent::BalanceChanged(
+                BalanceUpdate::new(entry.address_id, asset, Amount::from_base_units(balance))
+                    .holding(HeldReason::Sending, Amount::from_base_units(sending)),
+            ));
+        };
         if let Some(balance) = sheet.native {
-            inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-                address_id: entry.address_id,
-                asset: native_asset,
-                balance: Amount::from_base_units(balance),
-            }));
+            report(native_asset, balance);
             let nonce = sheet.nonce;
             let own = match (cursor.native_nonce, nonce) {
                 (_, None) => Explained::Deferred,
@@ -259,11 +282,7 @@ pub(super) fn judge_balances(
         }
         for (token, slot) in table.iter().zip(sheet.tokens.iter().copied()) {
             let Some(balance) = slot else { continue };
-            inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-                address_id: entry.address_id,
-                asset: token.asset(),
-                balance: Amount::from_base_units(balance),
-            }));
+            report(token.asset(), balance);
         }
     }
     unexplained

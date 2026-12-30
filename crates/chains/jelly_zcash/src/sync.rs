@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxOutcome,
-    WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, SendStage, TxId,
+    TxOutcome, WalletEvent,
 };
-use tokio::sync::OnceCell;
 use zcash_primitives::transaction::{Transaction, coinbase::is_coinbase};
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::bundle::{OutPoint, TxOut};
@@ -14,7 +13,7 @@ use crate::config::CHAIN;
 use crate::cursor::{Cursor, SCAN_VERSION};
 use crate::error::ZcashError;
 use crate::payload::txid_text;
-use crate::record::{self, Record};
+use crate::record::{self, Record, is_settled};
 use crate::route::TXS_PER_PAGE;
 use crate::state::States;
 use crate::watched::Watched;
@@ -31,9 +30,12 @@ pub(crate) struct Progress {
     /// Lets a transaction with more inputs than one pass can fetch resume on the next pass.
     previous_outputs: BTreeMap<OutPoint, TxOut<Zatoshis>>,
     histories: BTreeMap<i64, History>,
-    read_to: BTreeMap<i64, u32>,
+    /// The addresses whose whole history was read when a pass last reached them.
+    read: BTreeSet<i64>,
     /// Rotates, so an address that uses up a pass can't starve the others.
     next_address_id: Option<i64>,
+    /// Asked once per address the user added, whichever histories were read without it.
+    unused: BTreeMap<String, bool>,
     /// The addresses each settled transaction was reported under. Taking one back clears its rows
     /// under every address, so each reports it again.
     reported: BTreeMap<String, BTreeSet<i64>>,
@@ -43,10 +45,10 @@ struct Pass<'a> {
     client: &'a ZcashClient,
     states: &'a States,
     tip: &'a Tip,
-    fresh_tip_age_secs: OnceCell<Option<i64>>,
     own: &'a BTreeSet<String>,
-    /// Asked once per address the user added, whichever histories were read without it.
-    unused: BTreeMap<&'a str, bool>,
+    cursors: BTreeMap<i64, Cursor>,
+    /// The first page of each history, read ahead for the balance.
+    newest: BTreeMap<i64, History>,
     hashes: BTreeMap<u32, String>,
     progress: &'a mut Progress,
     clock: &'a dyn Clock,
@@ -69,9 +71,24 @@ pub(crate) async fn run(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, ZcashError> {
-    states.ensure_readable()?;
-    let tip = client.tip().await?;
+    states.sends.ensure_readable()?;
+    let tip = client.tip(clock).await?;
     let tip_height = u64::from(tip.height);
+    let mut cursors = BTreeMap::new();
+    for entry in watched {
+        cursors.insert(entry.address_id, states.cursor(entry.address_id).await?);
+    }
+    let seen_height = cursors.values().map(|cursor| cursor.tip_height).max().unwrap_or_default();
+    if seen_height > tip.height {
+        // A reorganization hardly ever ends below the tip it replaced, so this endpoint is most
+        // likely behind.
+        if !tip.fresh_age_secs(clock)?.is_some_and(|age| tip.disproves(seen_height, age)) {
+            client.expect_height(seen_height);
+            return Err(NOT_UP_TO_DATE);
+        }
+        client.expect_height(tip.height);
+    }
+    states.sends.release_unsent(|held| is_settled(held.payment.expiry_height, tip.height));
     let own: BTreeSet<String> = watched.iter().map(|entry| entry.address.clone()).collect();
     let first = watched
         .iter()
@@ -81,15 +98,30 @@ pub(crate) async fn run(
         client,
         states,
         tip: &tip,
-        fresh_tip_age_secs: OnceCell::new(),
         own: &own,
-        unused: BTreeMap::new(),
+        cursors,
+        newest: BTreeMap::new(),
         hashes: BTreeMap::from([(tip.height, tip.hash.clone())]),
         progress,
         clock,
         deadline,
         events,
     };
+    // Every balance before a history, which can take many passes, but within half of this one.
+    let half = clock.deadline_in(deadline.remaining(clock) / 2);
+    for entry in watched.iter().cycle().skip(first).take(watched.len()) {
+        if half.is_expired(clock) {
+            break;
+        }
+        match pass.newest(entry).await {
+            Ok(page) => {
+                pass.newest.insert(entry.address_id, page);
+            }
+            Err(ZcashError::Net(error)) if !error.has_answer() => break,
+            // The history loop asks again and reports this.
+            Err(_) => {}
+        }
+    }
     let mut failure = None;
     for position in first..first + watched.len() {
         if deadline.is_expired(clock) {
@@ -106,6 +138,10 @@ pub(crate) async fn run(
                 failure.get_or_insert(error);
                 continue;
             }
+            Err(ZcashError::Net(error)) if error.has_answer() => {
+                failure.get_or_insert(ZcashError::Net(error));
+                continue;
+            }
             Err(error) => return Err(error),
         }
         if position == first {
@@ -117,37 +153,35 @@ pub(crate) async fn run(
     if let Some(error) = failure {
         return Err(error);
     }
-    let read_to: Option<Vec<u32>> =
-        watched.iter().map(|entry| progress.read_to.get(&entry.address_id).copied()).collect();
-    let Some(read_to) = read_to else {
-        return Ok(ChainSyncProgress::at_tip(CHAIN, tip_height, false));
-    };
-    progress.previous_outputs.clear();
-    let synced_height = read_to.into_iter().min().map_or(tip_height, u64::from);
-    Ok(ChainSyncProgress {
-        synced_height: Some(synced_height),
-        ..ChainSyncProgress::at_tip(CHAIN, tip_height, true)
-    })
+    let is_complete = watched.iter().all(|entry| progress.read.contains(&entry.address_id));
+    if is_complete {
+        progress.previous_outputs.clear();
+        progress.unused.clear();
+    }
+    Ok(ChainSyncProgress::at_tip(CHAIN, tip_height, is_complete))
 }
 
 impl Pass<'_> {
+    /// The balance, and with it the first page of the history.
+    async fn newest(&mut self, entry: &Watched) -> Result<History, ZcashError> {
+        if let Some(newest) = self.newest.remove(&entry.address_id) {
+            return Ok(newest);
+        }
+        let newest = self.client.history_page(&entry.address, 1).await?;
+        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+            entry.address_id,
+            AssetId::Native(CHAIN),
+            Amount::from(newest.balance_zat),
+        )));
+        Ok(newest)
+    }
+
     /// Returns whether the endpoints still answer.
     async fn sync_address(&mut self, entry: &Watched) -> Result<bool, ZcashError> {
         let tip = self.tip;
-        let previous = self.states.cursor(entry.address_id).await?;
+        let previous = self.cursors.remove(&entry.address_id).unwrap_or_default();
         let is_chain_shorter = previous.tip_height > tip.height;
-        if is_chain_shorter {
-            // A reorganization hardly ever ends below the tip it replaced, so this endpoint is most
-            // likely behind.
-            let read_age = || self.client.fresh_age_secs(tip, self.clock);
-            let fresh_age_secs = *self.fresh_tip_age_secs.get_or_try_init(read_age).await?;
-            if !fresh_age_secs.is_some_and(|age| tip.disproves(previous.tip_height, age)) {
-                self.client.expect_height(previous.tip_height);
-                return Err(NOT_UP_TO_DATE);
-            }
-            self.client.expect_height(tip.height);
-        }
-        self.progress.read_to.remove(&entry.address_id);
+        self.progress.read.remove(&entry.address_id);
         let is_same_chain = previous.tip_height > 0
             && !is_chain_shorter
             && self.has_block(previous.tip_height, &previous.tip_hash).await?;
@@ -178,7 +212,7 @@ impl Pass<'_> {
             self.commit(entry, &previous, draft, &history, is_complete).await?;
         }
         if is_complete {
-            self.progress.read_to.insert(entry.address_id, tip.height);
+            self.progress.read.insert(entry.address_id);
         } else {
             self.progress.histories.insert(entry.address_id, history);
         }
@@ -203,16 +237,7 @@ impl Pass<'_> {
 
     async fn history(&mut self, entry: &Watched) -> Result<Option<History>, ZcashError> {
         let address_id = entry.address_id;
-        let newest = self.client.history_page(&entry.address, 1).await?;
-        if newest.next_page().is_none() {
-            newest.check_count()?;
-        }
-        // First, so a long history or an undecodable transaction doesn't hide the balance.
-        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id,
-            asset: AssetId::Native(CHAIN),
-            balance: Amount::from(newest.balance_zat),
-        }));
+        let newest = self.newest(entry).await?;
         let histories = &mut self.progress.histories;
         histories.retain(|id, held| *id != address_id || held.is_continued_from(&newest));
         let history = histories.entry(address_id).or_insert(newest);
@@ -296,11 +321,11 @@ impl Pass<'_> {
         }
         let own = self.own;
         for address in own.iter().filter(|address| !read_for.contains(*address)) {
-            let is_unused = if let Some(&known) = self.unused.get(address.as_str()) {
+            let is_unused = if let Some(&known) = self.progress.unused.get(address) {
                 known
             } else {
                 let answer = self.client.is_unused(address).await?;
-                self.unused.insert(address, answer);
+                self.progress.unused.insert(address.clone(), answer);
                 answer
             };
             if !is_unused {
@@ -413,27 +438,21 @@ impl Pass<'_> {
             events.emit(WalletEvent::TxDetected(mined)).await;
         }
 
-        let mut finished = Vec::new();
-        for send in states.held(entry.address_id) {
-            let is_past_expiry = tip_height > send.payment.expiry_height;
-            let Some(signed) = send.signed() else {
-                if is_past_expiry {
-                    finished.push(send.payment);
-                }
-                continue;
-            };
+        let mut unlisted = Vec::new();
+        for send in states.sends.at(entry.address_id) {
+            let SendStage::Sent(signed) = &send.stage else { continue };
             let txid = signed.txid.value();
             let listed = records.get(txid);
             let is_absent = listed.is_none() && !unverified.contains_key(txid);
-            let is_expired = is_complete && is_past_expiry && is_absent;
+            let is_expired =
+                is_complete && is_settled(send.payment.expiry_height, tip_height) && is_absent;
             // The engine recorded it under its first source. Any other source it was seen under has
             // a record of its own here.
-            let should_report = send.is_sent()
-                && send.payment.sources[0].address_id == entry.address_id
-                && is_absent
-                && !dropped.contains_key(txid)
-                && !expired.contains_key(txid);
-            if should_report {
+            let is_missing = send.payment.sources[0].address_id == entry.address_id && is_absent;
+            if is_missing && is_complete && tip_height < send.payment.expiry_height {
+                unlisted.push(signed.clone());
+            }
+            if is_missing && !dropped.contains_key(txid) && !expired.contains_key(txid) {
                 let record = Record::from_payment(&send.payment, txid);
                 let reported = if is_expired {
                     events.emit(WalletEvent::TxDropped(signed.txid.clone())).await;
@@ -444,13 +463,19 @@ impl Pass<'_> {
                 };
                 events.emit(WalletEvent::TxDetected(reported)).await;
             }
-            // One confirmation isn't the end, because a reorganization can still undo it.
-            if is_expired || listed.is_some_and(|record| record.is_settled(tip_height)) {
-                finished.push(send.payment);
+            let is_over = if is_expired {
+                // Settling ends it under every source, and only the first reports an expiry.
+                // Earlier releases settled each on its own, so the first may no longer hold it.
+                let mut sources = send.payment.sources.iter().map(|source| source.address_id);
+                let holder = sources.find(|&source| states.sends.at(source).contains(&send));
+                holder == Some(entry.address_id)
+            } else {
+                // One confirmation isn't the end, because a reorganization can still undo it.
+                listed.is_some_and(|record| record.is_settled(tip_height))
+            };
+            if is_over {
+                states.sends.settle(&signed.txid).await?;
             }
-        }
-        if !finished.is_empty() {
-            states.settle(entry.address_id, &finished).await?;
         }
         dropped.retain(|_, record| record.can_expire());
         let cursor = Cursor {
@@ -463,6 +488,12 @@ impl Pass<'_> {
             is_complete,
             own: self.own.clone(),
         };
-        states.advance(entry.address_id, &cursor).await
+        states.advance(entry.address_id, &cursor).await?;
+        // The server may have lost the payment, or the app stopped before it left.
+        for signed in unlisted {
+            let raw_hex = hex::encode(signed.raw.as_bytes());
+            let _ = self.client.broadcast(&raw_hex, signed.txid.value()).await;
+        }
+        Ok(())
     }
 }

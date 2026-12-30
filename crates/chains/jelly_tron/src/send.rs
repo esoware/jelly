@@ -1,5 +1,6 @@
 use jelly_core::{
-    Amount, AssetId, Clock, FeeQuote, FeeSelection, SendAmount, Token, TxRequest, UnsignedTx,
+    Amount, AssetId, Clock, FeeQuote, FeeSelection, SendAmount, Token, TxPayload, TxRequest,
+    UnsignedTx,
 };
 
 use crate::abi;
@@ -12,14 +13,15 @@ use crate::params::ChainParams;
 use crate::payload::TronPayload;
 use crate::preview;
 use crate::raw::{self, Header};
-use crate::rpc::Resources;
+use crate::rpc::{Account, Resources};
+use crate::state::States;
 use crate::token::TokenTable;
 use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::send";
 
-/// A head this far behind the local clock leaves half the default window.
-const MAX_HEAD_AGE_MILLIS: i64 = 300_000;
+/// Half the default window, which starts at the time of the head.
+const MAX_CLOCK_GAP_MILLIS: u64 = 300_000;
 
 /// Holds only what the bytes can't state. The rest is read back through
 /// [`crate::payload::Facts`].
@@ -28,12 +30,17 @@ pub(crate) struct Plan {
     pub(crate) params: ChainParams,
     pub(crate) cost: TxCost,
     pub(crate) payload: TronPayload,
+    pub(crate) recipient: Account,
 }
 
 impl Plan {
     pub(crate) fn unsigned(&self, tokens: &TokenTable) -> Result<UnsignedTx, TronError> {
         let facts = self.payload.facts(tokens)?;
-        Ok(UnsignedTx { preview: preview::of(self, &facts), payload: self.payload.encode() })
+        Ok(UnsignedTx {
+            preview: preview::of(self, &facts, tokens),
+            payload: TxPayload::new(self.payload.clone()),
+            replaces: None,
+        })
     }
 
     pub(crate) fn quote(
@@ -61,6 +68,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) params: ChainParams,
     pub(crate) tokens: &'a TokenTable,
     pub(crate) clock: &'a dyn Clock,
+    /// `None` for a quote, which is never signed.
+    pub(crate) states: Option<&'a States>,
 }
 
 /// The reads are sequential because the endpoint pacer admits only a small burst.
@@ -68,7 +77,6 @@ pub(crate) async fn resolve(
     inputs: &Inputs<'_>,
     request: &TxRequest,
     sender: &Watched,
-    stamp: impl FnOnce(i64) -> i64 + Send,
 ) -> Result<Plan, TronError> {
     let token = inputs.tokens.of_asset(request.asset)?;
     if !matches!(request.fee, FeeSelection::Level { .. }) {
@@ -84,15 +92,23 @@ pub(crate) async fn resolve(
 
     let client = inputs.client;
     let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
-    let oldest_millis = now_millis.map_or(i64::MIN, |now| now - MAX_HEAD_AGE_MILLIS);
-    let tip = client.head_since(oldest_millis).await?;
+    let head = client.newest_head(inputs.clock, None).await?;
+    if now_millis
+        .is_some_and(|now| head.block.timestamp_millis.abs_diff(now) > MAX_CLOCK_GAP_MILLIS)
+    {
+        return Err(TronError::ClockMismatch);
+    }
     let resources = client.resources(&sender.address).await?;
     let account = client.account(&sender.address).await?;
     if !account.can_sign_alone(&sender.body) {
         return Err(TronError::KeyCannotSignAlone);
     }
-    let mut header = Header::from_block(&tip, inputs.config.expiration)?;
-    header.timestamp_millis = stamp(header.timestamp_millis);
+    let mut header = Header::from_block(&head.block, inputs.config.expiration)?;
+    if let Some(states) = inputs.states {
+        let named = client.reference_block(&head).await;
+        header = Header::from_block(&named, inputs.config.expiration)?;
+        header.timestamp_millis = states.claim_timestamp(header.timestamp_millis);
+    }
 
     let common = Common {
         asset: request.asset,
@@ -155,7 +171,8 @@ async fn native_transfer(
             available: Amount::from(common.trx_balance_sun),
         });
     }
-    Ok(Plan { params: common.params, cost: built.cost, payload: TronPayload::new(built.raw) })
+    let payload = TronPayload::new(built.raw);
+    Ok(Plan { params: common.params, cost: built.cost, payload, recipient })
 }
 
 async fn token_transfer(
@@ -164,6 +181,12 @@ async fn token_transfer(
     header: Header,
     token: Token,
 ) -> Result<Plan, TronError> {
+    if let Token::Custom(custom) = token
+        && !client.is_scaled_as_added(custom).await?
+    {
+        return Err(TronError::Rescaled);
+    }
+    let recipient = client.account(&common.to.to_string()).await?;
     let held = client.token_balance(&common.from, token).await?;
     let amount = match common.amount {
         SendAmount::Max => held,
@@ -213,15 +236,17 @@ async fn token_transfer(
     );
     let cost = charge.of(&raw)?;
 
-    let padded_sun = cost.padded_burn_sun(&common.params)?;
-    if padded_sun > common.trx_balance_sun {
+    // Other callers may drain the deployer's energy first.
+    let unshared = Charge { energy: Some((energy, OriginShare::NONE)), ..charge };
+    let required_sun = unshared.of(&raw)?.burn_sun;
+    if required_sun > common.trx_balance_sun {
         return Err(TronError::InsufficientFunds {
             asset: TRX,
-            needed: Amount::from(padded_sun),
+            needed: Amount::from(required_sun),
             available: Amount::from(common.trx_balance_sun),
         });
     }
-    Ok(Plan { params: common.params, cost, payload: TronPayload::new(raw) })
+    Ok(Plan { params: common.params, cost, payload: TronPayload::new(raw), recipient })
 }
 
 #[derive(Debug)]

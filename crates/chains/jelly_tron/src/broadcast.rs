@@ -50,10 +50,11 @@ impl BroadcastCode {
             Self::DupTransactionError => RejectionKind::AlreadyKnown,
             Self::TaposError | Self::TransactionExpirationError => RejectionKind::StaleReference,
             Self::ContractExeError => RejectionKind::Reverted,
+            // Neither pool covers the points, and the balance can't pay for them.
+            Self::BandwidthError => RejectionKind::InsufficientFunds,
             Self::Success
             | Self::SigError
             | Self::ContractValidateError
-            | Self::BandwidthError
             | Self::TooBigTransactionError
             | Self::ServerBusy
             | Self::NoConnection
@@ -87,35 +88,45 @@ impl BroadcastCode {
     fn into_rejection(self, message: Option<&str>) -> Rejection {
         let mut detail = self.as_str().to_owned();
         let words = message.map_or_default(read_message);
+        let kind = if words.contains("balance is not sufficient") {
+            RejectionKind::InsufficientFunds
+        } else {
+            self.kind()
+        };
         if !words.is_empty() {
             detail.push_str(" (");
             detail.push_str(&words);
             detail.push(')');
         }
-        Rejection::new(self.kind(), self.retry(), detail)
+        Rejection::new(kind, self.retry(), detail)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BroadcastReply {
-    Accepted { txid: Option<String> },
+    Accepted {
+        txid: Option<String>,
+        /// java-tron answers so for an ID it has seen, whether or not it kept the transaction.
+        is_repeat: bool,
+    },
     Refused(Rejection),
 }
 
 impl BroadcastReply {
     /// `code` overrides `result`, since some gateways omit `result` on a refusal and others
     /// set it false beside a success code.
-    fn read(answer: &Answered) -> Result<Self, TronError> {
+    pub(crate) fn read(answer: &Answered) -> Result<Self, TronError> {
         let reply: Response = answer.decode()?;
         match (reply.result, reply.code.as_deref()) {
             (_, Some(code)) => {
                 let code = BroadcastCode::classify(code);
                 if code.is_accepted() {
-                    return Ok(Self::Accepted { txid: reply.txid });
+                    let is_repeat = code == BroadcastCode::DupTransactionError;
+                    return Ok(Self::Accepted { txid: reply.txid, is_repeat });
                 }
                 Ok(Self::Refused(code.into_rejection(reply.message.as_deref())))
             }
-            (Some(true), None) => Ok(Self::Accepted { txid: reply.txid }),
+            (Some(true), None) => Ok(Self::Accepted { txid: reply.txid, is_repeat: false }),
             (_, None) => Ok(Self::Refused(
                 BroadcastCode::OtherError.into_rejection(reply.message.as_deref()),
             )),
@@ -131,14 +142,6 @@ struct Response {
     txid: Option<String>,
 }
 
-pub(crate) fn is_turned_away(answer: &Answered) -> bool {
-    matches!(
-        BroadcastReply::read(answer),
-        Ok(BroadcastReply::Refused(rejection))
-            if rejection.retry == RetryPolicy::TryAnotherEndpoint
-    )
-}
-
 pub(crate) async fn deliver(
     client: &TronClient,
     signed: &[u8],
@@ -146,18 +149,7 @@ pub(crate) async fn deliver(
     let (raw_data, signature) = raw::signed_parts(signed)?;
     let json = json_body(&raw_data, &signature)?;
     let answer = client.broadcast(signed, json).await?;
-    let reply = BroadcastReply::read(&answer)?;
-    Ok(match reply {
-        // java-tron answers `NOT_ENOUGH_EFFECTIVE_CONNECTION` after it took a transaction into its
-        // pool, so an endpoint that turned the bytes away can still have them mined.
-        BroadcastReply::Refused(rejection)
-            if answer.is_reoffer() && rejection.retry.proves_absent() =>
-        {
-            let retry = RetryPolicy::TryAnotherEndpoint;
-            BroadcastReply::Refused(Rejection { retry, ..rejection })
-        }
-        reply @ (BroadcastReply::Accepted { .. } | BroadcastReply::Refused(_)) => reply,
-    })
+    BroadcastReply::read(&answer)
 }
 
 /// Fallback for a gateway without `broadcasthex`.
@@ -271,6 +263,13 @@ mod tests {
             panic!("a refusal is an answer");
         };
         assert_eq!(rejection.kind, RejectionKind::Reverted);
+
+        let low = hex::encode("Validate TransferContract error, balance is not sufficient.");
+        let short = format!(r#"{{"code":"CONTRACT_VALIDATE_ERROR","message":"{low}"}}"#);
+        let BroadcastReply::Refused(rejection) = reply(&short).expect("an answer") else {
+            panic!("a refusal is an answer");
+        };
+        assert_eq!(rejection.kind, RejectionKind::InsufficientFunds);
     }
 
     #[test]
@@ -286,7 +285,7 @@ mod tests {
             ("SIGERROR", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
             ("CONTRACT_VALIDATE_ERROR", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
             ("CONTRACT_EXE_ERROR", RejectionKind::Reverted, RetryPolicy::FinalEverywhere),
-            ("BANDWITH_ERROR", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+            ("BANDWITH_ERROR", RejectionKind::InsufficientFunds, RetryPolicy::FinalEverywhere),
             ("DUP_TRANSACTION_ERROR", RejectionKind::AlreadyKnown, RetryPolicy::AlreadyLanded),
             ("TAPOS_ERROR", RejectionKind::StaleReference, RetryPolicy::DidNotLand),
             (

@@ -1,8 +1,9 @@
 use jelly_core::{
-    AddressError, ChainId, KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText,
+    AddressError, Amount, ChainId, KeyError, KeyKind, KeyMaterial, PaymentRequest, ScriptKind,
+    SecretText,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
-use jelly_keypair::{Bip32Path, PathTemplate, parse_path, test_util::test_seed};
+use jelly_keypair::{Bip32Path, PathTemplate, Seed, parse_path, test_util::test_seed};
 use jelly_solana::{ENTRY, SPEC};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -16,10 +17,19 @@ const ADDRESS: &str = "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk";
 
 #[derive(Deserialize)]
 struct Vectors {
+    published: Vec<Published>,
     derived: Vec<Derived>,
     raw: Vec<Raw>,
     valid: Vec<String>,
     invalid: Vec<Invalid>,
+}
+
+#[derive(Deserialize)]
+struct Published {
+    phrase: String,
+    seed: String,
+    path: String,
+    address: String,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +68,17 @@ fn address_of(material: &KeyMaterial) -> String {
 
 fn imported_address(input: &str) -> String {
     address_of(&ENTRY.import_key(input, None).expect("the key imports").material)
+}
+
+#[test]
+fn each_published_phrase_gives_its_address_at_its_path() {
+    for row in &vectors().published {
+        let bytes = hex::decode(&row.seed).expect("the vector seed is hex");
+        let seed = Seed::from_boxed(Box::new(bytes.try_into().expect("a 64-byte seed")));
+        let path = parse_path(&row.path).expect("the vector path parses");
+        let material = seed.key_material_at(SPEC.key_kind, &path).expect("a derived key");
+        assert_eq!(address_of(&material), row.address, "{} at {}", row.phrase, row.path);
+    }
 }
 
 #[test]
@@ -129,17 +150,10 @@ fn payment_uris_yield_the_address_they_pay() {
     }
 }
 
-/// `%6Demo` is `memo`, as the Solana Pay reference parser reads it through
-/// `URLSearchParams`.
 #[test]
-fn payment_uris_refuse_a_reference_or_a_memo_in_any_spelling() {
-    for query in [
-        format!("amount=1&reference={ADDRESS}"),
-        String::from("memo=order-7"),
-        String::from("amount=1&%6Demo=deposit-7"),
-        format!("amount=1&%72eference={ADDRESS}"),
-    ] {
-        let uri = format!("solana:{ADDRESS}?{query}");
+fn payment_uris_refuse_a_reference_in_any_spelling() {
+    for name in ["reference", "%72eference"] {
+        let uri = format!("solana:{ADDRESS}?amount=1&{name}={ADDRESS}");
         assert_eq!(
             ENTRY.validate_address(&uri),
             Err(AddressError::UnsupportedRequest { chain: ChainId::Solana }),
@@ -157,17 +171,52 @@ fn token_payment_uris_are_refused_instead_of_becoming_native_payments() {
             Err(AddressError::UnsupportedRequest { chain: ChainId::Solana }),
             "{uri}"
         );
-        assert_eq!(
-            ENTRY.payment_target(&uri),
-            Err(AddressError::UnsupportedRequest { chain: ChainId::Solana }),
-            "{uri}"
-        );
+    }
+}
+
+/// `%6Demo` is `memo`, as the Solana Pay reference parser reads it through
+/// `URLSearchParams`.
+#[test]
+fn a_payment_request_carries_its_amount_and_its_memo() {
+    let coin = |units| PaymentRequest::to(ADDRESS).of_coin(Some(Amount::from_base_units(units)));
+    let memo = |memo: &str, request| PaymentRequest { comment: Some(memo.to_owned()), ..request };
+    for (query, wanted) in [
+        ("memo=order-7", memo("order-7", PaymentRequest::to(ADDRESS))),
+        ("amount=1&%6Demo=deposit+7", memo("deposit 7", coin(1_000_000_000))),
+        ("amount=0.000000001", coin(1)),
+        ("memo=", PaymentRequest::to(ADDRESS)),
+    ] {
+        let uri = format!(" solana:{ADDRESS}?{query}\n");
+        assert_eq!(ENTRY.payment_request(&uri), Ok(wanted), "{uri}");
+        assert_eq!(ENTRY.validate_address(&uri).expect("an address").value(), ADDRESS, "{uri}");
+    }
+}
+
+#[test]
+fn payment_requests_that_jelly_cannot_meet_are_refused() {
+    let chain = ChainId::Solana;
+    let unsupported = AddressError::UnsupportedRequest { chain };
+    let amount = AddressError::RequestedAmount { chain };
+    for (uri, refusal) in [
+        (format!("solana:{ADDRESS}?memo=one&memo=two"), unsupported),
+        (format!("solana:{ADDRESS}?amount=1&amount=2"), unsupported),
+        (format!("solana:{ADDRESS}?amount=0"), amount),
+        (format!("solana:{ADDRESS}?amount=0.0000000001"), amount),
+        // From the Solana Pay spec, for a server that builds the transaction.
+        (String::from("solana:https://example.com/solana-pay"), unsupported),
+        (
+            String::from("solana:https%3A%2F%2Fexample.com%2Fsolana-pay%3Forder%3D12345"),
+            unsupported,
+        ),
+    ] {
+        assert_eq!(ENTRY.payment_request(&uri), Err(refusal), "{uri}");
+        assert_eq!(ENTRY.validate_address(&uri), Err(refusal), "{uri}");
     }
 }
 
 #[test]
 fn solana_addresses_have_no_script() {
-    assert_eq!(ENTRY.codec().script_pubkey(ADDRESS), None);
+    assert_eq!(ENTRY.script_pubkey(ADDRESS), None);
     assert_eq!(SPEC.resolve_script(Some(44), None).expect("no script"), None);
     assert!(matches!(
         SPEC.resolve_script(None, Some(ScriptKind::P2wpkh)),
@@ -186,7 +235,7 @@ fn a_solana_address_is_its_public_key() {
     assert!(matches!(ENTRY.address(&short, None), Err(KeyError::InvalidKeyLength { got: 31 })));
     let secp = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(vec![7; 32]));
     let wrong_kind =
-        |result| matches!(result, Err(KeyError::WrongKeyKind { chain: ChainId::Solana }));
+        |result| matches!(result, Err(KeyError::WrongKeyKind { got: KeyKind::Secp256k1 }));
     assert!(wrong_kind(ENTRY.address(&secp, None).map(|_| ())));
     assert!(wrong_kind(ENTRY.export_key(&secp).map(|_| ())));
 }
@@ -241,10 +290,6 @@ fn solana_has_no_subaddresses() {
     let material = derived(&default_path(0));
     assert!(matches!(
         ENTRY.subaddress(&material, 0, 1),
-        Err(KeyError::NoSubaddresses { chain: ChainId::Solana })
-    ));
-    assert!(matches!(
-        ENTRY.subaddress_key(&material, 0, 1),
         Err(KeyError::NoSubaddresses { chain: ChainId::Solana })
     ));
 }

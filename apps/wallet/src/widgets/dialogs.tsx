@@ -2,11 +2,11 @@ import { useState } from "react"
 import type { ReactNode } from "react"
 
 import type { WalletRecord } from "@/ipc/bindings.gen.ts"
-import { ipc } from "@/ipc/client.ts"
+import { hasCode, ipc } from "@/ipc/client.ts"
 import type { IpcError } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { walletKeys, walletQueries } from "@/query/wallet.ts"
+import { useActiveWallet, walletKeys, walletQueries } from "@/query/wallet.ts"
 import { Callout } from "@/ui/callout.tsx"
 import { FormDialog } from "@/ui/dialog.tsx"
 import type { DialogStateProps } from "@/ui/dialog.tsx"
@@ -64,7 +64,7 @@ export function TypedConfirmDialog({
                 hint={
                     <>
                         Type{" "}
-                        <span className="font-mono font-semibold break-all text-fg">
+                        <span className="font-mono font-semibold break-all whitespace-pre-wrap text-fg">
                             {confirmationText}
                         </span>{" "}
                         to confirm.
@@ -98,8 +98,8 @@ export function TypedConfirmDialog({
 }
 
 interface DeleteWallet {
-    id: number
     confirmation: string
+    isKeyFileLost: boolean
 }
 
 interface DeleteWalletDialogProps extends DialogStateProps {
@@ -108,29 +108,39 @@ interface DeleteWalletDialogProps extends DialogStateProps {
 }
 
 export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalletDialogProps) {
+    const { walletId } = useActiveWallet()
     const destroy = useIpcMutation<null, DeleteWallet>({
-        mutationFn: (variables) => ipc.deleteWallet(variables.id, variables.confirmation),
+        mutationFn: (variables) =>
+            variables.isKeyFileLost
+                ? ipc.forgetWallet(wallet.id, variables.confirmation)
+                : ipc.deleteWallet(wallet.id, variables.confirmation),
         invalidates: [walletKeys.root, walletQueries.lockState().queryKey],
         shouldRefreshOnError: true,
         successToast: "Wallet deleted",
-        errorTitle: "Could not delete the wallet",
+        errorTitle: null,
         onDone: () => {
             dialog.onOpenChange(false)
             onDeleted?.()
         },
     })
+    const isKeyFileLost =
+        walletId !== wallet.id &&
+        (hasCode(destroy.error, "vault_missing") || hasCode(destroy.error, "vault_unreadable"))
+
+    const keyCount = wallet.standaloneKeyCount
+    const keyNote = ` This wallet holds ${String(keyCount)} standalone key${keyCount === 1 ? "" : "s"} that your seed phrase cannot restore.`
 
     return (
         <TypedConfirmDialog
             {...dialog}
             title={`Delete ${wallet.name}`}
-            description="This deletes the wallet and its keys from this device. Back up your seed phrase, passphrase, and any standalone keys first, or you may lose access to your funds."
+            description={`This deletes the wallet and its keys from this device. Back up your seed phrase, passphrase, and any standalone keys first, or you may lose access to your funds.${keyCount === 0 ? "" : keyNote}`}
             confirmationText={wallet.name}
-            confirmLabel="Delete wallet"
+            confirmLabel={isKeyFileLost ? "Remove from the list" : "Delete wallet"}
             isBusy={destroy.isPending}
             error={destroy.error}
             onConfirm={(confirmation) => {
-                destroy.mutate({ id: wallet.id, confirmation })
+                destroy.mutate({ confirmation, isKeyFileLost })
             }}
         />
     )

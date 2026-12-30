@@ -29,7 +29,7 @@ pub trait Fetch: Send + Sync + fmt::Debug {
 #[async_trait]
 impl Fetch for Network {
     async fn fetch_quotes(&self, request: &QuoteRequest) -> Result<String, PriceError> {
-        get(self, &kraken::label(), request.url(), QuoteRequest::MAX_BYTES).await
+        get(self, &kraken::label(), &request.url(), QuoteRequest::MAX_BYTES).await
     }
 
     async fn fetch_candles(&self, request: &CandleRequest) -> Result<String, PriceError> {
@@ -47,7 +47,10 @@ async fn get(
     url: &str,
     max_bytes: usize,
 ) -> Result<String, PriceError> {
-    let request = HttpRequest::get(REQUEST_TIMEOUT).with_headers(HEADERS).with_max_bytes(max_bytes);
+    let request = HttpRequest::get()
+        .with_timeout(REQUEST_TIMEOUT)
+        .with_headers(HEADERS)
+        .with_max_bytes(max_bytes);
     Ok(network.http().send_to(label, url, request).await?.into_body()?)
 }
 

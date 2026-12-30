@@ -1,23 +1,26 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use jelly_core::{Clock, RawTx};
 use jelly_net::NetError;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::time::sleep;
 
 use crate::config::MAX_DROPS;
 use crate::error::XrpError;
 use crate::method::Method;
 use crate::node::{NewestLedger, XrpNode};
-use crate::payload::Payment;
+use crate::payload::{Payment, SendKind};
 use crate::record::{ledger_index, transaction_hash};
 
 const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
 const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 const REFERENCE_FEE_DROPS: u64 = 10;
+const LEDGER_WAIT: Duration = Duration::from_secs(1);
 const DELETION_SEQUENCE_GAP: u32 = 256;
 // Up-to-date servers behind one address can be this far apart.
 const MAX_LEDGER_LAG: u64 = 2;
@@ -61,6 +64,8 @@ pub(crate) struct AccountRoot {
     pub(crate) sequence: u32,
     owner_count: u32,
     flags: u32,
+    /// The last ledger that changed the account.
+    pub(crate) previous_txn_lgr_seq: Option<u32>,
     #[serde(rename = "FirstNFTokenSequence")]
     first_nftoken_sequence: Option<u32>,
     #[serde(rename = "MintedNFTokens")]
@@ -121,13 +126,16 @@ impl AccountRoot {
 pub(crate) struct HistoryPage {
     pub(crate) rows: Vec<Value>,
     pub(crate) marker: Option<Value>,
+    /// Later than the one asked for when no server keeps the ledgers before it.
+    pub(crate) first_ledger: u32,
 }
 
 #[derive(Debug)]
 pub(crate) enum TxLookup {
     Validated(Value),
-    NotFound { has_searched_all: bool },
-    Unvalidated,
+    NotFound,
+    /// rippled answers `tx` from its cache first, so an unvalidated copy proves nothing.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,13 +223,14 @@ impl XrpClient {
         address: &str,
         ledger: &Ledger,
     ) -> Result<Option<AccountRoot>, XrpError> {
-        let result = self
-            .node
-            .call(
-                Method::AccountInfo,
-                json!({"account": address, "ledger_hash": ledger.hash, "strict": true}),
-            )
-            .await?;
+        let params = json!({"account": address, "ledger_hash": ledger.hash, "strict": true});
+        let mut answered = self.node.call(Method::AccountInfo, params.clone()).await;
+        // Clio names the newest ledger of the server behind it, and has it itself a moment later.
+        if answered.as_ref().is_err_and(XrpError::is_missing_ledgers) {
+            sleep(LEDGER_WAIT).await;
+            answered = self.node.call(Method::AccountInfo, params).await;
+        }
+        let result = answered?;
         if result["error"] == "actNotFound" {
             return Ok(None);
         }
@@ -311,6 +320,10 @@ impl XrpClient {
                     let narrower = (limit / 4).max(MIN_HISTORY_PAGE_LIMIT);
                     self.history_page_limit.store(narrower, Ordering::Relaxed);
                 }
+                Err(error) if error.is_missing_ledgers() => {
+                    let first_ledger = last_ledger.checked_add(1).ok_or(XrpError::Protocol)?;
+                    return Ok(HistoryPage { rows: Vec::new(), marker: None, first_ledger });
+                }
                 answered => {
                     let answered = answered?;
                     let wider = (limit * 2).min(HISTORY_PAGE_LIMIT);
@@ -326,26 +339,30 @@ impl XrpClient {
             return Err(XrpError::Protocol);
         };
         let marker = result.get_mut("marker").map(Value::take).filter(|value| !value.is_null());
-        Ok(HistoryPage { rows, marker })
+        let first_ledger = decode(&result["ledger_index_min"])?;
+        Ok(HistoryPage { rows, marker, first_ledger })
     }
 
-    /// `None` proves the payment never applied.
+    /// `NotFound` proves the payment never applied, and `Unknown` that no server keeps its ledgers.
     pub(crate) async fn applied_row(
         &self,
         payment: &Payment,
         hash: &str,
-    ) -> Result<Option<Value>, XrpError> {
+    ) -> Result<TxLookup, XrpError> {
         let mut first_ledger = payment.first_ledger;
         loop {
             let page = self.history(&payment.from, first_ledger, payment.last_ledger, None).await?;
             let reached_ledger = page.rows.last().map(ledger_index).transpose()?;
             for row in page.rows {
                 if transaction_hash(&row)?.eq_ignore_ascii_case(hash) {
-                    return Ok(Some(row));
+                    return Ok(TxLookup::Validated(row));
                 }
             }
+            if page.first_ledger > first_ledger {
+                return Ok(TxLookup::Unknown);
+            }
             if page.marker.is_none() {
-                return Ok(None);
+                return Ok(TxLookup::NotFound);
             }
             // Resuming from a marker can skip a row, as `Cursor::mark_read` explains.
             first_ledger = reached_ledger
@@ -354,19 +371,8 @@ impl XrpClient {
         }
     }
 
-    /// rippled's `searched_all` covers only `first_ledger..=last_ledger`.
-    pub(crate) async fn tx(
-        &self,
-        hash: &str,
-        first_ledger: u32,
-        last_ledger: u32,
-    ) -> Result<TxLookup, XrpError> {
-        let params = json!({
-            "transaction": hash,
-            "binary": false,
-            "min_ledger": first_ledger,
-            "max_ledger": last_ledger,
-        });
+    pub(crate) async fn tx(&self, hash: &str) -> Result<TxLookup, XrpError> {
+        let params = json!({"transaction": hash, "binary": false});
         let result = self.node.call(Method::Tx, params).await?;
         if result["validated"] == true {
             if result["hash"].as_str().is_none_or(|found| !found.eq_ignore_ascii_case(hash)) {
@@ -375,14 +381,20 @@ impl XrpClient {
             return Ok(TxLookup::Validated(result));
         }
         if result["error"] == "txnNotFound" {
-            return Ok(TxLookup::NotFound { has_searched_all: result["searched_all"] == true });
+            return Ok(TxLookup::NotFound);
         }
-        Ok(TxLookup::Unvalidated)
+        Ok(TxLookup::Unknown)
     }
 
-    pub(crate) async fn submit(&self, raw: &RawTx) -> Result<Submission, XrpError> {
-        let result = self.node.broadcast(&hex::encode_upper(raw.as_bytes())).await?;
+    pub(crate) async fn submit(&self, raw: &RawTx, kind: SendKind) -> Result<Submission, XrpError> {
+        // A failed deletion burns the owner reserve once it is passed on, so the server drops it.
+        let should_fail_hard = kind == SendKind::AccountDelete;
+        let blob = hex::encode_upper(raw.as_bytes());
+        let result = self.node.broadcast(&blob, should_fail_hard).await?;
         let engine_result = result["engine_result"].as_str().ok_or(XrpError::Protocol)?;
+        if should_fail_hard && engine_result.starts_with("tec") {
+            return Ok(Submission::Unresolved);
+        }
         Ok(Submission::classify(engine_result))
     }
 }

@@ -73,6 +73,12 @@ impl Package {
     }
 }
 
+/// What the ancestors that pay less than `rate` lack to reach it.
+pub(crate) fn shortfall(ancestors: &[Unconfirmed], rate: FeeRate) -> Amount {
+    let lifted = Lifted::of(ancestors.iter().filter(|ancestor| ancestor.rate() < rate));
+    fee::fee_for(rate, Weight::from_vb_unwrap(lifted.vsize)).saturating_sub(lifted.fee)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Lifted {
     fee: Amount,
@@ -144,21 +150,19 @@ pub(crate) fn build_child(
         });
 
     let mut inputs = vec![request.change.clone()];
-    let (weight, child, value) = loop {
+    let value = loop {
         let weight =
             weight::predict_weight(inputs.iter().map(Utxo::kind), [to.script.script_pubkey()]);
         let child = child_fee(package, request.fee_rate, request.relay_floor, weight);
         let available = Utxo::total(&inputs);
         if let Some(value) = available.checked_sub(child).filter(|value| *value >= dust) {
-            break (weight, child, value);
+            break value;
         }
         let Some(coin) = extras.next() else {
             return Err(UtxoError::InsufficientFunds { needed: sum([child, dust]), available });
         };
         inputs.push(coin);
     };
-    weight::check_standard_weight(weight, inputs.len())?;
-    fee::check_fee_ceiling(params, child)?;
     let tx = assemble(
         params,
         &inputs,
@@ -166,9 +170,10 @@ pub(crate) fn build_child(
         request.tip_height,
     )?;
     let payload = UtxoPayload::assemble(
+        params,
         tx,
         &inputs,
-        &Intent {
+        Intent {
             sources: participants(&request.sources, &inputs, true),
             to: to.address.to_owned(),
             donated: Amount::ZERO,
@@ -348,5 +353,16 @@ mod tests {
             paid >= units(vsize * 10),
             "the parent and the child should pay ten per virtual byte, but pay {paid} over {vsize}"
         );
+    }
+
+    #[test]
+    fn a_child_above_the_fee_ceiling_is_refused() {
+        let parent = parent(500_000, 100_000);
+        let capped = UtxoParams { fee_ceiling: units(1), ..parent.scene.params };
+        let request = parent.request(TEN_PER_VB, &[]);
+        assert!(matches!(
+            build_child(&capped, &parent.package, &request),
+            Err(UtxoError::FeeCeiling { .. })
+        ));
     }
 }

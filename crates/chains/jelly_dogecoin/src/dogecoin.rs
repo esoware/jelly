@@ -20,6 +20,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     default_script: Some(ScriptKind::P2pkh),
     settled_confirmations: 6,
     poll_secs: 30,
+    review_secs: 300,
     fee_rate_unit: Some(FEE_RATE_UNIT),
     fee_levels: &[FeeLevel::Normal],
     custom_fee: Some(CustomFee::Rate),
@@ -28,15 +29,16 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "dogecoin",
-    explorer_tx_url: Some("https://dogechain.info/tx/{txid}"),
-    explorer_address_url: Some("https://dogechain.info/address/{address}"),
+    explorer_tx_url: Some("https://dogechain.com/tx/{txid}"),
+    explorer_address_url: Some("https://dogechain.com/address/{address}"),
     transports: &[Transport::ElectrumSsl],
     can_bump_fee: true,
-    can_cancel: false,
-    can_track_sends: false,
+    can_cancel: true,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
+    has_payment_links: true,
     has_subaddresses: false,
     has_tokens: false,
     needs_account_key: false,
@@ -44,6 +46,7 @@ pub const SPEC: ChainSpec = ChainSpec {
 
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
+    refusals: &[],
     segwit_hrp: None,
     base58: Base58Versions { p2pkh: 0x1e, p2sh: 0x16, superseded_p2sh: None },
 };
@@ -88,7 +91,6 @@ pub const PARAMS: UtxoParams = UtxoParams {
     coinbase_maturity: 240,
     pegout_maturity: 0,
     address_notes: &[],
-    address_refusals: &[],
     // Dogecoin Core's `-maxtxfee` default of 100 DOGE.
     fee_ceiling: Amount::from_base_units(10_000_000_000),
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250_000),
@@ -98,8 +100,9 @@ pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
     // Without segwit, Electrum never wrote a script type into this byte.
-    wif: WifFormat { version: 0x9e, has_script_offsets: false, name: "Dogecoin WIF key" },
-    is_scheme_prefix: false,
+    wif: WifFormat { version: 0x9e, has_script_versions: false, name: "Dogecoin WIF key" },
+    // `dgub`.
+    xpub_version: [0x02, 0xfa, 0xca, 0xfd],
     default_endpoints: include_str!("../endpoints.json"),
 };
 

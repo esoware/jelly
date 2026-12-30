@@ -2,10 +2,12 @@ import { useQuery } from "@tanstack/react-query"
 import { Navigate, useNavigate, useSearch } from "@tanstack/react-router"
 import { useState } from "react"
 
+import { NetworkSettingsButton } from "@/features/settings/network.tsx"
 import type { WalletRecord } from "@/ipc/bindings.gen.ts"
 import { hasCode, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
+import { settingQueries } from "@/query/setting.ts"
 import { walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
@@ -33,6 +35,7 @@ export function UnlockView() {
     })
     const navigate = useNavigate()
     const wallets = useQuery(walletQueries.all())
+    const settings = useQuery(settingQueries.all())
 
     const [chosenId, setChosenId] = useState(preselectedId)
     const [password, setPassword] = useState("")
@@ -42,10 +45,10 @@ export function UnlockView() {
     const unlock = useIpcMutation<null, UnlockWallet>({
         mutationFn: (variables) =>
             ipc.unlockWallet(variables.walletId, variables.password, variables.passphrase),
-        errorTitle: UNLOCK_FAILURE_TITLE,
+        errorTitle: null,
     })
 
-    if (wallets.isPending) {
+    if (wallets.isPending || settings.isPending) {
         return <Splash />
     }
 
@@ -71,7 +74,8 @@ export function UnlockView() {
     }
 
     const rows = wallets.data
-    const selected = rows.find((row) => row.id === chosenId) ?? rows.at(0)
+    const shownId = chosenId ?? settings.data?.lastWalletId
+    const selected = rows.find((row) => row.id === shownId) ?? rows.at(0)
     if (selected === undefined) {
         return <Navigate to="/setup" replace />
     }
@@ -135,7 +139,15 @@ export function UnlockView() {
                     </Field>
                 ) : null}
 
-                <Field label="Password" error={passwordError}>
+                <Field
+                    label="Password"
+                    error={passwordError}
+                    hint={
+                        isWrongPassword
+                            ? "Forgot it? Choose Add wallet and restore from your seed phrase. Delete this one once the new one shows your funds."
+                            : undefined
+                    }
+                >
                     <PasswordInput
                         autoFocus
                         autoComplete="current-password"
@@ -150,7 +162,7 @@ export function UnlockView() {
                 {isPassphraseRequired ? (
                     <Field
                         label="Passphrase"
-                        hint="Enter the passphrase you used to create this wallet."
+                        hint="Enter the passphrase you used to create this wallet. Leave blank if there is none."
                     >
                         <PasswordInput
                             autoComplete="off"
@@ -200,6 +212,9 @@ export function UnlockView() {
                         <Icon name="add" />
                         Add wallet
                     </Button>
+                </div>
+                <div className="flex justify-center">
+                    <NetworkSettingsButton />
                 </div>
             </form>
             {deleteDialog.payload === null ? null : (

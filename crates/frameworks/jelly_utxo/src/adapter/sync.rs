@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
+use bitcoin::{OutPoint, Script, Txid};
 use jelly_core::{
     AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
-    WalletEvent,
+    HeldReason, HeldSend, TxOutcome, WalletEvent,
 };
 
 use crate::adapter::UtxoAdapter;
@@ -14,8 +14,13 @@ use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
-use crate::pass::{self, AddressPass, Fetched, PendingTx, Round, WatchedScript};
-use crate::utxo::Utxo;
+use crate::pass::{
+    self, AddressPass, CONFIRMATION_WATCH_DEPTH, Fetched, Round, Snapshot, WatchedScript,
+};
+use crate::prevout::PrevoutMap;
+use crate::record::{Viewpoint, tx_record};
+use crate::sent::SentTx;
+use crate::utxo::{Utxo, sum};
 
 const TARGET: &str = "jelly::utxo::sync";
 
@@ -33,7 +38,6 @@ impl UtxoAdapter {
     pub(super) async fn run_pass(
         &self,
         watched: &[Watched],
-        mut pending: BTreeMap<i64, Arc<[PendingTx]>>,
         fetched: &mut Fetched,
         deadline: Deadline,
         events: &dyn EventSink,
@@ -46,9 +50,10 @@ impl UtxoAdapter {
                 address_id: entry.address_id,
                 script: &entry.script,
                 cursor: stored.remove(&entry.address_id),
-                pending: pending.remove(&entry.address_id).unwrap_or_default(),
+                has_listed_coins: self.state.read().has_listed_coins(entry.address_id),
             })
             .collect();
+        let followed = self.follow(&mut scripts);
         // Two servers a block apart are both current.
         let last_tip = self.state.read().tip().map(|tip| tip.saturating_sub(1));
         let mined = scripts
@@ -65,20 +70,26 @@ impl UtxoAdapter {
         };
         let snapshot = self.client.snapshot(&scripts, horizon).await?;
         snapshot.forget_reshared(&mut scripts);
+        for sent in &followed {
+            self.report_unlisted(sent, &scripts, &snapshot, events).await;
+        }
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
-            let round = snapshot.next_round(&scripts, ROUND_TXS);
-            if !self.fetch_round(&round, fetched, deadline).await? {
+            let mut round = snapshot.next_round(&scripts, ROUND_TXS);
+            if !self.fetch_round(&snapshot, &round, fetched, deadline).await? {
                 self.is_behind.store(!is_late, Ordering::Release);
-                let tip = u64::from(snapshot.tip_height);
+                let tip = u64::from(snapshot.tip.height);
                 return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
             }
+            // No server has these, so another round wouldn't get further.
+            let unread = snapshot.unread(&round, fetched);
+            round.txids.retain(|txid| !unread.contains(txid));
             let outcome = pass::reconcile(params, &scripts, &snapshot, &round, fetched, events);
             fetched.keep_later(&round);
 
             let progress = outcome.progress(params);
             let is_caught_up = outcome.is_caught_up;
-            let live = outcome.live_outpoints();
+            let is_stuck = !unread.is_empty() || outcome.has_unsigned;
             let mut state = ChainState::at_tip(outcome.tip_height);
             for pass in outcome.addresses {
                 let entry = &mut scripts[pass.index];
@@ -92,29 +103,114 @@ impl UtxoAdapter {
                         "an unspent entry the server listed was dropped"
                     );
                 }
-                publish(params, events, &pass).await;
+                let balance = self.balance(&pass, snapshot.tip.height);
+                publish(params, events, &pass, balance).await;
                 if entry.cursor.as_ref() != Some(&pass.cursor) {
                     self.store_cursor(pass.address_id, &pass.cursor).await?;
                 }
-                let kept: Arc<[PendingTx]> = pass.pending.into();
-                state.record(pass.address_id, pass.coins, history, Arc::clone(&kept));
+                state.record(pass.address_id, pass.coins, history, pass.has_listed_coins);
                 state.remember(pass.cursor.pending());
                 entry.cursor = Some(pass.cursor);
-                entry.pending = kept;
+                entry.has_listed_coins = pass.has_listed_coins;
             }
+            let has_ended = |txid: &Txid| {
+                !state.unsettled().contains(txid)
+                    || state.confirmations(txid) >= CONFIRMATION_WATCH_DEPTH
+            };
+            let ended: Vec<Txid> = followed.iter().map(SentTx::txid).filter(has_ended).collect();
             *self.state.write() = state;
-            // After the state, or a build could read a spent coin whose claim is already gone.
-            self.claims.retain_live(&live);
-            if is_caught_up || deadline.is_expired(self.clock.as_ref()) {
-                self.is_behind.store(!is_caught_up, Ordering::Release);
+            // After the state, or a build could read a spent coin whose send is already gone.
+            for txid in ended {
+                self.sends.settle(&params.txid(txid)).await.map_err(UtxoError::Cursor)?;
+            }
+            if is_stuck {
+                self.client.outdated.lock().insert(snapshot.server.clone());
+            }
+            if is_caught_up || is_stuck || deadline.is_expired(self.clock.as_ref()) {
+                self.is_behind.store(!is_caught_up && !is_stuck, Ordering::Release);
                 return Ok(Some(progress));
             }
         }
     }
 
+    /// Has the cursors remember what the wallet sent, so a pass follows it before any server lists
+    /// it.
+    fn follow(&self, scripts: &mut [WatchedScript<'_>]) -> Vec<SentTx> {
+        let mut followed: Vec<SentTx> = Vec::new();
+        for entry in scripts {
+            let Some(cursor) = &mut entry.cursor else { continue };
+            let held = self.sends.followed_at(entry.address_id).into_iter();
+            for HeldSend { payment, .. } in held.filter(HeldSend::is_sent) {
+                cursor.remember(payment.pending());
+                if !followed.contains(&payment) {
+                    followed.push(payment);
+                }
+            }
+        }
+        followed
+    }
+
+    /// The app may have closed before the engine recorded the payment.
+    async fn report_unlisted(
+        &self,
+        sent: &SentTx,
+        scripts: &[WatchedScript<'_>],
+        snapshot: &Snapshot,
+        events: &dyn EventSink,
+    ) {
+        if snapshot.heights.contains_key(&sent.txid()) {
+            return;
+        }
+        let own_scripts: Vec<&Script> =
+            scripts.iter().map(|entry| entry.script.script_pubkey()).collect();
+        let known = sent.spends().into_iter().zip(sent.prevouts.iter().cloned()).collect();
+        let prevouts = PrevoutMap { known };
+        for entry in scripts {
+            let script_pubkey = entry.script.script_pubkey();
+            let mut moved = sent.prevouts.iter().chain(&sent.tx.output);
+            if !moved.any(|txout| txout.script_pubkey.as_script() == script_pubkey) {
+                continue;
+            }
+            let viewpoint = Viewpoint {
+                address_id: entry.address_id,
+                script_pubkey,
+                own_scripts: &own_scripts,
+                heights: &snapshot.heights,
+            };
+            let (mut record, _) =
+                tx_record(&self.params, &viewpoint, &sent.tx, &prevouts, None, snapshot.tip.height);
+            record.outcome = TxOutcome::Unknown;
+            record.is_whole = false;
+            events.emit(WalletEvent::TxDetected(record)).await;
+        }
+    }
+
+    fn balance(&self, pass: &AddressPass, tip_height: u32) -> BalanceUpdate {
+        let sending: HashSet<OutPoint> = self.sent().flat_map(|sent| sent.spends()).collect();
+        let asset = AssetId::Native(self.params.chain);
+        let mut balance = BalanceUpdate::new(pass.address_id, asset, Utxo::total(&pass.coins));
+        for coin in &pass.coins {
+            let reason = if coin.has_tokens() {
+                HeldReason::WithTokens
+            } else if coin.blocks_to_maturity(&self.params, tip_height) > 0 {
+                HeldReason::Maturing
+            } else if sending.contains(&coin.outpoint()) {
+                HeldReason::Sending
+            } else if !coin.is_trusted() {
+                HeldReason::Confirming
+            } else {
+                continue;
+            };
+            let held = balance.held.entry(reason).or_default();
+            *held = sum([*held, coin.value()]);
+        }
+        balance
+    }
+
     /// False when time ran out first. What it did fetch stays in `fetched`.
     async fn fetch_round(
         &self,
+        snapshot: &Snapshot,
         round: &Round,
         fetched: &mut Fetched,
         deadline: Deadline,
@@ -125,7 +221,7 @@ impl UtxoAdapter {
             }
             self.client.fetch_txs(chunk, fetched).await?;
         }
-        for chunk in fetched.missing_parents(round).chunks(TX_CHUNK) {
+        for chunk in snapshot.missing_parents(round, fetched).chunks(TX_CHUNK) {
             if deadline.is_expired(self.clock.as_ref()) {
                 return Ok(false);
             }
@@ -192,21 +288,21 @@ impl UtxoAdapter {
 ///
 /// An unchanged address still reports its balance, since `try_emit` may have dropped
 /// the last one.
-async fn publish(params: &UtxoParams, events: &dyn EventSink, pass: &AddressPass) {
-    let balance = Utxo::total(&pass.coins);
+async fn publish(
+    params: &UtxoParams,
+    events: &dyn EventSink,
+    pass: &AddressPass,
+    balance: BalanceUpdate,
+) {
     // A record without a height leaves the one its row holds, so this goes before a settled one.
     for txid in &pass.dropped {
         events.emit(WalletEvent::TxDropped(params.txid(*txid))).await;
     }
     for record in &pass.records {
         events.emit(WalletEvent::TxDetected(record.clone())).await;
-        if record.confirmations > 0 && record.confirmations <= pass::CONFIRMATION_WATCH_DEPTH {
+        if record.confirmations > 0 && record.confirmations <= CONFIRMATION_WATCH_DEPTH {
             events.emit(WalletEvent::TxConfirmed(record.txid.clone())).await;
         }
     }
-    events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-        address_id: pass.address_id,
-        asset: AssetId::Native(params.chain),
-        balance,
-    }));
+    events.try_emit(WalletEvent::BalanceChanged(balance));
 }

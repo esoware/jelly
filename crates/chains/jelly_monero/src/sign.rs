@@ -35,8 +35,8 @@ pub(crate) fn sign(
         return Err(MoneroError::WrongKeyKind { got: key.kind() });
     }
 
-    let UnsignedPayload { signable, public_spend, build_height, subaddress, endpoint } =
-        UnsignedPayload::decode(&tx.payload)?;
+    let &UnsignedPayload { ref signable, public_spend, build_height, subaddress, ref endpoint } =
+        tx.payload.read().ok_or(MoneroError::Payload)?;
     if public_spend != account.public_spend() {
         return Err(MoneroError::PayloadForeignAccount);
     }
@@ -53,9 +53,9 @@ pub(crate) fn sign(
         spend.copy_from_slice(bytes);
         Ok(spend)
     })?;
-    let scalar = account.signing_key(&spend, subaddress)?;
+    let scalar = account.signing_key(&spend)?;
 
-    let signed = signable.sign(&mut OsRng, &scalar).map_err(|error| {
+    let signed = signable.clone().sign(&mut OsRng, &scalar).map_err(|error| {
         // The key already matched this account, so a wrong-key failure here means
         // the payload spends another account's outputs.
         if matches!(error, SendError::WrongPrivateKey) {
@@ -74,7 +74,7 @@ pub(crate) fn sign(
             txid: TxId::new(CHAIN, hex::encode(txid)),
         },
         txid,
-        endpoint,
+        endpoint: endpoint.clone(),
         key_images: key_images_of(&signed),
         build_height,
         amount_piconero,

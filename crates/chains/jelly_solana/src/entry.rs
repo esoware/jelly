@@ -1,6 +1,6 @@
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel,
-    ImportedKey, KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
+    AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey, KeyError,
+    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport,
 };
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
@@ -9,7 +9,7 @@ use spl_token_2022_interface::native_mint::ID as NATIVE_MINT_2022;
 use spl_token_interface::native_mint::ID as NATIVE_MINT;
 use zeroize::Zeroizing;
 
-use crate::address::CODEC;
+use crate::address;
 use crate::config::CHAIN;
 use crate::keypair;
 
@@ -22,6 +22,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     default_script: None,
     settled_confirmations: 1,
     poll_secs: 8,
+    review_secs: 12,
     fee_rate_unit: None,
     fee_levels: &FeeLevel::ALL,
     custom_fee: Some(CustomFee::PriorityFee),
@@ -35,10 +36,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     transports: &[Transport::HttpJsonrpc, Transport::WsJsonrpc],
     can_bump_fee: false,
     can_cancel: false,
-    can_track_sends: true,
+    can_reread_history: true,
     can_delete_account: false,
     has_destination_tags: false,
-    has_comments: false,
+    has_comments: true,
+    has_payment_links: false,
     has_subaddresses: false,
     has_tokens: true,
     needs_account_key: false,
@@ -54,32 +56,16 @@ impl ChainEntry for SolanaEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
 
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        let target = match payment_uri(SPEC.uri_scheme, value) {
-            Some(uri) => {
-                if uri
-                    .params()
-                    .any(|(name, _)| matches!(name.as_ref(), "reference" | "memo" | "spl-token"))
-                {
-                    return Err(AddressError::UnsupportedRequest { chain: CHAIN });
-                }
-                uri.target
-            }
-            None => value.trim(),
-        };
-        CODEC.validate(target)
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        address::payment_request(value)
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {
-        let mint = CODEC.validate(value)?.into_value();
+        let mint = address::validate(value)?.into_value();
         // Relay lists SOL at the system program. A native mint's accounts hold their balance as
         // lamports, which would read as rent.
         if [SYSTEM_PROGRAM, NATIVE_MINT, NATIVE_MINT_2022]
@@ -92,9 +78,6 @@ impl ChainEntry for SolanaEntry {
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
-        if key.kind() != KeyKind::Ed25519Seed {
-            return Err(KeyError::WrongKeyKind { chain: CHAIN });
-        }
         Ok(Pubkey::from(Ed25519Key::try_from(key)?.public_bytes()).to_string())
     }
 
@@ -111,9 +94,6 @@ impl ChainEntry for SolanaEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        if key.kind() != KeyKind::Ed25519Seed {
-            return Err(KeyError::WrongKeyKind { chain: CHAIN });
-        }
         keypair::export(key)
     }
 }

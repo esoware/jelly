@@ -16,14 +16,19 @@ pub struct EvmParams {
     pub watch_floor: Duration,
     pub fee_history_blocks: u64,
     pub min_priority_fee_wei: u128,
-    /// For a network where a few large tips lift the sampled median far above the
-    /// node's fee oracle.
+    /// The most an automatic fee tips, because a tip is the one part of it a node can inflate.
     pub max_priority_fee_wei: Option<u128>,
     /// EIP-7825's cap, above which the network refuses a transaction.
     pub max_tx_gas: Option<u64>,
+    /// What an ERC-20 transfer costs more once the recipient's balance has emptied.
+    pub new_slot_gas: u64,
     /// Depth at which a tracked send stops being watched and a nonce another
     /// transaction took counts as final.
     pub confirmations_target: u32,
+    /// How far below the pass's tip balances are read, where the shipped endpoints serve the state
+    /// of that block once another one reported the tip. `None` reads them at whatever block the
+    /// node that answers is at.
+    pub balance_depth_blocks: Option<u64>,
     /// The widest `eth_getLogs` window and the one the adapter starts at.
     pub log_window_blocks: u64,
     /// Where the log walk stops. A history service is read from genesis.
@@ -31,9 +36,9 @@ pub struct EvmParams {
     /// The node logs native transfers, as Bor does, so the log walk finds native
     /// history without an indexer.
     pub has_native_transfer_logs: bool,
-    /// The OP Stack charges an L1 data fee on top of gas. Its `GasPriceOracle`
-    /// predeploy quotes it and receipts report it as `l1Fee`. Arbitrum folds the
-    /// same cost into gas.
+    /// The OP Stack charges an L1 data fee and an operator fee on top of gas. Its
+    /// `GasPriceOracle` predeploy quotes both and receipts report them. Arbitrum folds the
+    /// same costs into gas.
     pub has_l1_data_fee: bool,
     /// The shipped history service, such as Routescan, needs no key. The adapter never
     /// sends it the saved Etherscan key.
@@ -49,12 +54,18 @@ impl EvmParams {
         self.chain.coin().symbol()
     }
 
+    pub(crate) const fn blocks_in(&self, secs: u64) -> u64 {
+        (secs * 1_000).div_ceil(self.block_millis)
+    }
+
+    /// At least a minute, because a gateway can pair the height of one node with the logs of another
+    /// that trails it.
     pub fn rescan_overlap_blocks(&self) -> u64 {
-        u64::from(self.confirmations_target)
+        self.blocks_in(60).max(self.confirmations_target.into())
     }
 
     pub const fn indexer_lag_blocks(&self) -> u64 {
-        (INDEXER_LAG_SECS * 1_000).div_ceil(self.block_millis)
+        self.blocks_in(INDEXER_LAG_SECS)
     }
 
     pub(crate) const fn made_at(&self, height: u64, tip: u64, now_unix_secs: i64) -> i64 {
@@ -71,6 +82,22 @@ const INDEXER_LAG_SECS: u64 = 3_600;
 mod tests {
     use super::*;
     use crate::fixtures::NETWORKS;
+
+    #[test]
+    fn at_least_the_last_minute_of_blocks_is_read_again() {
+        for params in NETWORKS {
+            assert!(params.rescan_overlap_blocks() * params.block_millis >= 60_000);
+            assert!(params.rescan_overlap_blocks() < params.log_window_blocks);
+        }
+    }
+
+    #[test]
+    fn a_settled_send_is_as_deep_as_a_trailing_node_is_behind() {
+        for params in NETWORKS {
+            let depth_millis = u64::from(params.confirmations_target) * params.block_millis;
+            assert!(depth_millis >= 5_000, "{:?}: {depth_millis} ms", params.chain);
+        }
+    }
 
     #[test]
     fn the_indexer_lag_is_the_same_wall_clock_on_every_network() {

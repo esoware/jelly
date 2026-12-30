@@ -1,22 +1,27 @@
 use std::fmt;
 
+use bitcoin::ScriptBuf;
 use jelly_core::{
-    Address, AddressCodec, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
-    KeyMaterial, ScriptKind, SecretText, payment_uri,
+    AccountKeyFormat, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError,
+    KeyMaterial, PaymentRequest, ScriptKind, SecretText, check_requestable, payment_uri,
 };
 use jelly_keypair::Secp256k1Key;
 use zeroize::Zeroizing;
 
-use crate::legacy::is_legacy;
 use crate::params::UtxoParams;
+use crate::script::UtxoScript;
 use crate::wif::WifFormat;
+
+/// SLIP-132 registers both for Bitcoin and Litecoin.
+const ZPUB_VERSION: [u8; 4] = [0x04, 0xb2, 0x47, 0x46];
+const YPUB_VERSION: [u8; 4] = [0x04, 0x9d, 0x7c, 0xb2];
 
 pub struct UtxoEntry {
     pub spec: &'static ChainSpec,
     pub params: &'static UtxoParams,
     pub wif: WifFormat,
-    /// The URI scheme is also the address prefix, as in `CashAddr`.
-    pub is_scheme_prefix: bool,
+    /// The version bytes other wallets give the account key of P2PKH addresses.
+    pub xpub_version: [u8; 4],
     pub default_endpoints: &'static str,
 }
 
@@ -32,22 +37,46 @@ impl ChainEntry for UtxoEntry {
         self.spec
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        self.params.codec
-    }
-
     fn default_endpoints(&self) -> &'static str {
         self.default_endpoints
     }
 
-    /// A legacy address has no prefix of its own, so it's read without the scheme.
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        let chain = self.spec.chain;
         let trimmed = value.trim();
-        let target = request_target(self.spec, trimmed)?;
-        if self.is_scheme_prefix && !is_legacy(target) {
-            return self.params.codec.validate(with_scheme(trimmed, target));
+        let Some(uri) = payment_uri(self.spec.uri_scheme, trimmed) else {
+            return Ok(PaymentRequest::to(self.params.codec.validate(trimmed)?.into_value()));
+        };
+        uri.check(chain)?;
+        // A request with only a lightning invoice has no address at all.
+        if uri.target.is_empty() {
+            return Err(AddressError::UnsupportedRequest { chain });
         }
-        self.params.codec.validate(target)
+        let amount = uri.coins("amount", chain)?;
+        if amount.is_some_and(|amount| amount > self.params.max_money) {
+            return Err(AddressError::RequestedAmount { chain });
+        }
+        let address = self.params.codec.validate(uri.target)?;
+        Ok(PaymentRequest::to(address.into_value()).of_coin(amount))
+    }
+
+    fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
+        let ChainSpec { chain, uri_scheme, .. } = *self.spec;
+        let script = self.params.codec.script_pubkey(address);
+        let script = ScriptBuf::from(script.ok_or(AddressError::Invalid { chain })?);
+        let least = self.params.dust_threshold(&script);
+        check_requestable(chain, amount, least, self.params.max_money)?;
+        let scheme = format!("{uri_scheme}:");
+        let target = address.strip_prefix(&scheme).unwrap_or(address);
+        Ok(format!("{scheme}{target}?amount={}", amount.format(chain.native_decimals())))
+    }
+
+    fn script_pubkey(&self, address: &str) -> Option<Vec<u8>> {
+        self.params.codec.script_pubkey(address)
+    }
+
+    fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
+        self.params.codec.address_of(script_pubkey)
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
@@ -55,8 +84,17 @@ impl ChainEntry for UtxoEntry {
             .spec
             .resolve_script(None, script)?
             .expect("a utxo chain spec names its script kinds");
-        let pubkey = self.secp256k1_key(key)?.public_compressed();
+        let pubkey = Secp256k1Key::try_from(key)?.public_compressed();
         self.params.key_address(resolved, &pubkey)
+    }
+
+    fn account_key_format(&self, script: Option<ScriptKind>) -> AccountKeyFormat {
+        match script.and_then(UtxoScript::of) {
+            Some(UtxoScript::P2wpkh) => AccountKeyFormat::Xpub { version: ZPUB_VERSION },
+            Some(UtxoScript::P2shP2wpkh) => AccountKeyFormat::Xpub { version: YPUB_VERSION },
+            Some(UtxoScript::P2tr) => AccountKeyFormat::TaprootDescriptor,
+            Some(UtxoScript::P2pkh) | None => AccountKeyFormat::Xpub { version: self.xpub_version },
+        }
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
@@ -72,40 +110,6 @@ impl ChainEntry for UtxoEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(self.wif.export(&self.secp256k1_key(key)?))
-    }
-}
-
-impl UtxoEntry {
-    fn secp256k1_key(&self, key: &KeyMaterial) -> Result<Secp256k1Key, KeyError> {
-        if key.kind() != KeyKind::Secp256k1 {
-            return Err(KeyError::WrongKeyKind { chain: self.spec.chain });
-        }
-        Secp256k1Key::try_from(key)
-    }
-}
-
-/// BIP-21 voids a request with a `req-` parameter the client doesn't understand.
-fn request_target<'a>(spec: &ChainSpec, value: &'a str) -> Result<&'a str, AddressError> {
-    let Some(uri) = payment_uri(spec.uri_scheme, value) else {
-        return Ok(value);
-    };
-    let chain = spec.chain;
-    if uri.params().any(|(name, _)| name.starts_with("req-")) {
-        return Err(AddressError::UnsupportedRequest { chain });
-    }
-    // A request with only a lightning invoice has no address at all.
-    if uri.target.is_empty() {
-        return Err(AddressError::UnsupportedRequest { chain });
-    }
-    Ok(uri.target)
-}
-
-/// Keeps the scheme so an error position counts from where the user's text does.
-fn with_scheme<'a>(trimmed: &'a str, target: &'a str) -> &'a str {
-    let address = trimmed.split_once('?').map_or(trimmed, |(address, _)| address);
-    match address.split_once(':') {
-        Some((_, payload)) if payload == target => address,
-        Some(_) | None => target,
+        Ok(self.wif.export(&Secp256k1Key::try_from(key)?))
     }
 }

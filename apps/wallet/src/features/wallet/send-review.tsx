@@ -1,11 +1,14 @@
+import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import type { ComponentProps, ReactNode } from "react"
 
 import { preparedOf } from "@/features/wallet/send-state.ts"
 import type { SendController } from "@/features/wallet/send-state.ts"
-import type { PendingTxId, TxPreview, TxWarningKind } from "@/ipc/bindings.gen.ts"
+import type { PendingTxId, TxPreview, TxWarning, TxWarningKind } from "@/ipc/bindings.gen.ts"
 import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
-import { chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
+import { addressName, chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
+import { partyName } from "@/lib/tx.ts"
+import { addressQueries } from "@/query/address.ts"
 import { useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
@@ -45,6 +48,18 @@ function SourceList({ sources }: SourceListProps) {
             ))}
         </span>
     )
+}
+
+interface SourceNameProps {
+    preview: TxPreview
+}
+
+function SourceName({ preview }: SourceNameProps) {
+    const addresses = useQuery(addressQueries.list(preview.chain))
+    const source = addresses.data?.find((row) => row.address === preview.from.at(0))
+    return preview.from.length === 1 && source !== undefined ? (
+        <span className="wrap-anywhere">{addressName(source)}</span>
+    ) : null
 }
 
 function nativeCost(preview: TxPreview): bigint | null {
@@ -147,25 +162,33 @@ function DetailsDialog({ open, onOpenChange, items }: DetailsDialogProps) {
 }
 
 const WARNING_CALLOUTS = {
+    note: { tone: "info", heading: "Good to know" },
+    caution: { tone: "warn", heading: "Review before sending" },
+    lost_funds: { tone: "danger", heading: "Funds could be lost" },
+    missing_memo: { tone: "warn", heading: "Check if a tag or comment is needed" },
     dust_output: { tone: "danger", heading: "Payment below the network minimum" },
     high_fee: { tone: "warn", heading: "Check the transaction fee" },
     dropped_change: { tone: "warn", heading: "No change returned" },
     ambiguous_address: { tone: "danger", heading: "Check the recipient address" },
-    remote_decoys: { tone: "warn", heading: "Remote node privacy" },
     account_activation: { tone: "warn", heading: "New recipient account" },
     account_deletion: { tone: "danger", heading: "Account deletion" },
     rent_exemption: { tone: "warn", heading: "Account rent requirement" },
     replacement: { tone: "warn", heading: "Transaction replacement" },
     child_pays: { tone: "warn", heading: "Speed-up transaction" },
     estimated: { tone: "warn", heading: "Estimated values" },
-    other: { tone: "warn", heading: "Review before sending" },
+    repeated_payment: { tone: "warn", heading: "Same payment still pending" },
 } satisfies Record<TxWarningKind, Pick<ComponentProps<typeof Callout>, "tone" | "heading">>
+
+function isDangerous({ kind }: TxWarning): boolean {
+    return WARNING_CALLOUTS[kind].tone === "danger"
+}
 
 interface ReviewStepProps {
     flow: Pick<SendController<unknown>, "state" | "reset" | "confirm">
+    isReturningCoins?: boolean | undefined
 }
 
-export function ReviewStep({ flow }: ReviewStepProps) {
+export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) {
     const { state } = flow
     const [password, setPassword] = useState("")
     const [isDetailsOpen, setIsDetailsOpen] = useState(false)
@@ -175,6 +198,7 @@ export function ReviewStep({ flow }: ReviewStepProps) {
         setClearedForId(changedId)
         setPassword("")
     }
+    const payeeName = partyName(preparedOf(state)?.payee ?? null)
     let preview = preparedOf(state)?.preview ?? null
     if (state.status === "rebuilding") {
         preview = state.approved
@@ -204,6 +228,9 @@ export function ReviewStep({ flow }: ReviewStepProps) {
     if (preview === null) {
         return null
     }
+    const warnings = preview.warnings.toSorted(
+        (a, b) => Number(isDangerous(b)) - Number(isDangerous(a)),
+    )
 
     return (
         <DialogForm
@@ -219,7 +246,7 @@ export function ReviewStep({ flow }: ReviewStepProps) {
             </DialogHeader>
 
             <DialogBody>
-                {preview.warnings.map((warning, i) => (
+                {warnings.map((warning, i) => (
                     <Callout
                         key={`${String(i)}:${warning.kind}`}
                         {...WARNING_CALLOUTS[warning.kind]}
@@ -229,6 +256,9 @@ export function ReviewStep({ flow }: ReviewStepProps) {
                 ))}
 
                 <Card className="flex flex-col gap-1 p-3 text-body">
+                    {isReturningCoins ? (
+                        <span className="text-caption text-fg-faint">Returned to you</span>
+                    ) : null}
                     <p className="flex flex-wrap items-baseline gap-x-2">
                         <CryptoAmount
                             amount={preview.amount}
@@ -246,10 +276,19 @@ export function ReviewStep({ flow }: ReviewStepProps) {
                         <span className="truncate">{chainName(preview.chain)}</span>
                     </ReviewRow>
                     <ReviewRow label="From">
-                        <AddressList addresses={preview.from} className="font-mono select-text" />
+                        <span className="flex min-w-0 flex-col">
+                            <SourceName preview={preview} />
+                            <AddressList
+                                addresses={preview.from}
+                                className="font-mono select-text"
+                            />
+                        </span>
                     </ReviewRow>
                     <ReviewRow label="To">
-                        <MonoWithCopy value={preview.to} />
+                        <span className="flex min-w-0 flex-col">
+                            <span className="wrap-anywhere">{payeeName}</span>
+                            <MonoWithCopy value={preview.to} />
+                        </span>
                     </ReviewRow>
                     {chainMeta(preview.chain).hasDestinationTags ? (
                         <ReviewRow label="Destination tag">
@@ -260,6 +299,13 @@ export function ReviewStep({ flow }: ReviewStepProps) {
                             </span>
                         </ReviewRow>
                     ) : null}
+                    {preview.comment === null ? null : (
+                        <ReviewRow label="Comment">
+                            <bdi className="min-w-0 wrap-anywhere select-text">
+                                {preview.comment}
+                            </bdi>
+                        </ReviewRow>
+                    )}
                     <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
                         <ReviewCost label="Fee">
                             <CryptoAmount amount={preview.fee} asset={nativeAsset(preview.chain)} />
@@ -282,12 +328,14 @@ export function ReviewStep({ flow }: ReviewStepProps) {
                                 />
                             </ReviewCost>
                         )}
-                        <ReviewCost label="Total">
-                            <span className="flex flex-wrap items-baseline gap-1 font-semibold">
-                                <TotalAmount preview={preview} />
-                            </span>
-                            <TotalFiat preview={preview} />
-                        </ReviewCost>
+                        {isReturningCoins ? null : (
+                            <ReviewCost label="Total">
+                                <span className="flex flex-wrap items-baseline gap-1 font-semibold">
+                                    <TotalAmount preview={preview} />
+                                </span>
+                                <TotalFiat preview={preview} />
+                            </ReviewCost>
+                        )}
                     </div>
                 </Card>
 

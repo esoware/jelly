@@ -239,7 +239,7 @@ async fn a_hidden_token_keeps_syncing_but_is_neither_priced_nor_totaled() {
     let sink = test_util::event_sink(&harness.engine);
     for asset in [AssetId::Token(ape().into()), AssetId::Token(TokenId::UsdtErc20.into())] {
         let balance = Amount::from_base_units(5);
-        let update = BalanceUpdate { address_id: added.id, asset, balance };
+        let update = BalanceUpdate::new(added.id, asset, balance);
         sink.emit(WalletEvent::BalanceChanged(update)).await;
     }
     test_util::settled(&harness.engine).await;

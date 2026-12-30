@@ -1,4 +1,5 @@
 use jelly_core::ChainId;
+use jelly_engine::{LoadingChains, StaleChain};
 use tauri::State;
 
 use crate::command::with_engine;
@@ -8,7 +9,6 @@ use crate::state::AppState;
 /// Wakes sync loops instead of starting a pass, so passes can't overlap. Returns the chains
 /// it woke.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn sync_now(
     state: State<'_, AppState>,
     chain: Option<ChainId>,
@@ -17,27 +17,30 @@ pub(crate) async fn sync_now(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_enabled_chains(
     state: State<'_, AppState>,
 ) -> Result<Vec<ChainId>, IpcError> {
     with_engine(&state, async move |engine| engine.list_enabled_chains().await).await
 }
 
-/// The chains whose history isn't all read yet.
+/// The chains whose history isn't all read yet, with the blocks a scan has left where they are
+/// known.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_loading_chains(
     state: State<'_, AppState>,
-) -> Result<Vec<ChainId>, IpcError> {
-    with_engine(&state, async move |engine| {
-        Ok(engine.loading_chains().borrow().iter().copied().collect())
-    })
-    .await
+) -> Result<LoadingChains, IpcError> {
+    with_engine(&state, async move |engine| Ok(engine.loading_chains().borrow().clone())).await
+}
+
+/// The chains that keep failing to sync.
+#[tauri::command]
+pub(crate) async fn list_stale_chains(
+    state: State<'_, AppState>,
+) -> Result<Vec<StaleChain>, IpcError> {
+    with_engine(&state, async move |engine| Ok(engine.stale_chains().borrow().clone())).await
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_chain_enabled(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -48,7 +51,6 @@ pub(crate) async fn set_chain_enabled(
 
 /// `None` restores the shipped interval for the chain.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_poll_interval(
     state: State<'_, AppState>,
     chain: ChainId,
@@ -59,11 +61,32 @@ pub(crate) async fn set_poll_interval(
 
 /// `None` starts the scan from block zero.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn set_restore_height(
     state: State<'_, AppState>,
     chain: ChainId,
     height: Option<u64>,
 ) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| engine.set_restore_height(chain, height).await).await
+}
+
+/// Stores a height some months before the date, since a block's time is only estimated.
+#[tauri::command]
+pub(crate) async fn set_restore_date(
+    state: State<'_, AppState>,
+    chain: ChainId,
+    first_used_unix_secs: i64,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| {
+        engine.set_restore_date(chain, first_used_unix_secs).await
+    })
+    .await
+}
+
+/// Adds what earlier reads missed and deletes nothing.
+#[tauri::command]
+pub(crate) async fn read_history_again(
+    state: State<'_, AppState>,
+    chain: ChainId,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| engine.read_history_again(chain).await).await
 }

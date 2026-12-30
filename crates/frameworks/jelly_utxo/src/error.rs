@@ -1,10 +1,12 @@
-use bitcoin::{OutPoint, Txid};
+use bitcoin::Txid;
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, DecimalError, EndpointLabel,
-    FailureKind, FeeRate, KeyError, Rejection,
+    FailureKind, FeeRate, KeyError, Rejection, TxId,
 };
 use jelly_electrum::ElectrumError;
 use jelly_net::{NetError, Outcome};
+
+use crate::select::HeldCoins;
 
 /// No variant carries a secret, and every endpoint inside is an [`EndpointLabel`], so a
 /// `Debug` print is safe to log.
@@ -43,12 +45,8 @@ pub enum UtxoError {
          or first send the maximum to your own address to combine coins."
     )]
     TooManyInputs { inputs: usize },
-    #[error(
-        "{} of the balance comes from payments that are not confirmed yet. Send it once they \
-         confirm.",
-        chain.format_amount(*amount)
-    )]
-    Unconfirmed { amount: Amount, chain: ChainId },
+    #[error("The spendable balance is too low. {}", held.notes(*chain).join(" "))]
+    Held { held: HeldCoins, chain: ChainId },
     #[error("{} sends cannot be sped up.", chain.display_name())]
     NoBumpMethod { chain: ChainId },
     #[error("Transaction {txid} did not enable fee replacement.")]
@@ -70,8 +68,6 @@ pub enum UtxoError {
         "Transaction {txid} waits on too many unconfirmed transactions for another to be relayed after it."
     )]
     AncestorLimit { txid: Txid },
-    #[error("Output {outpoint} is reserved by another transaction awaiting broadcast.")]
-    OutpointClaimed { outpoint: OutPoint },
     #[error("Jelly cannot spend this output type.")]
     UnspendableScript,
     #[error("the signing key belongs to a different address")]
@@ -105,8 +101,6 @@ pub enum UtxoError {
         #[source]
         source: Box<Self>,
     },
-    #[error("{message}")]
-    RefusedAddress { message: &'static str },
     #[error("{} does not belong to {}", asset.key(), chain.display_name())]
     ForeignAsset { asset: AssetId, chain: ChainId },
     #[error(
@@ -129,14 +123,30 @@ pub enum UtxoError {
     },
     #[error("Enter a 64-digit hexadecimal transaction ID.")]
     NotATxid,
-    #[error("those bytes do not decode as a transaction")]
-    NotATransaction,
     #[error("Transaction {txid} does not spend from this wallet.")]
     NotOurs { txid: Txid },
     #[error(
         "Transaction {txid} also spends from an address outside this wallet, so Jelly cannot replace it."
     )]
     SharedFunding { txid: Txid },
+    #[error(
+        "The servers no longer have transaction {txid}, and Jelly has no copy of it, so it cannot be sped up or canceled."
+    )]
+    LostOriginal { txid: Txid },
+    #[error("Jelly cannot send transaction {} again.", txid.value())]
+    CannotResend { txid: TxId },
+    #[error(
+        "Transaction {txid} has no valid signature from this wallet, so Jelly cannot replace it."
+    )]
+    UnsignedOriginal { txid: Txid },
+    #[error(
+        "Transaction {txid} has an output Jelly does not recognize, so Jelly cannot replace it."
+    )]
+    UnknownOutput { txid: Txid },
+    #[error(
+        "Transaction {txid} only moves coins within this wallet, so there is nothing to cancel."
+    )]
+    NothingToCancel { txid: Txid },
     #[error("Transaction {txid} is already confirmed.")]
     AlreadyConfirmed { txid: Txid },
     #[error("{txid} pays a script this build cannot name an address for")]
@@ -191,7 +201,7 @@ impl UtxoError {
             | Self::BelowRelayFloor { .. }
             | Self::FeeCeiling { .. }
             | Self::TooManyInputs { .. }
-            | Self::Unconfirmed { .. }
+            | Self::Held { .. }
             | Self::NoBumpMethod { .. }
             | Self::NotReplaceable { .. }
             | Self::RateNotIncreased { .. }
@@ -199,7 +209,6 @@ impl UtxoError {
             | Self::NoChange { .. }
             | Self::ChangeSpent { .. }
             | Self::AncestorLimit { .. }
-            | Self::OutpointClaimed { .. }
             | Self::UnspendableScript
             | Self::WrongKey
             | Self::MissingPrevout { .. }
@@ -211,7 +220,6 @@ impl UtxoError {
             | Self::Key(_)
             | Self::Cursor(_)
             | Self::UnreadableState
-            | Self::RefusedAddress { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignChain { .. }
             | Self::NotWatched { .. }
@@ -219,9 +227,13 @@ impl UtxoError {
             | Self::ForeignFeeSelection { .. }
             | Self::FeeRate { .. }
             | Self::NotATxid
-            | Self::NotATransaction
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
+            | Self::LostOriginal { .. }
+            | Self::CannotResend { .. }
+            | Self::UnsignedOriginal { .. }
+            | Self::UnknownOutput { .. }
+            | Self::NothingToCancel { .. }
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => None,
@@ -239,7 +251,7 @@ impl UtxoError {
             | Self::BelowRelayFloor { .. }
             | Self::FeeCeiling { .. }
             | Self::TooManyInputs { .. }
-            | Self::Unconfirmed { .. }
+            | Self::Held { .. }
             | Self::NoBumpMethod { .. }
             | Self::NotReplaceable { .. }
             | Self::RateNotIncreased { .. }
@@ -247,7 +259,6 @@ impl UtxoError {
             | Self::NoChange { .. }
             | Self::ChangeSpent { .. }
             | Self::AncestorLimit { .. }
-            | Self::OutpointClaimed { .. }
             | Self::UnspendableScript
             | Self::WrongKey
             | Self::MissingPrevout { .. }
@@ -258,7 +269,6 @@ impl UtxoError {
             | Self::Key(_)
             | Self::Cursor(_)
             | Self::UnreadableState
-            | Self::RefusedAddress { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignChain { .. }
             | Self::NotWatched { .. }
@@ -266,9 +276,13 @@ impl UtxoError {
             | Self::ForeignFeeSelection { .. }
             | Self::FeeRate { .. }
             | Self::NotATxid
-            | Self::NotATransaction
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
+            | Self::LostOriginal { .. }
+            | Self::CannotResend { .. }
+            | Self::UnsignedOriginal { .. }
+            | Self::UnknownOutput { .. }
+            | Self::NothingToCancel { .. }
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => Outcome::Fail,
@@ -286,15 +300,14 @@ impl UtxoError {
             }
             Self::Electrum(inner) => inner.into_chain_error(),
             Self::Net(inner) => inner.into(),
-            Self::Cursor(source) => ChainError::internal("utxo cursor storage", source),
+            Self::Cursor(source) => source.into(),
             error @ Self::UnreadableState => ChainError::internal("utxo stored state", error),
             Self::Address(inner) => ChainError::invalid_address(inner),
             Self::Key(inner) => ChainError::signing(inner),
             error @ (Self::WrongKey
             | Self::Signing { .. }
             | Self::Payload { .. }
-            | Self::MissingPrevout { .. }
-            | Self::NotATransaction) => ChainError::signing(error),
+            | Self::MissingPrevout { .. }) => ChainError::signing(error),
             error @ Self::Overflow { .. } => ChainError::internal("utxo arithmetic", error),
             error @ (Self::InvalidTip { .. }
             | Self::Server { .. }
@@ -303,20 +316,18 @@ impl UtxoError {
             error @ (Self::NoBumpMethod { .. }
             | Self::ForeignAsset { .. }
             | Self::UnnameableRecipient { .. }) => ChainError::unsupported(error),
-            error @ (Self::RefusedAddress { .. }
-            | Self::AboveMaxMoney { .. }
+            error @ (Self::AboveMaxMoney { .. }
             | Self::Dust { .. }
             | Self::BelowRelayFloor { .. }
             | Self::FeeCeiling { .. }
             | Self::TooManyInputs { .. }
-            | Self::Unconfirmed { .. }
+            | Self::Held { .. }
             | Self::NotReplaceable { .. }
             | Self::RateNotIncreased { .. }
             | Self::RecipientNotFound
             | Self::NoChange { .. }
             | Self::ChangeSpent { .. }
             | Self::AncestorLimit { .. }
-            | Self::OutpointClaimed { .. }
             | Self::UnspendableScript
             | Self::ForeignChain { .. }
             | Self::NotWatched { .. }
@@ -326,6 +337,11 @@ impl UtxoError {
             | Self::NotATxid
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
+            | Self::LostOriginal { .. }
+            | Self::CannotResend { .. }
+            | Self::UnsignedOriginal { .. }
+            | Self::UnknownOutput { .. }
+            | Self::NothingToCancel { .. }
             | Self::AlreadyConfirmed { .. }) => ChainError::invalid_input(error),
         }
     }

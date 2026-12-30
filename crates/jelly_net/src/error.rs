@@ -141,7 +141,11 @@ impl NetError {
     pub const fn is_unsent(&self) -> bool {
         match *self {
             Self::Endpoint { kind, .. } => match kind {
-                FailureKind::Connect | FailureKind::Tls | FailureKind::RateLimited => true,
+                FailureKind::Connect
+                | FailureKind::Tls
+                | FailureKind::KeyChanged
+                | FailureKind::CertificateDates
+                | FailureKind::RateLimited => true,
                 FailureKind::Timeout
                 | FailureKind::Transport
                 | FailureKind::Protocol
@@ -161,6 +165,32 @@ impl NetError {
             | Self::TooLarge { .. }
             | Self::Status { .. }
             | Self::Rpc { .. }
+            | Self::InvalidUrl { .. }
+            | Self::Config { .. } => false,
+        }
+    }
+
+    /// An endpoint answered, so it can still answer something else.
+    pub fn has_answer(&self) -> bool {
+        let is_answer = |kind: FailureKind| {
+            !kind.is_unreachable()
+                && !matches!(kind, FailureKind::RateLimited | FailureKind::Unavailable)
+        };
+        match self {
+            Self::Endpoint { kind, .. } => is_answer(*kind),
+            Self::AllFailed { attempts, .. } => {
+                attempts.iter().any(|attempt| is_answer(attempt.kind))
+            }
+            Self::Protocol { .. }
+            | Self::TooLarge { .. }
+            | Self::Status { .. }
+            | Self::Rpc { .. }
+            | Self::PassedOver { .. } => true,
+            Self::Timeout { .. }
+            | Self::RateLimited { .. }
+            | Self::NoneReady { .. }
+            | Self::WrongNetwork { .. }
+            | Self::NoEndpoints { .. }
             | Self::InvalidUrl { .. }
             | Self::Config { .. } => false,
         }

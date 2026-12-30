@@ -98,17 +98,16 @@ fn exactly_the_byte_priced_chains_name_a_fee_rate_unit() {
     }
 }
 
-/// EVM chains replace by nonce, which can also cancel.
-///
-/// The Bitcoin family's adapter records nothing about a send, so it learns of one only
-/// from a server.
+/// EVM chains replace by nonce, and Bitcoin and Dogecoin by outbidding, which can also cancel.
 #[test]
 fn capability_flags_agree_with_the_chains_that_have_them() {
     for chain in ChainId::ALL {
         let spec = chains().spec(chain);
         let can_cancel = matches!(
             chain,
-            ChainId::Ethereum
+            ChainId::Bitcoin
+                | ChainId::Dogecoin
+                | ChainId::Ethereum
                 | ChainId::Arbitrum
                 | ChainId::Base
                 | ChainId::Optimism
@@ -117,11 +116,8 @@ fn capability_flags_agree_with_the_chains_that_have_them() {
                 | ChainId::Avalanche
         );
         assert_eq!(spec.can_cancel, can_cancel, "{}", chain.as_str());
-        let is_bitcoin_family = matches!(
-            chain,
-            ChainId::Bitcoin | ChainId::Litecoin | ChainId::Dogecoin | ChainId::BitcoinCash
-        );
-        assert_eq!(spec.can_track_sends, !is_bitcoin_family, "{}", chain.as_str());
+        let is_rechecked = chain.is_utxo() || chain == ChainId::Monero;
+        assert_eq!(spec.can_reread_history, !is_rechecked, "{}", chain.as_str());
         let is_xrp = chain == ChainId::Xrp;
         assert_eq!(spec.can_delete_account, is_xrp, "{}", chain.as_str());
         assert_eq!(spec.has_destination_tags, is_xrp, "{}", chain.as_str());

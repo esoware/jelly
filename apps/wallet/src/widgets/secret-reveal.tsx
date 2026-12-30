@@ -12,6 +12,7 @@ import {
     DialogClose,
     DialogDescription,
     DialogFooter,
+    DialogForm,
     DialogHeader,
     DialogPopup,
     DialogTitle,
@@ -27,13 +28,16 @@ function setSecretScreen(isProtected: boolean): void {
     attempt("Secret screen protection", () => ipc.setSecretScreen(isProtected))
 }
 
-export function useSecretScreen(): void {
+export function useSecretScreen(isSecret = true): void {
     useEffect(() => {
+        if (!isSecret) {
+            return
+        }
         setSecretScreen(true)
         return () => {
             setSecretScreen(false)
         }
-    }, [])
+    }, [isSecret])
 }
 
 interface WordGridProps {
@@ -69,6 +73,7 @@ interface SecretRevealDialogProps extends DialogStateProps {
     title: string
     warning: string
     isWordGrid?: boolean | undefined
+    note?: string | undefined
     fetchSecret: (password: string) => Promise<string>
 }
 
@@ -79,6 +84,7 @@ export function SecretRevealDialog({
     title,
     warning,
     isWordGrid,
+    note,
     fetchSecret,
 }: SecretRevealDialogProps) {
     const [password, setPassword] = useState("")
@@ -131,13 +137,19 @@ export function SecretRevealDialog({
                     <DialogTitle>{title}</DialogTitle>
                     <DialogDescription>
                         Keep this private. Never share it with support staff or enter it on a
-                        website.
+                        website. Close any screen sharing first.
                     </DialogDescription>
                 </DialogHeader>
 
                 <DialogTransition step={secret === null ? 0 : 1}>
                     {secret === null ? (
-                        <>
+                        <DialogForm
+                            onSubmit={() => {
+                                if (!isBusy && password !== "") {
+                                    void reveal()
+                                }
+                            }}
+                        >
                             <DialogBody>
                                 <Callout tone="danger" heading="Protect your funds">
                                     {warning}
@@ -167,17 +179,15 @@ export function SecretRevealDialog({
                                     Cancel
                                 </DialogClose>
                                 <Button
+                                    type="submit"
                                     variant="danger"
                                     isLoading={isBusy}
                                     disabled={password === ""}
-                                    onClick={() => {
-                                        void reveal()
-                                    }}
                                 >
                                     Reveal
                                 </Button>
                             </DialogFooter>
-                        </>
+                        </DialogForm>
                     ) : (
                         <>
                             <DialogBody>
@@ -192,6 +202,9 @@ export function SecretRevealDialog({
                                         </p>
                                     )}
                                 </Card>
+                                {note === undefined ? null : (
+                                    <p className="text-caption text-fg-muted">{note}</p>
+                                )}
 
                                 <div className="flex items-center justify-between text-caption text-fg-faint">
                                     <span className="tabular-nums">

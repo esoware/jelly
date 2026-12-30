@@ -1,8 +1,8 @@
 use std::fmt;
 
 use bitcoin::Script;
+use bitcoin::hashes::{Hash as _, sha256};
 use serde::{Serialize, Serializer};
-use sha2::{Digest as _, Sha256};
 
 const HASH_BYTES: usize = 32;
 
@@ -10,7 +10,7 @@ pub(crate) struct ElectrumScriptHash([u8; HASH_BYTES]);
 
 impl ElectrumScriptHash {
     pub(crate) fn of(script: &Script) -> Self {
-        let mut bytes: [u8; HASH_BYTES] = Sha256::digest(script.as_bytes()).into();
+        let mut bytes = sha256::Hash::hash(script.as_bytes()).to_byte_array();
         bytes.reverse();
         Self(bytes)
     }

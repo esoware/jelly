@@ -1,9 +1,13 @@
 use bitcoin::hashes::Hash as _;
 use bitcoin::{ScriptBuf, WScriptHash};
-use jelly_core::{ChainAdapter as _, ChainError, ScriptKind, TxWarningKind};
+use jelly_core::{Address, ChainAdapter as _, ChainError, ScriptKind, TxWarningKind};
+use jelly_electrum::{
+    Method,
+    test_util::{Answer, script_hash},
+};
 use jelly_utxo::{
     UtxoParams,
-    test_util::{claimed, spendable_kind, test_key},
+    test_util::{spendable_kind, test_key},
 };
 
 use crate::common::{
@@ -90,15 +94,14 @@ async fn the_form_litecoin_will_not_pay_is_refused_by_name() {
                 .err()
                 .ok_or_else(|| format!("{spelling} was accepted but {note}"))
                 .unwrap();
-            assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
+            assert!(matches!(error, ChainError::InvalidAddress(_)), "{error}");
             assert!(error.to_string().contains("MWEB"), "{error}");
         }
     }
-    assert!(claimed(&harness.adapter).is_empty());
 }
 
 #[tokio::test]
-async fn a_recipient_that_is_not_an_address_is_refused_before_a_coin_is_claimed() {
+async fn a_recipient_that_is_not_an_address_is_refused() {
     let (harness, _wallet) = synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
     let error = harness
         .adapter
@@ -106,7 +109,6 @@ async fn a_recipient_that_is_not_an_address_is_refused_before_a_coin_is_claimed(
         .await
         .expect_err("not an address");
     assert!(matches!(error, ChainError::InvalidAddress(_)), "{error}");
-    assert!(claimed(&harness.adapter).is_empty());
 }
 
 #[tokio::test]
@@ -114,7 +116,6 @@ async fn a_form_litecoin_derives_no_key_for_is_still_paid() {
     let payable = rows(&address_vectors(&LITECOIN), "/payable");
     assert_eq!(payable.len(), 2);
     for row in &payable {
-        // One wallet per row, because a build holds a claim on the coin it selected.
         let (harness, wallet) =
             synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
         let address = text(row, "address");
@@ -137,7 +138,7 @@ async fn a_form_litecoin_derives_no_key_for_is_still_paid() {
 #[test]
 fn the_only_script_kinds_each_chain_derives_are_the_ones_it_declares() {
     let pubkey = *test_key(&LITECOIN, ScriptKind::P2wpkh, 1).pubkey();
-    LITECOIN.key_address(ScriptKind::P2tr, &pubkey).unwrap_err();
+    BITCOIN_CASH.key_address(ScriptKind::P2tr, &pubkey).unwrap_err();
     for params in CHAINS {
         for &kind in params.script_kinds {
             let derived = params.key_address(kind, &pubkey).unwrap();
@@ -225,9 +226,36 @@ async fn an_address_litecoin_refuses_by_name_cannot_be_watched_either() {
     let file = address_vectors(&LITECOIN);
     let mweb = text(&rows(&file, "/refused")[0], "address");
     let error = harness.watch(&[watched(&LITECOIN, 10, &mweb)]).await.expect_err("mweb is refused");
-    assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
+    assert!(matches!(error, ChainError::InvalidAddress(_)), "{error}");
     assert!(
         harness.watch(&[watched(&LITECOIN, 10, &mweb.to_uppercase())]).await.is_err(),
         "bech32 permits an all-uppercase spelling"
     );
+}
+
+/// A bare WIF doesn't say which address of its key was used.
+#[tokio::test]
+async fn bug_the_legacy_address_of_an_imported_key_is_found_by_its_history() {
+    let listed = format!(r#"[{{"tx_hash":"{}","height":2}}]"#, "11".repeat(32));
+    // A server refuses only a history that is too long for it.
+    let refused = r#"null,"error":{"code":1,"message":"history too large"}"#.to_owned();
+    for params in [BITCOIN, LITECOIN] {
+        let keys = params.script_kinds.iter().map(|kind| test_key(&params, *kind, 1));
+        let addresses: Vec<Address> = keys
+            .map(|key| Address::assume_canonical(params.chain, key.address().to_owned()))
+            .collect();
+        let legacy = test_key(&params, ScriptKind::P2pkh, 1);
+        for history in [&listed, &refused] {
+            let harness = Harness::new(Setup::on(&params));
+            let answers = [
+                (script_hash(&legacy.script_pubkey()), history.clone()),
+                ("*".to_owned(), "[]".to_owned()),
+            ];
+            harness.chain.server.always(Method::GetHistory, Answer::Keyed(answers.into()));
+            let probe = harness.adapter.script_probe().expect("one key has several addresses");
+            let used = probe.used(&addresses).await.unwrap();
+            let used: Vec<&str> = used.iter().map(Address::value).collect();
+            assert_eq!(used, [legacy.address()], "{}: {history}", params.chain);
+        }
+    }
 }

@@ -1,7 +1,8 @@
 use bitcoin::consensus::deserialize;
+use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::{Transaction, Txid};
 use jelly_electrum::{
-    ElectrumError, HistoryDigest, HistoryEntry, Method,
+    ElectrumError, HistoryEntry, Method, Tip,
     test_util::{Answer, FakeElectrum},
 };
 
@@ -48,9 +49,9 @@ mod negotiation {
             let name = text_at(&case, "/expect");
             let is_matched = match name.as_str() {
                 "rpc" => matches!(error, ElectrumError::Rpc { .. }),
-                "version_too_old" => matches!(error, ElectrumError::VersionTooOld { .. }),
-                "version_too_new" => matches!(error, ElectrumError::VersionTooNew { .. }),
-                "unreadable_version" => matches!(error, ElectrumError::UnreadableVersion { .. }),
+                "unsupported_version" => {
+                    matches!(error, ElectrumError::UnsupportedVersion { .. })
+                }
                 other => panic!("the vector names an unknown outcome: {other}"),
             };
             assert!(is_matched, "{name}: {error}");
@@ -74,13 +75,13 @@ mod scripts {
             entries.len(),
             usize::try_from(number_at(&want, "/expect/entries")).expect("an entry count")
         );
-        let confirmed = entries.iter().filter(|entry| entry.confirmation.is_confirmed()).count();
+        let confirmed = entries.iter().filter(|entry| entry.height.is_some()).count();
         assert_eq!(
             confirmed,
             usize::try_from(number_at(&want, "/expect/confirmed")).expect("a confirmed count")
         );
         assert_eq!(
-            entries.first().and_then(|entry| entry.confirmation.height()),
+            entries.first().and_then(|entry| entry.height),
             Some(
                 u32::try_from(number_at(&want, "/expect/first_confirmed_height"))
                     .expect("a block height")
@@ -104,39 +105,83 @@ mod scripts {
     }
 
     #[tokio::test]
-    async fn the_digest_survives_the_order_a_server_chose() {
-        let recorded = rows(&vector(HISTORY), "/result");
-        let mut reversed = recorded.clone();
-        reversed.reverse();
-
+    async fn a_mempool_fee_nothing_reads_never_costs_the_history() {
         let fake = FakeElectrum::new();
-        fake.on(Method::GetHistory, Answer::Result(serde_json::Value::Array(recorded).to_string()));
-        fake.on(Method::GetHistory, Answer::Result(serde_json::Value::Array(reversed).to_string()));
+        let entry = format!(r#"[{{"tx_hash":"{GENESIS_COINBASE_TXID}","height":0,"fee":-0.5}}]"#);
+        fake.always(Method::GetHistory, Answer::Result(entry));
         let client = fake.client().await.expect("the fake negotiates");
+        let histories = client.histories(&[script()]).await.expect("a history");
+        assert_eq!(histories[0].as_ref().map(Vec::len).ok(), Some(1));
+    }
 
-        let first = client.histories(&[script()]).await.expect("a history");
-        let second = client.histories(&[script()]).await.expect("a history");
-        let digest = |answered: &[Result<Vec<HistoryEntry>, ElectrumError>]| {
-            HistoryDigest::of(answered[0].as_ref().expect("one script, one history"))
-        };
-        assert_eq!(digest(&first), digest(&second));
-        assert!(digest(&first).is_some());
+    /// `ElectrumX` can list a transaction in the block that just took it and still in the mempool.
+    #[tokio::test]
+    async fn bug_a_transaction_listed_twice_counts_once_and_as_mined_if_it_is() {
+        let fake = FakeElectrum::new();
+        let client = fake.client().await.expect("the fake negotiates");
+        let txid = GENESIS_COINBASE_TXID.parse().expect("a txid");
+        for (heights, height) in [
+            ([900_000, 0], Some(900_000)),
+            ([-1, 900_000], Some(900_000)),
+            ([900_000, 900_000], Some(900_000)),
+            ([0, 0], None),
+        ] {
+            let listed = heights.map(|height| (GENESIS_COINBASE_TXID, height));
+            fake.always(Method::GetHistory, listing(&listed));
+            let histories = client.histories(&[script()]).await.expect("a history");
+            let history = histories[0].as_ref().expect("one script, one history");
+            assert_eq!(*history, [HistoryEntry { txid, height }], "{heights:?}");
+        }
+    }
+
+    fn listing(entries: &[(&str, i32)]) -> Answer {
+        let row =
+            |(txid, height): &(&str, i32)| format!(r#"{{"tx_hash":"{txid}","height":{height}}}"#);
+        Answer::Result(format!("[{}]", entries.iter().map(row).collect::<Vec<_>>().join(",")))
+    }
+
+    /// The protocol's status is the SHA-256 of `txid:height:` for each entry in the server's order.
+    fn status_of(entries: &[(&str, i32)]) -> String {
+        let row = |(txid, height): &(&str, i32)| format!("{txid}:{height}:");
+        let preimage: String = entries.iter().map(row).collect();
+        quoted(&sha256::Hash::hash(preimage.as_bytes()).to_string())
     }
 
     #[tokio::test]
-    async fn the_digest_moves_when_a_confirmation_lands() {
+    async fn bug_a_history_whose_status_has_not_changed_is_not_asked_for_again() {
         let fake = FakeElectrum::new();
-        let pending = format!(r#"[{{"tx_hash":"{GENESIS_COINBASE_TXID}","height":0}}]"#);
-        let mined = format!(r#"[{{"tx_hash":"{GENESIS_COINBASE_TXID}","height":2473}}]"#);
-        fake.on(Method::GetHistory, Answer::Result(pending));
-        fake.on(Method::GetHistory, Answer::Result(mined));
         let client = fake.client().await.expect("the fake negotiates");
+        let asked = async |entries: &[(&str, i32)], status: &str| {
+            fake.always(Method::GetHistory, listing(entries));
+            fake.always(Method::ScripthashSubscribe, Answer::Result(status.to_owned()));
+            fake.forget_calls();
+            let histories = client.histories(&[script()]).await.expect("a history");
+            assert_eq!(histories[0].as_ref().map(Vec::len).ok(), Some(entries.len()));
+            fake.calls_to(Method::GetHistory).len()
+        };
+        let mined = (GENESIS_COINBASE_TXID, 900_000);
+        let waiting = (LITECOIN_HOGEX_TXID, -1);
+        let one = status_of(&[mined]);
+        assert_eq!(asked(&[mined], &one).await, 1, "nothing is known yet");
+        assert_eq!(asked(&[mined], &one).await, 0);
+        let both = status_of(&[mined, waiting]);
+        assert_eq!(asked(&[mined, waiting], &both).await, 1, "something changed");
+        assert_eq!(asked(&[mined, waiting], &both).await, 0);
+        assert_eq!(asked(&[], "null").await, 1);
+        assert_eq!(asked(&[], "null").await, 0);
 
-        let before = client.histories(&[script()]).await.expect("a history");
-        let after = client.histories(&[script()]).await.expect("a history");
-        let [before, after] =
-            [&before[0], &after[0]].map(|listed| listed.as_ref().expect("one script, one history"));
-        assert_ne!(HistoryDigest::of(before), HistoryDigest::of(after));
+        // It changed between the two answers, or the server is confused.
+        for _ in 0..2 {
+            assert_eq!(asked(&[mined, waiting], &one).await, 1);
+        }
+        let refused = r#"null,"error":{"code":1,"message":"subscription limit reached"}"#;
+        for _ in 0..2 {
+            assert_eq!(asked(&[mined], refused).await, 1, "without a status it has to ask");
+        }
+
+        assert_eq!(asked(&[mined], &one).await, 0, "the last answer already hashed to it");
+        fake.on(Method::ScripthashSubscribe, Answer::HangUp);
+        assert_eq!(asked(&[mined], &one).await, 1, "a new socket can be another server");
     }
 
     #[tokio::test]
@@ -164,11 +209,12 @@ mod headers {
     use super::*;
 
     #[tokio::test]
-    async fn the_tip_decodes_into_its_height() {
+    async fn the_tip_decodes_into_its_height_and_time() {
         let fake = FakeElectrum::new();
         fake.always(Method::HeadersSubscribe, Answer::Result(raw(BLOCK_HEADER, "/tip")));
         let client = fake.client().await.expect("the fake negotiates");
-        assert_eq!(client.tip_height().await.expect("a tip"), 1);
+        let mined = Tip { height: 1, unix_seconds: 1_231_469_665 };
+        assert_eq!(client.tip().await.expect("a tip"), mined);
     }
 
     #[tokio::test]
@@ -179,7 +225,7 @@ mod headers {
             Answer::Result(r#"{"height":1,"hex":"0100"}"#.to_owned()),
         );
         let client = fake.client().await.expect("the fake negotiates");
-        let error = client.tip_height().await.expect_err("a refusal");
+        let error = client.tip().await.expect_err("a refusal");
         assert!(
             matches!(error, ElectrumError::Protocol { method: Method::HeadersSubscribe, .. }),
             "{error}"
@@ -256,9 +302,8 @@ mod txs {
         let client = fake.client().await.expect("the fake negotiates");
         let txid: Txid = GENESIS_COINBASE_TXID.parse().expect("a txid");
         let fetched = client.txs(&[txid]).await.expect("one transaction");
-        let served = fetched.first().expect("one txid, one transaction");
-        assert_eq!(served.tx.compute_txid(), txid);
-        assert!(!served.is_hogex, "a canonical serialization is not a HogEx");
+        let tx = fetched[0].as_ref().expect("one txid, one transaction");
+        assert_eq!(tx.compute_txid(), txid);
     }
 
     #[tokio::test]
@@ -318,15 +363,46 @@ mod txs {
     }
 
     #[tokio::test]
-    async fn a_litecoin_hogex_decodes_keeps_its_id_and_is_marked_as_one() {
+    async fn a_litecoin_hogex_decodes_and_keeps_its_id() {
         let fake = FakeElectrum::new();
         fake.always(Method::GetTransaction, Answer::Result(quoted(LITECOIN_HOGEX)));
         let client = fake.client().await.expect("the fake negotiates");
         let txid: Txid = LITECOIN_HOGEX_TXID.parse().expect("a txid");
         let fetched = client.txs(&[txid]).await.expect("a HogEx is a transaction");
-        let served = fetched.first().expect("one txid, one transaction");
-        assert_eq!(served.tx.compute_txid(), txid);
-        assert_eq!((served.tx.input.len(), served.tx.output.len()), (2, 1));
-        assert!(served.is_hogex, "the MWEB serialization marks a HogEx");
+        let tx = fetched[0].as_ref().expect("one txid, one transaction");
+        assert_eq!(tx.compute_txid(), txid);
+        assert_eq!((tx.input.len(), tx.output.len()), (2, 1));
+    }
+
+    /// Litecoin Core's `SerializeTransaction` puts the MWEB body of a transaction that waits in the
+    /// mempool before the lock time.
+    #[tokio::test]
+    async fn bug_an_unconfirmed_litecoin_peg_in_decodes_and_keeps_its_id() {
+        let head = "02000000";
+        let input = format!("01{}0000000000fdffffff", "11".repeat(32));
+        let peg_in = format!("00e1f50500000000225920{}", "22".repeat(32));
+        let change = format!("80f0fa0200000000160014{}", "33".repeat(20));
+        let witness = format!("0248{}2102{}", "44".repeat(72), "55".repeat(32));
+        let every_byte = hex::encode((0..=u8::MAX).collect::<Vec<u8>>());
+        let served =
+            |body: &str| format!("{head}0009{input}02{peg_in}{change}{witness}{body}40ac2700");
+        let txid: Txid = "8592423a6a8849bd05e526d443bebdc4b433e1db0575d37c89ca282ba79ee3dc"
+            .parse()
+            .expect("a txid");
+        let fake = FakeElectrum::new();
+        let client = fake.client().await.expect("the fake negotiates");
+        for body in [format!("01{every_byte}"), "01".to_owned()] {
+            fake.always(Method::GetTransaction, Answer::Result(quoted(&served(&body))));
+            let fetched = client.txs(&[txid]).await.expect("a peg-in is a transaction");
+            let tx = fetched[0].as_ref().expect("one txid, one transaction");
+            assert_eq!(tx.compute_txid(), txid);
+            assert_eq!(tx.output.len(), 2);
+            assert_eq!(tx.input[0].witness.len(), 2);
+            assert_eq!(tx.lock_time.to_consensus_u32(), 2_600_000);
+        }
+
+        fake.always(Method::GetTransaction, Answer::Result(quoted(&served(""))));
+        let fetched = client.txs(&[txid]).await.expect("one answer");
+        assert!(fetched[0].is_err(), "the flag promises at least one byte");
     }
 }

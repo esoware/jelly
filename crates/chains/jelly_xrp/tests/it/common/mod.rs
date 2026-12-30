@@ -4,9 +4,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore,
-    KeyKind, KeyMaterial, ReservationSlot, SendAmount, TxRequest, WatchedAddress,
+    EndpointAttempt, FailureKind, KeyKind, KeyMaterial, ReservationSlot, SendAmount, TxRequest,
+    WatchedAddress,
     test_util::{
-        FakeClock, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder, key_material_of,
+        FakeClock, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder, endpoint,
+        key_material_of,
     },
 };
 use jelly_net::NetError;
@@ -38,6 +40,8 @@ pub(crate) struct Sender {
     pub(crate) sequence: u32,
     pub(crate) is_funded: bool,
     pub(crate) minted_nftokens: Option<u32>,
+    /// The last ledger that changed the account.
+    pub(crate) previous_ledger: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -50,12 +54,19 @@ pub(crate) struct State {
     pub(crate) object_pages: VecDeque<Value>,
     pub(crate) recipient: Recipient,
     pub(crate) is_validated: bool,
-    pub(crate) has_no_endpoint_ready: bool,
+    /// What a read of an account fails with.
+    pub(crate) failures: Vec<(String, fn() -> XrpError)>,
+    /// No endpoint can be offered a payment.
+    pub(crate) is_unreachable: bool,
+    pub(crate) has_history_error: bool,
+    /// How far the newest ledger is behind the computer's clock.
+    pub(crate) lag_secs: i64,
     pub(crate) fee: String,
     pub(crate) ledger: u32,
     pub(crate) has_submission_error: bool,
     pub(crate) engine_result: String,
-    pub(crate) has_searched_all: bool,
+    /// The oldest ledger the servers keep.
+    pub(crate) first_ledger: u32,
     pub(crate) tx: Option<Value>,
     pub(crate) pages: VecDeque<Value>,
     pub(crate) calls: Vec<(Method, Value)>,
@@ -69,7 +80,13 @@ impl Default for State {
             reserve_base: 1_000_000,
             reserve_inc: 200_000,
             owner_count: 2,
-            sender: Sender { flags: 0, sequence: 7, is_funded: true, minted_nftokens: None },
+            sender: Sender {
+                flags: 0,
+                sequence: 7,
+                is_funded: true,
+                minted_nftokens: None,
+                previous_ledger: None,
+            },
             object_pages: VecDeque::new(),
             recipient: Recipient {
                 flags: 0,
@@ -79,12 +96,15 @@ impl Default for State {
                 amm_id: None,
             },
             is_validated: true,
-            has_no_endpoint_ready: false,
+            failures: Vec::new(),
+            is_unreachable: false,
+            has_history_error: false,
+            lag_secs: 0,
             fee: String::from("10"),
             ledger: 90_000_000,
             has_submission_error: false,
             engine_result: String::from("tesSUCCESS"),
-            has_searched_all: false,
+            first_ledger: 0,
             tx: None,
             pages: VecDeque::new(),
             calls: Vec::new(),
@@ -98,6 +118,8 @@ pub(crate) struct Node {
     pub(crate) state: Mutex<State>,
     pub(crate) clock: Arc<FakeClock>,
     pub(crate) cursors: Arc<MemoryCursorStore>,
+    /// Keeps a history read waiting while a test holds it.
+    pub(crate) history: tokio::sync::Mutex<()>,
 }
 
 impl Node {
@@ -106,6 +128,7 @@ impl Node {
             state: Mutex::new(State::default()),
             clock: Arc::new(FakeClock::default()),
             cursors: Arc::new(MemoryCursorStore::new()),
+            history: tokio::sync::Mutex::default(),
         })
     }
 
@@ -137,19 +160,25 @@ impl Node {
 #[async_trait]
 impl XrpNode for Node {
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
+        if method == Method::AccountTx {
+            let _history = self.history.lock().await;
+        }
         let mut state = self.state.lock();
         state.calls.push((method, params.clone()));
+        let is_failed = |(address, _): &&(String, _)| params["account"] == *address;
+        if method == Method::AccountInfo
+            && let Some((_, error)) = state.failures.iter().find(is_failed)
+        {
+            return Err(error());
+        }
         match method {
             Method::ServerState => {
                 let now_unix_secs = self.clock.now_secs()?;
                 Ok(json!({"state":{"validated_ledger":{
                     "seq":state.ledger, "hash":"AB".repeat(32), "reserve_base":state.reserve_base,
                     "reserve_inc":state.reserve_inc,
-                    "close_time":now_unix_secs - RIPPLE_EPOCH_UNIX_SECONDS,
+                    "close_time":now_unix_secs - state.lag_secs - RIPPLE_EPOCH_UNIX_SECONDS,
                 }}}))
-            }
-            Method::AccountInfo if state.has_no_endpoint_ready => {
-                Err(NetError::NoneReady { chain: ChainId::Xrp, operation: method.as_str() }.into())
             }
             Method::AccountInfo => {
                 let is_sender = params["account"] == OWNER;
@@ -166,6 +195,7 @@ impl XrpNode for Node {
                         "Account":params["account"],"Balance":balance_drops.to_string(),"Sequence":sequence,
                         "OwnerCount":if is_sender {state.owner_count} else {0},
                         "Flags":if is_sender {state.sender.flags} else {state.recipient.flags},
+                        "PreviousTxnLgrSeq":if is_sender {state.sender.previous_ledger} else {None},
                         "MintedNFTokens":if is_sender {state.sender.minted_nftokens} else {None},
                         "AMMID":if is_sender {None} else {state.recipient.amm_id.as_deref()},
                     }}),
@@ -183,23 +213,37 @@ impl XrpNode for Node {
                 json!({"account":params["account"],"account_objects":[],"validated":true,
                     "marker":marker})
             })),
-            Method::Tx => Ok(state.tx.clone().unwrap_or_else(
-                || json!({"error":"txnNotFound","searched_all":state.has_searched_all}),
-            )),
+            Method::Tx => Ok(state.tx.clone().unwrap_or_else(|| json!({"error":"txnNotFound"}))),
+            Method::AccountTx
+                if state.has_history_error
+                    || params["ledger_index_max"].as_u64() < Some(state.first_ledger.into()) =>
+            {
+                let (chain, operation) = (ChainId::Xrp, "");
+                let kind = if state.has_history_error {
+                    FailureKind::Timeout
+                } else {
+                    FailureKind::MissingData
+                };
+                let attempts = vec![EndpointAttempt::new(endpoint(), kind, "")];
+                Err(NetError::AllFailed { chain, operation, attempts, has_sent: true }.into())
+            }
             Method::AccountTx => Ok(state.pages.pop_front().unwrap_or_else(|| {
                 json!({
                     "account":params["account"],"validated":true,"transactions":[],
-                    "ledger_index_min":params["ledger_index_min"],
+                    "ledger_index_min":params["ledger_index_min"].as_u64().max(Some(state.first_ledger.into())),
                     "ledger_index_max":params["ledger_index_max"],
                 })
             })),
-            Method::ServerInfo | Method::Submit => {
+            Method::ServerInfo | Method::LedgerEntry | Method::Submit => {
                 panic!("the adapter sends no {} call", method.as_str())
             }
         }
     }
 
-    async fn broadcast(&self, blob: &str) -> Result<Value, XrpError> {
+    async fn broadcast(&self, blob: &str, _should_fail_hard: bool) -> Result<Value, XrpError> {
+        if self.state.lock().is_unreachable {
+            return Err(NetError::NoEndpoints { chain: ChainId::Xrp }.into());
+        }
         self.state.lock().submissions.push(blob.to_owned());
         let saved = self
             .cursors

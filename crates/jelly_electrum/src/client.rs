@@ -13,8 +13,8 @@ use crate::chain::ElectrumChain;
 use crate::connection::Connection;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo};
+use crate::header::Tip;
 use crate::history::HistoryEntry;
-use crate::tx::ServedTx;
 use crate::unspent::Unspent;
 #[cfg(feature = "test-util")]
 use crate::version::ProtocolVersion;
@@ -22,6 +22,9 @@ use crate::version::ProtocolVersion;
 const TARGET: &str = "jelly::electrum::client";
 
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Leaves half of [`RECONNECT_TIMEOUT`] to dial the same server again.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 const _: () = assert!(
     RECONNECT_TIMEOUT.as_millis()
@@ -94,8 +97,8 @@ impl ElectrumClient {
         }
     }
 
-    pub async fn tip_height(&self) -> Result<u32, ElectrumError> {
-        self.read(async |connection| connection.tip_height().await).await
+    pub async fn tip(&self) -> Result<Tip, ElectrumError> {
+        self.read(async |connection| connection.tip().await).await
     }
 
     pub async fn block_headers(
@@ -120,7 +123,10 @@ impl ElectrumClient {
         self.read(async |connection| connection.unspents(scripts).await).await
     }
 
-    pub async fn txs(&self, txids: &[Txid]) -> Result<Vec<ServedTx>, ElectrumError> {
+    pub async fn txs(
+        &self,
+        txids: &[Txid],
+    ) -> Result<Vec<Result<Transaction, ElectrumError>>, ElectrumError> {
         self.read(async |connection| connection.txs(txids).await).await
     }
 
@@ -137,6 +143,7 @@ impl ElectrumClient {
         self.read(async |connection| connection.fee_histogram().await).await
     }
 
+    /// A server below protocol 1.6 states only the least it relays.
     pub async fn mempool_info(&self) -> Result<MempoolInfo, ElectrumError> {
         self.read(async |connection| connection.mempool_info().await).await
     }
@@ -152,13 +159,24 @@ impl ElectrumClient {
     ///
     /// Any failed reconnect counts as `Connect`, so the pool knows the transaction never went out.
     pub async fn broadcast(&self, tx: &Transaction) -> Result<Txid, ElectrumError> {
-        let connection = timeout(RECONNECT_TIMEOUT, self.connection())
+        let connection = timeout(RECONNECT_TIMEOUT, self.answering_connection())
             .await
             .unwrap_or_else(|_| Err(NetError::timed_out(self.label(), RECONNECT_TIMEOUT).into()))
             .map_err(|error| {
                 ElectrumError::Net(NetError::endpoint(self.label(), FailureKind::Connect, error))
             })?;
         connection.broadcast(tx).await
+    }
+
+    /// A network that went away closes no socket, and a transaction written into a dead one may or
+    /// may not have been sent. A ping proves nothing was.
+    async fn answering_connection(&self) -> Result<Arc<Connection>, ElectrumError> {
+        let connection = self.connection().await?;
+        if timeout(PING_TIMEOUT, connection.ping()).await.is_ok_and(|pong| pong.is_ok()) {
+            return Ok(connection);
+        }
+        self.discard(&connection).await;
+        self.connection().await
     }
 
     /// Holds the lock across the dial so concurrent callers share one reconnect.
@@ -208,6 +226,9 @@ impl ElectrumClient {
         if matches!(outcome, Err(ElectrumError::Closed { .. })) {
             self.discard(&connection).await;
             let fresh = self.connection().await?;
+            // Fulcrum's refusal of a batch past its limits doesn't say which of two it means, and
+            // that ends the socket.
+            fresh.send_one_batch_at_a_time();
             return call(fresh).await;
         }
         outcome

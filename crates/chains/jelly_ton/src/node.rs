@@ -7,8 +7,6 @@ use jelly_net::{
     BestAnswer, HttpClient, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, PublicLink,
 };
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
-use tokio::time::sleep;
 
 use crate::config::is_mainnet;
 use crate::error::TonError;
@@ -17,26 +15,22 @@ use crate::method::Method;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: usize = 4_000_000;
 const MAX_METADATA_BYTES: usize = 256 * 1024;
-// TON Center allows one request per second without a key, and every endpoint is paced
-// like it. `PooledNode::gate` makes the spacing hold, except for identity checks.
-pub(crate) const REQUEST_SPACING: Duration = Duration::from_millis(1_100);
 
 type IsUsable<'a> = &'a (dyn for<'value> Fn(u64, &'value Value) -> bool + Send + Sync);
 
 #[async_trait]
 pub trait TonNode: Send + Sync + fmt::Debug {
     async fn call(&self, method: Method, params: Value) -> Result<Value, TonError>;
-    /// Both from one endpoint, the furthest along if `is_usable` takes none. The default has no
-    /// other endpoint to ask.
+    /// The account at the newest block of one endpoint, the furthest along if `is_usable` takes
+    /// none. The default has no other endpoint to ask.
     async fn head(
         &self,
         address: &str,
         _is_usable: IsUsable<'_>,
     ) -> Result<(u64, Value), TonError> {
-        let tip = newest_block(&self.call(Method::GetMasterchainInfo, json!({})).await?)
-            .ok_or(TonError::Protocol)?;
-        let params = json!({"address": address, "seqno": tip});
-        Ok((tip, self.call(Method::GetAddressInformation, params).await?))
+        let params = json!({"address": address});
+        let account = self.call(Method::GetAddressInformation, params).await?;
+        Ok((block_of(&account).ok_or(TonError::Protocol)?, account))
     }
     /// May reach several endpoints. The wallet's sequence number lets the bytes land only once.
     async fn broadcast(&self, boc: &str) -> Result<(), TonError>;
@@ -48,23 +42,11 @@ pub trait TonNode: Send + Sync + fmt::Debug {
 pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
     http: HttpClient,
-    spacing: Duration,
-    gate: Mutex<()>,
 }
 
 impl PooledNode {
-    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>, http: HttpClient, spacing: Duration) -> Self {
-        Self { pool, http, spacing, gate: Mutex::new(()) }
-    }
-
-    async fn request(
-        &self,
-        endpoint: &HttpEndpoint,
-        method: Method,
-        params: &Value,
-    ) -> Result<Value, NetError> {
-        sleep(self.spacing).await;
-        request(endpoint, method, params, REQUEST_TIMEOUT).await
+    pub(crate) const fn new(pool: Arc<Pool<HttpEndpoint>>, http: HttpClient) -> Self {
+        Self { pool, http }
     }
 
     async fn ask(
@@ -73,11 +55,14 @@ impl PooledNode {
         params: Value,
         classify: fn(&NetError) -> Outcome,
     ) -> Result<Value, TonError> {
-        let _guard = self.gate.lock().await;
         Ok(self
             .pool
             .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
-                self.request(&endpoint, method, &params).await
+                let answer = request(&endpoint, method, &params, REQUEST_TIMEOUT).await?;
+                if !is_answered(method, &params, &answer) {
+                    return Err(NetError::protocol(endpoint.label(), "unusable TON answer"));
+                }
+                Ok(answer)
             })
             .await?)
     }
@@ -103,6 +88,26 @@ pub(crate) fn newest_block(info: &Value) -> Option<u64> {
     info.pointer("/last/seqno").and_then(Value::as_u64).filter(|height| *height > 0)
 }
 
+fn block_of(answer: &Value) -> Option<u64> {
+    answer.pointer("/block_id/seqno").and_then(Value::as_u64)
+}
+
+/// Another endpoint can do better than one that is at another block, lacks the history, or leaves
+/// out what was asked for.
+fn is_answered(method: Method, params: &Value, answer: &Value) -> bool {
+    let is_at_block = params["seqno"].is_null() || block_of(answer) == params["seqno"].as_u64();
+    match method {
+        Method::GetAddressInformation => is_at_block && !answer["balance"].is_null(),
+        Method::RunGet => {
+            let exit_code = answer["exit_code"].as_i64();
+            is_at_block && exit_code.is_some_and(|code| code != 0 || answer["stack"].is_array())
+        }
+        Method::GetTransactions => answer[0]["transaction_id"]["lt"] == params["lt"],
+        Method::EstimateFee => !answer["source_fees"]["gas_fee"].is_null(),
+        Method::GetMasterchainInfo | Method::SendBoc => true,
+    }
+}
+
 pub(crate) async fn request(
     endpoint: &HttpEndpoint,
     method: Method,
@@ -112,7 +117,12 @@ pub(crate) async fn request(
     let document =
         json!({"jsonrpc": "2.0", "id": 1, "method": method.as_str(), "params": params}).to_string();
     let body = endpoint
-        .send("", HttpRequest::post_json(&document, timeout).with_max_bytes(MAX_RESPONSE_BYTES))
+        .send(
+            "",
+            HttpRequest::post_json(&document)
+                .with_timeout(timeout)
+                .with_max_bytes(MAX_RESPONSE_BYTES),
+        )
         .await?
         .into_body()?;
     let mut response: Value = serde_json::from_str(&body)
@@ -134,18 +144,17 @@ impl TonNode for PooledNode {
     }
 
     async fn head(&self, address: &str, is_usable: IsUsable<'_>) -> Result<(u64, Value), TonError> {
-        let _guard = self.gate.lock().await;
         let best = BestAnswer::default();
         let read = self
             .pool
             .call("TON account", classify, async |endpoint: Arc<HttpEndpoint>| {
                 let label = endpoint.label();
-                let info = self.request(&endpoint, Method::GetMasterchainInfo, &json!({})).await?;
-                let tip = newest_block(&info)
-                    .ok_or_else(|| NetError::protocol(label, "missing TON block"))?;
-                let params = json!({"address": address, "seqno": tip});
+                let params = json!({"address": address});
                 let account =
-                    self.request(&endpoint, Method::GetAddressInformation, &params).await?;
+                    request(&endpoint, Method::GetAddressInformation, &params, REQUEST_TIMEOUT)
+                        .await?;
+                let tip = block_of(&account)
+                    .ok_or_else(|| NetError::protocol(label, "missing TON block"))?;
                 if is_usable(tip, &account) {
                     return Ok((tip, account));
                 }
@@ -168,16 +177,21 @@ impl TonNode for PooledNode {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use jelly_core::{
-        Amount, AssetId, ChainAdapter as _, Clock as _, SystemClock, Transport,
+        Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, ScriptKind, SystemClock,
+        Transport,
         test_util::{FakeClock, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder},
     };
+    use jelly_keypair::Ed25519Key;
     use jelly_net::test_util::{LoopbackHttp, http_pool};
 
     use super::*;
     use crate::adapter::TonAdapter;
     use crate::config::CHAIN;
+    use crate::entry::ENTRY;
     use crate::wallet::{Version, wallet_address};
 
     const TIP: u64 = 100;
@@ -186,7 +200,7 @@ mod tests {
         let http = HttpClient::new(None).expect("an http client");
         let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
         let pool = http_pool(CHAIN, Transport::HttpJsonrpc, Arc::new(SystemClock), &urls);
-        Arc::new(PooledNode::new(pool, http, Duration::ZERO))
+        Arc::new(PooledNode::new(pool, http))
     }
 
     #[tokio::test]
@@ -201,7 +215,7 @@ mod tests {
         let node = node(&[&refusing, &working]);
         for _ in 0..3 {
             // Past its cooldown, the first endpoint answers a pass's reads between two resends.
-            sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
             for _ in 0..4 {
                 node.pool.call("read", classify, async |_| Ok(())).await.unwrap();
             }
@@ -214,7 +228,59 @@ mod tests {
         );
     }
 
-    async fn serving(tip: u64, now_unix_secs: i64) -> LoopbackHttp {
+    #[tokio::test]
+    async fn bug_an_answer_that_cannot_be_used_goes_to_the_next_endpoint() {
+        let address = wallet_address(&[8; 32], Version::V5r1);
+        let hash = STANDARD.encode([7; 32]);
+        let account = json!({"balance":"5","state":"active","code":"","data":"",
+            "block_id":{"seqno":TIP},"sync_utime":1,"last_transaction_id":{"lt":"7","hash":hash}});
+        let ran = json!({"exit_code":0,"stack":[],"block_id":{"seqno":TIP}});
+        let rows = json!([{"utime":1,"data":"","transaction_id":{"lt":"7","hash":hash}}]);
+        let fees = json!({"source_fees":
+            {"in_fwd_fee":1_000,"storage_fee":0,"gas_fee":1_000,"fwd_fee":1_000}});
+        let at_tip = json!({"address":address,"seqno":TIP});
+        let page = json!({"address":address,"lt":"7","hash":hash,"limit":1});
+        let without = |answer: &Value, pointer: &str| {
+            let mut answer = answer.clone();
+            *answer.pointer_mut(pointer).expect("the answer has it") = Value::Null;
+            answer
+        };
+        let moved = |answer: &Value| {
+            let mut answer = answer.clone();
+            answer["block_id"]["seqno"] = json!(TIP - 1);
+            answer
+        };
+        let mut others = rows.clone();
+        others[0]["transaction_id"]["lt"] = json!("8");
+        for (method, params, right, wrong) in [
+            (Method::GetAddressInformation, &at_tip, &account, without(&account, "/balance")),
+            (Method::GetAddressInformation, &at_tip, &account, moved(&account)),
+            (Method::RunGet, &at_tip, &ran, without(&ran, "/stack")),
+            (Method::RunGet, &at_tip, &ran, without(&ran, "/exit_code")),
+            (Method::RunGet, &at_tip, &ran, moved(&ran)),
+            (Method::GetTransactions, &page, &rows, json!([])),
+            (Method::GetTransactions, &page, &rows, others),
+            (Method::EstimateFee, &json!({}), &fees, without(&fees, "/source_fees/gas_fee")),
+        ] {
+            let answering = async |result: &Value| {
+                let answer = json!({"ok": true, "result": result}).to_string();
+                LoopbackHttp::start(move |_| ("200 OK", answer.clone())).await.unwrap()
+            };
+            let (first, second) = (answering(&wrong).await, answering(right).await);
+            let node = node(&[&first, &second]);
+            for _ in 0..2 {
+                assert_eq!(node.call(method, params.clone()).await.unwrap(), *right, "{method}");
+            }
+            let asked = (first.requests().len(), second.requests().len());
+            assert_eq!(asked, (1, 2), "{method}: the first loses its place, after {wrong}");
+        }
+    }
+
+    async fn serving_sends(
+        tip: u64,
+        now_unix_secs: i64,
+        (sent_status, sent): (&'static str, Value),
+    ) -> LoopbackHttp {
         LoopbackHttp::start(move |request| {
             let call: Value = serde_json::from_str(&request.body).expect("a json request");
             let result = match call["method"].as_str() {
@@ -222,7 +288,7 @@ mod tests {
                     "root_hash": "F6OpKZKqvqeFp6CQmFomXNMfMj2EnaUSOXN+Mh+wVWk=",
                     "file_hash": "XplPz01CXAps5qeSWUtxcyBfdAo5zVb1N979KLSKD24="}}),
                 Some("getAddressInformation") => {
-                    let block = call["params"]["seqno"].as_u64().expect("the call names a block");
+                    let block = call["params"]["seqno"].as_u64().unwrap_or(tip);
                     if block > tip {
                         return ("500 Internal Server Error", String::from(r#"{"ok":false}"#));
                     }
@@ -233,12 +299,21 @@ mod tests {
                 }
                 Some("estimateFee") => json!({"source_fees": {
                     "in_fwd_fee": 1_000, "storage_fee": 0, "gas_fee": 1_000, "fwd_fee": 1_000}}),
+                Some("sendBoc") => return (sent_status, sent.to_string()),
                 method => panic!("the test serves no {method:?}"),
             };
             ("200 OK", json!({"ok": true, "result": result}).to_string())
         })
         .await
         .expect("a loopback server")
+    }
+
+    async fn serving(tip: u64, now_unix_secs: i64) -> LoopbackHttp {
+        serving_sends(tip, now_unix_secs, ("200 OK", json!({"ok": true, "result": {}}))).await
+    }
+
+    fn adapter_over(servers: &[&LoopbackHttp], clock: Arc<FakeClock>) -> TonAdapter {
+        TonAdapter::new(node(servers), Arc::new(MemoryCursorStore::new()), clock, Vec::new())
     }
 
     #[tokio::test]
@@ -248,8 +323,7 @@ mod tests {
         let now_unix_secs = clock.now_secs().unwrap();
         let stuck = serving(TIP - 50, now_unix_secs).await;
         let current = serving(TIP, now_unix_secs).await;
-        let cursors = Arc::new(MemoryCursorStore::new());
-        let adapter = TonAdapter::new(node(&[&stuck, &current]), cursors, clock, Vec::new());
+        let adapter = adapter_over(&[&stuck, &current], clock);
         let address = wallet_address(&PUBKEY, Version::V5r1);
         let mut watched = WatchedAddressBuilder::new(1, CHAIN, &address).build();
         watched.pubkey = Some(PUBKEY);
@@ -266,5 +340,50 @@ mod tests {
             "the current node was asked {} time(s) in three tries: {quotes:?}",
             current.requests().len()
         );
+    }
+
+    /// From `mytonwallet`'s `broadcastOutcome.test.ts`.
+    fn wallet_rejection(code: &str) -> String {
+        format!(
+            "LITE_SERVER_UNKNOWN: cannot apply external message to current state : External \
+             message was not accepted\nCannot run message on account: inbound external message \
+             rejected by transaction:\n{code}, steps=27, gas_used=0"
+        )
+    }
+
+    /// Such a refusal proves nothing, since it also greets a payment that already landed.
+    #[tokio::test]
+    async fn no_refusal_says_that_a_payment_failed() {
+        const KEY: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+        const FAILED: &str = "500 Internal Server Error";
+        let refused = |error: String| json!({"ok": false, "error": error, "code": 500});
+        let mut answers = vec![
+            ("200 OK", refused(wallet_rejection("exitcode=33"))),
+            (FAILED, refused(String::from("duplicate message"))),
+            ("503 Service Unavailable", json!("Service Unavailable")),
+        ];
+        for code in ["exitcode=33", "exitcode=133", "exit code 133", "exitcode=36", "exitcode=136"]
+        {
+            answers.push((FAILED, refused(wallet_rejection(code))));
+        }
+        let key = ENTRY.import_key(KEY, None).unwrap().material;
+        let address = ENTRY.address(&key, Some(ScriptKind::TonV5r1)).unwrap();
+        let mut watched = WatchedAddressBuilder::new(1, CHAIN, &address).build();
+        watched.pubkey = Some(Ed25519Key::try_from(&key).unwrap().public_bytes());
+        let recipient = wallet_address(&[8; 32], Version::V5r1);
+        let amount = Amount::from_base_units(1_000);
+        let request = TxRequestBuilder::new(1, &recipient, AssetId::Native(CHAIN), amount).build();
+        for (status, answer) in answers {
+            let clock = Arc::new(FakeClock::default());
+            let sent = (status, answer.clone());
+            let server = serving_sends(TIP, clock.now_secs().unwrap(), sent).await;
+            let adapter = adapter_over(&[&server], clock);
+            adapter.set_watch_set(from_ref(&watched)).await.unwrap();
+            let tx = adapter.build_tx(&request).await.unwrap();
+            let signed = adapter.sign_tx(&tx, from_ref(&key)).unwrap();
+            let error = adapter.broadcast(&signed).await.unwrap_err();
+            assert!(matches!(error, ChainError::Unresolved(_)), "{answer}: {error:?}");
+            adapter.build_tx(&request).await.expect_err("the payment can still land");
+        }
     }
 }

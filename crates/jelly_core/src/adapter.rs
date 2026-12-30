@@ -1,5 +1,6 @@
 use std::fmt;
 use std::future::pending;
+use std::ops::RangeInclusive;
 
 use async_trait::async_trait;
 
@@ -32,6 +33,9 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
     async fn wait_activity(&self) {
         pending::<()>().await;
     }
+
+    /// Has the next pass read what a slower timer would put off, since the user asked for a sync.
+    fn hurry(&self) {}
 
     /// Prices `request.fee` and every other level, reading the market as
     /// [`ChainAdapter::build_tx`] would.
@@ -69,6 +73,10 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
         None
     }
 
+    fn resender(&self) -> Option<&dyn Resender> {
+        None
+    }
+
     /// `Some` exactly where the spec has tokens.
     fn token_reader(&self) -> Option<&dyn TokenReader> {
         None
@@ -96,7 +104,7 @@ pub trait FeeBump: Send + Sync + fmt::Debug {
     async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError>;
 }
 
-/// Replaces an unconfirmed transaction with one that moves nothing.
+/// Replaces an unconfirmed transaction with one that pays nobody else.
 ///
 /// The rules of [`FeeBump`] apply.
 #[async_trait]
@@ -107,8 +115,7 @@ pub trait TxCancel: Send + Sync + fmt::Debug {
     -> Result<UnsignedTx, ChainError>;
 }
 
-/// A chain with a `ReservationSlot` persists reservations before broadcast. Other UTXO chains
-/// hold them in memory.
+/// A chain with a `ReservationSlot` persists reservations before broadcast.
 #[async_trait]
 pub trait PendingTracker: Send + Sync + fmt::Debug {
     /// Call only when the transaction can never land, never after an ambiguous broadcast
@@ -122,10 +129,41 @@ pub trait PendingTracker: Send + Sync + fmt::Debug {
 pub trait ScriptProbe: Send + Sync + fmt::Debug {
     /// Returns those with a balance, a deployed contract, or any history.
     async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError>;
+
+    /// False where a look shows a server which addresses belong together, so only an imported key is
+    /// worth one.
+    fn should_check_derived_keys(&self) -> bool {
+        true
+    }
+}
+
+/// For a chain whose passes never send a payment again by themselves, since the user may have paid
+/// another way meanwhile.
+#[async_trait]
+pub trait Resender: Send + Sync + fmt::Debug {
+    /// The wallet's own payments that no server has shown for about ten minutes.
+    fn unseen(&self) -> Vec<UnseenTx>;
+
+    /// Whatever the servers answer, the wallet goes on following the payment, since an earlier attempt
+    /// may have reached one that still has it.
+    async fn resend(&self, txid: &TxId) -> Result<(), ChainError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnseenTx {
+    pub txid: TxId,
+    /// False without a copy of it, or once the wallet has sent another payment in its place.
+    pub can_resend: bool,
 }
 
 #[async_trait]
 pub trait Subaddresses: Send + Sync + fmt::Debug {
-    /// Restarts the scan from the birthday if the window grows.
+    /// Reads the blocks from the birthday again if the window grows, and keeps the coins found so far.
     async fn register_window(&self, major: u32, minor: u32) -> Result<(), ChainError>;
+
+    /// The subaddresses paid so far that were never in the watch set, by account, with those below
+    /// them.
+    fn unlisted(&self) -> Vec<(u32, RangeInclusive<u32>)> {
+        Vec::new()
+    }
 }

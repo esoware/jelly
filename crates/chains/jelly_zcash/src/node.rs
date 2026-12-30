@@ -11,15 +11,15 @@ use jelly_net::{
 use parking_lot::RwLock;
 use serde_json::Value;
 use tokio::sync::Mutex;
-use tokio::time::sleep;
+use tokio::time::{Interval, interval};
 
+use crate::client::is_answered;
 use crate::error::ZcashError;
 use crate::route::Route;
 use crate::status::Status;
 
 const READ: &str = "Zcash read";
 const BROADCAST: &str = "Zcash broadcast";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 // Zelcore's public Blockbook returns HTTP 429 after about forty reads half a second apart,
 // and keeps up with about thirty a minute.
 pub(crate) const READ_SPACING: Duration = Duration::from_secs(2);
@@ -28,7 +28,7 @@ pub(crate) const READ_SPACING: Duration = Duration::from_secs(2);
 pub trait ZcashNode: Send + Sync + fmt::Debug {
     /// Fails when the response holds an `error` key.
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError>;
-    /// One attempt, never repeated.
+    /// An error after any endpoint read the payment is never [`NetError::is_unsent`].
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError>;
     /// The next [`Route::Status`] prefers an endpoint that has this block.
     fn expect_height(&self, _height: u32) {}
@@ -39,6 +39,9 @@ pub trait ZcashNode: Send + Sync + fmt::Debug {
 #[derive(Debug, Default)]
 struct View {
     expected_height: u32,
+    /// Gave the newest status. The rest changes only once its block is read, so a quote leaves a
+    /// running pass its view until then.
+    newest: Option<EndpointLabel>,
     height: u32,
     hash: Option<String>,
     endpoints: BTreeSet<EndpointLabel>,
@@ -47,10 +50,9 @@ struct View {
 #[derive(Debug)]
 pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
-    spacing: Duration,
-    // Serializes calls so the pause in `get` spaces reads. A broadcast takes it without the
-    // pause, and identity checks run outside it.
-    gate: Mutex<()>,
+    // Serializes calls and spaces reads. A broadcast takes it without the pause, and identity
+    // checks run outside it.
+    gate: Mutex<Interval>,
     view: RwLock<View>,
 }
 
@@ -62,9 +64,18 @@ const fn rotate(_error: &NetError) -> Outcome {
     Outcome::Rotate
 }
 
+/// Every pass offers an unlisted payment again, and refusals of it say nothing about an endpoint.
+const fn classify_broadcast(error: &NetError) -> Outcome {
+    if matches!(error, NetError::Status { .. } | NetError::Protocol { .. }) {
+        Outcome::Skip
+    } else {
+        Outcome::Rotate
+    }
+}
+
 impl PooledNode {
     pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>, spacing: Duration) -> Self {
-        Self { pool, spacing, gate: Mutex::new(()), view: RwLock::default() }
+        Self { pool, gate: Mutex::new(interval(spacing)), view: RwLock::default() }
     }
 
     fn standing(&self, endpoint: &Endpoint) -> Standing {
@@ -83,7 +94,7 @@ impl PooledNode {
         let answered = self
             .pool
             .call_ranked(READ, rotate, standing, async |endpoint: Arc<HttpEndpoint>| {
-                let document = read(&endpoint, Route::Status, REQUEST_TIMEOUT).await?;
+                let document = read(&endpoint, Route::Status, None).await?;
                 let height = Status::read(&document).ok().map(|status| status.height);
                 let answer = (height, endpoint.label().clone(), document);
                 if height.is_some_and(|height| height >= expected_height) {
@@ -95,36 +106,43 @@ impl PooledNode {
             .await;
         let (height, label, document) = best.settle(answered)?;
         if let Some(height) = height {
-            *self.view.write() = View {
-                expected_height: expected_height.max(height),
-                height,
-                hash: None,
-                endpoints: BTreeSet::from([label]),
-            };
+            let mut view = self.view.write();
+            view.expected_height = expected_height.max(height);
+            view.newest = Some(label);
         }
         Ok(document)
     }
 
     async fn read_in_view(&self, route: Route<'_>) -> Result<Value, ZcashError> {
-        let standing = |endpoint: &Endpoint| self.standing(endpoint);
+        let is_tip = matches!(route, Route::Block(_));
+        let newest = self.view.read().newest.clone().filter(|_| is_tip);
+        let standing = |endpoint: &Endpoint| match &newest {
+            Some(label) if label == endpoint.label() => Standing::Preferred,
+            Some(_) => Standing::Fallback,
+            None => self.standing(endpoint),
+        };
         let (label, value) = self
             .pool
             .call_ranked(READ, rotate, standing, async |endpoint: Arc<HttpEndpoint>| {
-                self.require_view(&endpoint).await?;
-                let value = read(&endpoint, route, REQUEST_TIMEOUT).await?;
+                if !is_tip {
+                    self.require_view(&endpoint).await?;
+                }
+                let value = read(&endpoint, route, None).await?;
                 // Blockbook names no hash for a block it doesn't have.
                 if matches!(route, Route::BlockHash(_)) && hash_of(&value) == Some("") {
                     return Err(behind(&endpoint));
                 }
+                if !is_answered(route, &value) {
+                    return Err(NetError::protocol(endpoint.label(), "unusable Zcash answer"));
+                }
                 Ok((endpoint.label().clone(), value))
             })
             .await?;
-        if let Route::BlockHash(height) = route {
+        if let Route::Block(height) = route {
             let mut view = self.view.write();
-            if view.hash.is_none() && view.height == height {
-                view.hash = hash_of(&value).map(str::to_owned);
-                view.endpoints = BTreeSet::from([label]);
-            }
+            view.height = height;
+            view.hash = value.get("hash").and_then(Value::as_str).map(str::to_owned);
+            view.endpoints = BTreeSet::from([label]);
         }
         Ok(value)
     }
@@ -139,7 +157,7 @@ impl PooledNode {
                 _ => return Ok(()),
             }
         };
-        let answer = read(endpoint, Route::BlockHash(height), REQUEST_TIMEOUT).await?;
+        let answer = read(endpoint, Route::BlockHash(height), None).await?;
         if hash_of(&answer) != Some(hash.as_str()) {
             return Err(behind(endpoint));
         }
@@ -155,10 +173,10 @@ fn hash_of(answer: &Value) -> Option<&str> {
 pub(crate) async fn read(
     endpoint: &HttpEndpoint,
     route: Route<'_>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<Value, NetError> {
     let (path, query) = route.path_and_query();
-    fetch(endpoint, &path, &query, HttpRequest::get(timeout)).await
+    fetch(endpoint, &path, &query, HttpRequest::get().with_timeout(timeout)).await
 }
 
 async fn fetch(
@@ -179,24 +197,25 @@ async fn fetch(
 #[async_trait]
 impl ZcashNode for PooledNode {
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
-        let _guard = self.gate.lock().await;
-        sleep(self.spacing).await;
-        if matches!(route, Route::Status) {
+        let mut pace = self.gate.lock().await;
+        pace.tick().await;
+        let answer = if matches!(route, Route::Status) {
             self.status().await
         } else {
             self.read_in_view(route).await
-        }
+        };
+        pace.reset();
+        answer
     }
 
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
         let _guard = self.gate.lock().await;
         let response = self
             .pool
-            .broadcast_once(BROADCAST, rotate, async |endpoint: Arc<HttpEndpoint>| {
+            .call(BROADCAST, classify_broadcast, async |endpoint: Arc<HttpEndpoint>| {
                 // An endpoint stuck on an old block would keep the payment from every other node.
                 self.require_view(&endpoint).await.map_err(|_| behind(&endpoint))?;
-                let request =
-                    HttpRequest::post_bytes("text/plain", raw_hex.as_bytes(), REQUEST_TIMEOUT);
+                let request = HttpRequest::post_bytes("text/plain", raw_hex.as_bytes());
                 fetch(&endpoint, "api/v2/sendtx/", "", request).await
             })
             .await?;
@@ -226,6 +245,7 @@ mod tests {
         test_util::{LoopbackHttp, http_pool},
     };
     use serde_json::json;
+    use tokio::time::{sleep, timeout};
     use zcash_primitives::transaction::Transaction;
     use zcash_protocol::consensus::BranchId;
 
@@ -242,7 +262,7 @@ mod tests {
     fn node_over(servers: &[&LoopbackHttp]) -> Arc<PooledNode> {
         let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
         let pool = http_pool(CHAIN, Transport::Blockbook, Arc::new(SystemClock), &urls);
-        Arc::new(PooledNode::new(pool, Duration::ZERO))
+        Arc::new(PooledNode::new(pool, Duration::from_millis(1)))
     }
 
     fn block_hash(height: u32) -> String {
@@ -319,7 +339,8 @@ mod tests {
     async fn bug_a_server_still_synchronizing_is_passed_over_for_a_synchronized_one() {
         let synchronizing = blockbook(HEIGHT - 5_000, HEIGHT).await;
         let synchronized = blockbook(HEIGHT, HEIGHT).await;
-        let tip = ZcashClient::new(node_over(&[&synchronizing, &synchronized])).tip().await;
+        let client = ZcashClient::new(node_over(&[&synchronizing, &synchronized]));
+        let tip = client.tip(&SystemClock).await;
         assert!(
             tip.as_ref().is_ok_and(|tip| tip.height == HEIGHT),
             "expected the synchronized server to report the tip, but it was asked {} time(s): \
@@ -344,6 +365,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bug_a_sync_reads_at_the_newest_block_when_a_server_is_stuck_on_an_old_one() {
+        let stuck = blockbook(HEIGHT - 96, HEIGHT - 96).await;
+        let current = blockbook(HEIGHT, HEIGHT).await;
+        for (servers, height) in [(&[&stuck, &current][..], HEIGHT), (&[&stuck], HEIGHT - 96)] {
+            let tip = ZcashClient::new(node_over(servers)).tip(&SystemClock).await.unwrap();
+            assert_eq!(tip.height, height);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_waits_only_for_what_is_left_of_the_spacing() {
+        let server = blockbook(HEIGHT, HEIGHT).await;
+        let pool = http_pool(CHAIN, Transport::Blockbook, Arc::new(SystemClock), &[server.url()]);
+        let node = PooledNode::new(pool, Duration::from_secs(3_600));
+        node.get(Route::Status).await.unwrap();
+        let next = timeout(Duration::from_millis(200), node.get(Route::Status)).await;
+        next.expect_err("the next read is an hour away");
+    }
+
+    #[tokio::test]
+    async fn a_payment_one_server_refuses_goes_to_the_next_and_can_land_if_all_do() {
+        let refusal = json!({"error":"-26: refused"}).to_string();
+        let refusing = LoopbackHttp::start(move |_| ("400 Bad Request", refusal.clone()));
+        let refusing = refusing.await.unwrap();
+        let taking = LoopbackHttp::start(|_| ("200 OK", r#"{"result":"txid"}"#)).await.unwrap();
+        let node = node_over(&[&refusing, &taking]);
+        assert_eq!(node.broadcast("00").await.unwrap(), "txid");
+        let refused = node_over(&[&refusing]).broadcast("00").await.unwrap_err();
+        assert!(!refused.is_unsent(), "{refused:?}");
+    }
+
+    #[tokio::test]
     async fn bug_a_server_without_the_block_asked_for_is_passed_over_for_one_that_has_it() {
         let behind = blockbook(HEIGHT - 1, HEIGHT - 1).await;
         let current = blockbook(HEIGHT, HEIGHT).await;
@@ -355,6 +408,28 @@ mod tests {
              time(s): {hash:?}",
             current.requests().len()
         );
+    }
+
+    #[tokio::test]
+    async fn bug_an_answer_that_cannot_be_used_goes_to_the_next_server() {
+        let usable = json!({"page":1,"totalPages":1,"address":RECIPIENT,"balance":"7",
+            "unconfirmedBalance":"0","txs":1,"unconfirmedTxs":0,"txids":[block_hash(1)]});
+        let mut miscounted = usable.clone();
+        miscounted["txs"] = json!(2);
+        let mut incomplete = usable.clone();
+        incomplete.as_object_mut().unwrap().remove("balance");
+        let serving = async |answer: &Value| {
+            let answer = answer.to_string();
+            LoopbackHttp::start(move |_| ("200 OK", answer.clone())).await.unwrap()
+        };
+        let good = serving(&usable).await;
+        for unusable in [miscounted, incomplete] {
+            let bad = serving(&unusable).await;
+            let client = ZcashClient::new(node_over(&[&bad, &good]));
+            let history = client.history_page(RECIPIENT, 1).await;
+            assert!(history.is_ok_and(|history| history.balance_zat == 7), "{unusable}");
+            assert_eq!(bad.requests().len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -379,7 +454,9 @@ mod tests {
         let behind = blockbook(HEIGHT - 1, HEIGHT - 1).await;
         let node = node_over(&[&current, &behind]);
         let client = ZcashClient::new(Arc::<PooledNode>::clone(&node));
-        assert_eq!(client.tip().await.unwrap().height, HEIGHT);
+        assert_eq!(client.tip(&SystemClock).await.unwrap().height, HEIGHT);
+        // As a quote does in the middle of a pass.
+        node.get(Route::Status).await.unwrap();
         drop(current);
         node.get(Route::History { address: RECIPIENT, page: 1 }).await.unwrap_err();
         let refused = node.broadcast("00").await.unwrap_err();

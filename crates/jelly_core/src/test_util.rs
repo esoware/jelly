@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fs;
+use std::io;
 use std::mem::take;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -22,12 +25,16 @@ use crate::cursor::{
 };
 use crate::endpoint::EndpointLabel;
 use crate::error::{ChainError, CoreError, KeyError};
-use crate::event::{EventSink, WalletEvent};
+use crate::event::{BalanceUpdate, EventSink, WalletEvent};
 use crate::fee::FeeSelection;
 use crate::pin::{PinStore, SpkiPin};
 use crate::record::TxRecord;
 use crate::secret::{KeyKind, KeyMaterial};
 use crate::send::{SendAmount, TxRequest};
+
+mod changed;
+
+pub use self::changed::{JsonChange, assert_reads_any, changed_bytes, changed_json, json_change};
 
 pub const MARKER: &str = "zzzzmarker";
 pub const MARKER_PHRASE: &str = "zzzzmarker qqqqsecret abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -63,7 +70,14 @@ pub fn endpoint() -> EndpointLabel {
     EndpointLabel::new("https", "node.invalid", None)
 }
 
+/// Without what every pass says about a send still on its way, which [`detected`] has too.
 pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {
+    let mut records = detected(events);
+    records.retain(|record| !record.is_only_broadcast());
+    records
+}
+
+pub fn detected(events: &[WalletEvent]) -> Vec<TxRecord> {
     events
         .iter()
         .filter_map(|event| {
@@ -72,17 +86,22 @@ pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {
         .collect()
 }
 
-pub fn balances(events: &[WalletEvent]) -> Vec<(i64, AssetId, Amount)> {
+pub fn balance_updates(events: &[WalletEvent]) -> Vec<BalanceUpdate> {
     events
         .iter()
         .filter_map(|event| {
             if let WalletEvent::BalanceChanged(update) = event {
-                Some((update.address_id, update.asset, update.balance))
+                Some(update.clone())
             } else {
                 None
             }
         })
         .collect()
+}
+
+pub fn balances(events: &[WalletEvent]) -> Vec<(i64, AssetId, Amount)> {
+    let updates = balance_updates(events).into_iter();
+    updates.map(|update| (update.address_id, update.asset, update.balance)).collect()
 }
 
 #[derive(Debug)]
@@ -155,6 +174,10 @@ impl FakeEventSink {
 
     pub fn records(&self) -> Vec<TxRecord> {
         records(&self.drain())
+    }
+
+    pub fn detected(&self) -> Vec<TxRecord> {
+        detected(&self.drain())
     }
 
     pub fn len(&self) -> usize {
@@ -321,6 +344,7 @@ pub struct MemoryCursorStore {
     reserve_count: AtomicU64,
     is_refusing_scans: AtomicBool,
     is_refusing_reservations: AtomicBool,
+    is_losing_answer: AtomicBool,
     is_pausing_scans: AtomicBool,
     is_pausing_reservations: AtomicBool,
     entered: Notify,
@@ -356,6 +380,12 @@ impl MemoryCursorStore {
         &self.is_refusing_reservations
     }
 
+    /// The next reservation lands and is still reported as failed, as when the disk refuses the last
+    /// sync.
+    pub const fn lost_answer(&self) -> &AtomicBool {
+        &self.is_losing_answer
+    }
+
     pub const fn scan_pause(&self) -> &AtomicBool {
         &self.is_pausing_scans
     }
@@ -379,9 +409,15 @@ impl MemoryCursorStore {
         }
     }
 
+    fn lose_answer(&self) -> Result<(), CoreError> {
+        let is_lost = AtomicBool::new(self.is_losing_answer.swap(false, Ordering::SeqCst));
+        Self::refuse_if(&is_lost)
+    }
+
     fn refuse_if(flag: &AtomicBool) -> Result<(), CoreError> {
         if flag.load(Ordering::SeqCst) {
-            return Err(CoreError::internal_without_source("the store refused the write"));
+            let refused = io::Error::other("the store refused the write");
+            return Err(CoreError::storage("the fake store", refused));
         }
         Ok(())
     }
@@ -449,17 +485,18 @@ impl CursorStore for MemoryCursorStore {
         self.pause_if(&self.is_pausing_reservations).await;
         self.reserve_count.fetch_add(1, Ordering::SeqCst);
         self.reservations.lock().insert((scope, slot), payload);
-        Ok(())
+        self.lose_answer()
     }
 
     async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
         Self::refuse_if(&self.is_refusing_reservations)?;
+        self.pause_if(&self.is_pausing_reservations).await;
         self.reserve_count.fetch_add(1, Ordering::SeqCst);
         let mut held = self.reservations.lock();
         for HeldReservation { scope, slot, payload } in reservations {
             held.insert((scope, slot), payload);
         }
-        Ok(())
+        self.lose_answer()
     }
 }
 
@@ -525,6 +562,7 @@ impl TxRequestBuilder {
                 to: to.to_owned(),
                 destination_tag: None,
                 comment: None,
+                expires_at_unix_secs: None,
                 should_delete_account: false,
                 asset,
                 amount: SendAmount::Exact { value: amount },
@@ -563,4 +601,69 @@ impl TxRequestBuilder {
     pub fn build(self) -> TxRequest {
         self.request
     }
+}
+
+/// The rows of a store as a release wrote them, in `tests/stored/<release>/<name>.txt` of the
+/// crate that wrote them.
+///
+/// Each line is an address or `wallet`, a stream or slot, and a payload, which is in hex unless it
+/// is JSON.
+pub struct StoredCase {
+    pub release: String,
+    pub name: String,
+    rows: String,
+}
+
+impl fmt::Debug for StoredCase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.release, self.name)
+    }
+}
+
+impl StoredCase {
+    pub async fn restore(&self, cursors: &dyn CursorStore) {
+        for line in self.rows.lines() {
+            let mut fields = line.splitn(3, ' ');
+            let mut field = || fields.next().expect("a row has three fields");
+            let scope = match field() {
+                "wallet" => CursorScope::Wallet,
+                address_id => CursorScope::Address(address_id.parse().expect("an address id")),
+            };
+            let (name, payload) = (field(), field());
+            let bytes = if payload.starts_with('{') {
+                payload.as_bytes().to_vec()
+            } else {
+                hex::decode(payload).expect("a payload is json or hex")
+            };
+            let payload = CursorBytes::new(bytes);
+            let written = if let Some(stream) = ScanStream::parse(name) {
+                cursors.advance(scope, stream, payload).await
+            } else {
+                let slot = ReservationSlot::parse(name).expect("a stream or a slot");
+                cursors.reserve(scope, slot, payload).await
+            };
+            written.expect("the store takes it");
+        }
+    }
+}
+
+/// What each release stored, in the crate's `tests/stored`.
+pub fn stored_cases(directory: &str) -> Vec<StoredCase> {
+    let sorted = |directory: &Path| {
+        let entries = fs::read_dir(directory).expect("the directory is there");
+        let mut paths: Vec<PathBuf> =
+            entries.map(|entry| entry.expect("its entries read").path()).collect();
+        paths.sort();
+        paths
+    };
+    let name = |path: &Path| path.file_stem().expect("a name").to_string_lossy().into_owned();
+    sorted(Path::new(directory))
+        .iter()
+        .flat_map(|release| sorted(release).into_iter().map(move |file| (release.clone(), file)))
+        .map(|(release, file)| StoredCase {
+            release: release.file_name().expect("a name").to_string_lossy().into_owned(),
+            name: name(&file),
+            rows: fs::read_to_string(&file).expect("the rows read"),
+        })
+        .collect()
 }

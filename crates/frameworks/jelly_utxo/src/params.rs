@@ -1,11 +1,13 @@
 use bitcoin::hashes::Hash as _;
-use bitcoin::{BlockHash, CompressedPublicKey, Script, ScriptBuf, Sequence, Txid};
+use bitcoin::{
+    BlockHash, CompressedPublicKey, Script, ScriptBuf, Sequence, Transaction, Txid, WitnessVersion,
+};
 use jelly_core::{
-    AddressCodec, AddressError, Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream,
-    ScriptKind, TxId,
+    AddressError, Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream, ScriptKind, TxId,
 };
 use jelly_electrum::{Checkpoint, ElectrumChain};
 
+use crate::address::AddressCodec;
 use crate::error::UtxoError;
 use crate::script::{SpendableScript, UtxoScript};
 use crate::token;
@@ -54,7 +56,6 @@ pub struct UtxoParams {
     /// Litecoin Core's `PEGOUT_MATURITY`, for an output a `HogEx` pays out of MWEB.
     pub pegout_maturity: u32,
     pub address_notes: &'static [AddressNote],
-    pub address_refusals: &'static [AddressRefusal],
     pub fee_ceiling: Amount,
     pub long_term_fee_rate: FeeRate,
 }
@@ -123,6 +124,15 @@ impl UtxoParams {
         }
     }
 
+    /// Whether `tx` is the block's MWEB integrating transaction, whose outputs after the first are
+    /// peg-outs. Litecoin's consensus wants a witness version 8 program in the first.
+    pub(crate) fn is_hogex(&self, tx: &Transaction) -> bool {
+        self.pegout_maturity > 0
+            && tx.output.first().is_some_and(|txout| {
+                txout.script_pubkey.witness_version() == Some(WitnessVersion::V8)
+            })
+    }
+
     /// No sequence is final, so the anti-fee-sniping locktime always applies.
     pub const fn input_sequence(&self) -> Sequence {
         if self.should_signal_replacement {
@@ -163,12 +173,6 @@ impl UtxoParams {
 
     /// Every external address, watch rows and recipients alike, passes through here.
     pub fn canonical(&self, address: &str) -> Result<String, UtxoError> {
-        let lowered = address.trim().to_ascii_lowercase();
-        if let Some(refusal) =
-            self.address_refusals.iter().find(|refusal| lowered.starts_with(refusal.prefix))
-        {
-            return Err(UtxoError::RefusedAddress { message: refusal.message });
-        }
         Ok(self.codec.validate(address)?.into_value())
     }
 

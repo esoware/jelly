@@ -148,7 +148,11 @@ fn an_endpoint_health_record_prints_its_url_only_as_its_label() {
     let health = EndpointHealthRecord {
         chain: ChainId::Bitcoin,
         url: url.to_owned(),
-        health: EndpointHealth { latency_ms: Some(20), ..EndpointHealth::default() },
+        health: EndpointHealth {
+            score_permille: 750,
+            latency_ms: Some(20),
+            last_seen_unix_secs: 0,
+        },
     };
     let rendered = format!("{health:?}");
     let label = format!("{:?}", EndpointLabel::from_url(url));

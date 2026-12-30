@@ -132,7 +132,8 @@ impl Endpoint {
         &self.label
     }
 
-    pub(crate) fn host_port(&self) -> (&str, u16) {
+    /// What a pin is stored under, along with the chain.
+    pub fn host_port(&self) -> (&str, u16) {
         (self.label.host(), self.port)
     }
 
@@ -197,14 +198,13 @@ fn canonical_parts(
     }
     let parsed = Url::parse(trimmed).map_err(|_| UrlRejection::Unparsable)?;
 
+    let is_electrum = transport == Transport::ElectrumSsl;
     let is_plaintext = match parsed.scheme() {
         "https" | "wss" | "ssl" | "tls" => false,
-        "http" | "ws" => true,
+        "http" | "ws" if !is_electrum => true,
+        "tcp" if is_electrum => true,
         _ => return Err(UrlRejection::UnsupportedScheme),
     };
-    if is_plaintext && transport == Transport::ElectrumSsl {
-        return Err(UrlRejection::UnsupportedScheme);
-    }
 
     let raw_host = parsed.host_str().ok_or(UrlRejection::MissingHost)?;
     let named_host = dns_host(raw_host).map_err(|_| UrlRejection::Unparsable)?;
@@ -261,7 +261,8 @@ pub(crate) fn dns_host(host: &str) -> Result<Cow<'_, str>, ParseError> {
 
 const fn scheme_of(transport: Transport, is_plaintext: bool) -> &'static str {
     match (transport, is_plaintext) {
-        (Transport::ElectrumSsl, _) => "ssl",
+        (Transport::ElectrumSsl, false) => "ssl",
+        (Transport::ElectrumSsl, true) => "tcp",
         (Transport::WsJsonrpc, false) => "wss",
         (Transport::WsJsonrpc, true) => "ws",
         (_, false) => "https",
@@ -282,7 +283,8 @@ fn normalized_port(parsed: &Url, scheme: &str) -> Option<u16> {
     if Some(port) == default_port(scheme) { None } else { Some(port) }
 }
 
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
 }
 
@@ -366,20 +368,25 @@ mod tests {
     }
 
     #[test]
-    fn an_electrum_address_must_be_tls_and_must_name_a_port() {
-        let no_port = electrum("ssl://example.com").expect_err("no port");
-        assert_eq!(no_port, UrlRejection::MissingPort);
+    fn an_electrum_address_names_a_port_and_is_plaintext_only_as_tcp() {
+        for url in ["ssl://example.com", "tcp://127.0.0.1"] {
+            assert_eq!(electrum(url).expect_err("no port"), UrlRejection::MissingPort, "{url}");
+        }
 
-        let plaintext = electrum("http://example.com:50002").expect_err("plaintext");
-        assert_eq!(plaintext, UrlRejection::UnsupportedScheme);
+        assert_eq!(electrum("tcp://127.0.0.1:50001").expect("loopback"), "tcp://127.0.0.1:50001");
+        let lan = "tcp://192.168.1.10:50001";
+        assert_eq!(electrum(lan).expect_err("plaintext"), UrlRejection::PlaintextNotAllowed);
+        let allowed = canonicalize(lan, Transport::ElectrumSsl, PlaintextPolicy::Allowed);
+        assert_eq!(allowed.expect("insecure was allowed"), lan);
 
-        let permitted = canonicalize(
-            "http://127.0.0.1:50002",
-            Transport::ElectrumSsl,
-            PlaintextPolicy::Allowed,
-        )
-        .expect_err("electrum is tls only");
-        assert_eq!(permitted, UrlRejection::UnsupportedScheme);
+        for (url, transport) in [
+            ("http://127.0.0.1:50002", Transport::ElectrumSsl),
+            ("ws://127.0.0.1:50002", Transport::ElectrumSsl),
+            ("tcp://127.0.0.1:8545", Transport::HttpJsonrpc),
+        ] {
+            let refused = canonicalize(url, transport, PlaintextPolicy::Allowed).expect_err(url);
+            assert_eq!(refused, UrlRejection::UnsupportedScheme, "{url}");
+        }
     }
 
     #[test]

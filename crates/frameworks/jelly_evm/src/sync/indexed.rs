@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
-use alloy::primitives::B256;
-use jelly_core::{AssetId, Backoff, Clock, Deadline, TokenNews, TxRecord, WalletEvent};
+use alloy::primitives::{Address, B256};
+use jelly_core::{
+    AssetId, Backoff, Clock, Deadline, TokenNews, TxRecord, WalletEvent, confirmations,
+};
+use jelly_net::NetError;
 
 use super::balances::{Explained, Sheet, Sheets};
 use super::reorg::{drop_reorganized, positions_of};
@@ -32,18 +35,19 @@ pub(super) struct Indexing {
     news_until: Option<Deadline>,
     token_news: TokenNews,
     delta_at: Option<Deadline>,
-    reread: Backoff,
+    pub(super) reread: Backoff,
     has_read_all: bool,
     failed_millis: Option<u64>,
     /// What earlier reads emitted, which a read skips when it finds the same record again.
     ///
     /// It holds only while the stored cursor still ends where the read that filled it left it.
-    /// The engine refuses or forgets a cursor when it drops the records before it, and those
-    /// records must be emitted again.
+    /// The engine refuses a cursor when it drops the records before it, and those records must be
+    /// emitted again.
     emitted: HashSet<TxRecord>,
     emitted_to: Option<u64>,
     /// A mined transaction's receipt never changes, so each is read once.
     receipt_fee_wei: HashMap<B256, u128>,
+    pub(super) mined_at_nonce: HashMap<u64, B256>,
 }
 
 impl Indexing {
@@ -105,6 +109,9 @@ pub(super) async fn indexed_history(
     entries.sort_by_key(|(entry, _)| {
         indexing_by_address.get(&entry.address_id).and_then(|state| state.failed_millis)
     });
+    // A read is three requests, and Ethereum and Avalanche share keyless Routescan's 10,000 a day.
+    let addresses = u32::try_from(watched.len()).unwrap_or(u32::MAX);
+    let sweep = inputs.config.history_sweep.max(Duration::from_mins(1).saturating_mul(addresses));
     let mut outcome = Indexed::default();
     let mut has_stopped = false;
     for (entry, sheet) in entries {
@@ -169,12 +176,19 @@ pub(super) async fn indexed_history(
         };
         let (native, internal, tokens, Priced { records, unpriced_from }) = match read.await {
             Ok(pages) => pages,
-            Err(EvmError::HistoryRefused(
-                HistoryRefusal::ChainNotCovered | HistoryRefusal::InvalidKey,
-            )) => {
+            // A bot filter answers a proxy or Tor address with HTTP 403.
+            Err(
+                error @ (EvmError::HistoryRefused(
+                    HistoryRefusal::ChainNotCovered
+                    | HistoryRefusal::InvalidKey
+                    | HistoryRefusal::Unclassified,
+                )
+                | EvmError::Net(NetError::Status { status: ..500, .. })),
+            ) => {
                 tracing::info!(
                     target: TARGET,
-                    "the history service doesn't serve this network for this key, so history comes from logs and balances"
+                    %error,
+                    "the history service doesn't serve this network, so history comes from logs and balances"
                 );
                 outcome.is_unserved = true;
                 return outcome;
@@ -191,7 +205,6 @@ pub(super) async fn indexed_history(
                 // judgment until a read succeeds.
                 has_stopped = error.is_transient();
                 if !has_stopped {
-                    let sweep = inputs.config.history_sweep;
                     state.reread.back_off(FIRST_REREAD, sweep, inputs.clock);
                 }
                 if has_stopped || state.is_deferring(inputs.clock) {
@@ -201,6 +214,11 @@ pub(super) async fn indexed_history(
             }
         };
         state.failed_millis = None;
+        let target = inputs.params.confirmations_target;
+        let sent = native.rows().iter().filter(|row| {
+            row.from == entry.owner && confirmations(Some(row.block_number), tip) >= target
+        });
+        state.mined_at_nonce.extend(sent.filter_map(|row| Some((row.nonce?, row.hash))));
 
         let is_truncated = native.is_truncated()
             || internal.is_truncated()
@@ -253,7 +271,7 @@ pub(super) async fn indexed_history(
             if state.has_news(inputs.clock) {
                 state.reread.restart();
             }
-            state.reread.back_off(FIRST_REREAD, inputs.config.history_sweep, inputs.clock);
+            state.reread.back_off(FIRST_REREAD, sweep, inputs.clock);
         }
         let has_coin_change = cursor.native_balance.is_some()
             && sheet.native.is_some()
@@ -278,7 +296,7 @@ pub(super) async fn indexed_history(
 }
 
 /// Public nodes refuse a long history's receipts in one batch.
-const RECEIPT_BATCH: usize = 20;
+pub(super) const RECEIPT_BATCH: usize = 20;
 
 #[derive(Debug)]
 struct Priced {
@@ -297,6 +315,16 @@ async fn records_of(
     receipt_fee_wei: &mut HashMap<B256, u128>,
     tip: u64,
 ) -> Result<Priced, EvmError> {
+    // On the OP Stack only a bridge deposit runs at a gas price of zero. One to oneself names its own
+    // sender on both layers, and the coin comes from the bridge.
+    let is_own_deposit = |row: &NativeRow| {
+        inputs.params.has_l1_data_fee && row.gas_price == Some(0) && row.to == Some(row.from)
+    };
+    let mut native = native.to_vec();
+    for row in native.iter_mut().filter(|row| is_own_deposit(row)) {
+        row.from = Address::ZERO;
+    }
+    let native = native.as_slice();
     let mut unpriced_from = None;
     if inputs.params.has_l1_data_fee {
         let sent: BTreeMap<B256, u64> = native
@@ -366,12 +394,14 @@ mod tests {
             block_number: 97,
             timestamp: 0,
             hash: B256::ZERO,
+            nonce: None,
             from: address(1),
             to: None,
             value: 0,
             gas_used: Some(0),
             gas_price: Some(0),
             is_failed: false,
+            call: None,
         };
         let reaching = HistoryPage::complete(vec![row.clone()]);
         assert_eq!(covered_to(&reaching, 10, 90), 90, "a later row may still join it below");

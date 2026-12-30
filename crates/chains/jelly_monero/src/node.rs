@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -6,7 +7,8 @@ use async_trait::async_trait;
 use jelly_net::{BestAnswer, Endpoint, NetError, Outcome, Pool, Standing};
 use monero_interface::ScannableBlock;
 use monero_wallet::ed25519::Point;
-use monero_wallet::transaction::Transaction;
+use monero_wallet::transaction::{Pruned, Transaction};
+use parking_lot::Mutex;
 
 use crate::broadcast::BroadcastReply;
 use crate::daemon::DaemonEndpoint;
@@ -16,8 +18,10 @@ use crate::fee::FeeLadder;
 
 const TARGET: &str = "jelly::monero::node";
 
+/// Endpoints go by their canonical URL.
 #[derive(Debug, Clone, Copy)]
-pub enum BlockSource<'a> {
+pub enum NodeChoice<'a> {
+    Any,
     Only(&'a str),
     AnyBut(&'a str),
 }
@@ -31,15 +35,21 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
     async fn tip_height(&self) -> Result<u64, MoneroError>;
 
     /// Each block builds on the one before and carries the transactions its header
-    /// names.
-    async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError>;
-
-    /// For a second opinion, since nothing in a block proves the output positions a node gives.
-    async fn blocks_from(
+    /// names. Comes with the endpoint that answered.
+    async fn blocks(
         &self,
-        source: BlockSource<'_>,
+        choice: NodeChoice<'_>,
         range: RangeInclusive<u64>,
-    ) -> Result<Vec<ScannableBlock>, MoneroError>;
+    ) -> Result<(Vec<ScannableBlock>, String), MoneroError>;
+
+    async fn block_hashes(
+        &self,
+        choice: NodeChoice<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<Vec<[u8; 32]>, MoneroError>;
+
+    /// Asks every other node before this one from now on.
+    fn distrust(&self, endpoint: &str);
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError>;
 
@@ -56,28 +66,65 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
     /// caller rechecks by txid before it resends the same bytes.
     async fn broadcast(
         &self,
-        endpoint: Option<&str>,
+        choice: NodeChoice<'_>,
         transaction: &Transaction,
     ) -> Result<BroadcastReply, MoneroError>;
 
-    /// In a block or in the node's pool. Scanning sees only blocks, so only this tells
-    /// a send still in a mempool from a forgotten one.
-    async fn is_known(&self, endpoint: Option<&str>, txid: [u8; 32]) -> Result<bool, MoneroError>;
+    /// In a block or in the node's pool, also where a restricted node leaves it out of
+    /// [`MoneroNode::pool`].
+    async fn is_known(&self, choice: NodeChoice<'_>, txid: [u8; 32]) -> Result<bool, MoneroError>;
+
+    /// The ids of all transactions in the pool, and those of the transactions not `known` yet.
+    async fn pool(&self, known: &HashSet<[u8; 32]>) -> Result<MemPool, MoneroError>;
 }
+
+pub type MemPool = (HashSet<[u8; 32]>, Vec<([u8; 32], Transaction<Pruned>)>);
 
 pub(crate) struct PooledNode {
     pool: Arc<Pool<DaemonEndpoint>>,
+    /// By URL. The pool's own ranking counts answers, and a node on another branch gives them.
+    distrusted: Mutex<BTreeSet<String>>,
 }
 
 impl fmt::Debug for PooledNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PooledNode").field("endpoints", &self.pool.endpoints().len()).finish()
+        f.debug_struct("PooledNode")
+            .field("endpoints", &self.pool.endpoints().len())
+            .finish_non_exhaustive()
     }
 }
 
 impl PooledNode {
     pub(crate) const fn new(pool: Arc<Pool<DaemonEndpoint>>) -> Self {
-        Self { pool }
+        Self { pool, distrusted: Mutex::new(BTreeSet::new()) }
+    }
+
+    fn standing(&self, choice: NodeChoice<'_>, endpoint: &Endpoint) -> Standing {
+        if matches!(choice, NodeChoice::AnyBut(url) if url == endpoint.url()) {
+            Standing::Excluded
+        } else if self.distrusted.lock().contains(endpoint.url()) {
+            Standing::Fallback
+        } else {
+            Standing::Preferred
+        }
+    }
+
+    async fn ask<T, F, Fut>(
+        &self,
+        choice: NodeChoice<'_>,
+        operation: &'static str,
+        read: F,
+    ) -> Result<T, NetError>
+    where
+        T: Send,
+        F: Fn(Arc<DaemonEndpoint>) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<T, NetError>> + Send,
+    {
+        if let NodeChoice::Only(url) = choice {
+            return self.pool.call_at(url, operation, classify, read).await;
+        }
+        let standing = |endpoint: &Endpoint| self.standing(choice, endpoint);
+        self.pool.call_ranked(operation, classify, standing, read).await
     }
 }
 
@@ -87,8 +134,7 @@ impl MoneroNode for PooledNode {
     async fn tip_height(&self) -> Result<u64, MoneroError> {
         let best = BestAnswer::default();
         let answered = self
-            .pool
-            .call("monero.tip_height", classify, async |node: Arc<DaemonEndpoint>| {
+            .ask(NodeChoice::Any, "monero.tip_height", async |node: Arc<DaemonEndpoint>| {
                 let tip = node.tip().await?;
                 if tip.is_synchronized {
                     return Ok(tip.height);
@@ -99,35 +145,30 @@ impl MoneroNode for PooledNode {
         Ok(best.settle(answered)?)
     }
 
-    async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {
+    async fn blocks(
+        &self,
+        choice: NodeChoice<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<(Vec<ScannableBlock>, String), MoneroError> {
         let from = height_index(*range.start())?;
         let to = height_index(*range.end())?;
-        Ok(self
-            .pool
-            .call("monero.blocks", classify, async |node: Arc<DaemonEndpoint>| {
-                node.scannable_blocks(from..=to).await
-            })
-            .await?)
+        let read = async |node: Arc<DaemonEndpoint>| {
+            Ok((node.scannable_blocks(from..=to).await?, node.url().to_owned()))
+        };
+        Ok(self.ask(choice, "monero.blocks", read).await?)
     }
 
-    async fn blocks_from(
+    async fn block_hashes(
         &self,
-        source: BlockSource<'_>,
+        choice: NodeChoice<'_>,
         range: RangeInclusive<u64>,
-    ) -> Result<Vec<ScannableBlock>, MoneroError> {
-        const OPERATION: &str = "monero.blocks_from";
-        let from = height_index(*range.start())?;
-        let to = height_index(*range.end())?;
-        let read = async |node: Arc<DaemonEndpoint>| node.scannable_blocks(from..=to).await;
-        Ok(match source {
-            BlockSource::Only(url) => self.pool.call_at(url, OPERATION, classify, read).await?,
-            BlockSource::AnyBut(url) => {
-                let standing = |endpoint: &Endpoint| {
-                    if endpoint.url() == url { Standing::Excluded } else { Standing::Preferred }
-                };
-                self.pool.call_ranked(OPERATION, classify, standing, read).await?
-            }
-        })
+    ) -> Result<Vec<[u8; 32]>, MoneroError> {
+        let read = async |node: Arc<DaemonEndpoint>| node.block_hashes(range.clone()).await;
+        Ok(self.ask(choice, "monero.block_hashes", read).await?)
+    }
+
+    fn distrust(&self, endpoint: &str) {
+        self.distrusted.lock().insert(endpoint.to_owned());
     }
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
@@ -140,14 +181,11 @@ impl MoneroNode for PooledNode {
     }
 
     async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
-        let index = height_index(height)?;
-        Ok(self
-            .pool
-            .call("monero.distribution", classify, async |node: Arc<DaemonEndpoint>| {
-                let cumulative_outputs = node.output_distribution(index).await?;
-                Ok(Distribution::new(cumulative_outputs, height, node.url()))
-            })
-            .await?)
+        let read = async |node: Arc<DaemonEndpoint>| {
+            let cumulative_outputs = node.output_distribution(height).await?;
+            Ok(Distribution::new(cumulative_outputs, height, node.url()))
+        };
+        Ok(self.ask(NodeChoice::Any, "monero.distribution", read).await?)
     }
 
     async fn ring_members(
@@ -168,22 +206,26 @@ impl MoneroNode for PooledNode {
 
     async fn broadcast(
         &self,
-        endpoint: Option<&str>,
+        choice: NodeChoice<'_>,
         transaction: &Transaction,
     ) -> Result<BroadcastReply, MoneroError> {
+        const OPERATION: &str = "monero.broadcast";
         let send = async |node: Arc<DaemonEndpoint>| node.send_raw_transaction(transaction).await;
-        Ok(match endpoint {
-            Some(url) => self.pool.call_at(url, "monero.broadcast", classify, send).await?,
-            None => self.pool.broadcast_once("monero.broadcast", classify, send).await?,
-        })
+        if let NodeChoice::Only(url) = choice {
+            return Ok(self.pool.call_at(url, OPERATION, classify, send).await?);
+        }
+        let standing = |endpoint: &Endpoint| self.standing(choice, endpoint);
+        Ok(self.pool.broadcast_once_ranked(OPERATION, classify, standing, send).await?)
     }
 
-    async fn is_known(&self, endpoint: Option<&str>, txid: [u8; 32]) -> Result<bool, MoneroError> {
-        let ask = async |node: Arc<DaemonEndpoint>| node.is_known(txid).await;
-        Ok(match endpoint {
-            Some(url) => self.pool.call_at(url, "monero.is_known", classify, ask).await?,
-            None => self.pool.call("monero.is_known", classify, ask).await?,
-        })
+    async fn is_known(&self, choice: NodeChoice<'_>, txid: [u8; 32]) -> Result<bool, MoneroError> {
+        let read = async |node: Arc<DaemonEndpoint>| node.is_known(txid).await;
+        Ok(self.ask(choice, "monero.is_known", read).await?)
+    }
+
+    async fn pool(&self, known: &HashSet<[u8; 32]>) -> Result<MemPool, MoneroError> {
+        let read = async |node: Arc<DaemonEndpoint>| node.pool(known).await;
+        Ok(self.ask(NodeChoice::Any, "monero.pool", read).await?)
     }
 }
 
@@ -194,12 +236,13 @@ pub(crate) struct Delivery {
     pub can_be_held_elsewhere: bool,
 }
 
+/// An error is unsent only if neither node was offered the transaction.
 pub(crate) async fn broadcast_through_ring(
     node: &dyn MoneroNode,
     endpoint: &str,
     transaction: &Transaction,
 ) -> Result<Delivery, MoneroError> {
-    match node.broadcast(Some(endpoint), transaction).await {
+    match node.broadcast(NodeChoice::Only(endpoint), transaction).await {
         Ok(reply) => Ok(Delivery { reply, can_be_held_elsewhere: false }),
         Err(error) => {
             tracing::debug!(
@@ -207,8 +250,10 @@ pub(crate) async fn broadcast_through_ring(
                 %error,
                 "the ring node did not answer a broadcast, so another node is offered it"
             );
-            let reply = node.broadcast(None, transaction).await?;
-            Ok(Delivery { reply, can_be_held_elsewhere: !error.is_unsent() })
+            match node.broadcast(NodeChoice::Any, transaction).await {
+                Ok(reply) => Ok(Delivery { reply, can_be_held_elsewhere: !error.is_unsent() }),
+                Err(other) => Err(if error.is_unsent() { other } else { error }),
+            }
         }
     }
 }

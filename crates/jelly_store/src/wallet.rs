@@ -1,7 +1,11 @@
+use std::fs;
+use std::path::Path;
+
 use jelly_core::{ChainId, PassphrasePolicy, WalletColor};
 use rusqlite::{Row, params};
 
 use crate::codec::{self, Column};
+use crate::db::COPY_FILE;
 use crate::error::{Classify as _, StoreError};
 use crate::patch::Patch;
 use crate::sql::{self, statements};
@@ -13,7 +17,8 @@ const CHAIN_STATE: &str = "chain state";
 
 statements! {
     INSERT =
-        "INSERT INTO wallets (name, color, created_at, updated_at) VALUES (?1, ?2, ?3, ?3) \
+        "INSERT INTO wallets (id, name, color, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?4) \
          RETURNING id, name, color, created_at";
 
     GET = "SELECT id, name, color, created_at FROM wallets WHERE id = ?1";
@@ -150,12 +155,17 @@ impl Reader<'_> {
 }
 
 impl Writer<'_> {
-    pub(crate) fn insert_wallet(&self, new: &NewWallet) -> Result<WalletRow, StoreError> {
+    /// `None` takes the next id.
+    pub(crate) fn insert_wallet(
+        &self,
+        id: Option<i64>,
+        new: &NewWallet,
+    ) -> Result<WalletRow, StoreError> {
         let NewWallet { name, color, passphrase_policy } = new;
         let wallet = sql::required(
             self.connection,
             INSERT,
-            params![name, color.as_str(), self.now_unix_secs],
+            params![id, name, color.as_str(), self.now_unix_secs],
             map,
             "an insert returned no wallet",
         )?;
@@ -177,6 +187,10 @@ impl Writer<'_> {
         let removed = sql::run(self.connection, DELETE, params![wallet_id])?;
         if removed == 0 {
             return Err(StoreError::not_found(WALLET, wallet_id));
+        }
+        // It holds every wallet of its time.
+        if let Some(path) = self.connection.path() {
+            let _ = fs::remove_file(Path::new(path).with_file_name(COPY_FILE));
         }
         Ok(())
     }

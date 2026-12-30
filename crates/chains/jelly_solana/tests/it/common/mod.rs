@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,20 +11,18 @@ use jelly_core::{
     SignedTx, Token, TokenId, TxDetail, TxRecord, TxRequest, TxWarning, TxWarningKind, WalletEvent,
     WatchedAddress,
     test_util::{
-        FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-        balances, endpoint, key_material,
+        FakeClock, FakeEventSink, JsonChange, MemoryCursorStore, TxRequestBuilder,
+        WatchedAddressBuilder, balances, endpoint, key_material,
     },
 };
 use jelly_net::NetError;
 use jelly_solana::{
-    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaConfig, SolanaError,
-    SolanaNode,
+    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaConfig, SolanaNode,
     test_util::{TokenState, token_account_data},
 };
 use parking_lot::Mutex;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use solana_message::{VersionedMessage, v0};
 use solana_pubkey::Pubkey;
 use solana_transaction::versioned::VersionedTransaction;
 
@@ -92,8 +90,14 @@ pub(crate) const VECTORS: &str = include_str!("../../vectors/instructions.json")
 #[derive(Debug, Clone)]
 pub(crate) enum Answer {
     Result(String),
-    Error { code: i64, message: String, data: Option<Value> },
+    Error {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
     Unreachable,
+    /// The bytes left, and no answer came back.
+    Lost,
 }
 
 impl Answer {
@@ -127,7 +131,7 @@ impl Answer {
                 }
                 json!({ "jsonrpc": "2.0", "id": 1, "error": error }).to_string()
             }
-            Self::Unreachable => unreachable!("an endpoint no one reached sends no body"),
+            Self::Unreachable | Self::Lost => unreachable!("no body came back"),
         }
     }
 }
@@ -154,11 +158,12 @@ struct Ledger {
     rows: Vec<(String, u64)>,
     is_pruned: bool,
     is_limited_to_one_page: bool,
+    unknown_anchors: HashSet<String>,
 }
 
 impl Ledger {
-    fn seed(&mut self, count: usize, prefix: &str) {
-        let top = self.rows.first().map_or(0, |(_, slot)| *slot);
+    fn seed(&mut self, count: usize, prefix: &str, above_slot: u64) {
+        let top = self.rows.first().map_or(0, |(_, slot)| *slot).max(above_slot);
         let mut fresh: Vec<(String, u64)> = (0..count)
             .map(|index| (format!("{prefix}{index:05}"), top + (count - index) as u64))
             .collect();
@@ -166,29 +171,27 @@ impl Ledger {
         self.rows = fresh;
     }
 
-    fn page(&self, params: &Value, is_archive: bool) -> Result<Value, SolanaError> {
+    fn page(&self, params: &Value, is_archive: bool) -> Result<Value, NetError> {
         let config = &params[1];
         let limit = config["limit"].as_u64().expect("a page names its limit");
         let before = config["before"].as_str();
         let until = config["until"].as_str();
         if self.is_limited_to_one_page && before.is_some() {
             let limit = EndpointAttempt::new(endpoint(), FailureKind::RateLimited, "rate limited");
-            return Err(SolanaError::Net(NetError::AllFailed {
+            return Err(NetError::AllFailed {
                 chain: ChainId::Solana,
                 operation: Method::GetSignaturesForAddress.as_str(),
                 attempts: vec![limit],
                 has_sent: false,
-            }));
+            });
         }
-        for signature in before.into_iter().chain(until) {
-            if !self.rows.iter().any(|(known, _)| known == signature) {
-                return Err(SolanaError::Rpc {
-                    endpoint: endpoint(),
-                    method: Method::GetSignaturesForAddress,
-                    code: -32020,
-                    message: format!("Transaction {signature} not found"),
-                });
-            }
+        let is_known = |signature: &str| {
+            !self.unknown_anchors.contains(signature)
+                && self.rows.iter().any(|(known, _)| known == signature)
+        };
+        if before.is_some_and(|before| !is_known(before)) {
+            // What `PooledNode` makes of Agave's -32020.
+            return Ok(Value::Null);
         }
         let start = before.map_or(0, |marker| {
             let at = self.rows.iter().position(|(signature, _)| signature == marker);
@@ -218,6 +221,10 @@ pub(crate) struct FakeNode {
     archived: Mutex<Option<Answer>>,
     archive_documents: Mutex<Vec<Vec<Method>>>,
     archive_listed: Mutex<Vec<String>>,
+    archive_lacks: Mutex<HashSet<String>>,
+    /// Up to where the nodes that list signatures have their history, if not up to the tip.
+    history_slot: Mutex<Option<u64>>,
+    change: Mutex<Option<JsonChange>>,
 }
 
 impl FakeNode {
@@ -227,8 +234,7 @@ impl FakeNode {
 
     /// Answers a pass needs when no fixture address has history or token accounts.
     pub(crate) fn quiet(&self) -> &Self {
-        self.always(Method::GetSlot, Answer::ok(&json!(SLOT)));
-        self.always(Method::GetBlockHeight, Answer::ok(&json!(BLOCK_HEIGHT)));
+        self.set_tip(SLOT, BLOCK_HEIGHT);
         self.always(Method::GetBalance, Answer::ok(&contextual(&json!(BALANCE_LAMPORTS))));
         self.always(Method::GetSignaturesForAddress, Answer::ok(&json!([])));
         for owner in [OWNER, RECORDED, PEER] {
@@ -261,6 +267,19 @@ impl FakeNode {
         self
     }
 
+    pub(crate) fn set_tip(&self, slot: u64, block_height: u64) -> &Self {
+        let info = json!({ "absoluteSlot": slot, "blockHeight": block_height });
+        self.always(Method::GetEpochInfo, Answer::ok(&info))
+    }
+
+    pub(crate) fn change_answer(&self, change: JsonChange) {
+        *self.change.lock() = Some(change);
+    }
+
+    pub(crate) fn reach(&self, history_slot: u64) {
+        *self.history_slot.lock() = Some(history_slot);
+    }
+
     pub(crate) fn always(&self, method: Method, answer: Answer) -> &Self {
         self.standing.lock().insert(method, answer);
         self
@@ -272,12 +291,14 @@ impl FakeNode {
     }
 
     pub(crate) fn seed_signatures(&self, address: &str, count: usize) -> &Self {
-        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "sig");
+        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "sig", SLOT - 5_000);
         self
     }
 
+    /// In later slots than what earlier passes read through.
     pub(crate) fn prepend_signatures(&self, address: &str, count: usize) -> &Self {
-        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "new");
+        let mut ledgers = self.ledgers.lock();
+        ledgers.entry(address.to_owned()).or_default().seed(count, "new", SLOT - 1_500);
         self
     }
 
@@ -297,6 +318,28 @@ impl FakeNode {
         self.ledgers.lock().entry(address.to_owned()).or_default().is_pruned = true;
         self.archive_answers(transaction);
         self.always(Method::GetTransaction, Answer::ok(&Value::Null))
+    }
+
+    /// Makes the archive answer `null` for one transaction it lists, as Agave does when its long-term
+    /// storage fails to look one up.
+    pub(crate) fn archive_lacks(&self, signature: &str, is_lacking: bool) {
+        let mut lacking = self.archive_lacks.lock();
+        if is_lacking {
+            lacking.insert(signature.to_owned());
+        } else {
+            lacking.remove(signature);
+        }
+    }
+
+    /// Makes every node answer as if it had never seen the signature a page is to start below.
+    pub(crate) fn lose_anchor(&self, address: &str, signature: &str, is_lost: bool) {
+        let mut ledgers = self.ledgers.lock();
+        let unknown = &mut ledgers.entry(address.to_owned()).or_default().unknown_anchors;
+        if is_lost {
+            unknown.insert(signature.to_owned());
+        } else {
+            unknown.remove(signature);
+        }
     }
 
     pub(crate) fn limit_to_one_page(&self, address: &str) -> &Self {
@@ -372,7 +415,17 @@ impl FakeNode {
         standing.unwrap_or_else(|| panic!("the scripted node has no answer for {method}"))
     }
 
-    fn answer(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, SolanaError> {
+    fn answer(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, NetError> {
+        let answer = self.scripted(call, is_archive)?;
+        let mut change = self.change.lock();
+        if change.is_none() {
+            return Ok(answer);
+        }
+        let answer = serde_json::from_str(answer.get()).expect("a scripted answer is json");
+        Ok(raw(&JsonChange::answer(&mut change, answer).to_string()))
+    }
+
+    fn scripted(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, NetError> {
         if call.method() == Method::GetFirstAvailableBlock {
             let is_pruned = !is_archive && self.archived.lock().is_some();
             let first_slot = if is_pruned { SLOT - 568_000 } else { 0 };
@@ -382,6 +435,17 @@ impl FakeNode {
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
 
+        if let Some(reached) = *self.history_slot.lock()
+            && call.method() == Method::GetSignaturesForAddress
+            && let Ok(Value::Array(params)) = serde_json::from_str(call.params().get())
+            && params[1]["minContextSlot"].as_u64().is_some_and(|wanted| wanted > reached)
+        {
+            return Err(NetError::Rpc {
+                endpoint: endpoint(),
+                code: -32016,
+                message: String::from("Minimum context slot has not been reached"),
+            });
+        }
         if call.method() == Method::GetSignaturesForAddress
             && let Some(address) = Self::selector(call)
             && let Some(ledger) = self.ledgers.lock().get(&address).cloned()
@@ -402,30 +466,29 @@ impl FakeNode {
             .archived
             .lock()
             .clone()
-            .filter(|_| is_archive && call.method() == Method::GetTransaction);
+            .filter(|_| is_archive && call.method() == Method::GetTransaction)
+            .map(|answer| {
+                let selector = Self::selector(call).unwrap_or_default();
+                let is_lacking = self.archive_lacks.lock().contains(&selector);
+                if is_lacking { Answer::ok(&Value::Null) } else { answer }
+            });
         match archived.unwrap_or_else(|| self.take(call)) {
             Answer::Result(json) => match Self::unsupported_version(call, &json) {
                 None => Ok(raw(&json)),
-                Some(version) => Err(SolanaError::from_net(
-                    call.method(),
-                    NetError::Rpc {
-                        endpoint: endpoint(),
-                        code: -32015,
-                        message: format!(
-                            "Transaction version ({version}) is not supported by the requesting \
-                             client."
-                        ),
-                    },
-                )),
+                Some(version) => Err(NetError::Rpc {
+                    endpoint: endpoint(),
+                    code: -32015,
+                    message: format!(
+                        "Transaction version ({version}) is not supported by the requesting \
+                         client."
+                    ),
+                }),
             },
-            Answer::Error { code, message, .. } => Err(SolanaError::from_net(
-                call.method(),
-                NetError::Rpc { endpoint: endpoint(), code, message },
-            )),
-            Answer::Unreachable => Err(SolanaError::from_net(
-                call.method(),
-                NetError::NoEndpoints { chain: ChainId::Solana },
-            )),
+            Answer::Error { code, message, .. } => {
+                Err(NetError::Rpc { endpoint: endpoint(), code, message })
+            }
+            Answer::Unreachable => Err(NetError::NoEndpoints { chain: ChainId::Solana }),
+            Answer::Lost => Err(NetError::Timeout { endpoint: endpoint(), elapsed_millis: 15_000 }),
         }
     }
 
@@ -450,12 +513,12 @@ fn raw(json: &str) -> Box<RawValue> {
 
 #[async_trait]
 impl SolanaNode for FakeNode {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
         self.documents.lock().push(1);
         Ok(Answered::new(endpoint(), vec![self.answer(call, false)?]))
     }
 
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         self.documents.lock().push(calls.len());
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
@@ -464,13 +527,10 @@ impl SolanaNode for FakeNode {
         Ok(Answered::new(endpoint(), results))
     }
 
-    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         self.archive_documents.lock().push(calls.iter().map(RpcCall::method).collect());
         if matches!(*self.archived.lock(), Some(Answer::Unreachable)) {
-            return Err(SolanaError::from_net(
-                calls[0].method(),
-                NetError::NoEndpoints { chain: ChainId::Solana },
-            ));
+            return Err(NetError::NoEndpoints { chain: ChainId::Solana });
         }
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
@@ -479,19 +539,18 @@ impl SolanaNode for FakeNode {
         Ok(Answered::new(endpoint(), results))
     }
 
-    async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+    async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
         self.documents.lock().push(1);
         self.calls
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
-        let answer = self.take(call);
-        if matches!(answer, Answer::Unreachable) {
-            return Err(SolanaError::from_net(
-                Method::SendTransaction,
-                NetError::NoEndpoints { chain: ChainId::Solana },
-            ));
+        match self.take(call) {
+            Answer::Unreachable => Err(NetError::NoEndpoints { chain: ChainId::Solana }),
+            Answer::Lost => Err(NetError::Timeout { endpoint: endpoint(), elapsed_millis: 15_000 }),
+            answer @ (Answer::Result(_) | Answer::Error { .. }) => {
+                BroadcastReply::read(&endpoint(), &answer.body())
+            }
         }
-        BroadcastReply::read(&endpoint(), &answer.body())
     }
 }
 
@@ -520,14 +579,14 @@ impl Harness {
     ) -> Self {
         let clock = Arc::new(FakeClock::default());
         let node = FakeNode::new();
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::<FakeNode>::clone(&node),
             Arc::<MemoryCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&clock),
-        )
-        .config(config)
-        .tokens(tokens.to_vec())
-        .build();
+            tokens.to_vec(),
+            None,
+            config,
+        );
         Self { adapter, node, cursors, clock, events: FakeEventSink::new() }
     }
 
@@ -785,31 +844,25 @@ pub(crate) fn wire(signed: &SignedTx) -> VersionedTransaction {
 }
 
 pub(crate) fn instructions(transaction: &VersionedTransaction) -> Vec<(String, String)> {
-    let message = v0_of(transaction);
-    message
-        .instructions
+    let keys = transaction.message.static_account_keys();
+    transaction
+        .message
+        .instructions()
         .iter()
         .map(|instruction| {
-            let program = message.account_keys[usize::from(instruction.program_id_index)];
+            let program = keys[usize::from(instruction.program_id_index)];
             (program.to_string(), hex::encode(&instruction.data))
         })
         .collect()
 }
 
 pub(crate) fn accounts_of(transaction: &VersionedTransaction, index: usize) -> Vec<String> {
-    let message = v0_of(transaction);
-    message.instructions[index]
+    let keys = transaction.message.static_account_keys();
+    transaction.message.instructions()[index]
         .accounts
         .iter()
-        .map(|at| message.account_keys[usize::from(*at)].to_string())
+        .map(|at| keys[usize::from(*at)].to_string())
         .collect()
-}
-
-pub(crate) fn v0_of(transaction: &VersionedTransaction) -> &v0::Message {
-    let VersionedMessage::V0(message) = &transaction.message else {
-        panic!("the adapter builds v0 messages");
-    };
-    message
 }
 
 pub(crate) fn vector(path: &[&str]) -> String {

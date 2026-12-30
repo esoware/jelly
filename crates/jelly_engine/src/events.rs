@@ -1,7 +1,8 @@
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use jelly_core::{EventSink, ScanAdvance, TxRecord, WalletEvent};
+use jelly_core::{CoreError, EventSink, ScanAdvance, TxRecord, WalletEvent};
 use jelly_store::TxWrite;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -76,11 +77,19 @@ impl Events {
     }
 
     /// Returns once everything queued before the call is written or given up.
-    pub(crate) async fn settled(&self) {
+    pub(crate) async fn settled(&self) -> Result<(), CoreError> {
         let (sender, receiver) = oneshot::channel();
         self.queue(Inbound::Settle(sender)).await;
-        // An error means the pump has stopped for shutdown.
-        let _ = receiver.await;
+        receiver.await.map_err(|_stopped| CoreError::Locked)
+    }
+
+    /// Also fails when rows were dropped after the count was `losses`.
+    pub(crate) async fn stored_since(&self, losses: u64) -> Result<(), CoreError> {
+        self.settled().await?;
+        if self.losses() == losses {
+            return Ok(());
+        }
+        Err(CoreError::storage("the sync results", io::Error::other("rows were dropped")))
     }
 
     pub(crate) fn publish(&self, event: WalletEvent) {
@@ -112,10 +121,11 @@ impl EventSink for EngineSink {
     }
 }
 
-pub(crate) const fn announcement(record: TxRecord, write: TxWrite) -> WalletEvent {
+pub(crate) fn announcement(record: TxRecord, write: TxWrite) -> Option<WalletEvent> {
     match write {
-        TxWrite::Inserted => WalletEvent::TxDetected(record),
-        TxWrite::Updated => WalletEvent::TxUpdated(record),
+        TxWrite::Inserted => Some(WalletEvent::TxDetected(record)),
+        TxWrite::Updated => Some(WalletEvent::TxUpdated(record)),
+        TxWrite::Unchanged => None,
     }
 }
 

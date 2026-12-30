@@ -44,7 +44,7 @@ fn record(asset: AssetId, address_id: i64, txid: &str, amount: u128) -> TxRecord
 
 async fn write(harness: &Harness, txs: Vec<TxRecord>) -> Vec<TxWrite> {
     let batch = SyncBatch { txs, ..SyncBatch::default() };
-    harness.store.apply_sync_batch(batch).await.expect("the batch is written")
+    harness.store.apply_sync_batch(batch).await.expect("the batch is written").txs
 }
 
 fn txids(page: &TxPage) -> Vec<&str> {
@@ -112,11 +112,7 @@ async fn a_hidden_token_leaves_totals_and_activity_but_not_what_asks_for_it() {
     let token = TokenId::UsdtErc20.into();
     let usdt = AssetId::Token(token);
     let balances = [NATIVE, usdt]
-        .map(|asset| BalanceUpdate {
-            address_id: address.id,
-            asset,
-            balance: Amount::from_base_units(9),
-        })
+        .map(|asset| BalanceUpdate::new(address.id, asset, Amount::from_base_units(9)))
         .into();
     let txs = vec![record(NATIVE, address.id, "0x01", 5), record(usdt, address.id, "0x02", 5)];
     let batch = SyncBatch { txs, balances, ..SyncBatch::default() };

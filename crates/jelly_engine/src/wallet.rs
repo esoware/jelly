@@ -1,12 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jelly_core::{
     ChainId, CoreError, KeySource, PassphrasePolicy, PhraseLength, SecretText, WalletColor,
 };
-use jelly_store::{NewWallet, WalletRow};
+use jelly_store::{ChainStatePatch, NewWallet, Patch, WalletRow};
 use jelly_vault::{BlobKind, Vault, VaultPassword};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
@@ -15,13 +17,14 @@ use zeroize::Zeroizing;
 
 use crate::chains::{enabled_chains, poll_overrides, restore_heights};
 use crate::error::{blocking, derivation_slot};
+use crate::secret_cursor::forget_scan;
 use crate::seed::{self, NewSeed, SeedSource};
 use crate::session::{LockReason, LockState, Session};
 use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::wallet";
 
-const VAULT_DIR: &str = "vaults";
+pub(crate) const VAULT_DIR: &str = "vaults";
 
 /// Each skip is a vault file or keychain master key a forgotten wallet left behind, so
 /// only a machine with hundreds of orphans reaches this.
@@ -41,6 +44,7 @@ pub struct WalletRecord {
     pub restore_heights: BTreeMap<ChainId, u64>,
     pub poll_secs: BTreeMap<ChainId, u32>,
     pub enabled_chains: Vec<ChainId>,
+    pub standalone_key_count: u32,
 }
 
 pub struct CreatedWallet {
@@ -92,6 +96,42 @@ impl WalletEngine {
             wallets.push(self.wallet_record(row).await?);
         }
         Ok(wallets)
+    }
+
+    /// A vault can outlive its row, as when the database was lost. Listed again, its password opens
+    /// it.
+    pub(crate) async fn list_stray_vaults(&self) -> Result<(), CoreError> {
+        let directory = self.inner.data_dir.join(VAULT_DIR);
+        let mut strays: BTreeSet<i64> = blocking(move || match fs::read_dir(directory) {
+            Ok(files) => Ok(files
+                .filter_map(|file| {
+                    let name = file.ok()?.file_name();
+                    name.to_str()?.strip_prefix("wallet-")?.strip_suffix(".vault")?.parse().ok()
+                })
+                .collect()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeSet::new()),
+            Err(error) => Err(CoreError::storage("the vault directory", error)),
+        })
+        .await?;
+        for wallet in self.inner.store.list_wallets().await? {
+            strays.remove(&wallet.id);
+        }
+        for wallet_id in strays {
+            let handle = self.vault_handle(wallet_id);
+            let checked = blocking(move || handle.authorize_destruction()).await;
+            // The user can have taken it off the list.
+            if matches!(checked, Err(CoreError::VaultUnreadable(_))) {
+                continue;
+            }
+            let wallet = NewWallet {
+                name: format!("Recovered wallet {wallet_id}"),
+                color: WalletColor::default(),
+                // Nothing says whether it has a passphrase, and a blank one opens it if not.
+                passphrase_policy: PassphrasePolicy::Prompt,
+            };
+            self.inner.store.insert_wallet_at(wallet_id, wallet).await?;
+        }
+        Ok(())
     }
 
     pub async fn create_seed_wallet(
@@ -148,10 +188,30 @@ impl WalletEngine {
         // Checked before the session is installed, so a wrong passphrase never opens
         // anything.
         self.verify_passphrase(&session).await?;
+        // A scan in the vault would go on past the history that a lost database held.
+        if self.inner.store.list_addresses(wallet_id, None).await?.is_empty() {
+            session.vault_write(forget_scan).await?;
+        }
 
         self.install_session(session, row.name);
+        self.remember_opened(wallet_id).await;
         self.publish_adapters().await;
         Ok(())
+    }
+
+    /// The chain whose own wallets could have made `phrase` too. One BIP-39 phrase of 24 words in
+    /// 128 has such a second reading, and restoring it as a wallet opens other addresses.
+    pub async fn second_reading(&self, phrase: SecretText) -> Result<Option<ChainId>, CoreError> {
+        let table = self.inner.table;
+        blocking(move || Ok::<_, CoreError>(seed::chain_of_phrase(&phrase, table))).await
+    }
+
+    async fn remember_opened(&self, wallet_id: i64) {
+        let written =
+            self.inner.settings.update(|settings| settings.last_wallet_id = Some(wallet_id));
+        if let Err(error) = written.await {
+            tracing::warn!(target: TARGET, %error, "could not remember the opened wallet");
+        }
     }
 
     pub async fn change_password(
@@ -207,6 +267,23 @@ impl WalletEngine {
         self.inner.store.delete_wallet(wallet_id).await?;
         tracing::warn!(target: TARGET, wallet_id, "wallet deleted");
         Ok(())
+    }
+
+    /// Takes a wallet whose vault file is gone or damaged off the list. Whatever is left of it stays.
+    pub async fn forget_wallet(&self, wallet_id: i64, confirmation: &str) -> Result<(), CoreError> {
+        let _transition = self.begin_transition().await?;
+        let row = self.inner.store.get_wallet(wallet_id).await?;
+        if confirmation != row.name {
+            return Err(CoreError::ConfirmationRequired { expected: row.name });
+        }
+        let handle = self.vault_handle(wallet_id);
+        match blocking(move || handle.authorize_destruction()).await {
+            Err(CoreError::VaultMissing(_) | CoreError::VaultUnreadable(_)) => {
+                Ok(self.inner.store.delete_wallet(wallet_id).await?)
+            }
+            Err(error) => Err(error),
+            Ok(()) => Err(CoreError::Unsupported("this wallet is deleted along with its vault")),
+        }
     }
 
     async fn begin_transition(&self) -> Result<MutexGuard<'_, ()>, CoreError> {
@@ -278,8 +355,14 @@ impl WalletEngine {
         require_new_password(&password)?;
         let new =
             NewWallet { name: wallet_name(name)?, color, passphrase_policy: passphrase.policy() };
+        // Nobody was paid on a new seed before now.
+        let birthday_unix_secs = match source {
+            SeedSource::Generate(_) => self.inner.clock.now_secs().ok(),
+            SeedSource::Phrase(_) => None,
+        };
         let (phrase, seed) = seed::derive_seed(source, passphrase, self.inner.table).await?;
-        let wallet = self.create_wallet(&new, VaultPassword::new(password), seed).await?;
+        let password = VaultPassword::new(password);
+        let wallet = self.create_wallet(&new, password, seed, birthday_unix_secs).await?;
         Ok(CreatedWallet { wallet, phrase })
     }
 
@@ -288,6 +371,7 @@ impl WalletEngine {
         new: &NewWallet,
         password: VaultPassword,
         seed: NewSeed,
+        birthday_unix_secs: Option<i64>,
     ) -> Result<WalletRecord, CoreError> {
         let _transition = self.begin_transition().await?;
         self.lock_inner(LockReason::Requested).await;
@@ -303,7 +387,7 @@ impl WalletEngine {
             }
         };
 
-        let record = match self.wallet_record(row).await {
+        let record = match self.first_record(row, birthday_unix_secs).await {
             Ok(record) => record,
             Err(error) => {
                 drop(vault);
@@ -314,8 +398,25 @@ impl WalletEngine {
         let session =
             Session::new(wallet_id, vault, keys, self.inner.clock.as_ref(), self.inner.table);
         self.install_session(Arc::new(session), record.name.clone());
+        self.remember_opened(wallet_id).await;
         self.publish_adapters().await;
         Ok(record)
+    }
+
+    /// Has the chains that are scanned from a height start at the birthday.
+    async fn first_record(
+        &self,
+        row: WalletRow,
+        birthday_unix_secs: Option<i64>,
+    ) -> Result<WalletRecord, CoreError> {
+        for entry in self.inner.table.entries() {
+            if let Some(heights) = birthday_unix_secs.and_then(|at| entry.height_range_at(at)) {
+                let restore_height = Patch::Set(*heights.start());
+                let patch = ChainStatePatch { restore_height, ..ChainStatePatch::default() };
+                self.inner.store.set_chain_state(row.id, entry.spec().chain, patch).await?;
+            }
+        }
+        self.wallet_record(row).await
     }
 
     /// A failure leaves the wallet usable, so it's logged instead of reported as an unlock
@@ -391,6 +492,14 @@ impl WalletEngine {
     async fn wallet_record(&self, row: WalletRow) -> Result<WalletRecord, CoreError> {
         let settings = self.inner.store.get_wallet_settings(row.id).await?;
         let states = self.inner.store.list_chain_states(row.id).await?;
+        let addresses = self.inner.store.list_addresses(row.id, None).await?;
+        let standalone_keys: BTreeSet<String> = addresses
+            .into_iter()
+            .filter_map(|address| match address.source {
+                KeySource::Imported { vault_entry } => Some(vault_entry),
+                KeySource::Derived { .. } | KeySource::Subaddress { .. } => None,
+            })
+            .collect();
         Ok(WalletRecord {
             id: row.id,
             name: row.name,
@@ -400,6 +509,7 @@ impl WalletEngine {
             restore_heights: restore_heights(&states),
             poll_secs: poll_overrides(&states),
             enabled_chains: enabled_chains(&states),
+            standalone_key_count: u32::try_from(standalone_keys.len()).unwrap_or(u32::MAX),
         })
     }
 }
@@ -412,11 +522,12 @@ fn require_new_password(password: &SecretString) -> Result<(), CoreError> {
 }
 
 fn wallet_name(name: &str) -> Result<String, CoreError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
+    // Deleting a wallet asks for its name, and a page shows a run of white space as one space.
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
         return Err(CoreError::invalid_input("Name the wallet."));
     }
-    Ok(trimmed.to_owned())
+    Ok(name)
 }
 
 #[cfg(test)]

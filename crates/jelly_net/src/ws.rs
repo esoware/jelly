@@ -308,6 +308,7 @@ impl WsConnection {
         let inner = Arc::new(Inner {
             label,
             is_live: AtomicBool::new(true),
+            is_heard: AtomicBool::new(true),
             waiters: Mutex::default(),
             notices,
         });
@@ -353,6 +354,8 @@ impl WsConnection {
 struct Inner {
     label: EndpointLabel,
     is_live: AtomicBool,
+    /// Whether anything, a pong included, arrived since the last ping.
+    is_heard: AtomicBool,
     /// `register` checks `is_live` under this lock and `close` drains it after clearing
     /// `is_live`, so no waiter lands after the drain.
     waiters: Mutex<BTreeMap<u64, oneshot::Sender<Answer>>>,
@@ -390,6 +393,9 @@ impl Inner {
             return false;
         };
         let Some(id) = envelope.id else {
+            if envelope.error.is_some() {
+                return false;
+            }
             self.notices.send_modify(|count| *count += 1);
             return true;
         };
@@ -404,6 +410,7 @@ impl Inner {
 async fn read_loop(mut reader: SplitStream<Ws>, inner: Arc<Inner>) {
     while let Some(next) = reader.next().await {
         let Ok(message) = next else { break };
+        inner.is_heard.store(true, Ordering::Release);
         match message {
             Message::Text(text) => {
                 if !inner.deliver(text.as_bytes()) {
@@ -442,7 +449,9 @@ async fn write_loop(
                 None => break,
             },
             _ = keepalive.tick() => {
-                if sink.send(Message::Ping(Bytes::new())).await.is_err() {
+                if !inner.is_heard.swap(false, Ordering::AcqRel)
+                    || sink.send(Message::Ping(Bytes::new())).await.is_err()
+                {
                     break;
                 }
             }

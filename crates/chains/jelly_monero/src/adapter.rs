@@ -1,12 +1,14 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
+use std::future::pending;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink, FeeQuote,
-    KeyMaterial, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx, WatchedAddress,
+    Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
+    FeeQuote, KeyMaterial, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx, WatchedAddress,
     duration_millis, sole_key,
 };
 use parking_lot::{Mutex, RwLock};
@@ -16,14 +18,14 @@ use crate::account::MoneroAccount;
 use crate::broadcast::BroadcastReply;
 use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
-use crate::decoys::{Candidate, Distribution};
+use crate::decoys::{Distribution, RingMaker};
 use crate::error::MoneroError;
 use crate::fee::FeeLadder;
 use crate::node::{Delivery, MoneroNode, broadcast_through_ring};
-use crate::params::{CHAIN, check_chain};
+use crate::params::check_chain;
 use crate::pending::InFlight;
 use crate::sign::{Signed, parse_signed, sign};
-use crate::state::{ScanState, timelock_now_secs};
+use crate::state::{OwnedOutput, ScanState, timelock_now_secs};
 use crate::subaddress::Subaddress;
 use crate::sync::{Carried, Pass};
 use crate::watched::Watched;
@@ -38,7 +40,7 @@ const MAX_RING_LAG_BLOCKS: u64 = 10;
 
 const FEE_TTL: Duration = Duration::from_secs(120);
 const DISTRIBUTION_TTL: Duration = Duration::from_secs(600);
-const LOOKAHEAD_STEP: u32 = 50;
+const LOOKAHEAD_STEP: u32 = 200;
 
 /// Has no `PendingTracker`. Builds reserve nothing, so two builds can share inputs, and a
 /// broadcast reserves its inputs before it sends.
@@ -150,7 +152,7 @@ impl MoneroAdapter {
             has_widened |= guard.widen(subaddress, LOOKAHEAD_STEP);
         }
         if has_widened {
-            guard.reset_scan();
+            guard.read_again();
         }
         has_widened
     }
@@ -164,7 +166,7 @@ impl MoneroAdapter {
             return Ok(cached.value.clone());
         }
         let ladder = self.node.fee_ladder().await?;
-        *guard = Some(Cached { value: ladder.clone(), at_millis: now_millis });
+        *guard = Some(Cached { value: ladder.clone(), at_millis: self.clock.elapsed_millis() });
         Ok(ladder)
     }
 
@@ -212,23 +214,11 @@ impl MoneroAdapter {
         let from = self.account.address(major, minor);
         let now = timelock_now_secs(self.clock.as_ref());
         let guard = self.state.lock();
-        let mut spendable_outputs = guard.spendable_outputs(major, ring_height, now);
-        if parsed.target_piconero.is_none() {
-            spendable_outputs.retain(|owned| fee::is_worth_spending(owned.amount(), rate));
-        }
-        let is_truncated = spendable_outputs.len() > self.config.max_inputs;
-        let candidates = spendable_outputs
-            .into_iter()
-            .take(self.config.max_inputs)
-            .map(|owned| {
-                let key_image = owned.key_image();
-                Candidate {
-                    output: owned.output().clone(),
-                    key_image,
-                    ring: guard.sends().rings().get(&key_image).cloned(),
-                }
-            })
-            .collect();
+        let spendable = guard.spendable_outputs(major, ring_height, now);
+        let coins = parsed.coins(spendable, rate, self.config.max_inputs);
+        let amounts = coins.iter().map(|owned| u128::from(owned.amount()));
+        let left_out = amounts.skip(self.config.max_inputs).sum();
+        let candidates = coins.into_iter().take(self.config.max_inputs).cloned().collect();
         Ok(send::Plan {
             recipient: parsed.recipient,
             from,
@@ -237,7 +227,7 @@ impl MoneroAdapter {
             priority,
             rate,
             candidates,
-            is_truncated,
+            left_out: Amount::from_base_units(left_out),
             balance: guard.account_balance(major, ring_height, now),
             scan_gap: ring_height.max(guard.tip_height()).saturating_sub(guard.synced_height()),
         })
@@ -295,7 +285,12 @@ impl MoneroAdapter {
             });
         }
         let mut attempt = FirstAttempt { state: &self.state, txid, is_reserved: false };
-        writer.write(&self.state).await?;
+        if let Err(error) = writer.write(&self.state).await {
+            drop(attempt);
+            // The failed write may have landed, and must not send the payment at the next start.
+            let _ = writer.write(&self.state).await;
+            return Err(error);
+        }
         attempt.is_reserved = true;
         Ok(Some((attempt, ring_endpoint)))
     }
@@ -311,7 +306,7 @@ impl ChainAdapter for MoneroAdapter {
         if has_widened {
             tracing::info!(
                 target: TARGET,
-                "a monero subaddress fell outside the scanned window; rescanning"
+                "a monero subaddress fell outside the scanned window; reading the blocks again"
             );
             self.blobs.write_scan(&self.state).await?;
         }
@@ -341,24 +336,32 @@ impl ChainAdapter for MoneroAdapter {
         Ok(sync::run(&pass, &mut carried).await?)
     }
 
+    async fn wait_activity(&self) {
+        let has_blocks_left = {
+            let state = self.state.lock();
+            state.synced_height() < state.tip_height()
+        };
+        if !has_blocks_left {
+            pending::<()>().await;
+        }
+    }
+
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
         let parsed = send::Request::parse(request, &self.watched.read())?;
         let ladder = self.ladder().await?;
+        let (_, rate) = ladder.resolve(parsed.fee)?;
         // Same outputs and order as a build, but judged at the scan tip so a quote never
         // waits for a distribution.
         let amounts_piconero: Vec<u64> = {
             let guard = self.state.lock();
-            guard
-                .spendable_outputs(
-                    parsed.subaddress.major,
-                    guard.tip_height(),
-                    timelock_now_secs(self.clock.as_ref()),
-                )
-                .iter()
-                .map(|owned| owned.amount())
-                .collect()
+            let spendable = guard.spendable_outputs(
+                parsed.subaddress.major,
+                guard.tip_height(),
+                timelock_now_secs(self.clock.as_ref()),
+            );
+            let coins = parsed.coins(spendable, rate, self.config.max_inputs);
+            coins.into_iter().map(OwnedOutput::amount).collect()
         };
-        let (_, rate) = ladder.resolve(parsed.fee)?;
         Ok(fee::quote(&self.config, &ladder, rate, &amounts_piconero, parsed.target_piconero))
     }
 
@@ -367,32 +370,20 @@ impl ChainAdapter for MoneroAdapter {
         let ladder = self.ladder().await?;
         let distribution = self.distribution(parsed.subaddress.major).await?;
         let plan = self.plan(&parsed, &ladder, distribution.height())?;
-        let mut chosen = BTreeMap::new();
-        let built = send::build(
-            self.node.as_ref(),
-            &self.config,
-            &self.account,
-            &plan,
-            &distribution,
-            &mut chosen,
-        )
-        .await;
+        let rings = RingMaker {
+            node: self.node.as_ref(),
+            distribution: &distribution,
+            state: &self.state,
+            blobs: &self.blobs,
+        };
+        let built = send::build(&rings, &self.config, &self.account, &plan).await;
         if let Err(error) = &built
             && error.is_ring_node_fault()
         {
             self.forget_distribution(&distribution).await;
         }
-        // The node that served a coin's block may have misplaced it, not the ring node.
-        if matches!(built, Err(MoneroError::Decoys))
-            && let Some(unplaced) =
-                plan.candidates.iter().find(|coin| !chosen.contains_key(&coin.key_image))
-        {
-            self.state.lock().doubt_index(unplaced.key_image, distribution.endpoint());
-        }
-        // Rings persist before the transaction leaves, so no later build offers the same
-        // output with a different ring.
-        if self.state.lock().sends_mut().remember_rings(chosen) {
-            self.blobs.write_sends(&self.state).await?;
+        if matches!(built, Err(MoneroError::Decoys)) {
+            self.node.distrust(distribution.endpoint());
         }
         Ok(built?)
     }
@@ -432,38 +423,34 @@ impl ChainAdapter for MoneroAdapter {
                 (None, endpoint)
             };
 
-        let Delivery { reply, can_be_held_elsewhere } =
-            broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction)
-                .await
-                .map_err(ChainError::unresolved)?;
-        match reply {
-            BroadcastReply::Accepted => Ok(TxId::new(CHAIN, hex::encode(txid))),
-            // A refusal proves that no node holds it only if none could have read it before.
-            BroadcastReply::Refused(rejection)
-                if rejection.retry.proves_absent()
-                    && first_attempt.is_some()
-                    && !can_be_held_elsewhere =>
-            {
-                let writer = self.blobs.sends_writer().await;
-                let released = self.state.lock().sends_mut().forget(&txid);
-                if let Err(error) = writer.write(&self.state).await {
-                    tracing::warn!(
-                        target: TARGET,
-                        %error,
-                        "a refused monero transaction could not be released on disk"
-                    );
-                    // The next session would find it stored and send it again.
-                    if let Some(send) = released {
-                        self.state.lock().sends_mut().track(send);
-                    }
-                    return Err(ChainError::unresolved(MoneroError::Rejected(rejection)));
-                }
-                Err(MoneroError::Rejected(rejection).into())
+        let delivered = broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction).await;
+        let (error, is_absent) = match delivered {
+            Ok(Delivery { reply: BroadcastReply::Accepted, .. }) => {
+                return Ok(tx.txid.clone());
             }
-            BroadcastReply::Refused(rejection) => {
-                Err(ChainError::unresolved(MoneroError::Rejected(rejection)))
+            Ok(Delivery { reply: BroadcastReply::Refused(rejection), can_be_held_elsewhere }) => {
+                (MoneroError::Rejected(rejection), !can_be_held_elsewhere)
             }
+            Err(error) => {
+                let is_unsent = error.is_unsent();
+                (error, is_unsent)
+            }
+        };
+        // No node holds it only if none could have read it before either.
+        if first_attempt.is_none() || !is_absent {
+            return Err(ChainError::unresolved(error));
         }
+        let writer = self.blobs.sends_writer().await;
+        if let Err(unwritten) = writer.change(&self.state, |sends| sends.forget(&txid)).await {
+            tracing::warn!(
+                target: TARGET,
+                error = %unwritten,
+                "a refused monero transaction could not be released on disk"
+            );
+            // The next session would find it stored and send it again.
+            return Err(ChainError::unresolved(error));
+        }
+        Err(error.into())
     }
 
     fn subaddresses(&self) -> Option<&dyn Subaddresses> {
@@ -479,22 +466,33 @@ impl Subaddresses for MoneroAdapter {
         }
         Ok(())
     }
+
+    fn unlisted(&self) -> Vec<(u32, RangeInclusive<u32>)> {
+        let paid = self.state.lock().unlisted();
+        let watched = self.watched.read();
+        // Another copy of the wallet may have handed out those down to the next row.
+        let first = |paid: Subaddress| {
+            let rows = watched.subaddresses().filter(|row| row.major == paid.major);
+            rows.filter(|row| row.minor < paid.minor).map(|row| row.minor + 1).max().unwrap_or(0)
+        };
+        paid.into_iter().map(|paid| (paid.major, first(paid)..=paid.minor)).collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        RawTx, SystemClock, Transport,
+        RawTx, SystemClock,
         test_util::{FakeEventSink, MemoryCursorStore},
     };
-    use jelly_net::{Endpoint, HttpClient, NetRuntime, PacerPolicy, test_util::LoopbackHttp};
+    use jelly_net::test_util::LoopbackHttp;
     use monero_wallet::transaction::{Input, Timelock, Transaction, TransactionPrefix};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::daemon::MoneroConnector;
-    use crate::fixtures::account;
-    use crate::node::PooledNode;
+    use crate::fixtures::{account, pooled};
+    use crate::node::NodeChoice;
+    use crate::params::CHAIN;
 
     const HEIGHT: u64 = 3_000_000;
     const GENESIS: &str = "418015bb9ae982a1975da7d79277c2705727a56894ba0fb246adaabb1f4632e3";
@@ -535,20 +533,6 @@ mod tests {
         })
         .await
         .expect("a loopback server")
-    }
-
-    fn pooled(daemons: &[&LoopbackHttp]) -> (Arc<NetRuntime>, PooledNode) {
-        let runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
-        let client = HttpClient::new(None).expect("an http client");
-        let connector = MoneroConnector::new(client, Duration::from_secs(5));
-        let endpoints = daemons
-            .iter()
-            .map(|daemon| {
-                Endpoint::parse(CHAIN, Transport::MoneroRpc, daemon.url()).expect("a loopback url")
-            })
-            .collect();
-        let pool = runtime.pool(CHAIN, Transport::MoneroRpc, Arc::new(connector), endpoints);
-        (runtime, PooledNode::new(Arc::new(pool)))
     }
 
     async fn adapter(daemons: &[&LoopbackHttp]) -> MoneroAdapter {
@@ -623,15 +607,16 @@ mod tests {
 
     #[tokio::test]
     async fn bug_a_node_that_is_catching_up_is_not_failed_for_the_blocks_it_lacks() {
+        const UNTRIED_PERMILLE: u16 = 750;
         let syncing = daemon(HEIGHT - 5, false, "BUSY").await;
         let synced = daemon(HEIGHT, true, "OK").await;
         let (runtime, node) = pooled(&[&syncing, &synced]);
         let tip = node.tip_height().await.unwrap();
-        node.blocks(tip - 1..=tip).await.expect_err("the fake serves no blocks");
+        node.blocks(NodeChoice::Any, tip - 1..=tip).await.expect_err("the fake serves no blocks");
         node.distribution(tip).await.expect_err("nor a distribution");
-        let failures =
-            |daemon: &LoopbackHttp| runtime.health().entry(CHAIN, daemon.url()).health.failures;
-        assert_eq!(failures(&syncing), 0, "it lacks only what it has yet to download");
-        assert_ne!(failures(&synced), 0, "a node at the tip has no such excuse");
+        let score =
+            |daemon: &LoopbackHttp| runtime.health().entry(CHAIN, daemon.url()).score_permille;
+        assert!(score(&syncing) >= UNTRIED_PERMILLE, "it lacks only what it has yet to download");
+        assert!(score(&synced) < UNTRIED_PERMILLE, "a node at the tip has no such excuse");
     }
 }

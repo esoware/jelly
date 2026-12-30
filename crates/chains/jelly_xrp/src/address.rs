@@ -1,24 +1,28 @@
 use bitcoin::hashes::{Hash as _, hash160};
 use bs58::Alphabet;
-use jelly_core::{Address, AddressCodec, AddressError};
+use jelly_core::{Address, AddressError, PaymentRequest, PaymentUri};
 
 use crate::config::CHAIN;
 
-pub(crate) const CODEC: &dyn AddressCodec = &XrpCodec;
 const INVALID: AddressError = AddressError::Invalid { chain: CHAIN };
 
-#[derive(Debug)]
-struct XrpCodec;
+pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
+    let XrpDestination { account, tag } = XrpDestination::parse(value)?;
+    let canonical = match tag {
+        Some(tag) => x_address(&account, tag),
+        None => classic_address(&account),
+    };
+    Ok(Address::assume_canonical(CHAIN, canonical))
+}
 
-impl AddressCodec for XrpCodec {
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        let XrpDestination { account, tag } = XrpDestination::parse(value)?;
-        let canonical = match tag {
-            Some(tag) => x_address(&account, tag),
-            None => classic_address(&account),
-        };
-        Ok(Address::assume_canonical(CHAIN, canonical))
-    }
+pub(crate) fn request(value: &str) -> Result<PaymentRequest, AddressError> {
+    let XrpDestination { account, tag } = XrpDestination::parse(value)?;
+    let query = value.split_once('?').map_or("", |(_, query)| query);
+    let uri = PaymentUri { target: "", query };
+    uri.check(CHAIN)?;
+    let amount = uri.coins("amount", CHAIN)?;
+    let request = PaymentRequest::to(classic_address(&account)).of_coin(amount);
+    Ok(PaymentRequest { destination_tag: tag, ..request })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,8 +38,12 @@ impl XrpDestination {
             return Err(AddressError::Empty { chain: CHAIN });
         }
         let (target, uri_tag) = match value.split_once(':') {
+            // Some exchanges print `r...:123`, and others `r...?dt=123`.
+            Some((address, tag)) if decode_address(address).is_ok() => {
+                (address, payment_request("xrpl", &format!("?dt={tag}"))?.1)
+            }
             Some((scheme, rest)) => payment_request(scheme, rest)?,
-            None => (value, None),
+            None => payment_request("xrpl", value)?,
         };
         let Self { account, tag: embedded_tag } = decode_address(target)?;
         if let (Some(embedded), Some(explicit)) = (embedded_tag, uri_tag)
@@ -128,6 +136,8 @@ fn decode_address(target: &str) -> Result<XrpDestination, AddressError> {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::Amount;
+
     use super::*;
 
     const CLASSIC: &str = "rPEPPER7kfTD9w2To4CQk6UCfuHM9c6GDY";
@@ -139,7 +149,7 @@ mod tests {
         assert_eq!(classic_address(&destination.account), CLASSIC);
         for tag in [0, 1, u32::MAX] {
             let request = format!("xrpl:{CLASSIC}?dt={tag}");
-            let canonical = CODEC.validate(&request).unwrap();
+            let canonical = validate(&request).unwrap();
             assert!(canonical.value().starts_with('X'));
             assert_eq!(
                 XrpDestination::parse(canonical.value()).unwrap(),
@@ -152,7 +162,7 @@ mod tests {
     fn only_the_exact_classic_spelling_names_a_classic_account() {
         let account = XrpDestination::parse(CLASSIC).unwrap().account;
         assert_eq!(classic_account(CLASSIC), Some(account));
-        let tagged = CODEC.validate(&format!("xrpl:{CLASSIC}?dt=0")).unwrap().into_value();
+        let tagged = validate(&format!("xrpl:{CLASSIC}?dt=0")).unwrap().into_value();
         for spelling in [&format!(" {CLASSIC} "), &format!("xrpl:{CLASSIC}"), &tagged] {
             assert_eq!(classic_account(spelling), None, "{spelling}");
         }
@@ -176,6 +186,41 @@ mod tests {
                 Err(refusal),
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn a_tag_is_read_from_every_form_that_carries_one() {
+        let drops = |drops| Some(Amount::from_base_units(drops));
+        let tagged =
+            |tag| PaymentRequest { destination_tag: Some(tag), ..PaymentRequest::to(CLASSIC) };
+        let embedded = validate(&format!("{CLASSIC}:7")).unwrap().into_value();
+        for (value, wanted) in [
+            (CLASSIC.to_owned(), PaymentRequest::to(CLASSIC)),
+            (format!("{CLASSIC}?dt=123"), tagged(123)),
+            (format!("{CLASSIC}:123"), tagged(123)),
+            (embedded.clone(), tagged(7)),
+            (format!("{embedded}?dt=7"), tagged(7)),
+            (format!("ripple:{CLASSIC}?amount=1.5&dt=0"), tagged(0).of_coin(drops(1_500_000))),
+        ] {
+            assert_eq!(request(&value), Ok(wanted), "{value}");
+        }
+        let account = classic_account(CLASSIC).unwrap();
+        assert_eq!(x_address(&account, 7), embedded);
+        for value in [
+            format!("{CLASSIC}:"),
+            format!("{CLASSIC}:abc"),
+            format!("{CLASSIC}:4294967296"),
+            format!("{embedded}?dt=8"),
+            format!("{embedded}:8"),
+        ] {
+            assert_eq!(request(&value), Err(INVALID), "{value}");
+        }
+        for (query, refusal) in [
+            ("amount=0", AddressError::RequestedAmount { chain: CHAIN }),
+            ("amount=1&amount=2", AddressError::UnsupportedRequest { chain: CHAIN }),
+        ] {
+            assert_eq!(request(&format!("{CLASSIC}?{query}")), Err(refusal), "{query}");
         }
     }
 

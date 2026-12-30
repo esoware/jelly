@@ -1,4 +1,4 @@
-use jelly_core::{PhraseLength, SecretText, WalletColor};
+use jelly_core::{ChainId, PhraseLength, SecretText, WalletColor};
 use jelly_engine::{LockState, PassphraseInput, WalletRecord};
 use secrecy::SecretString;
 use serde::Serialize;
@@ -23,7 +23,6 @@ impl From<jelly_engine::CreatedWallet> for CreatedWallet {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn list_wallets(
     state: State<'_, AppState>,
 ) -> Result<Vec<WalletRecord>, IpcError> {
@@ -31,7 +30,6 @@ pub(crate) async fn list_wallets(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn create_seed_wallet(
     state: State<'_, AppState>,
     name: String,
@@ -50,8 +48,8 @@ pub(crate) async fn create_seed_wallet(
     .await
 }
 
+/// Answers with the chain whose own wallets could have made the phrase too.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn import_seed_wallet(
     state: State<'_, AppState>,
     name: String,
@@ -59,18 +57,19 @@ pub(crate) async fn import_seed_wallet(
     password: String,
     phrase: String,
     passphrase: PassphraseInput,
-) -> Result<(), IpcError> {
+) -> Result<Option<ChainId>, IpcError> {
     let password = SecretString::from(password);
     let phrase = SecretText::new(phrase);
     with_engine(&state, async move |engine| {
-        engine.import_seed_wallet(&name, color, password, phrase, passphrase).await.map(|_| ())
+        let second_reading = engine.second_reading(phrase.clone()).await?;
+        engine.import_seed_wallet(&name, color, password, phrase, passphrase).await?;
+        Ok(second_reading)
     })
     .await
 }
 
 /// Locks any wallet already open first, since the engine holds one session.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn unlock_wallet(
     state: State<'_, AppState>,
     wallet_id: i64,
@@ -86,7 +85,6 @@ pub(crate) async fn unlock_wallet(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn lock_wallet(state: State<'_, AppState>) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| {
         engine.lock_wallet().await;
@@ -96,7 +94,6 @@ pub(crate) async fn lock_wallet(state: State<'_, AppState>) -> Result<(), IpcErr
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn change_password(
     state: State<'_, AppState>,
     current_password: String,
@@ -111,7 +108,6 @@ pub(crate) async fn change_password(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn update_wallet(
     state: State<'_, AppState>,
     wallet_id: i64,
@@ -124,7 +120,6 @@ pub(crate) async fn update_wallet(
 
 /// `confirmation` is the wallet's own name.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn delete_wallet(
     state: State<'_, AppState>,
     wallet_id: i64,
@@ -134,9 +129,19 @@ pub(crate) async fn delete_wallet(
         .await
 }
 
+/// Only for a wallet whose vault file is missing or unreadable. `confirmation` is its own name.
+#[tauri::command]
+pub(crate) async fn forget_wallet(
+    state: State<'_, AppState>,
+    wallet_id: i64,
+    confirmation: String,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| engine.forget_wallet(wallet_id, &confirmation).await)
+        .await
+}
+
 /// Advisory only. Anything irreversible checks the real state itself.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn get_lock_state(state: State<'_, AppState>) -> Result<LockState, IpcError> {
     with_engine(&state, async move |engine| Ok(engine.lock_state_now())).await
 }
@@ -144,7 +149,6 @@ pub(crate) async fn get_lock_state(state: State<'_, AppState>) -> Result<LockSta
 /// Resets the auto-lock countdown. No other command does, so the frontend calls this on
 /// user input.
 #[tauri::command]
-#[specta::specta]
 pub(crate) async fn touch_session(state: State<'_, AppState>) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| engine.touch_session().await).await
 }
@@ -173,6 +177,7 @@ mod tests {
                 restore_heights: BTreeMap::new(),
                 poll_secs: BTreeMap::new(),
                 enabled_chains: Vec::new(),
+                standalone_key_count: 0,
             },
             phrase: Zeroizing::new(String::from(MARKER_PHRASE)),
         }

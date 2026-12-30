@@ -1,11 +1,13 @@
+use std::ops::RangeInclusive;
+
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, Transport,
+    AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, KeyError, KeyKind,
+    KeyMaterial, PaymentRequest, ScriptKind, Transport, check_requestable,
 };
 use zeroize::Zeroizing;
 
-use crate::address::{CODEC, request_target};
-use crate::keys::MoneroKeys;
+use crate::account::MoneroAccount;
+use crate::address;
 use crate::params::{CHAIN, FEE_RATE_UNIT};
 
 pub const SPEC: ChainSpec = ChainSpec {
@@ -16,7 +18,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     script_kinds: &[],
     default_script: None,
     settled_confirmations: 10,
-    poll_secs: 2,
+    poll_secs: 10,
+    review_secs: 300,
     fee_rate_unit: Some(FEE_RATE_UNIT),
     fee_levels: &FeeLevel::ALL,
     custom_fee: Some(CustomFee::Rate),
@@ -30,10 +33,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     transports: &[Transport::MoneroRpc],
     can_bump_fee: false,
     can_cancel: false,
-    can_track_sends: true,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
+    has_payment_links: true,
     has_subaddresses: true,
     has_tokens: false,
     needs_account_key: true,
@@ -49,24 +53,26 @@ impl ChainEntry for MoneroEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
 
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        CODEC.validate(request_target(value)?)
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        address::request(value)
+    }
+
+    fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
+        check_requestable(CHAIN, amount, Amount::ZERO, Amount::from(u64::MAX))?;
+        Ok(format!("monero:{address}?tx_amount={}", amount.format(CHAIN.native_decimals())))
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
-        Ok(MoneroKeys::try_from(key)?.address(0, 0))
+        Ok(MoneroAccount::try_from(key)?.address(0, 0))
     }
 
-    fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(MoneroKeys::try_from(key)?.spend_secret_hex())
+    /// The account's seed words are its one export.
+    fn export_key(&self, _key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
+        Err(KeyError::Internal { context: "a monero address has no key of its own" })
     }
 
     fn subaddress(
@@ -75,19 +81,20 @@ impl ChainEntry for MoneroEntry {
         major: u32,
         minor: u32,
     ) -> Result<String, KeyError> {
-        Ok(MoneroKeys::try_from(account)?.address(major, minor))
-    }
-
-    fn subaddress_key(
-        &self,
-        account: &KeyMaterial,
-        major: u32,
-        minor: u32,
-    ) -> Result<KeyMaterial, KeyError> {
-        Ok(MoneroKeys::try_from(account)?.key_material_at(major, minor))
+        Ok(MoneroAccount::try_from(account)?.address(major, minor))
     }
 
     fn account_seed_words(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(MoneroKeys::try_from(account)?.to_seed_words())
+        Ok(MoneroAccount::try_from(account)?.to_seed_words())
+    }
+
+    /// wallet2's `get_approximate_blockchain_height`, with 90 days on each side for a clock set
+    /// wrong.
+    fn height_range_at(&self, unix_secs: i64) -> Option<RangeInclusive<u64>> {
+        const MARGIN_BLOCKS: i64 = 90 * 720;
+        // Counts from the hard fork of August 2022, at block 2,689,608.
+        let likely = unix_secs.saturating_sub(1_656_629_118) / 120 + 2_689_608 - 33_600;
+        let height = |blocks: i64| u64::try_from(blocks).unwrap_or_default();
+        Some(height(likely - MARGIN_BLOCKS)..=height(likely + MARGIN_BLOCKS))
     }
 }

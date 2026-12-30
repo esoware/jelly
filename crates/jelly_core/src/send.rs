@@ -1,4 +1,6 @@
+use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +8,7 @@ use crate::amount::Amount;
 use crate::asset::AssetId;
 use crate::chain::ChainId;
 use crate::fee::FeeSelection;
+use crate::record::ReplacedTx;
 use crate::txid::TxId;
 use crate::wire_enum;
 
@@ -26,18 +29,25 @@ impl TxDetail {
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
     pub enum TxWarningKind {
+        /// Worth knowing about this payment, and no reason to hesitate.
+        Note => "note",
+        /// A reason to hesitate that no other kind names.
+        Caution => "caution",
+        /// The recipient or the data can take the funds for good.
+        LostFunds => "lost_funds",
+        /// There is no comment or tag, which an exchange may need to credit the payment.
+        MissingMemo => "missing_memo",
         DustOutput => "dust_output",
         HighFee => "high_fee",
         DroppedChange => "dropped_change",
         AmbiguousAddress => "ambiguous_address",
-        RemoteDecoys => "remote_decoys",
         AccountActivation => "account_activation",
         AccountDeletion => "account_deletion",
         RentExemption => "rent_exemption",
         Replacement => "replacement",
         ChildPays => "child_pays",
         Estimated => "estimated",
-        Other => "other",
+        RepeatedPayment => "repeated_payment",
     }
 }
 
@@ -76,6 +86,8 @@ pub struct TxRequest {
     /// XRP only. Every other chain refuses a request that carries one.
     pub destination_tag: Option<u32>,
     pub comment: Option<String>,
+    /// From a payment link that must not be paid later.
+    pub expires_at_unix_secs: Option<i64>,
     /// Pays the recipient everything less the deletion fee. Needs spec support and
     /// [`SendAmount::Max`].
     pub should_delete_account: bool,
@@ -84,8 +96,7 @@ pub struct TxRequest {
     pub fee: FeeSelection,
     /// Overrides the next nonce where the spec allows it.
     pub nonce: Option<u64>,
-    /// Hex calldata, `0x` optional, sent in place of the generated transfer where the spec
-    /// allows it.
+    /// Hex calldata, `0x` optional, sent beside an amount of the coin where the spec allows it.
     pub data: Option<String>,
 }
 
@@ -109,6 +120,7 @@ pub struct TxPreview {
     pub from: Vec<String>,
     pub to: String,
     pub destination_tag: Option<u32>,
+    pub comment: Option<String>,
     pub amount: Amount,
     pub fee: Amount,
     /// Native-asset deposit to open the recipient's token account. Only the recipient can
@@ -119,22 +131,22 @@ pub struct TxPreview {
 }
 
 /// Opaque to everything but the adapter that produced it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct TxPayload(Vec<u8>);
+#[derive(Clone)]
+pub struct TxPayload(Arc<dyn Any + Send + Sync>);
 
 impl TxPayload {
-    pub const fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self(bytes)
+    pub fn new(plan: impl Any + Send + Sync) -> Self {
+        Self(Arc::new(plan))
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+    pub fn read<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
     }
 }
 
 impl fmt::Debug for TxPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TxPayload({} bytes)", self.0.len())
+        f.write_str("TxPayload(..)")
     }
 }
 
@@ -159,10 +171,11 @@ impl fmt::Debug for RawTx {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct UnsignedTx {
     pub preview: TxPreview,
     pub payload: TxPayload,
+    pub replaces: Option<ReplacedTx>,
 }
 
 impl UnsignedTx {
@@ -183,14 +196,14 @@ impl SignedTx {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldSend<P> {
     pub payment: P,
     pub stage: SendStage,
 }
 
 /// Only `Sent` is stored.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendStage {
     Built,
     Signed(SignedTx),

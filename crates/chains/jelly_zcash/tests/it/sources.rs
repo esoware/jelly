@@ -72,7 +72,7 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
     let bundle = decoded.transparent_bundle().unwrap();
     assert_eq!(bundle.vin().len(), 2);
     assert_eq!(u64::from(bundle.vout()[1].value()), 90_000);
-    let owner_script = ENTRY.codec().script_pubkey(OWNER).unwrap();
+    let owner_script = ENTRY.script_pubkey(OWNER).unwrap();
     assert_eq!(bundle.vout()[1].script_pubkey().0.0, owner_script, "change goes to the first");
 
     let swapped = adapter.sign_tx(&unsigned, &[second_key(), key()]);
@@ -94,16 +94,16 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
 }
 
 #[tokio::test]
-async fn a_first_source_with_no_coin_spent_still_receives_the_change() {
-    let (_node, adapter, second) = two_sources().await;
+async fn bug_a_source_with_no_coin_spent_is_not_tied_to_the_payment_by_its_change() {
+    let (_node, adapter, _second) = two_sources().await;
     let unsigned = adapter.build_tx(&pooled(&[SECOND_ID, 1], 500_000)).await.unwrap();
-    assert_eq!(unsigned.preview.from, [second.clone(), OWNER.to_owned()]);
-    let signed = adapter.sign_tx(&unsigned, &[second_key(), key()]).unwrap();
+    assert_eq!(unsigned.preview.from, [OWNER]);
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let bundle = decoded.transparent_bundle().unwrap();
     assert_eq!(bundle.vin().len(), 1);
-    let second_script = ENTRY.codec().script_pubkey(&second).unwrap();
-    assert_eq!(bundle.vout()[1].script_pubkey().0.0, second_script);
+    let owner_script = ENTRY.script_pubkey(OWNER).unwrap();
+    assert_eq!(bundle.vout()[1].script_pubkey().0.0, owner_script);
     assert_eq!(u64::from(bundle.vout()[1].value()), 490_000);
 }
 
@@ -362,4 +362,41 @@ async fn bug_a_pooled_send_that_expires_unmined_is_reported_as_failed_under_ever
         "expected each address the expired send was recorded under to end as failed with what it \
          tried to pay, because one left unknown keeps the whole send pending in Activity"
     );
+}
+
+#[tokio::test]
+async fn an_expired_pooled_send_is_reported_once_and_ends_when_a_pass_starts_at_its_second_source()
+{
+    for has_first_row in [true, false] {
+        let (node, adapter, second) = two_sources().await;
+        let request = pooled(&[1, SECOND_ID], 1_200_000);
+        let unsigned = adapter.build_tx(&request).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key(), second_key()]).unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+        if !has_first_row {
+            // As an earlier release left it when it stopped between the two sources.
+            let settled = CursorBytes::copied(br#"{"version":1,"pending":[]}"#);
+            let scope = CursorScope::Address(1);
+            node.cursors.reserve(scope, ReservationSlot::ZcashSends, settled).await.unwrap();
+        }
+        {
+            let mut state = node.state.lock();
+            state.height += 60;
+            state.address_history.insert(second.clone(), Vec::new());
+        }
+        let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
+        let second = WatchedAddressBuilder::new(SECOND_ID, CHAIN, &second).build();
+        adapter.set_watch_set(&[second, watched()]).await.unwrap();
+        let events = FakeEventSink::new();
+        for _ in 0..2 {
+            adapter.sync(Deadline::NEVER, &events).await.unwrap();
+        }
+        let mut ended = events.detected();
+        ended.retain(|record| record.txid == signed.txid);
+        let ended: Vec<(i64, TxOutcome)> =
+            ended.into_iter().map(|record| (record.address_id, record.outcome)).collect();
+        let expected = if has_first_row { vec![(1, TxOutcome::Failed)] } else { Vec::new() };
+        assert_eq!(ended, expected);
+        adapter.build_tx(&request).await.expect("its coins are free");
+    }
 }

@@ -3,16 +3,32 @@ use jelly_core::{
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
 use jelly_keypair::{
-    PathTemplate, Secp256k1Key, parse_path,
+    PathTemplate, Secp256k1Key, Seed, parse_path,
     test_util::{BIP84_WIF, test_seed, uncompressed_wif},
     wif_encode,
 };
 use jelly_zcash::{ENTRY, SPEC};
+use serde::Deserialize;
+use zcash_address::unified::{Address, Encoding as _, MetadataItem, Receiver, Revision, Uitem};
+use zcash_address::{ToAddress as _, ZcashAddress};
+use zcash_protocol::consensus::NetworkType;
 use zeroize::Zeroizing;
 
-use crate::common::{CHAIN, OWNER, RECIPIENT, SCRIPT_HASH, SECRET};
+use crate::common::{CHAIN, OWNER, RECIPIENT, SCRIPT_HASH, SECRET, TEX, UNIFIED};
 
 const P2PKH: Option<ScriptKind> = Some(ScriptKind::P2pkh);
+
+#[derive(Deserialize)]
+struct Vectors {
+    seed: String,
+    derived: Vec<Derived>,
+}
+
+#[derive(Deserialize)]
+struct Derived {
+    path: String,
+    address: String,
+}
 
 #[test]
 fn trust_wallets_key_vector_pays_its_p2pkh_address_and_round_trips_through_a_wif() {
@@ -40,23 +56,90 @@ fn trust_wallets_key_vector_pays_its_p2pkh_address_and_round_trips_through_a_wif
 }
 
 #[test]
-fn transparent_p2pkh_p2sh_and_tex_have_the_right_scripts() {
-    let codec = ENTRY.codec();
-    let script = codec.script_pubkey(OWNER).unwrap();
-    assert_eq!(hex::encode(&script), "76a9148c6f453157897ce2e6de413f329d995fe0d8f90288ac");
-    assert_eq!(codec.address_of(&script).as_deref(), Some(OWNER));
-    let script = codec.script_pubkey(SCRIPT_HASH).unwrap();
-    assert_eq!(script.len(), 23);
-    assert_eq!(codec.address_of(&script).as_deref(), Some(SCRIPT_HASH));
-    let tex = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
-    assert_eq!(ENTRY.validate_address(tex).unwrap().value(), RECIPIENT);
-    assert_eq!(ENTRY.validate_address(&tex.to_uppercase()).unwrap().value(), RECIPIENT);
-    assert_eq!(codec.script_pubkey(tex).unwrap(), codec.script_pubkey(RECIPIENT).unwrap());
-    assert_eq!(codec.address_of(&[0x6a, 0x01, 0x00]), None);
+fn a_seed_phrase_derives_the_addresses_other_wallets_show() {
+    let suites: Vec<Vectors> =
+        serde_json::from_str(include_str!("../vectors/addresses.json")).unwrap();
+    for suite in &suites {
+        let seed = Seed::from_boxed(hex::decode(&suite.seed).unwrap().try_into().unwrap());
+        for row in &suite.derived {
+            let material =
+                seed.key_material_at(SPEC.key_kind, &parse_path(&row.path).unwrap()).unwrap();
+            assert_eq!(ENTRY.address(&material, P2PKH).unwrap(), row.address, "{}", row.path);
+        }
+        assert_eq!(SPEC.default_path.replace("{index}", "0"), suite.derived[0].path);
+    }
 }
 
 #[test]
-fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_are_read() {
+fn transparent_p2pkh_p2sh_and_tex_have_the_right_scripts() {
+    let script = ENTRY.script_pubkey(OWNER).unwrap();
+    assert_eq!(hex::encode(&script), "76a9148c6f453157897ce2e6de413f329d995fe0d8f90288ac");
+    assert_eq!(ENTRY.address_of(&script).as_deref(), Some(OWNER));
+    let script = ENTRY.script_pubkey(SCRIPT_HASH).unwrap();
+    assert_eq!(script.len(), 23);
+    assert_eq!(ENTRY.address_of(&script).as_deref(), Some(SCRIPT_HASH));
+    assert_eq!(ENTRY.script_pubkey(TEX).unwrap(), ENTRY.script_pubkey(RECIPIENT).unwrap());
+    assert_eq!(ENTRY.address_of(&[0x6a, 0x01, 0x00]), None);
+}
+
+#[test]
+fn bug_a_tex_address_keeps_its_own_spelling() {
+    // The first is in wallet-core's `zcash_address.rs`.
+    let published = "tex1auz6gx89x2wcku6gswdvaz2nf9x3seex6px6v0";
+    let script = ENTRY.script_pubkey(published).unwrap();
+    assert_eq!(hex::encode(script), "76a914ef05a418e5329d8b7348839ace8953494d18672688ac");
+    for tex in [published, TEX] {
+        for spelling in [tex, &tex.to_uppercase(), &format!("zcash:{tex}?amount=1")] {
+            assert_eq!(ENTRY.validate_address(spelling).unwrap().value(), tex, "{spelling}");
+        }
+    }
+}
+
+#[test]
+fn a_unified_address_pays_its_transparent_receiver_and_keeps_its_spelling() {
+    // The second has an Orchard receiver too.
+    let all_receivers = "u1pg2aaph7jp8rpf6yhsza25722sg5fcn3vaca6ze27hqjw7jvvhhuxkpcg0ge9xh6drsgdkda\
+                         8qjq5chpehkcpxf87rnjryjqwymdheptpvnljqqrjqzjwkc2ma6hcq666kgwfytxwac8eyex6\
+                         ndgr6ezte66706e3vaqrd25dzvzkc69kw0jgywtd0cmq52q5lkw6uh7hyvzjse8ksx";
+    for (address, hash) in [
+        (UNIFIED, "7bb83570b8fae146e03c5331a020b1e0892f631d"),
+        (all_receivers, "cad268758c5e71493066446b98e71df9d1d6a5ca"),
+    ] {
+        let script = ENTRY.script_pubkey(address).unwrap();
+        assert_eq!(hex::encode(script), format!("76a914{hash}88ac"));
+        for spelling in [address, &address.to_uppercase(), &format!("zcash:{address}?amount=1")] {
+            assert_eq!(ENTRY.validate_address(spelling).unwrap().value(), address);
+        }
+    }
+
+    let script_hash = Receiver::P2sh([7; 20]);
+    let sapling = Receiver::Sapling([7; 43]);
+    let items = [script_hash, sapling].map(Uitem::Data).to_vec();
+    let address = Address::try_from_items(Revision::R0, items).unwrap();
+    let address = ZcashAddress::from_unified(NetworkType::Main, address).encode();
+    let script = ENTRY.script_pubkey(&address).unwrap();
+    assert_eq!(hex::encode(script), format!("a914{}87", "07".repeat(20)));
+}
+
+#[test]
+fn a_unified_address_with_an_expiry_or_only_shielded_receivers_is_refused() {
+    let shielded = "u1ay3aawlldjrmxqnjf5medr5ma6p3acnet464ht8lmwplq5cd3ugytcmlf96rrmtgwldc75x94qn4\
+                    n8pgen36y8tywlq6yjk7lkf3fa8wzjrav8z2xpxqnrnmjxh8tmz6jhfh425t7f3vy6p4pd3zmqayq4\
+                    9efl2c4xydc0gszg660q9p";
+    assert_eq!(ENTRY.validate_address(shielded), Err(AddressError::Shielded));
+    let items = vec![
+        Uitem::Data(Receiver::P2pkh([0; 20])),
+        Uitem::Data(Receiver::Orchard([0; 43])),
+        Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_000)),
+    ];
+    let expiring = Address::try_from_items(Revision::R2, items).unwrap();
+    let expiring = ZcashAddress::from_unified(NetworkType::Main, expiring).encode();
+    assert!(expiring.starts_with("tu1"), "{expiring}");
+    assert_eq!(ENTRY.validate_address(&expiring), Err(AddressError::Shielded));
+}
+
+#[test]
+fn only_transparent_mainnet_addresses_and_requests_jelly_can_honor_are_read() {
     let invalid = AddressError::Invalid { chain: CHAIN };
     let wrong_network = AddressError::WrongNetwork { chain: CHAIN };
     let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
@@ -70,12 +153,12 @@ fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_ar
         (
             "zc8E5gYid86n4bo2Usdq1cpr7PpfoJGzttwBHEEgGhGkLUg7SPPVFNB2AkRFXZ7usfphup5426dt1buMmY3fk\
              YeRrQGLa8y",
-            unsupported,
+            AddressError::Shielded,
         ),
         (
-            "u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2su5lqfh23sp7fkf3kt2\
-             7ve5948mzpfdvckzaect2jtte308mkwlycj2u0eac077wu70vqcetkxf",
-            unsupported,
+            "u1ddnjsdcpm36r6aq79n3s68shjweksnmwtdltrh046s8m6xcws9ygyawalxx8n6hg6vegk0wh8zjnafxgh6m\
+             sppjsljvyt0ynece3lvm0",
+            AddressError::Shielded,
         ),
     ] {
         assert_eq!(ENTRY.validate_address(value), Err(refusal), "{value}");
@@ -84,6 +167,9 @@ fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_ar
         format!("zcash:{OWNER}?amount=1.25&label=Payment"),
         format!("ZCASH:{OWNER}?message=Thanks"),
         format!("zcash:?address={OWNER}&amount=1.25"),
+        // ZIP 321 has a wallet ignore a parameter it doesn't know.
+        format!("zcash:{OWNER}?amount=1&other=x"),
+        format!("zcash:{OWNER}?order=42&memos=x"),
         format!("  {OWNER}\n"),
     ] {
         assert_eq!(ENTRY.validate_address(&uri).unwrap().value(), OWNER, "{uri}");
@@ -93,7 +179,11 @@ fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_ar
         "memo.1=AAAA",
         "memo%2E1=AAAA",
         "address.1=unused",
+        "address.0=unused",
+        "amount.1=1",
         "req-memo=AAAA",
+        "req-unknown=x",
+        "req%2Dunknown=x",
         "address=duplicate",
     ] {
         assert_eq!(
@@ -109,18 +199,17 @@ fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_ar
 }
 
 #[test]
-fn an_uppercase_shielded_address_is_refused_as_unsupported_like_its_lowercase_spelling() {
+fn an_uppercase_shielded_address_is_refused_as_shielded_like_its_lowercase_spelling() {
     let sapling = "zs10lpewlejk9lvdnnx4jwf7vssstcag2whqxj8e6s38kdwu6xtsh85d25fhqcrt6fz9wpxvsw0nsl";
-    let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
     assert_eq!(
         ENTRY.validate_address(sapling),
-        Err(unsupported),
+        Err(AddressError::Shielded),
         "the lowercase spelling is refused as shielded"
     );
     let refused = ENTRY.validate_address(&sapling.to_uppercase());
     assert_eq!(
         refused,
-        Err(unsupported),
+        Err(AddressError::Shielded),
         "expected the uppercase spelling bech32 allows to be refused as shielded, like the \
          lowercase one, got {refused:?}"
     );

@@ -7,6 +7,12 @@ const HEADER_BYTES: usize = 80;
 /// defined it and Dogecoin adopted it.
 const AUXPOW_VERSION_BIT: i32 = 1 << 8;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tip {
+    pub height: u32,
+    pub unix_seconds: u32,
+}
+
 /// A bare 80 bytes passes even on a merge-mined chain, since `ElectrumX` drops the proof
 /// under a checkpoint.
 pub(crate) fn header_from_hex(text: &str, is_merge_mined: bool) -> Option<block::Header> {

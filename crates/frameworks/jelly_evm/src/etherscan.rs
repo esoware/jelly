@@ -105,6 +105,8 @@ impl HistoryRefusal {
             Self::InvalidKey
         } else if text.contains("not supported for this chain") {
             Self::ChainNotCovered
+        } else if text.contains("daily rate limit") {
+            Self::Unclassified
         } else if ["rate limit", "too many", "too busy", "try again later"]
             .iter()
             .any(|part| text.contains(part))
@@ -239,7 +241,9 @@ impl EtherscanHistory {
                         .send_query(
                             "",
                             &query,
-                            HttpRequest::get(REQUEST_TIMEOUT).with_max_bytes(MAX_PAGE_BYTES),
+                            HttpRequest::get()
+                                .with_timeout(REQUEST_TIMEOUT)
+                                .with_max_bytes(MAX_PAGE_BYTES),
                         )
                         .await?
                         .into_body()?;
@@ -446,6 +450,14 @@ mod tests {
             (
                 "Unexpected err, timeout occurred or server too busy. Please try again later",
                 HistoryRefusal::RateLimited,
+            ),
+            (
+                "NOTOK Community Free API limit reached. Resets 2026-06-24 12:00:00 UTC.",
+                HistoryRefusal::Unclassified,
+            ),
+            (
+                "NOTOK Max daily rate limit reached. 110000 (100%) of 100000 day/limit",
+                HistoryRefusal::Unclassified,
             ),
             ("Error! Invalid address format", HistoryRefusal::BadQuery),
             (

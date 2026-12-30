@@ -1,10 +1,9 @@
 use std::collections::BTreeSet;
 
-use bitcoin::consensus::deserialize;
 use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use jelly_core::{
-    FeeLevel, FeeRate, KeyMaterial, RetryPolicy, SendAmount, SignedTx, TxId, TxPayload, TxRequest,
-    TxWarning, UnsignedTx,
+    FeeLevel, FeeRate, KeyMaterial, ReplacedTx, SendAmount, TxPayload, TxRequest, TxWarning,
+    UnsignedTx,
 };
 
 use crate::adapter::client::UtxoClient;
@@ -17,13 +16,13 @@ use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
 use crate::preview::{PreviewQuote, conflict_warning, contested_warning, preview};
 use crate::script::SpendableScript;
-use crate::sign::{Signed, sign_tx};
+use crate::sign::sign_tx;
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
 
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
-    /// Never empty. Change goes to the first.
+    /// Never empty.
     sources: Vec<Watched>,
     to: String,
     to_script: ScriptBuf,
@@ -105,7 +104,7 @@ pub(super) fn build(
     match build_from(free) {
         Err(
             UtxoError::InsufficientFunds { .. }
-            | UtxoError::Unconfirmed { .. }
+            | UtxoError::Held { .. }
             | UtxoError::TooManyInputs { .. }
             | UtxoError::Dust { .. },
         ) if !contested.is_empty() => build_from(&[free.as_slice(), contested].concat()),
@@ -120,20 +119,30 @@ pub(super) fn unsigned(
     built: &BuiltTx,
     fee_context: &FeeContext,
     evicted: usize,
+    waits_for_slower: bool,
 ) -> Result<UnsignedTx, UtxoError> {
     let quote = PreviewQuote {
         fast: fee_context.level(FeeLevel::Fast),
         slow_market: fee_context.slow_market,
+        is_market_read: fee_context.is_market_read,
         evicted,
+        waits_for_slower,
         left_out: built.left_out,
     };
     let preview = preview(params, &built.payload, quote)?;
-    Ok(UnsignedTx { preview, payload: TxPayload::from_bytes(built.payload.encode()) })
+    let replaces = built.payload.intent().replaces.map(|replaced| ReplacedTx {
+        txid: params.txid(replaced.txid),
+        is_canceled: replaced.is_canceled,
+    });
+    Ok(UnsignedTx { preview, payload: TxPayload::new(built.payload.clone()), replaces })
 }
 
-pub(super) fn payload_of(params: &UtxoParams, tx: &UnsignedTx) -> Result<UtxoPayload, UtxoError> {
+pub(super) fn payload_of<'a>(
+    params: &UtxoParams,
+    tx: &'a UnsignedTx,
+) -> Result<&'a UtxoPayload, UtxoError> {
     params.check_chain(tx.chain())?;
-    UtxoPayload::decode(tx.payload.as_bytes())
+    tx.payload.read().ok_or_else(|| UtxoError::payload("another adapter built it"))
 }
 
 /// `keys` follow the preview's sources, which have to match the payload's.
@@ -142,32 +151,9 @@ pub(super) fn sign(
     tx: &UnsignedTx,
     payload: &UtxoPayload,
     keys: &[KeyMaterial],
-) -> Result<Signed, UtxoError> {
+) -> Result<Transaction, UtxoError> {
     if payload.intent().sources != tx.preview.from {
         return Err(UtxoError::payload("the sources differ from the preview's"));
     }
     sign_tx(params, payload, keys)
-}
-
-/// Litecoin Core, Bitcoin Cash Node, and Dogecoin Core use Bitcoin Core's reject
-/// strings, so one classifier in `jelly_electrum` covers every chain.
-pub(super) async fn deliver(
-    params: &UtxoParams,
-    client: &UtxoClient,
-    tx: &SignedTx,
-) -> Result<TxId, UtxoError> {
-    params.check_chain(tx.chain())?;
-    let decoded: Transaction =
-        deserialize(tx.raw.as_bytes()).map_err(|_| UtxoError::NotATransaction)?;
-    match client.broadcast(&decoded).await {
-        Ok(txid) => Ok(params.txid(txid)),
-        Err(error)
-            if error
-                .rejection()
-                .is_some_and(|rejection| rejection.retry == RetryPolicy::AlreadyLanded) =>
-        {
-            Ok(tx.txid.clone())
-        }
-        Err(error) => Err(error),
-    }
 }

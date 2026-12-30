@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainError, FeeBump, FeeQuote, FeeSelection, SendAmount, TxCancel, TxId,
-    UnsignedTx,
+    Amount, AssetId, ChainError, FeeBump, FeeQuote, FeeSelection, ReplacedTx, SendAmount, TxCancel,
+    TxId, UnsignedTx,
 };
 
 use super::draft::Draft;
@@ -9,6 +9,7 @@ use super::{EvmAdapter, txid_of};
 use crate::error::EvmError;
 use crate::fee::Overrides;
 use crate::ledger::Tracked;
+use crate::sign::Envelope;
 use crate::token::TokenTable;
 use crate::watched;
 
@@ -16,6 +17,7 @@ use crate::watched;
 struct Replacing {
     from_address_id: i64,
     original: Tracked,
+    gas_limit: Option<u64>,
 }
 
 impl EvmAdapter {
@@ -34,7 +36,8 @@ impl EvmAdapter {
         }
         let from_address_id =
             watched::address_of(&self.watch_set(), original.from).ok_or_else(not_ours)?;
-        Ok(Replacing { from_address_id, original })
+        let sent = original.sent().map(Envelope::tx).transpose()?;
+        Ok(Replacing { from_address_id, original, gas_limit: sent.map(|tx| tx.gas_limit) })
     }
 }
 
@@ -47,6 +50,9 @@ impl Replacing {
         let price = self.price(fee)?;
         let paid = self.original.amount;
         let is_send_max = self.original.is_send_max;
+        let is_cancel = self.original.to == self.original.from
+            && paid.is_zero()
+            && self.original.calldata.is_none();
         Ok(Draft {
             from_address_id: self.from_address_id,
             to: Ok(self.original.to),
@@ -55,7 +61,8 @@ impl Replacing {
             amount: if is_send_max { SendAmount::Max } else { SendAmount::Exact { value: paid } },
             at_most: is_send_max.then_some(paid),
             overrides: Overrides { calldata: self.original.calldata, ..price },
-            is_cancel: false,
+            is_cancel,
+            original_gas_limit: self.gas_limit,
         })
     }
 
@@ -71,6 +78,7 @@ impl Replacing {
             at_most: None,
             overrides: self.price(fee)?,
             is_cancel: true,
+            original_gas_limit: self.gas_limit,
         })
     }
 }
@@ -84,7 +92,8 @@ impl FeeBump for EvmAdapter {
 
     async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
         let draft = self.replacing(txid)?.speed_up(&self.tokens, fee)?;
-        Ok(self.prepare(&draft).await?)
+        let replaces = Some(ReplacedTx { txid: txid.clone(), is_canceled: draft.is_cancel });
+        Ok(UnsignedTx { replaces, ..self.prepare(&draft).await? })
     }
 }
 
@@ -101,6 +110,7 @@ impl TxCancel for EvmAdapter {
         fee: &FeeSelection,
     ) -> Result<UnsignedTx, ChainError> {
         let draft = self.replacing(txid)?.cancel(self.params.native(), fee)?;
-        Ok(self.prepare(&draft).await?)
+        let replaces = Some(ReplacedTx { txid: txid.clone(), is_canceled: true });
+        Ok(UnsignedTx { replaces, ..self.prepare(&draft).await? })
     }
 }

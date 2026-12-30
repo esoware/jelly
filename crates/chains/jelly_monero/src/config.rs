@@ -5,9 +5,10 @@ use crate::params::MEMPOOL_BLOCKS;
 /// Defaults suit public remote nodes, which rate-limit wide block ranges.
 #[derive(Debug, Clone)]
 pub struct MoneroConfig {
+    /// The most in one request for blocks already read, and in the first ones.
     pub batch_blocks: u64,
+    pub max_batch_blocks: u64,
     pub blocks_per_pass: u64,
-    pub reorg_overlap_blocks: u64,
     pub checkpoint_interval: Duration,
     /// Monero limits weight, not inputs. wallet2 targets two thirds of the weight limit,
     /// which a ring of 16 reaches at about 145 inputs.
@@ -23,8 +24,8 @@ impl Default for MoneroConfig {
     fn default() -> Self {
         Self {
             batch_blocks: 100,
+            max_batch_blocks: 1_000,
             blocks_per_pass: 20_000,
-            reorg_overlap_blocks: 10,
             checkpoint_interval: Duration::from_secs(30),
             max_inputs: 140,
             lookahead_major: 10,

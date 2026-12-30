@@ -34,7 +34,9 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
         min_priority_fee_wei,
         max_priority_fee_wei,
         max_tx_gas,
+        new_slot_gas,
         confirmations_target,
+        balance_depth_blocks,
         log_window_blocks,
         backfill_floor,
         has_native_transfer_logs,
@@ -53,7 +55,9 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
         min_priority_fee_wei,
         max_priority_fee_wei,
         max_tx_gas,
+        new_slot_gas,
         confirmations_target,
+        balance_depth_blocks,
         log_window_blocks,
         backfill_floor,
         has_native_transfer_logs,
@@ -86,7 +90,7 @@ pub(crate) fn payment(from: Address, to: Address) -> Intent {
 }
 
 pub(crate) fn held(from: Address, nonce: u64, cap: u128) -> Tracked {
-    Tracked::held(payment(from, address(9)), nonce, pair(cap), 0)
+    Tracked::held(payment(from, address(9)), nonce, pair(cap))
 }
 
 pub(crate) fn envelope(seed: u8) -> Envelope {

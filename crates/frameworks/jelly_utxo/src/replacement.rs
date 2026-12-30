@@ -1,6 +1,4 @@
-use std::iter::once;
-
-use bitcoin::{Transaction, TxOut, Weight};
+use bitcoin::{TxOut, Weight};
 use jelly_core::{Amount, FeeRate};
 
 use crate::build::{BuiltTx, Source, assemble, participants};
@@ -18,20 +16,15 @@ pub(crate) struct ReplacementRequest<'a> {
     pub(crate) fee_rate: FeeRate,
     pub(crate) sources: Vec<Source<'a>>,
     pub(crate) to: &'a str,
-    /// The caller supplies it, so the planner never guesses which output was the payment.
-    /// The change has to pay `sources[0]`, whose script the planner writes there.
-    pub(crate) layout: Layout,
+    /// Which output of the original was the payment. `None` cancels it, and everything goes back to
+    /// `sources[0]`, as change does.
+    pub(crate) recipient: Option<usize>,
     /// BIP-125 rule 2 forbids adding an unconfirmed input, so the planner drops those.
     pub(crate) extras: &'a [Utxo],
     pub(crate) tip_height: u32,
     pub(crate) descendant_fee: Amount,
     pub(crate) incremental_relay_fee: FeeRate,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Layout {
-    pub(crate) recipient: usize,
-    pub(crate) change: Option<usize>,
+    pub(crate) lift: Amount,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +62,6 @@ fn plan_replacement(
     }
 
     let own = request.sources[0].script;
-    let layout = request.layout;
-    let payment = &original.tx().output[layout.recipient];
-    let fixed = fixed_outputs(original.tx(), layout);
-    let fixed_total = sum(fixed.iter().map(|&(_, txout)| value_of(txout)));
-
     let already = original.spends();
     let extras: Vec<Utxo> =
         ordered_candidates(request.extras, request.fee_rate, Eligible::Confirmed)
@@ -88,13 +76,10 @@ fn plan_replacement(
         request,
         original,
         evicted_fee: original.evicted_fee(request.descendant_fee),
-        payment,
-        fixed: &fixed,
-        fixed_total,
+        payment: request.recipient.map(|recipient| &original.tx().output[recipient]),
         own,
-        layout,
+        params,
         change_floor: fee::change_floor(params, params.long_term_fee_rate, own),
-        recipient_dust: params.dust_threshold(payment.script_pubkey.as_script()),
     };
 
     planner.fund(extras)
@@ -107,20 +92,20 @@ pub(crate) fn build_replacement(
 ) -> Result<BuiltTx, UtxoError> {
     let PlannedReplacement { inputs, outputs, priced } =
         plan_replacement(params, original, request)?;
-    weight::check_standard_weight(priced.weight, inputs.len())?;
-    fee::check_fee_ceiling(params, priced.fee)?;
-
     let tx = assemble(params, &inputs, outputs, request.tip_height)?;
     let payload = UtxoPayload::assemble(
+        params,
         tx,
         &inputs,
-        &Intent {
+        Intent {
             sources: participants(&request.sources, &inputs, priced.change.is_some()),
             to: request.to.to_owned(),
             donated: priced.donated,
             replaces: Some(Replaced {
                 txid: original.txid(),
                 reduced_payment: priced.reduced_payment,
+                is_canceled: request.recipient.is_none(),
+                lift: request.lift,
             }),
             pays_for: None,
         },
@@ -128,8 +113,9 @@ pub(crate) fn build_replacement(
     Ok(BuiltTx { payload, left_out: LeftOut::default() })
 }
 
-/// Assumes the replacement weighs the same as the original. Uses
-/// [`fee::rate_that_pays`] because a rounded-down division wouldn't pay the floor back.
+/// Assumes the replacement weighs the same as the original. A cancel weighs less, and the planner
+/// makes up for that. Uses [`fee::rate_that_pays`] because a rounded-down division wouldn't pay the
+/// floor back.
 pub(crate) fn min_replacement_rate(
     incremental_relay_fee: FeeRate,
     original: &Original,
@@ -145,38 +131,23 @@ pub(crate) fn min_replacement_rate(
     Ok(by_floor.max(above_old))
 }
 
-/// Jelly never builds these, but a transaction from elsewhere might have them.
-fn fixed_outputs(tx: &Transaction, layout: Layout) -> Vec<(usize, &TxOut)> {
-    tx.output
-        .iter()
-        .enumerate()
-        .filter(|&(index, _)| index != layout.recipient && Some(index) != layout.change)
-        .collect()
-}
-
 struct Planner<'a> {
     request: &'a ReplacementRequest<'a>,
     original: &'a Original,
     evicted_fee: Amount,
-    payment: &'a TxOut,
-    fixed: &'a [(usize, &'a TxOut)],
-    fixed_total: Amount,
+    payment: Option<&'a TxOut>,
     own: &'a SpendableScript,
-    layout: Layout,
+    params: &'a UtxoParams,
     change_floor: Amount,
-    recipient_dust: Amount,
 }
 
 impl Planner<'_> {
     fn fund(&self, extras: Vec<Utxo>) -> Result<PlannedReplacement, UtxoError> {
-        let payment_value = value_of(self.payment);
+        let payment_value = self.payment.map_or(Amount::ZERO, value_of);
         let mut inputs = self.original.inputs().to_vec();
         let mut extras = extras.into_iter();
         loop {
-            if let Some(spendable) = Utxo::total(&inputs)
-                .checked_sub(self.fixed_total)
-                .and_then(|left| left.checked_sub(payment_value))
-            {
+            if let Some(spendable) = Utxo::total(&inputs).checked_sub(payment_value) {
                 let (weight, required) = self.requirement(&inputs, true);
                 if let Some(change) = spendable.checked_sub(required)
                     && change >= self.change_floor
@@ -195,7 +166,9 @@ impl Planner<'_> {
                 }
 
                 let (weight, required) = self.requirement(&inputs, false);
-                if let Some(donated) = spendable.checked_sub(required) {
+                if let Some(donated) = spendable.checked_sub(required)
+                    && self.payment.is_some()
+                {
                     return self.finish(
                         inputs,
                         Priced {
@@ -224,11 +197,14 @@ impl Planner<'_> {
 
     /// The only way to unstick a send-max, which has no change and no coins left over.
     fn reduce(&self, inputs: Vec<Utxo>) -> Result<PlannedReplacement, UtxoError> {
-        let payment_value = value_of(self.payment);
+        let payment_value = self.payment.map_or(self.change_floor, value_of);
         let available = Utxo::total(&inputs);
-        let (weight, required) = self.requirement(&inputs, false);
-        let reduced = available.saturating_sub(self.fixed_total).saturating_sub(required);
-        if reduced >= self.recipient_dust {
+        let (weight, required) = self.requirement(&inputs, self.payment.is_none());
+        let reduced = available.saturating_sub(required);
+        if self
+            .payment
+            .is_some_and(|payment| reduced >= self.params.dust_threshold(&payment.script_pubkey))
+        {
             return self.finish(
                 inputs,
                 Priced {
@@ -241,44 +217,27 @@ impl Planner<'_> {
                 },
             );
         }
-        Err(UtxoError::InsufficientFunds {
-            needed: sum([self.fixed_total, payment_value, required]),
-            available,
-        })
+        Err(UtxoError::InsufficientFunds { needed: sum([payment_value, required]), available })
     }
 
     fn requirement(&self, inputs: &[Utxo], has_change: bool) -> (Weight, Amount) {
-        let scripts = once(self.payment.script_pubkey.as_script())
-            .chain(self.fixed.iter().map(|&(_, txout)| txout.script_pubkey.as_script()))
-            .chain(has_change.then(|| self.own.script_pubkey()));
+        let payment = self.payment.map(|payment| payment.script_pubkey.as_script());
+        let scripts = payment.into_iter().chain(has_change.then(|| self.own.script_pubkey()));
         let weight = weight::predict_weight(inputs.iter().map(Utxo::kind), scripts);
-        let by_rate = fee::fee_for(self.request.fee_rate, weight);
+        let by_rate = sum([fee::fee_for(self.request.fee_rate, weight), self.request.lift]);
         let by_rule_four =
             fee::replacement_floor(self.request.incremental_relay_fee, self.evicted_fee, weight);
         (weight, by_rate.max(by_rule_four))
     }
 
     fn finish(&self, inputs: Vec<Utxo>, priced: Priced) -> Result<PlannedReplacement, UtxoError> {
-        let count = self.original.tx().output.len();
-        let mut outputs: Vec<TxOut> = Vec::with_capacity(count + 1);
-        for index in 0..count {
-            if index == self.layout.recipient {
-                outputs.push(tx_out(priced.payment, self.payment.script_pubkey.clone())?);
-            } else if Some(index) == self.layout.change {
-                if let Some(value) = priced.change {
-                    outputs.push(tx_out(value, self.own.script_pubkey().to_owned())?);
-                }
-            } else if let Some(&(_, txout)) =
-                self.fixed.iter().find(|&&(position, _)| position == index)
-            {
-                outputs.push(txout.clone());
-            }
-        }
-        if self.layout.change.is_none()
-            && let Some(value) = priced.change
-        {
-            outputs.push(tx_out(value, self.own.script_pubkey().to_owned())?);
-        }
+        let payment = self.payment.map(|payment| (priced.payment, payment.script_pubkey.clone()));
+        let change = priced.change.map(|value| (value, self.own.script_pubkey().to_owned()));
+        let outputs = payment
+            .into_iter()
+            .chain(change)
+            .map(|(value, script_pubkey)| tx_out(value, script_pubkey))
+            .collect::<Result<_, _>>()?;
         Ok(PlannedReplacement { inputs, outputs, priced })
     }
 }
@@ -319,14 +278,12 @@ mod tests {
                 fee_rate: rate,
                 sources: self.scene.own_source().to_vec(),
                 to: self.scene.theirs.address(),
-                layout: Layout {
-                    recipient: 0,
-                    change: (self.original.tx().output.len() > 1).then_some(1),
-                },
+                recipient: Some(0),
                 extras,
                 tip_height: TIP,
                 descendant_fee: Amount::ZERO,
                 incremental_relay_fee: self.scene.params.incremental_relay_fee,
+                lift: Amount::ZERO,
             }
         }
 
@@ -550,7 +507,7 @@ mod tests {
 
         let signed =
             sign_tx(&story.scene.params, &built.payload, &[story.scene.ours.material()]).unwrap();
-        assert_eq!(signed.txid, built.payload.unsigned_txid());
+        assert_eq!(signed.compute_txid(), built.payload.unsigned_txid());
     }
 
     #[test]

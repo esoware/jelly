@@ -334,6 +334,7 @@ interface FormDialogProps {
     submitLabel: string
     isSubmitDisabled?: boolean | undefined
     isDestructive?: boolean | undefined
+    disablePointerDismissal?: boolean | undefined
     isBusy: boolean
     error?: string | null | undefined
     onSubmit: () => void
@@ -350,6 +351,7 @@ export function FormDialog({
     submitLabel,
     isSubmitDisabled,
     isDestructive = false,
+    disablePointerDismissal = isDestructive,
     isBusy,
     error,
     onSubmit,
@@ -358,7 +360,7 @@ export function FormDialog({
     return (
         <Dialog
             open={open}
-            disablePointerDismissal={isDestructive}
+            disablePointerDismissal={disablePointerDismissal}
             isLocked={isBusy}
             onOpenChange={onOpenChange}
             onOpenChangeComplete={onOpenChangeComplete}

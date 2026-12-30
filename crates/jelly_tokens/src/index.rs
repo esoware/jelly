@@ -115,14 +115,12 @@ impl TokenIndex {
 
     pub async fn search(&self, term: &str, chain: ChainId) -> Result<Vec<FoundToken>, SearchError> {
         let term: String = term.trim().chars().take(MAX_TERM_CHARS).collect();
-        let Some(index) = Index::of(chain).filter(|_| !term.is_empty()) else {
+        let is_contract = self.table.token_contract(chain, &term).is_ok();
+        let Some(index) = Index::of(chain).filter(|_| is_contract || is_label(&term)) else {
             return Ok(Vec::new());
         };
         let question = match index {
-            Index::Relay { chain_id } => {
-                let is_contract = self.table.token_contract(chain, &term).is_ok();
-                relay::question(&term, is_contract, chain_id)
-            }
+            Index::Relay { chain_id } => relay::question(&term, is_contract, chain_id),
             Index::StonFi => stonfi::question(&term),
             Index::GeckoTerminal { network } => gecko::search_question(&term, network),
         };
@@ -238,6 +236,13 @@ fn index_link(link: &str) -> Option<PublicLink> {
     PublicLink::parse(link).filter(|link| LOGO_HOSTS.contains(&link.host()))
 }
 
+/// Keeps a pasted seed phrase or private key from going to an index. The phrase has more words and
+/// the key a longer one.
+fn is_label(term: &str) -> bool {
+    let words: Vec<&str> = term.split_whitespace().collect();
+    (1..=5).contains(&words.len()) && words.iter().all(|word| word.len() <= 48)
+}
+
 fn closeness(term: &str, found: &FoundToken) -> u8 {
     let term = term.to_lowercase();
     let [symbol, name] = [&found.symbol, &found.name].map(|label| label.to_lowercase());
@@ -331,6 +336,67 @@ mod tests {
         let (index, fetch) = answering();
         assert!(index.search("  ", ChainId::Ethereum).await.unwrap().is_empty());
         assert!(fetch.asked.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bug_a_pasted_phrase_or_key_never_reaches_an_index() {
+        const PHRASE: &str = "abandon ability able about above absent absorb abstract absurd \
+                              abuse access accident";
+        let key = "a1".repeat(32);
+        let chains = [ChainId::Ethereum, ChainId::Solana, ChainId::Tron, ChainId::Ton];
+        for secret in [
+            "abandon ability able about above absent".to_owned(),
+            PHRASE.to_owned(),
+            PHRASE.replace(' ', ","),
+            PHRASE.replace(' ', "-"),
+            key.clone(),
+            format!("0x{key}"),
+            format!("my key {key}"),
+            "KyZpNDKnfs94vbrwhJneDi77V6jF64PWPF8x5cdJb8ifgg2DUc9d".to_owned(),
+            "5".repeat(88),
+        ] {
+            for chain in chains {
+                let (index, fetch) = answering();
+                assert!(index.search(&secret, chain).await.unwrap().is_empty());
+                assert!(fetch.asked.lock().is_empty(), "{chain:?} sent {secret}");
+            }
+        }
+
+        let labels =
+            ["usual gas fee price", "open trade market order", "Wrapped liquid staked Ether 2.0"];
+        for (chain, contract) in chains.into_iter().zip([
+            PEPE,
+            "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+            "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+            "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe",
+        ]) {
+            for term in labels.into_iter().chain([contract]) {
+                let (index, fetch) = answering();
+                let _ = index.search(term, chain).await;
+                assert_eq!(fetch.asked.lock().len(), 1, "{chain:?} wasn't asked about {term}");
+            }
+        }
+    }
+
+    #[test]
+    fn relay_is_asked_about_the_chain_the_wallet_sends_on() {
+        let table = jelly_chains::chains();
+        let evm: Vec<(ChainId, u64)> = ChainId::ALL
+            .into_iter()
+            .filter(|&chain| chain != ChainId::Solana)
+            .filter_map(|chain| match Index::of(chain)? {
+                Index::Relay { chain_id } => Some((chain, chain_id)),
+                Index::StonFi | Index::GeckoTerminal { .. } => None,
+            })
+            .collect();
+        assert_eq!(evm.len(), 7);
+        for &(chain, _) in &evm {
+            for &(named, chain_id) in &evm {
+                let request = format!("ethereum:{PEPE}@{chain_id}");
+                let is_taken = table.entry(chain).validate_address(&request).is_ok();
+                assert_eq!(is_taken, chain == named, "{chain:?} on chain id {chain_id}");
+            }
+        }
     }
 
     #[test]

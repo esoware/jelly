@@ -3,8 +3,8 @@ import { useState } from "react"
 
 import type { ChainId, WalletRecord } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
-import { allChains, assetSymbol, chainName, nativeAsset } from "@/lib/chain.ts"
-import { MAX_U32, parseOptionalWhole } from "@/lib/format.ts"
+import { allChains, assetSymbol, chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
+import { MAX_U32, MS_PER_SECOND, parseOptionalWhole } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { chainKeys } from "@/query/chain.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -13,10 +13,12 @@ import { patchWallet, useActiveWallet, walletKeys, walletQueries } from "@/query
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Field } from "@/ui/field.tsx"
+import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { Row } from "@/ui/row.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
 import { Switch } from "@/ui/switch.tsx"
+import { TooltipText } from "@/ui/tooltip.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import { ChainLogo } from "@/widgets/logos.tsx"
 
@@ -63,6 +65,12 @@ function ChainRow({ wallet, chain, isEnabled, onEnabledChange }: ChainRowProps) 
             setDraft((current) => (current === variables.draft ? null : current))
         },
     })
+    const readAgain = useIpcMutation<null>({
+        mutationFn: () => ipc.readHistoryAgain(chain),
+        invalidates: [chainKeys.root],
+        successToast: `Reading the ${chainName(chain)} history again`,
+        errorTitle: "Could not read the history again",
+    })
 
     return (
         <div>
@@ -75,6 +83,23 @@ function ChainRow({ wallet, chain, isEnabled, onEnabledChange }: ChainRowProps) 
                         {assetSymbol(nativeAsset(chain))}
                     </span>
                 </span>
+                {isEnabled && chainMeta(chain).canRereadHistory ? (
+                    <TooltipText
+                        content="Read the whole history again to fill gaps. This deletes nothing."
+                        render={
+                            <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                isLoading={readAgain.isPending}
+                                onClick={() => {
+                                    readAgain.mutate()
+                                }}
+                            />
+                        }
+                    >
+                        <Icon name="sync" />
+                    </TooltipText>
+                ) : null}
 
                 <form
                     className="ml-auto flex shrink-0 items-center gap-2"
@@ -120,6 +145,7 @@ const RESTORE_HEIGHT_CHAIN: ChainId = "monero"
 
 interface SaveRestoreHeight {
     draft: string
+    date: string
     height: number | null
 }
 
@@ -129,12 +155,19 @@ interface RestoreHeightFormProps {
 
 function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
     const [draft, setDraft] = useState<string | null>(null)
+    const [date, setDate] = useState("")
     const storedHeight = wallet.restoreHeights[RESTORE_HEIGHT_CHAIN] ?? null
     const value = draft ?? (storedHeight === null ? "" : String(storedHeight))
     const parsed = parseOptionalWhole(value, Number.MAX_SAFE_INTEGER, "Enter a whole block height.")
 
     const save = useIpcMutation<null, SaveRestoreHeight>({
-        mutationFn: (variables) => ipc.setRestoreHeight(RESTORE_HEIGHT_CHAIN, variables.height),
+        mutationFn: (variables) =>
+            variables.date === ""
+                ? ipc.setRestoreHeight(RESTORE_HEIGHT_CHAIN, variables.height)
+                : ipc.setRestoreDate(
+                      RESTORE_HEIGHT_CHAIN,
+                      Date.parse(variables.date) / MS_PER_SECOND,
+                  ),
         invalidates: [walletKeys.root],
         optimistic: (client, variables) => {
             patchWallet(client, wallet.id, (row) => {
@@ -152,6 +185,7 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
         errorTitle: "Could not save the restore height",
         onDone: (_data, variables) => {
             setDraft((current) => (current === variables.draft ? null : current))
+            setDate("")
         },
     })
 
@@ -161,7 +195,11 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
             onSubmit={(e) => {
                 e.preventDefault()
                 if (parsed.isOk && !save.isPending) {
-                    save.mutate({ draft: value, height: parsed.value })
+                    save.mutate({
+                        draft: value,
+                        date,
+                        height: date === "" ? parsed.value : storedHeight,
+                    })
                 }
             }}
         >
@@ -173,7 +211,8 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
 
             <Callout tone="warn" heading="Choose a block before your first payment">
                 A later block can leave funds out of your balance. Lowering the height restarts the
-                scan. A blank height or 0 scans the entire chain, which can take hours.
+                scan. A blank height or 0 scans the entire chain, which can take hours. For a date,
+                Jelly starts about three months earlier.
             </Callout>
 
             <Field label="Height" error={parsed.isOk ? null : parsed.error}>
@@ -187,6 +226,16 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
                         value={value}
                         onChange={(e) => {
                             setDraft(e.target.value)
+                        }}
+                    />
+                    <span className="text-caption text-fg-muted">or first payment on</span>
+                    <Input
+                        size="sm"
+                        type="date"
+                        className="w-36"
+                        value={date}
+                        onChange={(e) => {
+                            setDate(e.target.value)
                         }}
                     />
                     <Button

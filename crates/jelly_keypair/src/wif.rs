@@ -26,16 +26,21 @@ pub(crate) fn encode(key: &[u8; 32], version: u8, suffix: &[u8]) -> Zeroizing<St
 }
 
 pub fn wif_version(input: &str) -> Option<u8> {
-    let raw = Zeroizing::new(base58::decode_check(input.trim()).ok()?);
+    let raw = decode_payload(input)?;
     let (version, _, _) = split(&raw)?;
     Some(version)
 }
 
 pub fn wif_decode(input: &str) -> Result<Wif, KeyError> {
-    let raw =
-        Zeroizing::new(base58::decode_check(input.trim()).map_err(|_| KeyError::UnknownFormat)?);
+    let raw = decode_payload(input).ok_or(KeyError::UnknownFormat)?;
     let (version, key, is_compressed) = split(&raw).ok_or(KeyError::UnknownFormat)?;
     Ok(Wif { version, key: Secp256k1Key::from_secret_bytes(key)?, is_compressed })
+}
+
+/// Base58 decoding is quadratic, so text longer than any WIF is refused first.
+fn decode_payload(input: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let text = Some(input.trim()).filter(|text| text.len() <= 52)?;
+    base58::decode_check(text).ok().map(Zeroizing::new)
 }
 
 fn split(raw: &[u8]) -> Option<(u8, &[u8; 32], bool)> {

@@ -22,7 +22,8 @@
                 "center": true,
                 "decorations": false,
                 "dragDropEnabled": false,
-                "incognito": true
+                "incognito": true,
+                "generalAutofillEnabled": false
             }
         ],
         "security": {

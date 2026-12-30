@@ -40,7 +40,6 @@ fn fixture() -> Fixture {
 fn declaration_order_is_preference_order_among_health_classes() {
     assert!(HealthClass::Healthy < HealthClass::Unknown);
     assert!(HealthClass::Unknown < HealthClass::Degraded);
-    assert!(HealthClass::Degraded < HealthClass::Quarantined);
 }
 
 #[test]
@@ -48,56 +47,18 @@ fn the_moving_average_follows_a_fixed_outcome_sequence() {
     let fixture = fixture();
 
     fixture.fail();
-    assert_eq!(fixture.entry().health.score_permille, 525);
+    assert_eq!(fixture.entry().score_permille, 525);
     fixture.fail();
-    assert_eq!(fixture.entry().health.score_permille, 368);
+    assert_eq!(fixture.entry().score_permille, 368);
     assert_eq!(fixture.entry().class, HealthClass::Degraded);
 
     fixture.answer(Duration::from_millis(100));
-    let health = fixture.entry().health;
-    assert_eq!(health.score_permille, 557);
-    assert_eq!(health.consecutive_failures, 0);
-    assert_eq!(health.latency_ms, Some(100));
-
-    fixture.answer(Duration::from_millis(100));
-    assert_eq!(fixture.entry().health.score_permille, 689);
-    assert_eq!(fixture.entry().class, HealthClass::Healthy);
-}
-
-#[test]
-fn three_consecutive_failures_quarantine_until_the_window_passes() {
-    let fixture = fixture();
-
-    for _ in 0..3u8 {
-        fixture.fail();
-    }
-    assert_eq!(fixture.entry().class, HealthClass::Quarantined);
-
-    fixture.clock.advance(Duration::from_millis(19_999));
-    assert_eq!(fixture.entry().class, HealthClass::Quarantined);
-    fixture.clock.advance(Duration::from_millis(1));
-    assert_eq!(fixture.entry().class, HealthClass::Degraded);
-
-    fixture.answer(Duration::from_millis(10));
     let entry = fixture.entry();
-    assert_eq!(entry.health.consecutive_failures, 0);
-    assert_ne!(entry.class, HealthClass::Quarantined);
-}
+    assert_eq!((entry.score_permille, entry.latency_ms), (557, Some(100)));
 
-#[test]
-fn success_breaks_the_consecutive_failure_streak() {
-    let fixture = fixture();
-    for _ in 0..2 {
-        fixture.fail();
-        assert_ne!(fixture.entry().class, HealthClass::Quarantined);
-    }
-    fixture.answer(Duration::from_millis(10));
-    for _ in 0..2 {
-        fixture.fail();
-        assert_ne!(fixture.entry().class, HealthClass::Quarantined);
-    }
-    fixture.fail();
-    assert_eq!(fixture.entry().class, HealthClass::Quarantined);
+    fixture.answer(Duration::from_millis(100));
+    assert_eq!(fixture.entry().score_permille, 689);
+    assert_eq!(fixture.entry().class, HealthClass::Healthy);
 }
 
 #[test]
@@ -106,38 +67,28 @@ fn a_stored_record_decays_toward_the_baseline_by_its_own_age() {
     let now = fixture.clock.now_secs().expect("a fake clock");
     let stored = |age: i64| EndpointHealth {
         score_permille: 100,
-        successes: 1,
-        failures: 9,
-        last_failure_unix_secs: Some(now - age),
-        ..EndpointHealth::default()
+        latency_ms: None,
+        last_seen_unix_secs: now - age,
     };
 
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored(0));
-    assert_eq!(fixture.entry().health.score_permille, 100);
+    assert_eq!(fixture.entry().score_permille, 100);
 
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored(3600));
-    assert_eq!(fixture.entry().health.score_permille, 425);
+    assert_eq!(fixture.entry().score_permille, 425);
 
-    fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored(86_400));
-    assert_eq!(fixture.entry().health.score_permille, 750);
-}
-
-#[test]
-fn a_restored_record_is_never_quarantined() {
-    let fixture = fixture();
-    for _ in 0..3u8 {
-        fixture.fail();
+    for age in [86_400, -86_400] {
+        fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored(age));
+        assert_eq!(fixture.entry().score_permille, 750);
     }
-    assert_eq!(fixture.entry().class, HealthClass::Quarantined);
-
-    fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, fixture.entry().health);
-    assert_ne!(fixture.entry().class, HealthClass::Quarantined);
 }
 
 #[test]
 fn a_restored_record_is_touched_only_once_an_outcome_reaches_it() {
     let fixture = fixture();
-    let stored = EndpointHealth { successes: 4, ..EndpointHealth::default() };
+    let now = fixture.clock.now_secs().expect("a fake clock");
+    let stored =
+        EndpointHealth { score_permille: 750, latency_ms: Some(10), last_seen_unix_secs: now };
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored);
     assert_eq!(fixture.tracker.touched(), Vec::new());
 
@@ -145,5 +96,5 @@ fn a_restored_record_is_touched_only_once_an_outcome_reaches_it() {
     let touched = fixture.tracker.touched();
     let urls: Vec<&str> = touched.iter().map(|record| record.url.as_str()).collect();
     assert_eq!(urls, [ENDPOINT_A]);
-    assert_eq!(touched[0].health, fixture.entry().health);
+    assert_eq!(touched[0].health.score_permille, fixture.entry().score_permille);
 }

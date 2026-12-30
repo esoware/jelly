@@ -18,6 +18,8 @@ pub(crate) struct Scanned {
     pub timestamp_secs: u64,
     pub outputs: Vec<OwnedOutput>,
     pub spends: Vec<SpendingTx>,
+    /// It stands for a node's pool, which can be made up, so what it pays joins no balance.
+    pub is_pool: bool,
 }
 
 pub(crate) struct SpendingTx {
@@ -51,7 +53,11 @@ pub(crate) fn record_block(
     let mut receipts = record_receipts(watched, state, &mut block);
     let mut records = record_spends(watched, state, &block, tip, &mut receipts);
     records.extend(payment_records(watched, &block, tip, &receipts));
-    state.note_block(block.block);
+    // A block read again is behind the ones remembered.
+    let has_noted = state.recent_blocks().any(|known| known.height >= block.block.height);
+    if !block.is_pool && !has_noted {
+        state.note_block(block.block);
+    }
     records
 }
 
@@ -109,10 +115,15 @@ fn record_receipts(watched: &Watched, state: &mut ScanState, block: &mut Scanned
     let mut receipts = Receipts::default();
     for owned in mem::take(&mut block.outputs) {
         let amount = owned.amount();
+        // Every sweep leaves the wallet an empty change output, and anyone can send it one.
+        if amount == 0 || (block.is_pool && state.has_key_image(&owned.key_image())) {
+            continue;
+        }
         let subaddress = owned.subaddress();
         let key = (owned.output().transaction(), subaddress);
         let owned = owned.with_reported_to(watched.address_id_of(subaddress));
-        let received = match state.record_output(owned) {
+        let recorded = if block.is_pool { Recorded::Fresh } else { state.record_output(owned) };
+        let received = match recorded {
             Recorded::Fresh => amount,
             Recorded::Raised { by } => by,
             Recorded::Burnt => {
@@ -191,9 +202,12 @@ fn record_spends(
         let mut spent_piconero = 0;
         let mut funded_by: Option<(Subaddress, u64)> = None;
         for image in &spending.key_images {
-            let Some(position) = state.mark_spent(image, spending.txid, block.block.height) else {
-                continue;
+            let position = if block.is_pool {
+                state.hold(image, spending.txid)
+            } else {
+                state.mark_spent(image, spending.txid, block.block.height)
             };
+            let Some(position) = position else { continue };
             let output = &state.outputs()[position];
             let amount = output.amount();
             spent_piconero += u128::from(amount);
@@ -253,7 +267,7 @@ fn record_spends(
     records
 }
 
-const fn pruned_fee_of(transaction: &Transaction<Pruned>) -> u64 {
+pub(crate) const fn pruned_fee_of(transaction: &Transaction<Pruned>) -> u64 {
     match transaction {
         Transaction::V2 { proofs: Some(proofs), .. } => proofs.base.fee,
         Transaction::V2 { proofs: None, .. } | Transaction::V1 { .. } => 0,
@@ -295,6 +309,23 @@ mod tests {
     }
 
     #[test]
+    fn bug_an_output_worth_nothing_is_no_payment() {
+        let row = WatchedAddressBuilder::new(7, ChainId::Monero, "4AAA").subaddress(0, 0).build();
+        let watched = Watched::from([row].as_slice());
+        let mut state = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
+        let block = Scanned {
+            block: BlockRef { height: 200, hash: [1; 32] },
+            timestamp_secs: 0,
+            outputs: vec![output([0xbb; 32], 1, 0, 0)],
+            spends: Vec::new(),
+            is_pool: false,
+        };
+        let records = record_block(&watched, &mut state, block, 200);
+        assert!(records.is_empty(), "expected no payment of zero in the history, got {records:?}");
+        assert!(state.outputs().is_empty(), "and no coin to offer");
+    }
+
+    #[test]
     fn bug_a_payment_beside_one_to_its_own_subaddress_keeps_what_the_stranger_got() {
         let watched = Watched::from(
             [(7, 0), (8, 1)]
@@ -315,6 +346,7 @@ mod tests {
             timestamp_secs: 0,
             outputs: vec![output(txid, 1, 3_000, 1), output(txid, 2, 1_900, 0)],
             spends: vec![SpendingTx { txid, key_images: vec![FUNDING_IMAGE], fee_piconero: 100 }],
+            is_pool: false,
         };
         let records = record_block(&watched, &mut state, block, 200);
         let total = |direction: TxDirection| -> u128 {

@@ -1,12 +1,21 @@
 import { useSuspenseQueries } from "@tanstack/react-query"
 
+import { ipc } from "@/ipc/client.ts"
 import { appQueries } from "@/query/app.ts"
+import { useIpcMutation } from "@/query/mutation.ts"
+import { Button } from "@/ui/button.tsx"
+import { Icon } from "@/ui/icon.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
 import { DetailList } from "@/widgets/copyable.tsx"
 
 export function AboutView() {
     const [version, dataDir] = useSuspenseQueries({
         queries: [appQueries.version(), appQueries.dataDir()],
+    })
+
+    const openDownloads = useIpcMutation({
+        mutationFn: ipc.openDownloadPage,
+        errorTitle: "Could not open the browser",
     })
 
     return (
@@ -26,8 +35,19 @@ export function AboutView() {
                 />
 
                 <p className="text-caption text-fg-faint">
-                    Jelly stores wallet files and logs here.
+                    Jelly stores wallet files and logs here. It does not check for updates.
                 </p>
+
+                <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                        openDownloads.mutate()
+                    }}
+                >
+                    <Icon name="external" />
+                    Open download page
+                </Button>
             </div>
         </>
     )

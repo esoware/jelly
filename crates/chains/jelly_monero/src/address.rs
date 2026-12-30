@@ -1,20 +1,10 @@
-use jelly_core::{Address, AddressCodec, AddressError, payment_uri};
+use jelly_core::{AddressError, Amount, PaymentRequest, payment_uri};
 use monero_address::{MoneroAddress, Network};
+use monero_wallet::ed25519::Point;
 
 use crate::entry::SPEC;
 use crate::error::MoneroError;
 use crate::params::CHAIN;
-
-pub(crate) const CODEC: &dyn AddressCodec = &MoneroCodec;
-
-#[derive(Debug)]
-struct MoneroCodec;
-
-impl AddressCodec for MoneroCodec {
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        Ok(Address::assume_canonical(CHAIN, parse(value)?.to_string()))
-    }
-}
 
 fn parse(value: &str) -> Result<MoneroAddress, AddressError> {
     let trimmed = value.trim();
@@ -36,20 +26,42 @@ fn parse(value: &str) -> Result<MoneroAddress, AddressError> {
     })
 }
 
+/// Refuses an address whose payments nobody could spend or anybody could read. The library checks
+/// neither.
+fn parse_payable(value: &str) -> Result<MoneroAddress, AddressError> {
+    let address = parse(value)?;
+    let is_payable = has_prime_order(address.spend()) && has_prime_order(address.view());
+    is_payable.then_some(address).ok_or(AddressError::Invalid { chain: CHAIN })
+}
+
+/// Whether a point is neither the identity nor one with torsion, as wallet2 wants of an address's
+/// keys and of a ring's members.
+pub(crate) fn has_prime_order(point: Point) -> bool {
+    point.key_image().is_some()
+}
+
 /// The recipient needs a URI's `tx_payment_id` to match the payment, and Jelly can't
 /// send one.
-pub(crate) fn request_target(value: &str) -> Result<&str, AddressError> {
+fn request_target(value: &str) -> Result<(&str, Option<Amount>), AddressError> {
     let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-        return Ok(value);
+        return Ok((value, None));
     };
-    if uri.target.is_empty() || uri.params().any(|(name, _)| name == "tx_payment_id") {
+    uri.check(CHAIN)?;
+    if uri.target.is_empty() || uri.param("tx_payment_id").is_some() {
         return Err(AddressError::UnsupportedRequest { chain: CHAIN });
     }
-    Ok(uri.target)
+    Ok((uri.target, uri.coins("tx_amount", CHAIN)?))
+}
+
+pub(crate) fn request(value: &str) -> Result<PaymentRequest, AddressError> {
+    let (target, amount) = request_target(value)?;
+    Ok(PaymentRequest::to(parse_payable(target)?.to_string()).of_coin(amount))
 }
 
 pub(crate) fn parse_recipient(value: &str) -> Result<MoneroAddress, MoneroError> {
-    request_target(value).and_then(parse).map_err(MoneroError::Address)
+    request_target(value)
+        .and_then(|(target, _)| parse_payable(target))
+        .map_err(MoneroError::Address)
 }
 
 #[cfg(test)]
@@ -61,6 +73,11 @@ mod tests {
 
     #[derive(Deserialize)]
     struct AddressVectors {
+        accounts: Vec<Account>,
+    }
+
+    #[derive(Deserialize)]
+    struct Account {
         integrated: Integrated,
     }
 
@@ -76,14 +93,15 @@ mod tests {
         let vectors: AddressVectors =
             serde_json::from_str(include_str!("../tests/vectors/subaddresses.json"))
                 .expect("the vector file parses");
-        let integrated = &vectors.integrated;
-        let payment_id: [u8; 8] = hex::decode(&integrated.payment_id)
-            .expect("hex")
-            .try_into()
-            .expect("an eight-byte payment id");
-        let recipient = parse_recipient(&integrated.address).expect("an integrated address");
-        assert_eq!(recipient.payment_id(), Some(payment_id));
-        assert_eq!(recipient.to_string(), integrated.address);
+        for Account { integrated } in &vectors.accounts {
+            let payment_id: [u8; 8] = hex::decode(&integrated.payment_id)
+                .expect("hex")
+                .try_into()
+                .expect("an eight-byte payment id");
+            let recipient = parse_recipient(&integrated.address).expect("an integrated address");
+            assert_eq!(recipient.payment_id(), Some(payment_id));
+            assert_eq!(recipient.to_string(), integrated.address);
+        }
     }
 
     #[test]

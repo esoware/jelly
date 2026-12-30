@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::pending;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -43,12 +44,21 @@ pub fn http_pool(
     clock: Arc<dyn Clock>,
     urls: &[&str],
 ) -> Arc<Pool<HttpEndpoint>> {
-    let http = HttpClient::new(None).expect("a client without a proxy builds");
-    let connector = HttpConnector::new(http, Arc::new(NoIdentity));
     let endpoints = urls
         .iter()
         .map(|url| Endpoint::parse(chain, transport, url).expect("an endpoint url"))
         .collect();
+    http_pool_over(chain, transport, clock, endpoints)
+}
+
+pub fn http_pool_over(
+    chain: ChainId,
+    transport: Transport,
+    clock: Arc<dyn Clock>,
+    endpoints: Vec<Endpoint>,
+) -> Arc<Pool<HttpEndpoint>> {
+    let http = HttpClient::new(None).expect("a client without a proxy builds");
+    let connector = HttpConnector::new(http, Arc::new(NoIdentity));
     let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
     Arc::new(runtime.pool(chain, transport, Arc::new(connector), endpoints))
 }
@@ -72,7 +82,8 @@ struct State {
     queued: Mutex<HashMap<String, VecDeque<WsAnswer>>>,
     fallbacks: Mutex<HashMap<String, WsAnswer>>,
     pushes: broadcast::Sender<String>,
-    hangups: broadcast::Sender<()>,
+    /// True keeps the sockets open without reading them.
+    hangups: broadcast::Sender<bool>,
     calls: Mutex<Vec<WsCall>>,
     sockets_opened: AtomicU64,
     /// The tasks hold the state weakly, so dropping the last handle aborts them.
@@ -121,8 +132,16 @@ impl FakeWs {
         let _ = self.state.pushes.send(line);
     }
 
+    pub fn push_text(&self, text: &str) {
+        let _ = self.state.pushes.send(text.to_owned());
+    }
+
     pub fn hang_up_sockets(&self) {
-        let _ = self.state.hangups.send(());
+        let _ = self.state.hangups.send(false);
+    }
+
+    pub fn stall_sockets(&self) {
+        let _ = self.state.hangups.send(true);
     }
 
     pub fn calls(&self) -> Vec<WsCall> {
@@ -224,7 +243,10 @@ async fn serve(state: Weak<State>, stream: DuplexStream) {
     };
     loop {
         tokio::select! {
-            _ = hangups.recv() => return,
+            is_stall = hangups.recv() => match is_stall {
+                Ok(true) => pending().await,
+                Ok(false) | Err(_) => return,
+            },
             next = socket.next() => {
                 let Some(Ok(message)) = next else { return };
                 let text = match message {
@@ -353,8 +375,8 @@ pub struct LoopbackHttp {
 }
 
 impl LoopbackHttp {
-    pub async fn start(
-        reply: impl Fn(&ServedRequest) -> (&'static str, String) + Send + 'static,
+    pub async fn start<B: Into<Vec<u8>>>(
+        reply: impl Fn(&ServedRequest) -> (&'static str, B) + Send + 'static,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
@@ -376,13 +398,14 @@ impl LoopbackHttp {
                 };
                 let Ok(request) = read.await else { continue };
                 let (status, body) = reply(&request);
+                let body: Vec<u8> = body.into();
                 kept.lock().push(request);
-                let answer = format!(
+                let head = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                     connection: close\r\n\r\n{body}",
+                     connection: close\r\n\r\n",
                     body.len()
                 );
-                if stream.write_all(answer.as_bytes()).await.is_ok() {
+                if stream.write_all(&[head.as_bytes(), body.as_slice()].concat()).await.is_ok() {
                     let _ = stream.shutdown().await;
                 }
             }

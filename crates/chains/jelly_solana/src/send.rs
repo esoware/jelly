@@ -1,5 +1,6 @@
 use jelly_core::{
-    Amount, FeeLevel, FeeQuote, FeeSelection, LevelFee, SendAmount, TxRequest, UnsignedTx,
+    Amount, FeeLevel, FeeQuote, FeeSelection, LevelFee, SendAmount, TxPayload, TxRequest,
+    UnsignedTx,
 };
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
@@ -7,9 +8,11 @@ use solana_pubkey::Pubkey;
 use crate::client::{Balances, SolanaClient};
 use crate::config::{NATIVE, SolanaConfig};
 use crate::error::SolanaError;
-use crate::fee::{self, ComputeUnits, Pricing, UnitCache};
+use crate::fee::{self, ComputeUnits, Pricing};
 use crate::payload::SolanaPayload;
-use crate::rent::{RentCache, RentQuote};
+use crate::pending::BLOCKHASH_BLOCKS;
+use crate::preview::sol_text;
+use crate::rent::RentQuote;
 use crate::route::{Leg, Route};
 use crate::state::States;
 use crate::token::TokenTable;
@@ -50,8 +53,6 @@ pub(crate) struct Inputs<'a> {
     pub(crate) states: &'a States,
     pub(crate) watched: &'a [Watched],
     pub(crate) tokens: &'a TokenTable,
-    pub(crate) rent: &'a RentCache,
-    pub(crate) units: &'a UnitCache,
 }
 
 pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<Plan, SolanaError> {
@@ -65,11 +66,13 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         None => Route::native(payer, recipient),
         Some(token) => Route::token(payer, recipient, token),
     };
+    route.memo = request.comment.clone().filter(|comment| !comment.is_empty());
     let sampled_accounts = route.writable_accounts();
+    let block_height = inputs.states.block_height();
     // Before the balance, so one that a pass settles in between isn't missed.
     let sends = inputs.states.in_flight(address_id);
     let (reads, optional) = tokio::join!(
-        inputs.client.build_reads(&route, inputs.states.block_height(), &sends),
+        inputs.client.build_reads(&route, block_height, &sends),
         inputs.client.optional_reads(&route)
     );
     let reads = reads?;
@@ -89,13 +92,13 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         inputs.client.optional_reads(&route).await
     };
 
-    let account_rent = inputs.rent.quote(0, optional.account_rent_lamports);
-    let token_account_rent = token.filter(|_| route.is_account_creation()).map(|token| {
-        inputs.rent.quote(token.account_bytes(), optional.token_account_rent_lamports)
-    });
+    let account_rent = RentQuote::new(0, optional.account_rent_lamports);
+    let token_account_rent = token
+        .filter(|_| route.is_account_creation())
+        .map(|token| RentQuote::new(token.account_bytes(), optional.token_account_rent_lamports));
 
     let probe = probe_amount(request, route.leg, reads.lamports, reads.available.spendable);
-    let units = compute_units(inputs, &route, probe).await?;
+    let (units, has_failed_simulation) = compute_units(inputs.client, &route, probe).await?;
     let market = FeeLevel::ALL.map(|level| {
         Pricing::sampled(
             &optional.fee_samples,
@@ -120,10 +123,15 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         amount,
         should_send_max: request.amount == SendAmount::Max,
         units,
+        has_failed_simulation,
         pricing,
         market,
         blockhash: reads.blockhash.blockhash,
-        expiry_height: reads.blockhash.last_valid_block_height,
+        // One endpoint's word, and too low a height calls a payment dead that can still land.
+        expiry_height: reads
+            .blockhash
+            .last_valid_block_height
+            .max(block_height.saturating_add(BLOCKHASH_BLOCKS)),
         lamports: reads.lamports,
         available: reads.available,
         account_rent,
@@ -152,7 +160,7 @@ fn send_max_amount(
 }
 
 fn sender(inputs: &Inputs<'_>, address_id: i64) -> Result<Pubkey, SolanaError> {
-    inputs.states.ensure_readable()?;
+    inputs.states.sends.ensure_readable().map_err(SolanaError::Cursor)?;
     inputs
         .watched
         .iter()
@@ -161,35 +169,20 @@ fn sender(inputs: &Inputs<'_>, address_id: i64) -> Result<Pubkey, SolanaError> {
         .ok_or(SolanaError::NotWatched { address_id })
 }
 
+/// With whether the test run failed. The review only warns of it, since the node may not have seen
+/// money that just arrived.
 async fn compute_units(
-    inputs: &Inputs<'_>,
+    client: &SolanaClient,
     route: &Route,
     probe: u64,
-) -> Result<ComputeUnits, SolanaError> {
-    let shape = route.shape();
-    if let Some(cached) = inputs.units.get(shape) {
-        return Ok(cached);
-    }
-    let compiled = ComputeUnits::compiled(shape);
+) -> Result<(ComputeUnits, bool), SolanaError> {
+    let compiled = ComputeUnits::compiled(route.shape(), route.memo.as_deref());
     // The simulation replaces the blockhash, so the probe carries none.
-    let message = route.compile(probe, compiled, 0, Hash::default());
-    match inputs
-        .client
-        .simulate(&message)
-        .await
-        .and_then(|consumed| consumed.map(ComputeUnits::measured).transpose())
-    {
-        Ok(Some(measured)) => {
-            inputs.units.put(shape, measured);
-            Ok(measured)
-        }
-        Ok(None) => {
-            tracing::debug!(
-                target: TARGET,
-                "the simulation failed or reported no units; the compiled limit is used"
-            );
-            Ok(compiled)
-        }
+    let message = route.compile(probe, ComputeUnits::MAX, 0, Hash::default());
+    match client.simulate(&message).await {
+        Ok(None) => Ok((compiled, true)),
+        Ok(Some(0)) => Ok((compiled, false)),
+        Ok(Some(consumed)) => Ok((ComputeUnits::measured(consumed).unwrap_or(compiled), false)),
         Err(refused @ SolanaError::PayerNotAWallet) => Err(refused),
         Err(error) => {
             tracing::warn!(
@@ -198,13 +191,12 @@ async fn compute_units(
                 "a compute unit measurement failed; the compiled limit is used and the \
                  preview says so"
             );
-            Ok(compiled)
+            Ok((compiled, false))
         }
     }
 }
 
-/// A simulation that overdraws an account or leaves one below the rent minimum fails and loses
-/// the measurement.
+/// The amount of the payment, so that a failure is about the payment.
 ///
 /// Pending sends haven't landed in it, so a native send-max is simulated at the whole balance.
 fn probe_amount(request: &TxRequest, leg: Leg, lamports: u64, spendable: u64) -> u64 {
@@ -213,7 +205,7 @@ fn probe_amount(request: &TxRequest, leg: Leg, lamports: u64, spendable: u64) ->
             u64::try_from(value.base_units()).unwrap_or(u64::MAX).min(spendable)
         }
         (SendAmount::Max, Leg::Native) => lamports.saturating_sub(fee::LAMPORTS_PER_SIGNATURE),
-        (SendAmount::Max, Leg::Token { .. }) => 1,
+        (SendAmount::Max, Leg::Token { .. }) => spendable,
     };
     wanted.max(1)
 }
@@ -224,6 +216,7 @@ pub(crate) struct Plan {
     pub(crate) amount: u64,
     pub(crate) should_send_max: bool,
     pub(crate) units: ComputeUnits,
+    pub(crate) has_failed_simulation: bool,
     pub(crate) pricing: Pricing,
     /// In [`FeeLevel::ALL`] order.
     pub(crate) market: [Pricing; 3],
@@ -253,9 +246,11 @@ impl Plan {
             .into_iter()
             .zip(self.market)
             .map(|(level, pricing)| {
-                pricing
-                    .fee(self.units)
-                    .map(|lamports| LevelFee { level, fee: Amount::from(lamports) })
+                pricing.fee(self.units).map(|lamports| LevelFee {
+                    level,
+                    fee: Amount::from(lamports),
+                    target_blocks: None,
+                })
             })
             .collect::<Result<_, _>>()?;
         Ok(FeeQuote {
@@ -285,6 +280,29 @@ impl Plan {
         Ok(total)
     }
 
+    /// Why the network would refuse what the transfer leaves in either account.
+    pub(crate) fn rent_shortfall(&self, remainder: u64) -> Option<String> {
+        let minimum = self.account_rent.lamports();
+        let is_new_account =
+            matches!(self.route.leg, Leg::Native) && !self.route.has_destination_account;
+        // An account that is below it already may go on to spend.
+        if remainder > 0 && remainder < minimum && self.lamports >= minimum {
+            Some(format!(
+                "This leaves {}, below the {} rent minimum. The network will reject this transfer.",
+                sol_text(remainder),
+                sol_text(minimum)
+            ))
+        } else if is_new_account && self.amount < minimum {
+            Some(format!(
+                "The recipient needs a new account. The network will reject {} because it is below the {} rent minimum.",
+                sol_text(self.amount),
+                sol_text(minimum)
+            ))
+        } else {
+            None
+        }
+    }
+
     /// The same payment at the same fee, in other bytes.
     fn vary(&mut self) -> Result<(), SolanaError> {
         let priority_fee = self.priority_fee()?;
@@ -300,14 +318,15 @@ impl Plan {
             self.pricing.micro_lamports_per_unit,
             self.blockhash,
         );
-        SolanaPayload::new(
+        SolanaPayload {
+            message_bytes: message.serialize(),
             message,
-            self.route.payer,
-            self.expiry_height,
-            self.route.leg.asset(),
-            self.amount,
-            self.route.recipient.to_string(),
-        )
+            payer: self.route.payer,
+            expiry_height: self.expiry_height,
+            asset: self.route.leg.asset(),
+            amount: self.amount,
+            recipient: self.route.recipient.to_string(),
+        }
     }
 }
 
@@ -326,22 +345,29 @@ fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
         }
     }
     let needed = plan.lamports_out()?;
-    plan.available.lamports.checked_sub(needed).ok_or_else(|| SolanaError::InsufficientFunds {
-        asset: NATIVE,
-        needed: Amount::from(needed),
-        available: Amount::from(plan.available.lamports),
-    })
+    let remainder = plan.available.lamports.checked_sub(needed).ok_or_else(|| {
+        SolanaError::InsufficientFunds {
+            asset: NATIVE,
+            needed: Amount::from(needed),
+            available: Amount::from(plan.available.lamports),
+        }
+    })?;
+    match plan.rent_shortfall(remainder) {
+        Some(refusal) if !plan.account_rent.is_ceiling() => Err(SolanaError::Invalid(refusal)),
+        _ => Ok(remainder),
+    }
 }
 
 pub(crate) fn build(mut plan: Plan, states: &States) -> Result<UnsignedTx, SolanaError> {
     let remainder = check_affordable(&plan)?;
     let mut payload = plan.payload();
-    while !states.claim_message(payload.message_bytes(), plan.expiry_height) {
+    while !states.claim_message(&payload.message_bytes, plan.expiry_height) {
         plan.vary()?;
         payload = plan.payload();
     }
-    sign::check_size(sign::signed_size(payload.message_bytes().len()))?;
-    Ok(UnsignedTx { preview: preview::of(&plan, &payload, remainder)?, payload: payload.encode() })
+    sign::check_size(sign::signed_size(payload.message_bytes.len()))?;
+    let preview = preview::of(&plan, &payload, remainder)?;
+    Ok(UnsignedTx { preview, payload: TxPayload::new(payload), replaces: None })
 }
 
 #[cfg(test)]

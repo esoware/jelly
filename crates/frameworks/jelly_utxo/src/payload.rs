@@ -1,26 +1,11 @@
-use std::collections::BTreeMap;
-
-use bitcoin::hashes::Hash as _;
-use bitcoin::psbt::raw::ProprietaryKey;
-use bitcoin::psbt::{Input as PsbtInput, Psbt};
 use bitcoin::{OutPoint, Transaction, TxOut, Txid, Weight};
 use jelly_core::Amount;
 
 use crate::error::UtxoError;
+use crate::params::UtxoParams;
 use crate::script::SpendableScript;
-use crate::utxo::{Utxo, sum, to_u64, tx_out, value_of};
-use crate::weight;
-
-const PREFIX: &[u8] = b"jelly";
-
-/// A source's field is keyed by its position as a big-endian `u32`, so the fields sort in
-/// position order.
-const FIELD_SOURCE: u8 = 0;
-const FIELD_TO: u8 = 1;
-const FIELD_DONATED: u8 = 3;
-const FIELD_REPLACES: u8 = 4;
-const FIELD_REDUCED_PAYMENT: u8 = 5;
-const FIELD_PAYS_FOR: u8 = 6;
+use crate::utxo::{Utxo, sum, tx_out, value_of};
+use crate::{fee, weight};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaymentReduction {
@@ -32,10 +17,12 @@ pub(crate) struct PaymentReduction {
 pub(crate) struct Replaced {
     pub(crate) txid: Txid,
     pub(crate) reduced_payment: Option<PaymentReduction>,
+    /// Nobody gets paid in its place.
+    pub(crate) is_canceled: bool,
+    /// The part of the fee that is for the slower transactions it waits on.
+    pub(crate) lift: Amount,
 }
 
-/// The fee, weight, script kinds, and inputs are read back off the PSBT rather than
-/// recorded, so a payload can't disagree with itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Intent {
     /// Change goes to the first.
@@ -62,13 +49,9 @@ impl SpentOutput {
     }
 }
 
-/// Every input uses `witness_utxo`, legacy ones included.
-///
-/// That's safe only because sync checked values against the funding transactions and the payload
-/// never leaves the process. A hardware signer would need the full parent transactions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct UtxoPayload {
-    psbt: Psbt,
+    tx: Transaction,
     intent: Intent,
     inputs: Vec<SpentOutput>,
     fee: Amount,
@@ -76,35 +59,47 @@ pub(crate) struct UtxoPayload {
 }
 
 impl UtxoPayload {
-    /// `inputs` must be the coins the transaction spends, in input order.
+    /// The only way from a plan to a payload, so no plan can skip the limits on weight and fee.
+    ///
+    /// `coins` must be the coins the transaction spends, in input order.
     pub(crate) fn assemble(
+        params: &UtxoParams,
         tx: Transaction,
-        inputs: &[Utxo],
-        intent: &Intent,
+        coins: &[Utxo],
+        intent: Intent,
     ) -> Result<Self, UtxoError> {
-        let mut psbt = Psbt::from_unsigned_tx(tx)
-            .map_err(|_| UtxoError::payload("the transaction is already signed"))?;
-        psbt.inputs = inputs
+        let inputs = coins
             .iter()
-            .map(|coin| PsbtInput { witness_utxo: Some(coin.tx_out()), ..PsbtInput::default() })
+            .map(|coin| SpentOutput {
+                outpoint: coin.outpoint(),
+                value: coin.value(),
+                script: coin.script().clone(),
+            })
             .collect();
-        psbt.proprietary = stamp(intent)?;
-        Self::from_psbt(psbt)
+        let payload = Self::over(tx, inputs, intent)?;
+        weight::check_standard_weight(payload.weight, coins.len())?;
+        fee::check_fee_ceiling(params, payload.fee)?;
+        Ok(payload)
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, UtxoError> {
-        let psbt =
-            Psbt::deserialize(bytes).map_err(|_| UtxoError::payload("the psbt does not parse"))?;
-        Self::from_psbt(psbt)
-    }
-
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        self.psbt.serialize()
+    fn over(tx: Transaction, inputs: Vec<SpentOutput>, intent: Intent) -> Result<Self, UtxoError> {
+        let spent = sum(inputs.iter().map(|input| input.value));
+        let paid = sum(tx.output.iter().map(value_of));
+        let fee = spent
+            .checked_sub(paid)
+            .ok_or_else(|| UtxoError::payload("it spends more than its inputs hold"))?;
+        let weight = weight::predict_weight(
+            inputs.iter().map(|input| input.script.kind()),
+            tx.output.iter().map(|txout| txout.script_pubkey.as_script()),
+        );
+        Ok(Self { tx, intent, inputs, fee, weight })
     }
 
     #[cfg(test)]
-    pub(crate) const fn psbt(&self) -> &Psbt {
-        &self.psbt
+    pub(crate) fn altered(&self, change: impl FnOnce(&mut Transaction)) -> Result<Self, UtxoError> {
+        let mut tx = self.tx.clone();
+        change(&mut tx);
+        Self::over(tx, self.inputs.clone(), self.intent.clone())
     }
 
     pub(crate) const fn intent(&self) -> &Intent {
@@ -112,11 +107,11 @@ impl UtxoPayload {
     }
 
     pub(crate) const fn unsigned_tx(&self) -> &Transaction {
-        &self.psbt.unsigned_tx
+        &self.tx
     }
 
     pub(crate) fn unsigned_txid(&self) -> Txid {
-        self.psbt.unsigned_tx.compute_txid()
+        self.tx.compute_txid()
     }
 
     pub(crate) fn inputs(&self) -> &[SpentOutput] {
@@ -138,143 +133,6 @@ impl UtxoPayload {
     pub(crate) const fn predicted_weight(&self) -> Weight {
         self.weight
     }
-
-    fn from_psbt(psbt: Psbt) -> Result<Self, UtxoError> {
-        if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
-            return Err(UtxoError::payload("the psbt has the wrong number of input maps"));
-        }
-        let mut inputs = Vec::with_capacity(psbt.inputs.len());
-        for (index, (txin, map)) in psbt.unsigned_tx.input.iter().zip(&psbt.inputs).enumerate() {
-            let txout = map.witness_utxo.as_ref().ok_or(UtxoError::MissingPrevout { index })?;
-            let script = SpendableScript::new(txout.script_pubkey.clone())?;
-            inputs.push(SpentOutput {
-                outpoint: txin.previous_output,
-                value: value_of(txout),
-                script,
-            });
-        }
-
-        let spent = sum(inputs.iter().map(|input| input.value));
-        let paid = sum(psbt.unsigned_tx.output.iter().map(value_of));
-        let fee = spent
-            .checked_sub(paid)
-            .ok_or_else(|| UtxoError::payload("it spends more than its inputs hold"))?;
-
-        let weight = weight::predict_weight(
-            inputs.iter().map(|input| input.script.kind()),
-            psbt.unsigned_tx.output.iter().map(|txout| txout.script_pubkey.as_script()),
-        );
-
-        let intent = read_intent(&psbt)?;
-        Ok(Self { psbt, intent, inputs, fee, weight })
-    }
-}
-
-fn key(subtype: u8) -> ProprietaryKey {
-    ProprietaryKey { prefix: PREFIX.to_vec(), subtype, key: Vec::new() }
-}
-
-fn source_key(position: u32) -> ProprietaryKey {
-    ProprietaryKey {
-        prefix: PREFIX.to_vec(),
-        subtype: FIELD_SOURCE,
-        key: position.to_be_bytes().to_vec(),
-    }
-}
-
-fn stamp(intent: &Intent) -> Result<BTreeMap<ProprietaryKey, Vec<u8>>, UtxoError> {
-    let mut fields = BTreeMap::new();
-    for (position, source) in (0u32..).zip(&intent.sources) {
-        fields.insert(source_key(position), source.clone().into_bytes());
-    }
-    fields.insert(key(FIELD_TO), intent.to.clone().into_bytes());
-    if !intent.donated.is_zero() {
-        fields.insert(key(FIELD_DONATED), to_u64(intent.donated)?.to_le_bytes().to_vec());
-    }
-    if let Some(replaced) = intent.replaces {
-        fields.insert(key(FIELD_REPLACES), replaced.txid.to_byte_array().to_vec());
-        if let Some(reduction) = replaced.reduced_payment {
-            let mut bytes = Vec::with_capacity(16);
-            bytes.extend_from_slice(&to_u64(reduction.from)?.to_le_bytes());
-            bytes.extend_from_slice(&to_u64(reduction.to)?.to_le_bytes());
-            fields.insert(key(FIELD_REDUCED_PAYMENT), bytes);
-        }
-    }
-    if let Some(parent) = intent.pays_for {
-        fields.insert(key(FIELD_PAYS_FOR), parent.to_byte_array().to_vec());
-    }
-    Ok(fields)
-}
-
-fn read_intent(psbt: &Psbt) -> Result<Intent, UtxoError> {
-    let sources = sources(psbt)?;
-    let to = psbt
-        .proprietary
-        .get(&key(FIELD_TO))
-        .and_then(|bytes| String::from_utf8(bytes.clone()).ok())
-        .ok_or_else(|| UtxoError::payload("the recipient"))?;
-    let donated = psbt
-        .proprietary
-        .get(&key(FIELD_DONATED))
-        .map(|bytes| amount(bytes))
-        .transpose()?
-        .unwrap_or(Amount::ZERO);
-    let replaces = match psbt.proprietary.get(&key(FIELD_REPLACES)) {
-        None => None,
-        Some(bytes) => {
-            let raw: [u8; 32] = bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| UtxoError::payload("the replaced transaction id is not 32 bytes"))?;
-            let reduced_payment = match psbt.proprietary.get(&key(FIELD_REDUCED_PAYMENT)) {
-                None => None,
-                Some(bytes) => {
-                    let (before, after) = bytes.split_at_checked(8).ok_or_else(|| {
-                        UtxoError::payload("the payment reduction is not two amounts")
-                    })?;
-                    Some(PaymentReduction { from: amount(before)?, to: amount(after)? })
-                }
-            };
-            Some(Replaced { txid: Txid::from_byte_array(raw), reduced_payment })
-        }
-    };
-    let pays_for = psbt
-        .proprietary
-        .get(&key(FIELD_PAYS_FOR))
-        .map(|bytes| {
-            <[u8; 32]>::try_from(bytes.as_slice())
-                .map(Txid::from_byte_array)
-                .map_err(|_| UtxoError::payload("the parent transaction id is not 32 bytes"))
-        })
-        .transpose()?;
-    Ok(Intent { sources, to, donated, replaces, pays_for })
-}
-
-fn sources(psbt: &Psbt) -> Result<Vec<String>, UtxoError> {
-    let mut sources = Vec::new();
-    for (position, (field, value)) in (0u32..).zip(
-        psbt.proprietary
-            .iter()
-            .filter(|(field, _)| field.prefix == PREFIX && field.subtype == FIELD_SOURCE),
-    ) {
-        let expected = source_key(position);
-        if *field != expected {
-            return Err(UtxoError::payload("the sending addresses are out of order"));
-        }
-        let source = String::from_utf8(value.clone())
-            .map_err(|_| UtxoError::payload("the sending address"))?;
-        sources.push(source);
-    }
-    if sources.is_empty() {
-        return Err(UtxoError::payload("the sending address"));
-    }
-    Ok(sources)
-}
-
-fn amount(bytes: &[u8]) -> Result<Amount, UtxoError> {
-    let raw: [u8; 8] =
-        bytes.try_into().map_err(|_| UtxoError::payload("an amount field is not eight bytes"))?;
-    Ok(Amount::from(u64::from_le_bytes(raw)))
 }
 
 #[cfg(test)]
@@ -284,69 +142,21 @@ mod tests {
     use crate::test_util::units;
 
     #[test]
-    fn a_payload_round_trips_as_a_psbt() {
+    fn a_payload_states_the_fee_and_weight_of_its_transaction() {
         let scene = bitcoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
-        let bytes = built.payload.encode();
-
-        let raw = Psbt::deserialize(&bytes).unwrap();
-        assert_eq!(raw.unsigned_tx, *built.payload.unsigned_tx());
-        assert_eq!(raw.inputs.len(), raw.unsigned_tx.input.len());
-        assert!(raw.inputs.iter().all(|input| input.witness_utxo.is_some()));
-        assert_eq!(raw.proprietary.len(), 2, "the source and to; nothing was donated");
-
-        let back = UtxoPayload::decode(&bytes).unwrap();
-        assert_eq!(back, built.payload);
-        assert_eq!(back.intent().sources, [scene.ours.address()]);
-        assert_eq!(back.intent().to, scene.theirs.address());
-        assert_eq!(back.fee(), units(141));
-        assert_eq!(back.predicted_weight(), Weight::from_wu(562));
-        assert_eq!(back.encode(), bytes, "the encoding is canonical");
-    }
-
-    #[test]
-    fn a_payload_that_is_not_a_psbt_is_refused_rather_than_signed() {
-        assert!(matches!(UtxoPayload::decode(b""), Err(UtxoError::Payload { .. })));
-        assert!(matches!(UtxoPayload::decode(b"not a psbt"), Err(UtxoError::Payload { .. })));
-    }
-
-    #[test]
-    fn a_psbt_with_no_intent_is_not_a_payload() {
-        let scene = bitcoin_scene();
-        let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
-        let mut stripped = built.payload.psbt().clone();
-        stripped.proprietary.clear();
-        assert!(matches!(
-            UtxoPayload::decode(&stripped.serialize()),
-            Err(UtxoError::Payload { .. })
-        ));
-    }
-
-    #[test]
-    fn a_payload_missing_a_previous_output_is_refused() {
-        let scene = bitcoin_scene();
-        let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
-        let mut blinded = built.payload.psbt().clone();
-        for input in &mut blinded.inputs {
-            input.witness_utxo = None;
-        }
-        assert!(matches!(
-            UtxoPayload::decode(&blinded.serialize()),
-            Err(UtxoError::MissingPrevout { index: 0 })
-        ));
+        assert_eq!(built.payload.intent().sources, [scene.ours.address()]);
+        assert_eq!(built.payload.intent().to, scene.theirs.address());
+        assert_eq!(built.payload.fee(), units(141));
+        assert_eq!(built.payload.predicted_weight(), Weight::from_wu(562));
     }
 
     #[test]
     fn a_payload_that_spends_more_than_it_holds_is_refused() {
         let scene = bitcoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
-        let mut inflated = built.payload.psbt().clone();
-        for output in &mut inflated.unsigned_tx.output {
-            output.value = bitcoin::Amount::from_sat(1_000_000);
-        }
-        assert!(matches!(
-            UtxoPayload::decode(&inflated.serialize()),
-            Err(UtxoError::Payload { .. })
-        ));
+        let inflated =
+            built.payload.altered(|tx| tx.output[0].value = bitcoin::Amount::from_sat(1_000_000));
+        assert!(matches!(inflated, Err(UtxoError::Payload { .. })), "{inflated:?}");
     }
 }

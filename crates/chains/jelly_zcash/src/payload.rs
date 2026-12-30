@@ -1,27 +1,12 @@
-use std::collections::BTreeSet;
-
-use jelly_core::TxPayload;
+use jelly_core::UnsignedTx;
 use serde::{Deserialize, Serialize};
-use zcash_primitives::transaction::TxVersion;
-use zcash_protocol::{
-    TxId,
-    consensus::{
-        BLOSSOM_DEFAULT_TX_EXPIRY_DELTA, BlockHeight, BranchId, MAIN_NETWORK, NetworkUpgrade,
-        Parameters as _,
-    },
-    value::Zatoshis,
-};
+use zcash_protocol::{TxId, consensus::BranchId, value::Zatoshis};
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
-use crate::address::{is_key_address, script};
-use crate::config::{DUST_ZAT, MAX_INPUTS, branch_at, expiry_at};
-use crate::entry::ENTRY;
+use crate::address::script;
+use crate::config::branch_at;
 use crate::error::ZcashError;
-use crate::fee::{conventional_fee, max_fee_multiple};
-use crate::zat::{add, zatoshis};
-
-pub(crate) const INVALID_PAYMENT: ZcashError =
-    ZcashError::Invalid("The Zcash payment is not valid. Build it again.");
+use crate::zat::zatoshis;
 
 /// Stored inside `Payment`, so field names are a disk format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,8 +32,8 @@ impl Utxo {
     }
 }
 
-/// Stored in the `UnsignedTx` payload and the `zcash.sends` reservation, so field names
-/// are a disk format. `sources` keep the request's order, and change goes to the first.
+/// Stored in the `zcash.sends` reservation, so field names are a disk format. `sources` keep the
+/// request's order, and change goes to the first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Payment {
@@ -62,15 +47,14 @@ pub(crate) struct Payment {
     pub(crate) fee_zat: u64,
     /// Change too small to keep, which `fee_zat` includes.
     pub(crate) dropped_change_zat: u64,
+    /// What the review says that a payment of the maximum leaves in the wallet.
+    #[serde(skip)]
+    pub(crate) left_out: Vec<String>,
 }
 
 impl Payment {
-    fn has_current_expiry(&self) -> bool {
-        expiry_at(self.target_height).ok() == Some(self.expiry_height)
-    }
-
     pub(crate) fn branch(&self) -> BranchId {
-        if self.has_current_expiry() { branch_at(self.target_height) } else { BranchId::Nu6_3 }
+        branch_at(self.target_height)
     }
 
     pub(crate) fn change_address(&self) -> &str {
@@ -85,95 +69,8 @@ impl Payment {
         outputs
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ZcashError> {
-        if !self.has_current_expiry() {
-            return Err(INVALID_PAYMENT);
-        }
-        self.validate_stored()
-    }
-
-    pub(crate) fn validate_stored(&self) -> Result<(), ZcashError> {
-        // v0.1.0 to v0.3.0 knew no upgrade after NU6.3, so what they built is signed for it and
-        // expires 40 blocks on, even past the start of NU7.
-        let has_older_expiry = MAIN_NETWORK
-            .is_nu_active(NetworkUpgrade::Nu6_3, BlockHeight::from_u32(self.target_height))
-            && self.expiry_height.checked_sub(self.target_height)
-                == Some(BLOSSOM_DEFAULT_TX_EXPIRY_DELTA);
-        let is_canonical = |address: &str| {
-            ENTRY.validate_address(address).is_ok_and(|checked| checked.value() == address)
-        };
-        let addresses: BTreeSet<&str> =
-            self.sources.iter().map(|source| source.address.as_str()).collect();
-        let address_ids: BTreeSet<i64> =
-            self.sources.iter().map(|source| source.address_id).collect();
-        if self.sources.is_empty()
-            || addresses.len() != self.sources.len()
-            || address_ids.len() != self.sources.len()
-            || self.inputs.is_empty()
-            || self.inputs.len() > MAX_INPUTS
-            || !TxVersion::V5.valid_in_branch(self.branch())
-            || !(self.has_current_expiry() || has_older_expiry)
-            || self.amount_zat < DUST_ZAT
-            || (self.change_zat != 0 && self.change_zat < DUST_ZAT)
-            || !self
-                .sources
-                .iter()
-                .all(|source| is_key_address(&source.address) && is_canonical(&source.address))
-            || !is_canonical(&self.to)
-        {
-            return Err(INVALID_PAYMENT);
-        }
-        let mut outpoints = BTreeSet::new();
-        let mut spenders = BTreeSet::new();
-        let mut total_zat = 0;
-        for coin in &self.inputs {
-            if hash_bytes(&coin.txid).is_err()
-                || !outpoints.insert((&coin.txid, coin.index))
-                || coin.value_zat == 0
-                || !addresses.contains(coin.address.as_str())
-            {
-                return Err(INVALID_PAYMENT);
-            }
-            spenders.insert(coin.address.as_str());
-            total_zat = add(total_zat, coin.value_zat).map_err(|_| INVALID_PAYMENT)?;
-        }
-        let change_address = self.change_address();
-        let is_moved = |address: &str| {
-            spenders.contains(address) || (self.change_zat > 0 && address == change_address)
-        };
-        if !addresses.iter().all(|address| is_moved(address)) {
-            return Err(INVALID_PAYMENT);
-        }
-        let recipient = script(&self.to);
-        let change = script(change_address);
-        let plain_zat = conventional_fee(self.target_height, &self.inputs, &[&recipient])?;
-        let with_change_zat =
-            conventional_fee(self.target_height, &self.inputs, &[&recipient, &change])?;
-        let spent_zat = add(self.amount_zat, self.change_zat)
-            .and_then(|sum_zat| add(sum_zat, self.fee_zat))
-            .map_err(|_| INVALID_PAYMENT)?;
-        let paid_zat = self.fee_zat.checked_sub(self.dropped_change_zat).ok_or(INVALID_PAYMENT)?;
-        let maximum_zat = with_change_zat * max_fee_multiple(self.target_height);
-        let is_fee_valid = if self.change_zat > 0 {
-            self.dropped_change_zat == 0 && paid_zat >= with_change_zat && paid_zat <= maximum_zat
-        } else {
-            self.dropped_change_zat < DUST_ZAT && paid_zat >= plain_zat && paid_zat <= maximum_zat
-        };
-        if spent_zat != total_zat || !is_fee_valid {
-            return Err(INVALID_PAYMENT);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn encode(&self) -> TxPayload {
-        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payment serializes"))
-    }
-
-    pub(crate) fn decode(payload: &TxPayload) -> Result<Self, ZcashError> {
-        let payment: Self =
-            serde_json::from_slice(payload.as_bytes()).map_err(|_| INVALID_PAYMENT)?;
-        payment.validate()?;
-        Ok(payment)
+    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, ZcashError> {
+        tx.payload.read().ok_or(ZcashError::Internal("not a Zcash payment"))
     }
 }
 
@@ -189,48 +86,4 @@ pub(crate) fn hash_bytes(hash: &str) -> Result<[u8; 32], ZcashError> {
     hex::decode_to_slice(hash, &mut bytes).map_err(|_| ZcashError::Protocol)?;
     bytes.reverse();
     Ok(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fixtures::{OWNER, RECIPIENT};
-
-    #[test]
-    fn only_a_stored_send_can_have_the_expiry_older_releases_gave_it_around_nu7() {
-        // NU6.3 starts at 3428143 and NU7 at 3543405.
-        for (target_height, expiry_blocks, is_valid, is_valid_stored) in [
-            (3_428_142, 0, true, true),
-            (3_428_142, 40, false, false),
-            (3_543_364, 40, true, true),
-            (3_543_365, 39, true, true),
-            (3_543_365, 40, false, true),
-            (3_543_365, 41, false, false),
-            (3_543_405, 120, true, true),
-            (3_543_405, 40, false, true),
-            (3_543_405, 41, false, false),
-        ] {
-            let payment = Payment {
-                sources: vec![Source { address_id: 1, address: OWNER.to_owned() }],
-                to: RECIPIENT.to_owned(),
-                target_height,
-                expiry_height: target_height + expiry_blocks,
-                inputs: vec![Utxo {
-                    txid: "11".repeat(32),
-                    index: 0,
-                    value_zat: 100_000,
-                    address: OWNER.to_owned(),
-                }],
-                amount_zat: 90_000,
-                change_zat: 0,
-                fee_zat: 10_000,
-                dropped_change_zat: 0,
-            };
-            assert_eq!(
-                (payment.validate().is_ok(), payment.validate_stored().is_ok()),
-                (is_valid, is_valid_stored),
-                "{expiry_blocks} blocks from height {target_height}"
-            );
-        }
-    }
 }

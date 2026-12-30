@@ -104,20 +104,21 @@ impl From<VaultError> for CoreError {
             VaultError::AlreadyExists(_) | VaultError::KeychainOccupied => {
                 Self::AlreadyExists { entity: "vault" }
             }
+            error @ VaultError::KeychainMissing => Self::MasterKeyMissing(Box::new(error)),
+            error @ VaultError::FileNotFound(_) => Self::VaultMissing(Box::new(error)),
+            error @ (VaultError::UnsupportedVersion { .. }
+            | VaultError::UnsupportedPayloadVersion { .. }) => Self::VaultTooNew(Box::new(error)),
+            error @ (VaultError::Malformed(_)
+            | VaultError::Corrupt { .. }
+            | VaultError::WeakKdfParams { .. }
+            | VaultError::KdfParams(_)) => Self::VaultUnreadable(Box::new(error)),
+            error @ VaultError::Io { .. } => Self::storage("the vault file", error),
             error @ (VaultError::Keychain(_)
             | VaultError::KeychainUnavailable
-            | VaultError::KeychainMissing
             | VaultError::KeychainMalformed) => Self::keychain("the vault keychain entry", error),
-            error @ (VaultError::FileNotFound(_)
-            | VaultError::Malformed(_)
-            | VaultError::Corrupt { .. }
-            | VaultError::UnsupportedVersion { .. }
-            | VaultError::UnsupportedPayloadVersion { .. }
-            | VaultError::WeakKdfParams { .. }
-            | VaultError::KdfParams(_)
-            | VaultError::Io { .. }
-            | VaultError::Entropy(_)
-            | VaultError::Internal { .. }) => Self::internal("the vault file", error),
+            error @ (VaultError::Entropy(_) | VaultError::Internal { .. }) => {
+                Self::internal("the vault file", error)
+            }
         }
     }
 }

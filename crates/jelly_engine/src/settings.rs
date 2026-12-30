@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jelly_core::{
-    AssetId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token, wire_enum,
+    AssetId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token, TokenId,
+    wire_enum,
 };
 use jelly_vault::replace_file;
 use serde::{Deserialize, Serialize, Serializer};
@@ -60,6 +61,8 @@ pub struct AppSettings {
     pub fiat_currency: FiatCurrency,
     /// Amounts are entered in units while the price feed is off, whatever this says.
     pub amount_entry: AmountEntry,
+    /// Can name a wallet that is deleted by now.
+    pub last_wallet_id: Option<i64>,
 }
 
 impl From<&StoredSettings> for AppSettings {
@@ -76,6 +79,7 @@ impl From<&StoredSettings> for AppSettings {
             shown_tokens: stored.shown_tokens.iter().copied().collect(),
             fiat_currency: stored.fiat_currency,
             amount_entry: stored.amount_entry,
+            last_wallet_id: stored.last_wallet_id,
         }
     }
 }
@@ -96,6 +100,7 @@ pub(crate) struct StoredSettings {
     shown_tokens: BTreeSet<Token>,
     fiat_currency: FiatCurrency,
     amount_entry: AmountEntry,
+    pub(crate) last_wallet_id: Option<i64>,
 }
 
 fn serialize_api_key<'a, S: Serializer>(
@@ -122,6 +127,7 @@ impl Default for StoredSettings {
             shown_tokens: BTreeSet::new(),
             fiat_currency: FiatCurrency::Usd,
             amount_entry: AmountEntry::Fiat,
+            last_wallet_id: None,
         }
     }
 }
@@ -166,7 +172,7 @@ pub(crate) struct Settings {
 impl Settings {
     pub(crate) fn load(data_dir: &Path) -> Result<Self, StartupError> {
         let path = data_dir.join(SETTINGS_FILE);
-        let settings = match fs::read(&path) {
+        let mut settings: StoredSettings = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&Zeroizing::new(bytes))
                 .map_err(|source| StartupError::SettingsInvalid { source: Box::new(source) })?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -182,6 +188,13 @@ impl Settings {
                 });
             }
         };
+        // Jelly may list a token by now that the user added.
+        let listed = |token: &Token| TokenId::at(token.chain(), token.contract());
+        settings.shown_tokens = settings
+            .shown_tokens
+            .iter()
+            .map(|token| listed(token).map_or(*token, Token::Listed))
+            .collect();
         Ok(Self { path, current: RwLock::new(settings) })
     }
 
@@ -281,7 +294,7 @@ fn auto_lock_duration(minutes: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, CustomToken, TokenId};
+    use jelly_core::{ChainId, CustomToken};
 
     use super::*;
 
@@ -439,5 +452,19 @@ mod tests {
             matches!(loaded, Err(StartupError::Failed { context: "reading the settings", .. })),
             "{loaded:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bug_a_shown_token_the_user_added_stays_shown_once_jelly_lists_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut stored = StoredSettings::default();
+        let contract = TokenId::UsdtTrc20.contract();
+        let custom = CustomToken::new(ChainId::Tron, contract, 6).unwrap();
+        stored.show_asset(AssetId::Token(custom.into()));
+        let saved = serde_json::to_vec(&stored).unwrap();
+        fs::write(directory.path().join(SETTINGS_FILE), saved).unwrap();
+        let settings = Settings::load(directory.path()).unwrap();
+        let shown = settings.read(|stored| stored.shown_tokens.clone()).await;
+        assert_eq!(shown, BTreeSet::from([Token::Listed(TokenId::UsdtTrc20)]));
     }
 }

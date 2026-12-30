@@ -55,18 +55,18 @@ impl LockState {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Moment {
+pub(crate) struct Moment {
     elapsed_millis: u64,
     unix_millis: Option<u64>,
 }
 
 impl Moment {
-    fn now(clock: &dyn Clock) -> Self {
+    pub(crate) fn now(clock: &dyn Clock) -> Self {
         Self { elapsed_millis: clock.elapsed_millis(), unix_millis: clock.now_millis().ok() }
     }
 
     /// macOS and Linux stop the monotonic clock in a suspend, and the wall clock can be set back.
-    fn since(self, earlier: Self) -> Duration {
+    pub(crate) fn since(self, earlier: Self) -> Duration {
         let elapsed = self.elapsed_millis.saturating_sub(earlier.elapsed_millis);
         let on_the_wall = self
             .unix_millis
@@ -350,22 +350,24 @@ impl WalletEngine {
     /// The caller holds the transition lock. The retiring task keeps the send guard even
     /// if this future is dropped, so no later session can install before the old tasks
     /// drain.
+    ///
+    /// Announced before the wait for a broadcast, which can take minutes.
     pub(crate) async fn lock_inner(&self, reason: LockReason) {
         if let Some(session) = self.inner.session.current() {
             session.cancel.cancel();
+            self.inner.session.publish(LockState::Locked { reason });
         }
-        let sending = Arc::clone(&self.inner.sends).lock_owned().await;
+        let mut review = Arc::clone(&self.inner.sends).lock_owned().await;
         let Some(session) = self.inner.session.current.write().take() else {
             return;
         };
-        self.inner.session.publish(LockState::Locked { reason });
         session.tasks.close();
         let inner = Arc::clone(&self.inner);
         let retiring = self.inner.tasks.spawn(async move {
-            let _sending = sending;
             session.tasks.wait().await;
             inner.chains.retire();
-            inner.pending.clear();
+            // Nothing to release, since the adapters that held its reservations are gone.
+            *review = None;
             let wallet_id = session.wallet_id();
             drop(session);
             tracing::info!(

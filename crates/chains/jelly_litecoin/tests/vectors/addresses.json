@@ -1,9 +1,11 @@
 {
     "_source": {
-        "derived": "No published vector. Reproduced by an independent implementation and pinned here as a regression. Every row but the change address was also cross-checked against Electrum-LTC and litecoinspace.org. Derived from the all-abandon BIP-39 phrase.",
+        "derived": "No published vector. Reproduced by an independent implementation and pinned here as a regression. Every row but the change address and the taproot ones was also cross-checked against Electrum-LTC and litecoinspace.org, and the taproot ones against bip_utils. Derived from the all-abandon BIP-39 phrase.",
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46.",
-        "scripts": "Litecoin's own derived addresses plus four of Bitcoin's witness programs re-encoded under Litecoin's human-readable part by the BIP-173 and BIP-350 reference implementations, so their scripts are the Bitcoin bytes by construction.",
-        "uris": "Payment requests in the chain's own scheme, and bare addresses. A request in another chain's scheme is refused as the wrong network by the chain table, which these rows do not reach."
+        "scripts": "Litecoin's own derived addresses plus four of Bitcoin's witness programs re-encoded under Litecoin's human-readable part by the BIP-173 and BIP-350 reference implementations, so their scripts are the Bitcoin bytes by construction, and Electrum-LTC's copy of the BIPs' own valid addresses in lower case.",
+        "canonical": "Spellings of the addresses of the all-abandon BIP-39 phrase at SLIP-44 coin type 2.",
+        "uris": "Payment requests in the chain's own scheme, and bare addresses, with the Coffee row of librustzcash's components/payment_uri/tests/parse.rs. A request in another chain's scheme is refused as the wrong network by the chain table, which these rows do not reach.",
+        "invalid": "Bitcoin addresses, a testnet one, and Electrum-LTC's copy of the invalid addresses of BIP-173 and BIP-350 under Litecoin's human-readable part."
     },
     "derived": [
         {
@@ -27,6 +29,14 @@
             "path": "m/49'/2'/0'/0/0",
             "script": "p2sh_p2wpkh",
             "address": "M7wtsL7wSHDBJVMWWhtQfTMSYYkyooAAXM"
+        },
+        {
+            "path": "m/86'/2'/0'/0/0",
+            "address": "ltc1puht8rk95c53q3u9w3pf9h3jfcutcrl9lxc7rqsdthjrse4k6sn7q9tuqm9"
+        },
+        {
+            "path": "m/86'/2'/0'/0/1",
+            "address": "ltc1p4m4d6s554w3lhamw6pt5je23xvzsqxnz58wc24gc8g9n328yc3xsg3antm"
         }
     ],
     "raw": [
@@ -37,6 +47,16 @@
         }
     ],
     "scripts": [
+        {
+            "address": "ltc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzywff7",
+            "script_pubkey": "51200000000000000000000000000000000000000000000000000000000000000000",
+            "why": "a well formed segwit version one address over an all-zero program: litecoin relays taproot, so it is paid"
+        },
+        {
+            "address": "ltc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqgnwq3z",
+            "script_pubkey": "00200000000000000000000000000000000000000000000000000000000000000000",
+            "why": "a well formed segwit v0 pay-to-witness-script-hash address: paid like any other script, and never an input a single-key wallet signs for, so it is a recipient and never a watched row"
+        },
         {
             "address": "ltc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxq4arnzx",
             "script_pubkey": "5120a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c"
@@ -71,9 +91,66 @@
             "address": "ltc1zw508d6qejxtdg4y5r3zarvary0c5xw7ktjy0v3",
             "script_pubkey": "5214751e76e8199196d454941c45d1b3a323f1433bd6",
             "why": "witness version two: payable, and nothing this build spends"
+        },
+        {
+            "address": "ltc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7k6hvnsv",
+            "script_pubkey": "5128751e76e8199196d454941c45d1b3a323f1433bd6751e76e8199196d454941c45d1b3a323f1433bd6",
+            "why": "a 40-byte program under witness version one: payable, and nothing this build spends"
+        },
+        {
+            "address": "ltc1sw50qh55pvk",
+            "script_pubkey": "6002751e",
+            "why": "a 2-byte program under witness version sixteen: payable, and nothing this build spends"
+        },
+        {
+            "address": "ltc1zw508d6qejxtdg4y5r3zarvaryvc7v05v",
+            "script_pubkey": "5210751e76e8199196d454941c45d1b3a323",
+            "why": "a 16-byte program under witness version two: payable, and nothing this build spends"
+        },
+        {
+            "address": "ltc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpj6zg2",
+            "script_pubkey": "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "why": "the generator point's x coordinate as the output key"
+        }
+    ],
+    "canonical": [
+        {
+            "input": "LTC1QJMXNZ78NMC8NQ77WUXH25N2ES7RZM5C2RKK4WH",
+            "output": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh",
+            "why": "bech32 is case insensitive on the wire and lowercase in canonical form"
+        },
+        {
+            "input": "  LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez  ",
+            "output": "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez",
+            "why": "surrounding whitespace is trimmed"
+        },
+        {
+            "input": "31jkZShyVAMkVz5cQpu4qp73DrAXtFP3rZ",
+            "output": "31jkZShyVAMkVz5cQpu4qp73DrAXtFP3rZ",
+            "why": "the deprecated 3... script-hash form, the same script hash as M7wtsL7wSHDBJVMWWhtQfTMSYYkyooAAXM under version byte 0x05; read as written and never produced"
         }
     ],
     "invalid": [
+        {
+            "address": "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+            "why": "bitcoin pay-to-public-key-hash, whose version byte is not litecoin's"
+        },
+        {
+            "address": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            "why": "an ethereum address"
+        },
+        {
+            "address": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wx",
+            "why": "the bech32 checksum does not match"
+        },
+        {
+            "address": "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ex",
+            "why": "the base58check checksum does not match"
+        },
+        {
+            "address": "not an address",
+            "why": "not an encoding at all"
+        },
         {
             "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
             "why": "bitcoin"
@@ -97,15 +174,118 @@
         {
             "address": "ltc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqqpnl8y",
             "why": "witness version one written with the bech32 checksum"
+        },
+        {
+            "address": "tc1qw508d6qejxtdg4y5r3zarvary0c5xw7kg3g4ty",
+            "why": "invalid human-readable part"
+        },
+        {
+            "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5",
+            "why": "invalid checksum"
+        },
+        {
+            "address": "LTC13W508D6QEJXTDG4Y5R3ZARVARY0C5XW7KHF4236",
+            "why": "invalid witness version"
+        },
+        {
+            "address": "ltc1rw58r3kry",
+            "why": "invalid program length"
+        },
+        {
+            "address": "ltc10w508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kw5m6y25d",
+            "why": "invalid program length"
+        },
+        {
+            "address": "LTC1QR508D6QEJXTDG4Y5R3ZARVARYVQLZUFA",
+            "why": "invalid program length for witness version 0 (per BIP-141)"
+        },
+        {
+            "address": "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sL5k7",
+            "why": "mixed case"
+        },
+        {
+            "address": "ltc1zw508d6qejxtdg4y5r3zarvaryvqw53wr5",
+            "why": "zero padding of more than 4 bits"
+        },
+        {
+            "address": "tltc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3pd9hq5n",
+            "why": "non-zero padding in 8-to-5 conversion"
+        },
+        {
+            "address": "bc1gmk9yu",
+            "why": "empty data section"
+        },
+        {
+            "address": "tc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq5zuyut",
+            "why": "invalid human-readable part"
+        },
+        {
+            "address": "ltc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq5w2wdg",
+            "why": "invalid checksum (bech32 instead of bech32m)"
+        },
+        {
+            "address": "tltc1z0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqhuhluk",
+            "why": "invalid checksum (bech32 instead of bech32m)"
+        },
+        {
+            "address": "LTC1S0XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQH3QF96",
+            "why": "invalid checksum (bech32 instead of bech32m)"
+        },
+        {
+            "address": "tltc1q0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq4kwe2p",
+            "why": "invalid checksum (bech32m instead of bech32)"
+        },
+        {
+            "address": "bc1p38j9r5y49hruaue7wxjce0updqjuyyx0kh56v8s25huc6995vvpql3jow4",
+            "why": "invalid character in checksum"
+        },
+        {
+            "address": "LTC130XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQAXQQAX",
+            "why": "invalid witness version"
+        },
+        {
+            "address": "ltc1pw5kmnaal",
+            "why": "invalid program length (1 byte)"
+        },
+        {
+            "address": "ltc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v8n0nx0muaewav25f87rvw",
+            "why": "invalid program length (41 bytes)"
+        },
+        {
+            "address": "tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq47Zagq",
+            "why": "mixed case"
+        },
+        {
+            "address": "ltc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v07q76tu3e",
+            "why": "zero padding of more than 4 bits"
+        },
+        {
+            "address": "tltc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vpht2f2d",
+            "why": "non-zero padding in 8-to-5 conversion"
         }
     ],
     "uris": {
         "accepted": [
             {
                 "uri": "litecoin:ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh?amount=2",
-                "address": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh"
+                "address": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh",
+                "amount": "200000000"
+            },
+            {
+                "uri": "litecoin:LT2KVaAy1ppRuxRgrS5RNU3vBsy7RibPeA?amount=1.25&message=Coffee",
+                "address": "LT2KVaAy1ppRuxRgrS5RNU3vBsy7RibPeA",
+                "amount": "125000000"
             }
         ],
-        "unsupported": []
+        "unsupported": [
+            {
+                "uri": "litecoin:LT2KVaAy1ppRuxRgrS5RNU3vBsy7RibPeA?amount=1&amount=2",
+                "why": "two amounts"
+            },
+            {
+                "uri": "LITECOIN:LTC1QJMXNZ78NMC8NQ77WUXH25N2ES7RZM5C2RKK4WH?REQ-POP=1",
+                "why": "a required parameter Jelly does not know"
+            }
+        ]
     }
 }

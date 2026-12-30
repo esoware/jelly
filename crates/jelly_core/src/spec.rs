@@ -21,6 +21,9 @@ pub struct ChainSpec {
     /// A safety net on a chain with push notifications, and the update latency on one
     /// without.
     pub poll_secs: u32,
+    /// How long a review can be sent as it is. After that it's built again, so set it well short of
+    /// when the network stops taking the transaction.
+    pub review_secs: u32,
     /// `None` when the chain doesn't price fees by size.
     pub fee_rate_unit: Option<&'static str>,
     /// Slowest first. Empty when the protocol fixes the fee.
@@ -39,11 +42,14 @@ pub struct ChainSpec {
     pub transports: &'static [Transport],
     pub can_bump_fee: bool,
     pub can_cancel: bool,
-    /// Sync passes follow each send until they report how it ends, even one no node kept.
-    pub can_track_sends: bool,
+    /// The user can have the history read again, which adds what was missed and deletes nothing.
+    /// False when passes check the whole history anyway or the scan has a restore height.
+    pub can_reread_history: bool,
     pub can_delete_account: bool,
     pub has_destination_tags: bool,
     pub has_comments: bool,
+    /// Wallets agree on a link that asks for an amount of the coin.
+    pub has_payment_links: bool,
     pub has_subaddresses: bool,
     /// Anyone can deploy a token on the chain, and an address needs no setup to receive one.
     pub has_tokens: bool,
@@ -61,8 +67,8 @@ impl ChainSpec {
         !self.needs_account_key
     }
 
-    /// An unsupported flavor is an error, never a silent downgrade, so `m/86'` on Litecoin
-    /// fails instead of yielding a P2WPKH address other wallets wouldn't show.
+    /// An unsupported flavor is an error, never a silent downgrade, so `m/84'` on Dogecoin
+    /// fails instead of yielding a P2PKH address other wallets wouldn't show.
     pub fn resolve_script(
         &self,
         purpose: Option<u32>,

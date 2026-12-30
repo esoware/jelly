@@ -1,4 +1,4 @@
-use jelly_core::{AssetId, TxId, WalletEvent};
+use jelly_core::{AssetId, ChainId, TxId, WalletEvent};
 use jelly_engine::LockState;
 use jelly_prices::{PriceHistory, PriceSnapshot};
 use serde::Serialize;
@@ -9,7 +9,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 
 use crate::services::Services;
-use crate::state::{Phase, StartupStatus};
+use crate::state::StartupStatus;
 use crate::window::MAIN_WINDOW;
 
 const TARGET: &str = "jelly::app::event";
@@ -17,7 +17,7 @@ const TARGET: &str = "jelly::app::event";
 // tauri-specta names each event after its type in kebab-case.
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
-pub(crate) struct BalanceChanged;
+pub(crate) struct BalanceChanged(ChainId);
 
 /// The history already holds every row of its sync batch.
 #[derive(Debug, Clone, Serialize, Type, Event)]
@@ -29,14 +29,18 @@ pub(crate) struct TxDetected {
     confirmations: u32,
 }
 
+/// `None` stands for every chain.
 #[derive(Debug, Clone, Serialize, Type, Event)]
-pub(crate) struct TxUpdated;
+pub(crate) struct TxUpdated(Option<ChainId>);
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct TxConfirmed;
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct LoadingChainsChanged;
+
+#[derive(Debug, Clone, Serialize, Type, Event)]
+pub(crate) struct StaleChainsChanged;
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct LockChanged(LockState);
@@ -61,18 +65,8 @@ where
     }
 }
 
-/// Outlasts a failed phase, which a proxy repair can still change.
-pub(crate) async fn startup_pump(handle: AppHandle, mut phases: watch::Receiver<Phase>) {
-    loop {
-        let (status, is_ready) = {
-            let phase = phases.borrow_and_update();
-            (phase.status(), matches!(*phase, Phase::Ready(_)))
-        };
-        emit(&handle, &StartupChanged(status));
-        if is_ready || phases.changed().await.is_err() {
-            return;
-        }
-    }
+pub(crate) fn emit_startup(handle: &AppHandle, status: StartupStatus) {
+    emit(handle, &StartupChanged(status));
 }
 
 pub(crate) fn spawn_pumps(handle: &AppHandle, services: &Services) {
@@ -82,6 +76,7 @@ pub(crate) fn spawn_pumps(handle: &AppHandle, services: &Services) {
 
     services.spawn(wallet_event_pump(handle.clone(), engine.subscribe()));
     services.spawn(watch_pump(handle.clone(), engine.loading_chains(), |_| LoadingChainsChanged));
+    services.spawn(watch_pump(handle.clone(), engine.stale_chains(), |_| StaleChainsChanged));
     services.spawn(watch_pump(handle.clone(), engine.lock_state(), LockChanged));
     services.spawn(watch_pump(handle.clone(), services.prices().subscribe(), |book| {
         PricesChanged(book.snapshot())
@@ -116,7 +111,9 @@ async fn watch_pump<T, E>(
 async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<WalletEvent>) {
     loop {
         match events.recv().await {
-            Ok(WalletEvent::BalanceChanged(_)) => emit(&handle, &BalanceChanged),
+            Ok(WalletEvent::BalanceChanged(update)) => {
+                emit(&handle, &BalanceChanged(update.asset.chain()));
+            }
             Ok(WalletEvent::TxDetected(record)) => {
                 let detected = TxDetected {
                     txid: record.txid,
@@ -126,8 +123,11 @@ async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<Wa
                 };
                 emit(&handle, &detected);
             }
-            Ok(WalletEvent::TxUpdated(_) | WalletEvent::TxRetracted(_)) => {
-                emit(&handle, &TxUpdated);
+            Ok(WalletEvent::TxUpdated(record)) => {
+                emit(&handle, &TxUpdated(Some(record.txid.chain())));
+            }
+            Ok(WalletEvent::TxRetracted(retraction)) => {
+                emit(&handle, &TxUpdated(Some(retraction.txid.chain())));
             }
             Ok(WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_)) => {
                 emit(&handle, &TxConfirmed);
@@ -136,6 +136,8 @@ async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<Wa
             Ok(WalletEvent::SyncProgress(_)) => {}
             Err(RecvError::Lagged(dropped)) => {
                 tracing::warn!(target: TARGET, dropped, "the interface fell behind the events");
+                // It rereads balances for this one too.
+                emit(&handle, &TxUpdated(None));
             }
             Err(RecvError::Closed) => return,
         }

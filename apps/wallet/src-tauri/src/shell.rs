@@ -3,7 +3,6 @@ use std::sync::Arc;
 use jelly_core::SystemClock;
 use jelly_vault::KeyringStore;
 use tauri::{App, AppHandle, Manager as _, RunEvent, Theme, async_runtime};
-use tauri_plugin_prevent_default::Flags;
 
 use crate::error::AppError;
 use crate::services::{Services, ShellConfig, ShellDeps};
@@ -18,20 +17,6 @@ const DATA_DIR: &str = "Jelly";
 
 pub fn run() -> Result<(), AppError> {
     log::install_panic_hook();
-
-    // Shift+Tab stays with the page, which needs it to move focus backward.
-    let prevent_default = tauri_plugin_prevent_default::Builder::new()
-        .with_flags(Flags::debug().difference(Flags::FOCUS_MOVE));
-    #[cfg(all(windows, not(debug_assertions)))]
-    let prevent_default = prevent_default.platform(
-        tauri_plugin_prevent_default::PlatformOptions::new()
-            .browser_accelerator_keys(false)
-            .built_in_error_page(false)
-            .default_context_menus(false)
-            .default_script_dialogs(false)
-            .general_autofill(false)
-            .password_autosave(false),
-    );
 
     let ipc = surface::builder();
     #[expect(
@@ -51,10 +36,9 @@ pub fn run() -> Result<(), AppError> {
             }
         }))
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(prevent_default.build())
         .invoke_handler(ipc.invoke_handler())
         .setup(move |app| {
-            ipc.mount_events(app);
+            ipc.mount_events(app)?;
             app.set_theme(Some(Theme::Dark));
             start_services(app)?;
             window::open_main(app)?;
@@ -70,38 +54,49 @@ pub fn run() -> Result<(), AppError> {
     Ok(())
 }
 
+/// Windows keeps a user's folder from other users by itself.
+#[cfg(unix)]
+fn make_private(directory: &std::path::Path) -> std::io::Result<()> {
+    use std::fs::{Permissions, create_dir_all, set_permissions};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    create_dir_all(directory)?;
+    set_permissions(directory, Permissions::from_mode(0o700))
+}
+
 fn start_services(app: &App) -> Result<(), AppError> {
     let data_dir = app
         .path()
         .local_data_dir()
         .map_err(|source| AppError::DataDirectory { source })?
         .join(DATA_DIR);
+    #[cfg(unix)]
+    let made_private = make_private(&data_dir);
     log::install(&data_dir);
     tracing::info!(target: TARGET, "jelly is starting");
+    #[cfg(unix)]
+    if let Err(error) = made_private {
+        tracing::warn!(target: TARGET, %error, "other users may be able to read the data directory");
+    }
 
     let deps =
         ShellDeps { data_dir, clock: Arc::new(SystemClock), keystore: Arc::new(KeyringStore) };
-    app.manage(AppState::new(deps.clone()));
-    let state = app.state::<AppState>();
+    app.manage(AppState::new(deps.data_dir.clone()));
     let handle = app.handle().clone();
-    let pump = event::startup_pump(handle.clone(), state.phases());
 
-    // The pump ends once `finish` publishes a success. After a failure `stop_startup` cancels it.
-    state.spawn_startup(async move {
-        let start = async {
-            let outcome = Services::start(ShellConfig::default(), deps).await;
-            if let Ok(services) = &outcome
-                && let Ok(engine) = services.engine()
-            {
-                window::apply_backdrop(&handle, engine.app_settings().await.backdrop);
-            }
-            let state = handle.state::<AppState>();
-            state.finish(outcome);
-            if let Some(services) = state.services_now() {
-                event::spawn_pumps(&handle, &services);
-            }
-        };
-        tokio::join!(pump, start);
+    app.state::<AppState>().spawn_startup(async move {
+        let outcome = Services::start(ShellConfig::default(), deps).await;
+        if let Ok(services) = &outcome
+            && let Ok(engine) = services.engine()
+        {
+            window::apply_backdrop(&handle, engine.app_settings().await.backdrop);
+        }
+        let state = handle.state::<AppState>();
+        state.finish(outcome);
+        event::emit_startup(&handle, state.status());
+        if let Some(services) = state.services_now() {
+            event::spawn_pumps(&handle, &services);
+        }
     });
     Ok(())
 }
@@ -117,4 +112,24 @@ fn shutdown(handle: &AppHandle) {
         }
     });
     tracing::info!(target: TARGET, "jelly stopped");
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs::{DirBuilder, metadata};
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    use super::make_private;
+
+    #[test]
+    fn bug_only_the_user_can_open_the_data_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let existing = scratch.path().join("existing");
+        DirBuilder::new().mode(0o755).create(&existing).unwrap();
+        for directory in [existing, scratch.path().join("new")] {
+            make_private(&directory).unwrap();
+            let mode = metadata(&directory).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", directory.display());
+        }
+    }
 }

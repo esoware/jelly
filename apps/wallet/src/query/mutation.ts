@@ -8,7 +8,7 @@ import { notify } from "@/ui/toast.tsx"
 
 export interface IpcMutationOptions<TData, TVariables> {
     mutationFn: (variables: TVariables) => Promise<TData>
-    errorTitle: string
+    errorTitle: string | null
     invalidates?: readonly QueryKey[] | ((variables: TVariables) => readonly QueryKey[]) | undefined
     optimistic?: ((client: QueryClient, variables: TVariables) => void) | undefined
     shouldRefreshOnError?: boolean | undefined
@@ -71,7 +71,9 @@ export function useIpcMutation<TData, TVariables = void>(
                 notify.warning("The wallet is locked", "Unlock the wallet to continue.")
                 return
             }
-            notify.failure(errorTitle, describeFailure(error))
+            if (errorTitle !== null && !hasCode(error, "wrong_password")) {
+                notify.failure(errorTitle, describeFailure(error))
+            }
         },
     })
 }

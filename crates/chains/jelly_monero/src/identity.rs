@@ -43,7 +43,11 @@ async fn ask<T: DeserializeOwned>(
 ) -> Result<T, NetError> {
     let request = JsonRpcRequest::new(1, method, params)?;
     let body = client
-        .send(endpoint, "/json_rpc", HttpRequest::post_json(request.as_str(), IDENTITY_TIMEOUT))
+        .send(
+            endpoint,
+            "/json_rpc",
+            HttpRequest::post_json(request.as_str()).with_timeout(IDENTITY_TIMEOUT),
+        )
         .await?
         .into_body()?;
     json_rpc_decode(endpoint.label(), &body)

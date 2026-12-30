@@ -14,8 +14,8 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { attempt, hasCode, ipc } from "@/ipc/client.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
-import { assetChain, chainMeta, isSameAsset } from "@/lib/chain.ts"
-import { describeFailure } from "@/lib/failure.ts"
+import { assetChain, canCarryData, chainMeta, isSameAsset } from "@/lib/chain.ts"
+import { UNRESOLVED_MESSAGE, describeFailure } from "@/lib/failure.ts"
 import { MAX_U32, WHOLE_NUMBER, parseOptionalWhole } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { moneyKeys } from "@/query/money.ts"
@@ -32,8 +32,8 @@ interface SendFormValues {
     amount: Parsed<Amount>
     shouldSendMax: boolean
     shouldDeleteAccount: boolean
-    destinationTag: string
-    comment: string
+    reference: string
+    expiresAtUnixSecs: number | null
     nonce: string
     data: string
 }
@@ -68,20 +68,18 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
         errors.to = "Enter a recipient address."
     }
 
-    const data = parseData(values.data)
+    const data = parseData(canCarryData(values.asset) ? values.data : "")
     if (!data.isOk) {
         errors.data = data.error
     }
-    const isCall = chainFacts.canCarryData && (!data.isOk || data.value !== null)
+    const isCall = !data.isOk || data.value !== null
 
     let amount: SendAmount = { kind: "max" }
     if (!values.shouldSendMax && !values.shouldDeleteAccount) {
         const parsed = values.amount
-        if (isCall) {
-            amount = { kind: "exact", value: "0" }
-        } else if (!parsed.isOk) {
+        if (!parsed.isOk) {
             errors.amount = parsed.error
-        } else if (isZeroAmount(parsed.value)) {
+        } else if (isZeroAmount(parsed.value) && !isCall) {
             errors.amount = "Enter an amount above zero."
         } else {
             amount = { kind: "exact", value: parsed.value }
@@ -89,7 +87,7 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
     }
 
     let destinationTag: number | null = null
-    const tag = values.destinationTag.trim()
+    const tag = chainFacts.hasDestinationTags ? values.reference.trim() : ""
     if (tag !== "") {
         if (!WHOLE_NUMBER.test(tag) || Number(tag) > MAX_U32) {
             errors.destinationTag = `Enter a whole number from 0 to ${String(MAX_U32)}.`
@@ -116,14 +114,15 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
         request: {
             fromAddressIds: sources.map((row) => row.id),
             destinationTag,
-            comment: chainFacts.hasComments && values.comment !== "" ? values.comment : null,
+            comment: chainFacts.hasComments && values.reference !== "" ? values.reference : null,
+            expiresAtUnixSecs: values.expiresAtUnixSecs,
             shouldDeleteAccount: values.shouldDeleteAccount,
             to,
             asset: values.asset,
             amount,
             fee,
             nonce: chainFacts.canPinNonce ? nonce.value : null,
-            data: chainFacts.canCarryData ? data.value : null,
+            data: data.value,
         },
     }
 }
@@ -177,7 +176,7 @@ function discardableOf(state: SendState): PreparedTx | null {
     return state.status === "preview" || state.status === "error" ? state.prepared : null
 }
 
-function previewsEquivalent(a: TxPreview, b: TxPreview): boolean {
+function isStillApproved(a: TxPreview, b: TxPreview): boolean {
     return (
         a.chain === b.chain &&
         isSameAsset(a.asset, b.asset) &&
@@ -185,11 +184,12 @@ function previewsEquivalent(a: TxPreview, b: TxPreview): boolean {
         a.from.every((address, i) => address === b.from.at(i)) &&
         a.to === b.to &&
         a.amount === b.amount &&
-        a.fee === b.fee &&
+        BigInt(b.fee) <= BigInt(a.fee) &&
         a.rent === b.rent &&
         a.destinationTag === b.destinationTag &&
+        a.comment === b.comment &&
         a.warnings.length === b.warnings.length &&
-        a.warnings.every((warning, i) => warning.kind === b.warnings.at(i)?.kind)
+        a.warnings.every((warning, i) => warning.message === b.warnings.at(i)?.message)
     )
 }
 
@@ -324,21 +324,16 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         [],
     )
 
-    const prepare = useIpcMutation<PreparedTx, TIntent>({
-        mutationFn: options.prepare,
-        errorTitle: options.prepareErrorTitle,
-    })
-
     async function attemptSubmit(
         variables: SubmitVariables<TIntent>,
         prepared: PreparedTx,
         rebuildCount: number,
     ): Promise<TxId | null> {
         try {
-            return await ipc.submitTx(prepared.id, variables.password, prepared.previewDigest)
+            return await ipc.submitTx(prepared.id, variables.password)
         } catch (error) {
-            if (hasCode(error, "unresolved")) {
-                dispatch({ type: "unresolved", message: describeFailure(error) })
+            if (hasCode(error, "unresolved") || hasCode(error, "panic")) {
+                dispatch({ type: "unresolved", message: UNRESOLVED_MESSAGE })
                 return null
             }
             if (!hasCode(error, "rebuild_required")) {
@@ -349,9 +344,8 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
                 return null
             }
             dispatch({ type: "expired" })
-            notify.warning("The transaction expired", "Nothing was sent. Preparing it again.")
             const rebuilt = await options.prepare(variables.intent)
-            const shouldResubmit = previewsEquivalent(variables.prepared.preview, rebuilt.preview)
+            const shouldResubmit = isStillApproved(variables.prepared.preview, rebuilt.preview)
             dispatch({ type: "rebuilt", prepared: rebuilt, shouldResubmit })
             if (!shouldResubmit) {
                 notify.warning("The transaction changed", "Review it and confirm again.")
@@ -380,7 +374,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
     ): Promise<void> {
         await earlier
         try {
-            const prepared = await prepare.mutateAsync(next)
+            const prepared = await options.prepare(next)
             if (startedGeneration !== generationRef.current) {
                 discardPending(prepared.id)
                 return
@@ -388,7 +382,9 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
             dispatch({ type: "prepared", prepared })
         } catch (error) {
             if (startedGeneration === generationRef.current) {
-                dispatch({ type: "failed", message: describeFailure(error) })
+                const message = describeFailure(error)
+                dispatch({ type: "failed", message })
+                notify.failure(options.prepareErrorTitle, message)
             }
         }
     }
@@ -404,7 +400,8 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
                 dispatch({ type: "password-rejected", message: describeFailure(error) })
                 return
             }
-            dispatch({ type: "failed", message: describeFailure(error) })
+            const note = hasCode(error, "rejected") ? " Nothing new was sent." : ""
+            dispatch({ type: "failed", message: `${describeFailure(error)}${note}` })
         }
     }
 

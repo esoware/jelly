@@ -30,6 +30,12 @@ pub(crate) const CHAIN: ChainId = ChainId::Zcash;
 pub(crate) const SECRET: &str = "2d8f68944bdbfbc0769542fba8fc2d2a3de67393334471624364c7006da2aa54";
 pub(crate) const OWNER: &str = "t1Wg9uPPAfwhBWeRjtDPa5ZHNzyBx9rJVKY";
 pub(crate) const RECIPIENT: &str = "t1VmmGiyjVNeCjxDZzg7vZmd99WyzVby9yC";
+/// The TEX address of the same key hash as `RECIPIENT`.
+pub(crate) const TEX: &str = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
+/// Published in librustzcash's `test_vectors.rs`, with P2PKH and Sapling receivers.
+pub(crate) const UNIFIED: &str = "u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2\
+                                  su5lqfh23sp7fkf3kt27ve5948mzpfdvckzaect2jtte308mkwlycj2u0eac077wu\
+                                  70vqcetkxf";
 pub(crate) const SCRIPT_HASH: &str = "t3RD6RFKhWSotNbPEY4Vw7Ku9QCfKkzrbBL";
 pub(crate) const HEIGHT: u32 = 3_514_158;
 
@@ -68,7 +74,7 @@ pub(crate) fn transaction(input: OutPoint, address: &str, value_zat: u64) -> Tra
 }
 
 pub(crate) fn consolidation(inputs: Vec<OutPoint>, address: &str, value_zat: u64) -> Transaction {
-    let script = ENTRY.codec().script_pubkey(address).expect("a fixture address has a script");
+    let script = ENTRY.script_pubkey(address).expect("a fixture address has a script");
     spending(inputs, script, value_zat)
 }
 
@@ -104,7 +110,7 @@ fn listed(transactions: &BTreeMap<String, Value>, txid: &str) -> Value {
             let parent = TxId::from_bytes(*point.hash()).to_string();
             let tx = decoded(transactions.get(&parent)?)?;
             let output = tx.transparent_bundle()?.output(point.n())?.legacy()?;
-            let owner = ENTRY.codec().address_of(&output.script_pubkey().0.0)?;
+            let owner = ENTRY.address_of(&output.script_pubkey().0.0)?;
             Some(json!({"txid":parent,"vout":point.n(),"addresses":[owner],
                 "value":u64::from(output.value()).to_string()}))
         })
@@ -117,6 +123,8 @@ fn listed(transactions: &BTreeMap<String, Value>, txid: &str) -> Value {
 pub(crate) struct State {
     pub(crate) height: u32,
     pub(crate) backend_lead_blocks: u32,
+    /// How much the height grows with each status.
+    pub(crate) rising_blocks: u32,
     pub(crate) hash: String,
     pub(crate) branch: Option<String>,
     pub(crate) is_synced: bool,
@@ -128,6 +136,8 @@ pub(crate) struct State {
     pub(crate) history: Vec<String>,
     /// Histories of addresses other than the owner's.
     pub(crate) address_history: BTreeMap<String, Vec<String>>,
+    /// The address whose history the endpoints answer with a refusal.
+    pub(crate) refused_address: Option<String>,
     pub(crate) balance: String,
     pub(crate) unconfirmed_balance: String,
     pub(crate) has_submission_error: bool,
@@ -159,6 +169,7 @@ impl Node {
             state: Mutex::new(State {
                 height: HEIGHT,
                 backend_lead_blocks: 0,
+                rising_blocks: 0,
                 hash: "ab".repeat(32),
                 branch: None,
                 is_synced: true,
@@ -171,6 +182,7 @@ impl Node {
                 ]),
                 history: vec![txid],
                 address_history: BTreeMap::new(),
+                refused_address: None,
                 balance: String::from("1000000"),
                 unconfirmed_balance: String::from("0"),
                 has_submission_error: false,
@@ -206,6 +218,7 @@ impl ZcashNode for Node {
         let mut state = self.state.lock();
         match route {
             Route::Status => {
+                state.height += state.rising_blocks;
                 let branch = state.branch.clone().unwrap_or_else(|| {
                     format!(
                         "{:08x}",
@@ -246,6 +259,10 @@ impl ZcashNode for Node {
                     .map(|txid| listed(&state.transactions, txid))
                     .collect();
                 Ok(json!({"page":page,"transactions":rows}))
+            }
+            Route::History { address, .. } if state.refused_address.as_deref() == Some(address) => {
+                let endpoint = EndpointLabel::new("https", "blockbook.example", None);
+                Err(NetError::protocol(&endpoint, "refused").into())
             }
             Route::History { address, page } => {
                 state.history_pages.push(page);

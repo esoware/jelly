@@ -1,8 +1,8 @@
 use jelly_core::{EndpointLabel, Rejection, RejectionKind, RetryPolicy, wire_enum};
+use jelly_net::{NetError, unparsed};
 
 use crate::client::SolanaClient;
-use crate::error::{PREFLIGHT_FAILED, SIGNATURE_VERIFY_FAILED, SolanaError};
-use crate::method::Method;
+use crate::error::{INVALID_PARAMS, PREFLIGHT_FAILED, SIGNATURE_VERIFY_FAILED, SolanaError};
 use crate::rpc::{Envelope, Preflight, TransactionFailure};
 
 wire_enum! {
@@ -135,33 +135,33 @@ pub enum BroadcastReply {
 
 impl BroadcastReply {
     /// Public for a scripted [`crate::SolanaNode`]. Some gateways strip `data`, so the
-    /// preflight codes also mark a refusal.
-    pub fn read(endpoint: &EndpointLabel, body: &str) -> Result<Self, SolanaError> {
-        const METHOD: Method = Method::SendTransaction;
-        let envelope: Envelope<'_> = serde_json::from_str(body)
-            .map_err(|source| SolanaError::unreadable(endpoint, METHOD, &source))?;
+    /// preflight codes also mark a refusal, and Agave forwards nothing it answers with one of them.
+    pub fn read(endpoint: &EndpointLabel, body: &str) -> Result<Self, NetError> {
+        let unreadable =
+            |source| unparsed(endpoint, &source, "the answer to a broadcast is unreadable");
+        let envelope: Envelope<'_> = serde_json::from_str(body).map_err(unreadable)?;
         if let Some(failure) = envelope.error {
             let is_refused = failure.data.as_ref().is_some_and(|data| data.err.is_some())
-                || matches!(failure.code, PREFLIGHT_FAILED | SIGNATURE_VERIFY_FAILED);
+                || matches!(
+                    failure.code,
+                    PREFLIGHT_FAILED | SIGNATURE_VERIFY_FAILED | INVALID_PARAMS
+                );
             if is_refused {
                 return Ok(Self::Refused(classify_preflight(
                     &failure.message,
                     failure.data.as_ref(),
                 )));
             }
-            return Err(SolanaError::Rpc {
+            return Err(NetError::Rpc {
                 endpoint: endpoint.clone(),
-                method: METHOD,
                 code: failure.code,
                 message: failure.message,
             });
         }
-        let raw = envelope.result.ok_or_else(|| SolanaError::EmptyAnswer {
-            endpoint: endpoint.clone(),
-            method: METHOD,
+        let raw = envelope.result.ok_or_else(|| {
+            NetError::protocol(endpoint, "the answer carries neither a result nor an error")
         })?;
-        let signature = serde_json::from_str(raw.get())
-            .map_err(|source| SolanaError::unreadable(endpoint, METHOD, &source))?;
+        let signature = serde_json::from_str(raw.get()).map_err(unreadable)?;
         Ok(Self::Accepted { endpoint: endpoint.clone(), signature })
     }
 }
@@ -207,6 +207,7 @@ mod tests {
     use jelly_net::Outcome;
 
     use super::*;
+    use crate::error::classify;
 
     #[test]
     fn only_a_duplicate_counts_as_landed() {
@@ -266,18 +267,15 @@ mod tests {
         let behind =
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"Node is behind"}}"#;
         let error = BroadcastReply::read(&endpoint(), behind).expect_err("a host failure");
-        assert!(matches!(error, SolanaError::Rpc { code: -32005, .. }), "{error:?}");
+        assert!(matches!(error, NetError::Rpc { code: -32005, .. }), "{error:?}");
     }
 
     #[test]
-    fn an_unreadable_body_is_reported_by_position_and_an_empty_one_as_empty() {
-        let error = BroadcastReply::read(&endpoint(), "not json").expect_err("not a response");
-        assert!(matches!(error, SolanaError::Answer { line: 1, .. }), "{error:?}");
-        let empty = BroadcastReply::read(&endpoint(), "{}").expect_err("neither result nor error");
-        assert!(
-            matches!(empty, SolanaError::EmptyAnswer { method: Method::SendTransaction, .. }),
-            "{empty:?}"
-        );
-        assert_eq!(empty.outcome(), Outcome::Rotate);
+    fn a_body_that_is_not_json_or_carries_nothing_sends_the_walk_on() {
+        for body in ["not json", "{}", r#"{"result":7}"#] {
+            let error = BroadcastReply::read(&endpoint(), body).expect_err("not an answer");
+            assert!(matches!(error, NetError::Protocol { .. }), "{body}: {error:?}");
+            assert_eq!(classify(&error), Outcome::Rotate, "{body}");
+        }
     }
 }

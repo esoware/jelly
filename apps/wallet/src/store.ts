@@ -12,15 +12,9 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { pow10 } from "@/lib/amount.ts"
 import { assetDecimals, assetKey, assetSymbol, customRecord, customTokens } from "@/lib/chain.ts"
-import {
-    PRICE_DECIMALS,
-    fiatValue,
-    isPriceStale,
-    nextStaleAtUnixSecs,
-    priceForAsset,
-} from "@/lib/fiat.ts"
+import { PRICE_DECIMALS, fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices, Quote } from "@/lib/fiat.ts"
-import { MS_PER_SECOND, SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
+import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { createSignal } from "@/lib/signal.ts"
 import type { Signal } from "@/lib/signal.ts"
 
@@ -62,28 +56,16 @@ export function currentPrices(): Prices {
     return priceState.get()
 }
 
-let staleTimer: ReturnType<typeof setTimeout> | null = null
-
 function judge(currency: FiatCurrency, quotes: Readonly<Record<string, Quote>>): void {
-    if (staleTimer !== null) {
-        clearTimeout(staleTimer)
-        staleTimer = null
-    }
-    const judgedAtUnixSecs = unixSecondsOf(Date.now())
-    priceState.set({ currency, quotes, judgedAtUnixSecs })
-
-    const staleAtUnixSecs = nextStaleAtUnixSecs(quotes, judgedAtUnixSecs)
-    if (staleAtUnixSecs === null) {
-        return
-    }
-    staleTimer = setTimeout(
-        () => {
-            const current = priceState.get()
-            judge(current.currency, current.quotes)
-        },
-        Math.max(0, staleAtUnixSecs - judgedAtUnixSecs) * MS_PER_SECOND,
-    )
+    priceState.set({ currency, quotes, judgedAtUnixSecs: unixSecondsOf(Date.now()) })
 }
+
+const JUDGE_PRICES_MS = 60_000
+
+setInterval(() => {
+    const { currency, quotes } = priceState.get()
+    judge(currency, quotes)
+}, JUDGE_PRICES_MS)
 
 export function setPrices(snapshot: PriceSnapshot): void {
     const quotes: Record<string, Quote> = {}

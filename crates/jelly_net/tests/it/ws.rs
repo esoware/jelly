@@ -250,3 +250,34 @@ async fn bug_a_websocket_handshake_refused_with_429_is_a_rate_limit() {
         "the server asked to be left alone for 120 seconds: {refused}"
     );
 }
+
+/// Two keepalive intervals.
+const SILENCE_LIMIT: Duration = Duration::from_secs(60);
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_websocket_that_stops_answering_is_closed() {
+    let fake = subscribing_fake();
+    let client = client(&fake).await;
+    client.register(&[heads()]).await.expect("the registration goes out");
+    client.wait_notice(NO_FLOOR).await.expect("the gap cover");
+
+    let quiet = timeout(SILENCE_LIMIT * 10, client.wait_notice(NO_FLOOR)).await;
+    assert!(quiet.is_err(), "a peer that answers pings stays connected: {quiet:?}");
+
+    fake.stall_sockets();
+    let silent = timeout(SILENCE_LIMIT + Duration::from_secs(1), client.wait_notice(NO_FLOOR));
+    silent.await.expect("two keepalives").expect_err("the peer went silent");
+    client.register(&[heads()]).await.expect("a new socket");
+    assert_eq!(fake.sockets_opened(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_an_error_that_names_no_request_closes_the_websocket() {
+    let fake = subscribing_fake();
+    let client = client(&fake).await;
+    client.register(&[heads()]).await.expect("the registration goes out");
+    client.wait_notice(NO_FLOOR).await.expect("the gap cover");
+
+    fake.push_text(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"no"}}"#);
+    client.wait_notice(NO_FLOOR).await.expect_err("no activity, but a refused request");
+}

@@ -56,16 +56,33 @@ mod builder {
         assert_eq!(record.timestamp, Some(1_700_000_000));
         assert_eq!(record.confirmations, 1);
     }
+
+    #[test]
+    fn bug_a_height_the_database_cannot_hold_is_left_out() {
+        for (height, is_kept) in [(i64::MAX.cast_unsigned(), true), (1 << 63, false)] {
+            let record = TxRecord::builder(
+                AssetId::Native(ChainId::Solana),
+                1,
+                TxId::new(ChainId::Solana, "aa"),
+                TxDirection::Incoming,
+                Amount::from_base_units(5),
+            )
+            .confirmed_at(height, None, TIP)
+            .build();
+            assert_eq!(record.height, is_kept.then_some(height));
+        }
+    }
 }
 
 mod opaque_bytes {
     use super::{RawTx, TxPayload};
 
     #[test]
-    fn a_payload_reports_its_length_and_not_its_bytes() {
-        let payload = TxPayload::from_bytes(vec![1, 2, 3, 4]);
-        assert_eq!(payload.as_bytes(), &[1, 2, 3, 4]);
-        assert_eq!(format!("{payload:?}"), "TxPayload(4 bytes)");
+    fn a_payload_reads_back_only_as_what_was_put_in_and_never_prints_it() {
+        let payload = TxPayload::new(String::from("a plan"));
+        assert_eq!(payload.read::<String>().map(String::as_str), Some("a plan"));
+        assert_eq!(payload.read::<u32>(), None);
+        assert_eq!(format!("{payload:?}"), "TxPayload(..)");
     }
 
     #[test]

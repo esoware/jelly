@@ -1,13 +1,14 @@
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError,
-    KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, phrase_words,
+    AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind, KeyMaterial,
+    PaymentRequest, ScriptKind, SecretText, Transport, check_requestable, phrase_words,
 };
 use jelly_keypair::{
-    Ed25519Key, HEX_KEY_FORMAT, decode_secret_hex, encode_secret_hex, is_secret_hex,
+    Ed25519Key, HEX_KEY_FORMAT, decode_keypair_hex, decode_secret_hex, encode_secret_hex,
+    is_secret_hex,
 };
 use zeroize::Zeroizing;
 
-use crate::address::{CODEC, TonDestination};
+use crate::address::{TonDestination, master_address, non_bounceable, payment_request};
 use crate::config::CHAIN;
 use crate::seed::{decode_ton_seed, is_ton_seed_shape};
 use crate::wallet::{Version, wallet_address};
@@ -23,6 +24,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     default_script: Some(ScriptKind::TonV5r1),
     settled_confirmations: 1,
     poll_secs: 4,
+    review_secs: 120,
     fee_rate_unit: None,
     fee_levels: &[],
     custom_fee: None,
@@ -36,10 +38,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     transports: &[Transport::HttpJsonrpc],
     can_bump_fee: false,
     can_cancel: false,
-    can_track_sends: true,
+    can_reread_history: true,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: true,
+    has_payment_links: true,
     has_subaddresses: false,
     has_tokens: true,
     needs_account_key: false,
@@ -55,41 +58,26 @@ impl ChainEntry for TonEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
 
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        // The codec reads the whole `ton://transfer/` request, whose comment often identifies
-        // the payment.
-        CODEC.validate(value)
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        payment_request(value)
     }
 
-    /// An exchange credits a deposit by its comment.
-    fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
-        let destination = TonDestination::parse(value)?;
-        if destination.comment.is_some() {
-            return Err(AddressError::HasComment);
-        }
-        CODEC.validate(value)
+    fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
+        check_requestable(CHAIN, amount, Amount::ZERO, Amount::from(u64::MAX))?;
+        Ok(format!("ton://transfer/{address}?amount={amount}"))
     }
 
-    /// In the bounceable form explorers and issuers print, whatever form was pasted.
+    fn listed_spelling(&self, address: &str) -> String {
+        TonDestination::parse(address)
+            .map_or_else(|_| address.to_owned(), |destination| non_bounceable(&destination.address))
+    }
+
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {
-        let destination = TonDestination::parse(value)?;
-        if destination.comment.is_some() {
-            return Err(AddressError::UnsupportedRequest { chain: CHAIN });
-        }
-        Ok(destination.address.to_base64_url_flags(false, false))
-    }
-
-    fn payment_target(&self, value: &str) -> Result<String, AddressError> {
-        CODEC.validate(value)?;
-        Ok(value.trim().to_owned())
+        master_address(value)
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
@@ -101,6 +89,8 @@ impl ChainEntry for TonEntry {
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
         if is_ton_seed_shape(input) {
             Some(TON_SEED)
+        } else if decode_keypair_hex(input).is_some() {
+            Some("TON keypair")
         } else {
             is_secret_hex(input).then_some(HEX_KEY_FORMAT)
         }
@@ -111,15 +101,15 @@ impl ChainEntry for TonEntry {
         input: &str,
         password: Option<&SecretText>,
     ) -> Result<ImportedKey, KeyError> {
-        let seed = if phrase_words(input).nth(1).is_some() {
-            decode_ton_seed(input, password)?
+        let key = if phrase_words(input).nth(1).is_some() {
+            Ed25519Key::from_seed_bytes(&*decode_ton_seed(input, password)?)
+        } else if let Some(keypair) = decode_keypair_hex(input) {
+            Ed25519Key::from_keypair_bytes(&keypair)?
         } else {
-            decode_secret_hex(input).ok_or(KeyError::UnknownFormat)?
+            let seed = decode_secret_hex(input).ok_or(KeyError::UnknownFormat)?;
+            Ed25519Key::from_seed_bytes(&seed)
         };
-        Ok(ImportedKey {
-            material: Ed25519Key::from_seed_bytes(&seed).key_material(),
-            named_script: None,
-        })
+        Ok(ImportedKey { material: key.key_material(), named_script: None })
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {

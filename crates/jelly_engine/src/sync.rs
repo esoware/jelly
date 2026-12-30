@@ -1,9 +1,11 @@
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use jelly_core::{
-    Address, ChainAdapter, ChainId, ChainSyncProgress, CoreError, KeyKind, TxId, WalletEvent,
-    WatchedAddress, confirmations, full_jitter,
+    Address, ChainAdapter, ChainError, ChainId, ChainSyncProgress, CoreError, KeyKind,
+    Subaddresses, TxId, WalletEvent, WatchedAddress, confirmations, full_jitter,
 };
 use jelly_keypair::Ed25519Key;
 use jelly_store::{AddressRow, ChainStatePatch, TxFilter};
@@ -11,9 +13,9 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::chains::ChainSlot;
-use crate::derive;
 use crate::engine::Inner;
 use crate::session::Session;
+use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::sync";
 
@@ -34,14 +36,30 @@ impl ChainLoop {
         let mut failures: u32 = 0;
         let mut stored = None;
         while let Some(inner) = weak.upgrade() {
-            let pass = self.pass(&inner, &mut stored);
+            let interrupted = self.slot.interrupt.notified();
+            let pass = async {
+                let _turn = self.slot.turn.lock().await;
+                let pass = AssertUnwindSafe(self.pass(&inner, &mut stored)).catch_unwind();
+                tokio::select! {
+                    biased;
+                    () = interrupted => None,
+                    outcome = pass => Some(outcome.unwrap_or_else(|_| {
+                        Err(CoreError::internal_without_source("a sync pass panicked"))
+                    })),
+                }
+            };
             let Some(outcome) = self.supervision.run_until_cancelled(pass).await else {
                 break;
+            };
+            // A send ended it. The next one waits for the send and reads the same again.
+            let Some(outcome) = outcome else {
+                continue;
             };
             let has_synced = matches!(outcome, Ok(true));
             let wait = match outcome {
                 Ok(_) => {
                     failures = 0;
+                    inner.chains.status.set_stale(self.chain, None);
                     self.poll
                 }
                 Err(CoreError::Locked) => break,
@@ -53,6 +71,10 @@ impl ChainLoop {
                         "sync pass failed"
                     );
                     failures = failures.saturating_add(1);
+                    // A chain that fails for a moment recovers by itself.
+                    if failures > 1 {
+                        inner.chains.status.set_stale(self.chain, Some(error.code()));
+                    }
                     backoff(self.poll, failures)
                 }
             };
@@ -81,7 +103,7 @@ impl ChainLoop {
     /// atomic, and uncommitted work resumes from the last cursor.
     async fn pass(
         &self,
-        inner: &Inner,
+        inner: &Arc<Inner>,
         stored: &mut Option<ChainStatePatch>,
     ) -> Result<bool, CoreError> {
         let chain = self.chain;
@@ -94,25 +116,32 @@ impl ChainLoop {
         inner.chains.status.expect_first_pass(chain);
         self.adapter.set_watch_set(&watch_set(&session, rows).await?).await?;
 
+        let losses = inner.events.losses();
         let sink = inner.events.sink(session.wallet_id());
         let deadline = inner.clock.deadline_in(inner.config.pass_budget);
         let watchdog = inner.config.pass_budget + inner.config.pass_grace;
-        let pass = timeout(watchdog, self.adapter.sync(deadline, &sink));
-        match pass.await {
-            Ok(Ok(progress)) => {
-                inner.chains.status.record_success(chain, progress);
-                persist_progress(inner, session.wallet_id(), progress, stored).await;
-                if let Some(tip) = progress.tip_height {
-                    let prior_tip = self.slot.announce_tip(tip);
-                    announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
-                }
-                Ok(true)
-            }
-            Ok(Err(error)) => Err(CoreError::Chain(error)),
-            Err(_) => Err(CoreError::internal_without_source(
-                "the adapter did not return inside its budget",
-            )),
+        let pass = timeout(watchdog, self.adapter.sync(deadline, &sink)).await;
+        let progress = pass.unwrap_or_else(|_elapsed| {
+            Err(ChainError::endpoints_down(chain, "a pass inside its budget", Vec::new()))
+        })?;
+        inner.events.stored_since(losses).await?;
+        inner.chains.status.record_success(chain, progress, inner.clock.now_secs().ok());
+        persist_progress(inner, session.wallet_id(), progress, stored).await;
+        if let Some(tip) = progress.tip_height {
+            let prior_tip = self.slot.announce_tip(tip);
+            announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
         }
+        // Another copy of the wallet can be paid on subaddresses that this one never made.
+        let engine = WalletEngine { inner: Arc::clone(inner) };
+        for (major, minors) in self.adapter.subaddresses().map_or_default(Subaddresses::unlisted) {
+            for minor in minors {
+                match engine.insert_subaddress(&session, chain, major, minor, None).await {
+                    Ok(_) | Err(CoreError::AlreadyExists { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -195,7 +224,7 @@ async fn persist_progress(
     stored: &mut Option<ChainStatePatch>,
 ) {
     let patch = ChainStatePatch {
-        synced_height: progress.synced_height,
+        synced_height: progress.tip_height,
         is_history_complete: Some(progress.is_history_complete),
         ..ChainStatePatch::default()
     };
@@ -212,8 +241,9 @@ async fn persist_progress(
     }
 }
 
+/// Never sooner than after a pass that went well.
 fn backoff(base: Duration, failures: u32) -> Duration {
-    full_jitter((base * (1 << failures.min(16))).min(SYNC_BACKOFF_MAX))
+    full_jitter((base * (1 << failures.min(16))).min(SYNC_BACKOFF_MAX)).max(base)
 }
 
 #[cfg(test)]
@@ -225,6 +255,15 @@ mod tests {
         let base = Duration::from_secs(5);
         for failures in 1..=20 {
             assert!(backoff(base, failures) <= SYNC_BACKOFF_MAX);
+        }
+    }
+
+    #[test]
+    fn bug_a_failed_pass_never_runs_again_sooner_than_a_normal_one() {
+        for base in [Duration::from_secs(30), Duration::from_secs(600)] {
+            for failures in (1..=20).cycle().take(1_000) {
+                assert!(backoff(base, failures) >= base, "{base:?} after {failures} failures");
+            }
         }
     }
 }

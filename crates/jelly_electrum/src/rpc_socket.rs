@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use jelly_core::EndpointLabel;
@@ -9,13 +9,17 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, split};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+    split,
+};
+use tokio::join;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::error::ElectrumError;
-use crate::frame::{Frame, LineReader, Message, encode_line, parse_frame};
+use crate::frame::{Frame, Message, TERMINATOR, encode_line, parse_frame};
 use crate::method::Method;
 
 const TARGET: &str = "jelly::electrum::rpc_socket";
@@ -23,7 +27,7 @@ const TARGET: &str = "jelly::electrum::rpc_socket";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_CHUNK_BYTES: usize = 65_536;
 const QUEUE_DEPTH: usize = 32;
-const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LINE_BYTES: u64 = 32 * 1024 * 1024;
 /// Blockstream's electrs closes the socket on a larger batch.
 pub const MAX_BATCH: usize = 20;
 /// What `ElectrumX`, Blockstream's electrs, and Fulcrum answer to a batch that is too large.
@@ -40,6 +44,7 @@ pub(crate) struct RpcSocket {
     inner: Arc<Inner>,
     outgoing: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU64,
+    batches_at_once: AtomicUsize,
     _tasks: JoinSet<()>,
 }
 
@@ -51,7 +56,14 @@ impl RpcSocket {
         let mut tasks = JoinSet::new();
         tasks.spawn(read_loop(reader, Arc::clone(&inner)));
         tasks.spawn(write_loop(writer, queue, Arc::clone(&inner)));
-        Self { inner, outgoing, next_id: AtomicU64::new(1), _tasks: tasks }
+        // At 50 outstanding requests for a transaction, Fulcrum by default stops reading the socket
+        // for 200 ms.
+        let batches_at_once = AtomicUsize::new(2);
+        Self { inner, outgoing, next_id: AtomicU64::new(1), batches_at_once, _tasks: tasks }
+    }
+
+    pub(crate) fn send_one_batch_at_a_time(&self) {
+        self.batches_at_once.store(1, Ordering::Relaxed);
     }
 
     pub(crate) fn label(&self) -> &EndpointLabel {
@@ -84,13 +96,7 @@ impl RpcSocket {
         method: Method,
         params: &[P],
     ) -> Result<Vec<T>, ElectrumError> {
-        let mut results = Vec::with_capacity(params.len());
-        for chunk in params.chunks(MAX_BATCH) {
-            for answer in self.answers(method, chunk).await? {
-                results.push(answer?);
-            }
-        }
-        Ok(results)
+        self.call_each(method, params).await?.into_iter().collect()
     }
 
     pub(crate) async fn call_each<P: Serialize + Sync, T: DeserializeOwned>(
@@ -99,8 +105,10 @@ impl RpcSocket {
         params: &[P],
     ) -> Result<Vec<Result<T, ElectrumError>>, ElectrumError> {
         let mut results = Vec::with_capacity(params.len());
-        for chunk in params.chunks(MAX_BATCH) {
-            for answer in self.answers(method, chunk).await? {
+        for pair in params.chunks(self.batches_at_once.load(Ordering::Relaxed) * MAX_BATCH) {
+            let (first, second) = pair.split_at(pair.len().min(MAX_BATCH));
+            let (first, second) = join!(self.answers(method, first), self.answers(method, second));
+            for answer in first?.into_iter().chain(second?) {
                 match answer {
                     Err(error) if !matches!(error, ElectrumError::Rpc { .. }) => return Err(error),
                     answer => results.push(answer),
@@ -439,27 +447,25 @@ fn decode<T: DeserializeOwned>(
     })
 }
 
-async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, inner: Arc<Inner>) {
-    let reason = read_frames(&mut reader, &inner).await;
+async fn read_loop<R: AsyncRead + Unpin>(reader: R, inner: Arc<Inner>) {
+    let reason = read_frames(reader, &inner).await;
     inner.retire(reason);
 }
 
-async fn read_frames<R: AsyncRead + Unpin>(reader: &mut R, inner: &Inner) -> RetireReason {
-    let mut lines = LineReader::new(MAX_LINE_BYTES);
-    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+async fn read_frames<R: AsyncRead + Unpin>(reader: R, inner: &Inner) -> RetireReason {
+    let mut reader = BufReader::with_capacity(READ_CHUNK_BYTES, reader);
     loop {
-        let read_bytes = match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => return RetireReason::Gone,
-            Ok(read_bytes) => read_bytes,
-        };
-        lines.extend(&chunk[..read_bytes]);
-        while let Some(line) = lines.take_line() {
-            if let Err(reason) = inner.deliver(&line) {
-                return reason;
-            }
+        let mut line = Vec::new();
+        let mut limited = (&mut reader).take(MAX_LINE_BYTES);
+        if limited.read_until(TERMINATOR, &mut line).await.is_err() {
+            return RetireReason::Gone;
         }
-        if lines.is_oversized() {
-            return RetireReason::Oversize;
+        if !line.ends_with(&[TERMINATOR]) {
+            let is_cut = limited.limit() == 0;
+            return if is_cut { RetireReason::Oversize } else { RetireReason::Gone };
+        }
+        if let Err(reason) = inner.deliver(&line) {
+            return reason;
         }
     }
 }
@@ -480,7 +486,18 @@ async fn write_loop<W: AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::repeat;
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_line_without_an_end_retires_the_socket_before_it_fills_the_memory() {
+        let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
+        let reason = read_frames(repeat(b' '), &inner).await;
+        assert!(matches!(reason, RetireReason::Oversize));
+        let reason = read_frames(&b"{\"id\":1}\r\n{\"id\""[..], &inner).await;
+        assert!(matches!(reason, RetireReason::Gone), "the socket ended in the second line");
+    }
 
     #[test]
     fn a_full_batch_with_duplicate_or_unknown_ids_fails_without_waiting() {
@@ -522,5 +539,16 @@ mod tests {
         let _first = inner.register(Method::GetHistory, 4, vec![4, 5]).unwrap();
         let _second = inner.register(Method::ListUnspent, 6, vec![6, 7]).unwrap();
         inner.deliver(line.as_bytes()).expect_err("either batch can be meant");
+    }
+
+    #[test]
+    fn a_request_from_the_server_is_ignored_unless_it_takes_the_id_of_a_call() {
+        let request =
+            |id: u64| format!(r#"{{"id":{id},"method":"blockchain.block.header","params":[999]}}"#);
+        let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
+        let mut call = inner.register(Method::GetHistory, 1, vec![1]).unwrap();
+        inner.deliver(request(9).as_bytes()).expect("nobody waits for it");
+        call.try_recv().expect_err("the call is still waiting");
+        inner.deliver(request(1).as_bytes()).expect_err("it has neither a result nor an error");
     }
 }

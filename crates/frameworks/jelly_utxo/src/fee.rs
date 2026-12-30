@@ -10,6 +10,7 @@ use crate::weight;
 
 const KILO: u128 = 1000;
 const BLOCK_VSIZE: u64 = 1_000_000;
+const ONE_SAT_PER_VB: u64 = 250;
 
 /// A node charges over the integer vsize, so the weight rounds up to a whole virtual
 /// byte and the fee rounds up too. Charging the raw weight can land one base unit short
@@ -44,7 +45,9 @@ pub(crate) fn rate_that_pays(floor: Amount, weight: Weight) -> Result<FeeRate, U
         .map_err(|_| UtxoError::overflow("a replacement fee rate"))
 }
 
-/// Expects buckets in descending rate order, as Electrum serves them.
+/// Expects buckets in descending rate order, as Electrum serves them. Each names the lowest rate of
+/// its band, and Fulcrum rounds that down, so the rate that gets ahead of one is a whole satoshi
+/// more.
 pub(crate) fn rate_from_histogram(
     target_blocks: u16,
     buckets: &[HistogramBucket],
@@ -54,8 +57,9 @@ pub(crate) fn rate_from_histogram(
     let mut cumulative = 0u64;
     for bucket in buckets {
         cumulative = cumulative.saturating_add(bucket.vsize);
-        if cumulative >= target {
-            return Some(bucket.fee_rate);
+        if cumulative > target {
+            let ahead = bucket.fee_rate.sat_per_kwu().saturating_add(ONE_SAT_PER_VB);
+            return Some(FeeRate::from_sat_per_kwu(ahead));
         }
     }
     Some(lowest)
@@ -183,12 +187,35 @@ mod tests {
             bucket(2, 1_000_000),
             bucket(1, 1_000_000),
         ];
-        assert_eq!(normal_rate(&BITCOIN, &buckets), Some(kwu(10 * 250)));
+        assert_eq!(normal_rate(&BITCOIN, &buckets), Some(kwu(6 * 250)));
         assert_eq!(normal_rate(&LITECOIN, &buckets), Some(kwu(250)));
 
         let [slow, _, fast] = auction(&BITCOIN).target_blocks;
         assert_eq!(rate_from_histogram(slow, &buckets), Some(kwu(250)));
-        assert_eq!(rate_from_histogram(fast, &buckets), Some(kwu(50 * 250)));
+        assert_eq!(rate_from_histogram(fast, &buckets), Some(kwu(21 * 250)));
+    }
+
+    /// The buckets and the rates are from `test_depth_target_to_fee` in Electrum's
+    /// `tests/test_fee_policy.py`.
+    #[test]
+    fn a_histogram_rate_gets_ahead_of_the_band_that_crosses_the_target() {
+        let buckets = [
+            bucket(49, 100_110),
+            bucket(10, 121_301),
+            bucket(6, 153_731),
+            bucket(5, 125_872),
+            bucket(1, 36_488_810),
+        ];
+        for (target_vsize, sat_per_vb) in
+            [(1_000_000, 2), (500_000, 6), (250_000, 7), (200_000, 11), (100_000, 50)]
+        {
+            // A mempool so many times as large is as deep to a whole block.
+            let scale = BLOCK_VSIZE / target_vsize;
+            let deeper =
+                buckets.map(|bucket| HistogramBucket { vsize: bucket.vsize * scale, ..bucket });
+            let rate = rate_from_histogram(1, &deeper);
+            assert_eq!(rate, Some(kwu(sat_per_vb * 250)), "{target_vsize}");
+        }
     }
 
     #[test]
@@ -248,13 +275,13 @@ mod tests {
 
     #[test]
     fn the_absolute_fee_ceiling_is_the_tables_own() {
-        check_fee_ceiling(&BITCOIN, units(2_000_000)).unwrap();
+        check_fee_ceiling(&BITCOIN, units(10_000_000)).unwrap();
         assert!(matches!(
-            check_fee_ceiling(&BITCOIN, units(2_000_001)),
+            check_fee_ceiling(&BITCOIN, units(10_000_001)),
             Err(UtxoError::FeeCeiling { .. })
         ));
-        let raised = UtxoParams { fee_ceiling: units(3_000_000), ..*BITCOIN };
-        check_fee_ceiling(&raised, units(2_000_001)).unwrap();
+        let raised = UtxoParams { fee_ceiling: units(11_000_000), ..*BITCOIN };
+        check_fee_ceiling(&raised, units(10_000_001)).unwrap();
     }
 
     #[test]

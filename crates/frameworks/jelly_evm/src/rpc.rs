@@ -90,6 +90,10 @@ pub(crate) struct Receipt {
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) l1_fee: Option<u128>,
     #[serde(default, with = "alloy::serde::quantity::opt")]
+    pub(crate) operator_fee_scalar: Option<u128>,
+    #[serde(default, with = "alloy::serde::quantity::opt")]
+    pub(crate) operator_fee_constant: Option<u128>,
+    #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) block_number: Option<u64>,
     pub(crate) block_hash: Option<B256>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,6 +115,8 @@ impl Receipt {
             gas_used: None,
             effective_gas_price: None,
             l1_fee: None,
+            operator_fee_scalar: None,
+            operator_fee_constant: None,
             block_number: Some(landing.height),
             block_hash: landing.block_hash,
             logs: None,
@@ -143,9 +149,12 @@ impl Receipt {
     }
 
     pub(crate) fn fee_wei(&self) -> Option<u128> {
-        let used = self.gas_used?;
-        let price = self.effective_gas_price?;
-        price.checked_mul(u128::from(used))?.checked_add(self.l1_fee.unwrap_or(0))
+        let used = u128::from(self.gas_used?);
+        // The OP Stack's operator fee, as Jovian counts it.
+        let operator_wei_per_gas = self.operator_fee_scalar.unwrap_or(0).checked_mul(100)?;
+        used.checked_mul(self.effective_gas_price?.checked_add(operator_wei_per_gas)?)?
+            .checked_add(self.l1_fee.unwrap_or(0))?
+            .checked_add(self.operator_fee_constant.unwrap_or(0))
     }
 }
 
@@ -164,6 +173,12 @@ pub(crate) struct KnownTx {
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) block_number: Option<u64>,
     pub(crate) block_hash: Option<B256>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct BlockHead {
+    #[serde(with = "alloy::serde::quantity")]
+    pub(crate) timestamp: u64,
 }
 
 impl Landing {
@@ -279,6 +294,18 @@ mod tests {
         let receipt: Receipt = serde_json::from_str(body).expect("it decodes");
         assert_eq!(receipt.l1_fee, Some(0x3cfa_998f));
         assert_eq!(receipt.fee_wei(), Some(0x3dcdb * 0xdce_291f + 0x3cfa_998f));
+    }
+
+    /// A vector of `MetaMask`'s.
+    #[test]
+    fn an_op_stack_receipt_counts_its_operator_fee_in_the_fee() {
+        let body = r#"{
+            "transactionHash":"0x1f1a0a2f5568b22f6c1b539336ebe1c09b471df2c2097506feaa7275b747f676",
+            "status":"0x1","gasUsed":"0x5208","effectiveGasPrice":"0x3b9aca00","l1Fee":"0x64",
+            "operatorFeeScalar":"0x1","operatorFeeConstant":"0xa","daFootprintGasScalar":"0x190"
+        }"#;
+        let receipt: Receipt = serde_json::from_str(body).expect("it decodes");
+        assert_eq!(receipt.fee_wei(), Some(21_000_002_100_110));
     }
 
     #[test]

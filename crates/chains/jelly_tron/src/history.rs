@@ -9,27 +9,24 @@ use std::collections::BTreeMap;
 
 use jelly_core::{Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::abi;
 use crate::address;
 use crate::config::{CHAIN, TRX};
-use crate::cursor::Position;
 use crate::pending::millis_to_secs;
 use crate::raw::Contract;
-use crate::rpc::{ContractResult, EventLog, TransactionInfo};
+use crate::rpc::ContractResult;
 use crate::token::TokenTable;
 
 const TARGET: &str = "jelly::tron::history";
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct Page<T> {
-    // A bare `default` would require `T: Default`.
-    #[serde(default = "Vec::new")]
-    pub(crate) data: Vec<T>,
+pub(crate) struct Page {
+    pub(crate) data: Vec<Value>,
     #[serde(default)]
     meta: PageMeta,
-    #[serde(skip)]
-    pub(crate) next: Option<Position>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -37,9 +34,21 @@ struct PageMeta {
     fingerprint: Option<String>,
 }
 
-impl<T> Page<T> {
+impl Page {
     pub(crate) fn fingerprint(&self) -> Option<&str> {
         self.meta.fingerprint.as_deref()
+    }
+
+    /// Passes over a row that doesn't decode, since it would hide every newer payment for good.
+    pub(crate) fn rows<T: DeserializeOwned>(self) -> Vec<T> {
+        let read = |row| {
+            let row = serde_json::from_value(row).ok();
+            if row.is_none() {
+                tracing::warn!(target: TARGET, "skipped an unreadable history row");
+            }
+            row
+        };
+        self.data.into_iter().filter_map(read).collect()
     }
 }
 
@@ -144,6 +153,11 @@ impl NativeRow {
         }
     }
 
+    /// For a row read by ID, which has no time and lists no internal transfers.
+    pub(crate) fn with_steps(self, block_timestamp: Option<i64>, steps: Vec<InternalRow>) -> Self {
+        Self { block_timestamp, internal_transactions: steps, ..self }
+    }
+
     pub(crate) fn sender(&self) -> Option<String> {
         self.raw_data.contract.first()?.parameter.value.owner_address.as_deref().and_then(canonical)
     }
@@ -192,7 +206,8 @@ impl NativeRow {
     ///
     /// The store keeps one row per address, asset, and txid, so every stream reports this
     /// transaction from here and none overwrites another with a partial amount. A token
-    /// transfer's fee goes on its token record instead.
+    /// transfer's fee goes on its token record instead, and any other call that moved nothing is
+    /// here for its fee.
     pub(crate) fn trx_record(
         &self,
         address_id: i64,
@@ -221,15 +236,21 @@ impl NativeRow {
             moved.add(watched, sender, to.and_then(canonical), sun)?;
         }
         if !is_failed {
-            for (from, to, sun) in
-                self.internal_transactions.iter().filter_map(InternalRow::transfer)
-            {
+            let mut steps: Vec<_> =
+                self.internal_transactions.iter().filter_map(InternalRow::transfer).collect();
+            steps.sort_by_key(|(.., sun)| Reverse(*sun));
+            for (from, to, sun) in steps {
                 moved.add(watched, from, to, sun)?;
             }
         }
+        let has_own_fee = is_sender && self.token_transfer(tokens).is_none();
+        if has_own_fee && !moved.is_involved && self.fee_sun() > 0 {
+            let called = value.contract_address.as_deref().and_then(canonical);
+            moved.add(watched, Some(watched.to_owned()), called, 0)?;
+        }
         let mut record =
             moved.record(TRX, address_id, &self.txid, watched)?.outcome(outcome).whole();
-        if is_sender && self.token_transfer(tokens).is_none() {
+        if has_own_fee {
             record = record.fee(Amount::from_base_units(self.fee_sun()));
         }
         Some(record)
@@ -436,21 +457,6 @@ impl TokenRow {
         self.value.as_deref()?.parse::<u128>().ok()
     }
 
-    /// The row the indexer lists for a receipt's log.
-    fn of_log(log: &EventLog) -> Option<Self> {
-        let (from, to, value) = abi::decode_transfer_log(&log.topics, &log.data)?;
-        let contract = hex::decode(&log.address).ok()?.try_into().ok()?;
-        Some(Self {
-            token_info: TokenInfo {
-                address: Some(address::Body::from_tail(&contract).to_string()),
-            },
-            from: Some(from.to_string()),
-            to: Some(to.to_string()),
-            value: Some(value.to_string()),
-            ..Self::default()
-        })
-    }
-
     fn transfer(&self, tokens: &TokenTable) -> Option<TokenTransfer> {
         if !self.is_transfer() {
             return None;
@@ -494,7 +500,6 @@ struct TokenTransfer {
 pub(crate) struct TokenTx {
     txid: String,
     timestamp_millis: Option<i64>,
-    height: Option<u64>,
     rows: Vec<TokenRow>,
 }
 
@@ -508,23 +513,11 @@ impl TokenTx {
                 txs.push(Self {
                     txid: row.transaction_id.clone(),
                     timestamp_millis: row.block_timestamp,
-                    height: None,
                     rows: vec![row.clone()],
                 });
             }
         }
         txs
-    }
-
-    /// `None` for a receipt that names no transfer, such as one no node has yet.
-    pub(crate) fn of_receipt(&self, info: &TransactionInfo) -> Option<Self> {
-        let rows: Vec<TokenRow> = info.logs().iter().filter_map(TokenRow::of_log).collect();
-        (!rows.is_empty()).then(|| Self {
-            txid: self.txid.clone(),
-            timestamp_millis: self.timestamp_millis,
-            height: info.height(),
-            rows,
-        })
     }
 }
 
@@ -540,7 +533,7 @@ impl Row for TokenTx {
 
 impl Recorded for TokenTx {
     fn height(&self) -> Option<u64> {
-        self.height
+        None
     }
 
     fn records(&self, address_id: i64, watched: &str, tokens: &TokenTable) -> Vec<TxRecordBuilder> {
@@ -730,10 +723,9 @@ mod tests {
             .expect("a record");
         assert_eq!(received.fee, None, "a recipient never paid the fee");
 
-        assert!(
-            placed(&token_call("095ea7b3", "", "SUCCESS"), 4, TRX_OWNER, 100).is_none(),
-            "an approval is not a transfer"
-        );
+        let approval =
+            placed(&token_call("095ea7b3", "", "SUCCESS"), 4, TRX_OWNER, 100).expect("a record");
+        assert_eq!((approval.asset, approval.amount), (TRX, Amount::ZERO), "not a transfer");
     }
 
     #[test]
@@ -774,19 +766,112 @@ mod tests {
     }
 
     #[test]
-    fn a_token_transfer_of_nothing_is_never_recorded_from_either_stream() {
+    fn a_token_transfer_of_nothing_is_recorded_only_as_the_fee_its_signer_paid() {
         for (from, to) in [(TRX_OWNER, TRX_RECIPIENT), (TRX_RECIPIENT, TRX_OWNER)] {
             let row = token(&usdt_row("mm", from, to, "0"));
             assert!(row.records(4, TRX_OWNER, &TokenTable::new(&[])).is_empty(), "{from} to {to}");
         }
 
         let zero = "0000000000000000000000000000000000000000000000000000000000000000";
-        for watched in [TRX_OWNER, TRX_RECIPIENT] {
-            assert!(
-                token_call_of("a9059cbb", zero, "", "SUCCESS")
-                    .records(4, watched, &TokenTable::new(&[]))
-                    .is_empty(),
-                "a call that moves nothing is not a transfer for {watched}"
+        let call = token_call_of("a9059cbb", zero, "", "SUCCESS");
+        assert!(call.records(4, TRX_RECIPIENT, &TokenTable::new(&[])).is_empty());
+        let burned = placed(&call, 4, TRX_OWNER, 100).expect("a record");
+        assert_eq!((burned.asset, burned.amount), (TRX, Amount::ZERO));
+        assert_eq!(burned.direction, TxDirection::Outgoing);
+        assert_eq!(burned.counterparty.as_deref(), Some(USDT), "not the address it names");
+        assert_eq!(burned.fee, Some(Amount::from_base_units(13_026_600)));
+    }
+
+    /// Mainnet transactions, but for the ordinary call.
+    #[test]
+    fn bug_a_call_that_moves_nothing_for_its_sender_still_shows_the_trx_it_burned() {
+        let caller = canonical("411b056dbe2aac5060aa09e5b46e6c4d2c92812fe7").unwrap();
+        let row = |contract_type: &str, ret: &str, value: &str| {
+            native(&format!(
+                r#"{{"txID":"4e","blockNumber":100,"block_timestamp":1767895125000,"ret":[{ret}],
+                    "raw_data":{{"contract":[{{"type":"{contract_type}",
+                      "parameter":{{"value":{value}}}}}]}}}}"#
+            ))
+        };
+        let call = |data: &str| {
+            format!(
+                r#"{{"owner_address":"411b056dbe2aac5060aa09e5b46e6c4d2c92812fe7",
+                    "contract_address":"41a614f803b6fd780986a42c78ec9c7f77e6ded13c",
+                    "data":"{data}"}}"#
+            )
+        };
+        let transfer_from = call(
+            "23b872dd\
+             0000000000000000000000000b6d87c6686a38583731de249e18c01f98efc64e\
+             000000000000000000000000657c889b4b421552084bf877efaf24f665576c33\
+             0000000000000000000000000000000000000000000000000000000001e283d1",
+        );
+        let ordinary =
+            call("70a08231000000000000000000000000f9c059e0e88dd08915f5543587a987fe96992f9e");
+        for (value, ret, fee, outcome) in [
+            (
+                &transfer_from,
+                r#"{"contractRet":"SUCCESS","fee":13028500}"#,
+                13_028_500,
+                TxOutcome::Success,
+            ),
+            (&ordinary, r#"{"fee":10000}"#, 10_000, TxOutcome::Unknown),
+            (&ordinary, r#"{"contractRet":"REVERT","fee":10000}"#, 10_000, TxOutcome::Failed),
+        ] {
+            let burned = row("TriggerSmartContract", ret, value);
+            let record = placed(&burned, 4, &caller, 100).expect("a record");
+            assert_eq!((record.asset, record.direction), (TRX, TxDirection::Outgoing));
+            assert_eq!((record.amount, record.outcome), (Amount::ZERO, outcome));
+            assert_eq!(record.fee, Some(Amount::from_base_units(fee)));
+            assert_eq!(record.counterparty.as_deref(), Some(USDT));
+            assert!(placed(&burned, 4, TRX_OWNER, 100).is_none(), "someone else's call");
+        }
+
+        let free = row("TriggerSmartContract", r#"{"contractRet":"SUCCESS","fee":0}"#, &ordinary);
+        assert!(placed(&free, 4, &caller, 100).is_none(), "nothing moved and nothing burned");
+
+        let permissions = row(
+            "AccountPermissionUpdateContract",
+            r#"{"contractRet":"SUCCESS","fee":100000000}"#,
+            r#"{"owner_address":"411b056dbe2aac5060aa09e5b46e6c4d2c92812fe7"}"#,
+        );
+        let record = placed(&permissions, 4, &caller, 100).expect("a record");
+        assert_eq!(record.direction, TxDirection::SelfTransfer, "it pays nobody");
+        assert_eq!(record.fee, Some(Amount::from_base_units(100_000_000)));
+
+        let trc10 = row(
+            "TransferAssetContract",
+            r#"{"fee":0}"#,
+            r#"{"asset_name":"1005121","owner_address":"41592edc11a346e4ba2986532235338c62870b08e5",
+                "to_address":"411b056dbe2aac5060aa09e5b46e6c4d2c92812fe7","amount":1000}"#,
+        );
+        assert!(placed(&trc10, 4, &caller, 100).is_none(), "a token no wallet asked for");
+    }
+
+    #[test]
+    fn bug_the_counterparty_of_several_payments_is_the_one_that_moved_the_most() {
+        let paid = |from: &str, sun: u64| {
+            format!(
+                r#"{{"from_address":"{from}","to_address":"{TRX_OWNER_HEX}",
+                    "data":{{"note":"call","rejected":false,"call_value":{{"_":{sun}}}}}}}"#
+            )
+        };
+        let small = paid("416804040d601e099c588b5e7392e92c56a54609c9", 1_000_000);
+        let large = paid("4125883a7c842f157d3a4cbea1976c92591d674d16", 1_000_000_000);
+        for steps in [[&small, &large], [&large, &small]] {
+            let row = native(&format!(
+                r#"{{"txID":"oo","ret":[{{"contractRet":"SUCCESS"}}],
+                    "raw_data":{{"contract":[{{"type":"TriggerSmartContract","parameter":{{
+                      "value":{{"owner_address":"{TRX_RECIPIENT_HEX}"}}}}}}]}},
+                    "internal_transactions":[{},{}]}}"#,
+                steps[0], steps[1]
+            ));
+            let record = placed(&row, 4, TRX_OWNER, 1).expect("a record");
+            assert_eq!(record.direction, TxDirection::Incoming);
+            assert_eq!(record.amount.base_units(), 1_001_000_000);
+            assert_eq!(
+                record.counterparty,
+                canonical("4125883a7c842f157d3a4cbea1976c92591d674d16")
             );
         }
     }
@@ -830,30 +915,29 @@ mod tests {
     }
 
     #[test]
-    fn a_receipts_logs_read_as_the_rows_the_indexer_lists() {
-        let info: TransactionInfo =
-            serde_json::from_str(include_str!("../tests/fixtures/tx_usdt_info.json")).unwrap();
-        let sender = canonical("41a19ba110ed5ee1a45ac5f391e6d72afa733c1221").unwrap();
-        let recipient = canonical("41ba3164aad6603b543832f35718a5d970a793b7d8").unwrap();
-        let listed = token(&usdt_row("34a574df", &sender, &recipient, "1"));
-        let whole = listed.of_receipt(&info).expect("a mined transaction");
-        let sent = placed(&whole, 4, &sender, 85_304_868).expect("a record");
-        assert_eq!(sent.asset, AssetId::Token(TokenId::UsdtTrc20.into()));
-        assert_eq!(sent.amount.base_units(), 1_500_000_000);
-        assert_eq!(sent.counterparty, Some(recipient));
-        assert_eq!((sent.txid.value(), sent.height), ("34a574df", Some(85_304_868)));
-        assert!(listed.of_receipt(&TransactionInfo::default()).is_none(), "no node has it yet");
+    fn a_transfer_listed_between_two_approvals_is_the_only_payment() {
+        let transfer = usdt_row("cc", TRX_OWNER, TRX_RECIPIENT, "97435484671");
+        let approval = |value: &str| {
+            usdt_row("cc", TRX_OWNER, TRX_RECIPIENT, value).replace("Transfer", "Approval")
+        };
+        let tx = token_tx(&[&approval("0"), &transfer, &approval("97435484671")]);
+        let record = placed(&tx, 4, TRX_OWNER, 1).expect("a record");
+        assert_eq!(record.direction, TxDirection::Outgoing);
+        assert_eq!(record.amount.base_units(), 97_435_484_671);
     }
 
     #[test]
-    fn an_empty_page_still_carries_its_fingerprint_and_a_bare_one_carries_none() {
-        let page: Page<TokenRow> =
+    fn an_empty_page_still_carries_its_fingerprint_and_an_odd_row_hides_no_other() {
+        let page: Page =
             serde_json::from_str(r#"{"data":[],"meta":{"fingerprint":"Fp1"}}"#).expect("a page");
         assert_eq!(page.fingerprint(), Some("Fp1"));
         assert!(page.data.is_empty());
 
-        let bare: Page<TokenRow> = serde_json::from_str("{}").expect("a page");
-        assert_eq!(bare.fingerprint(), None);
+        let odd: Page =
+            serde_json::from_str(r#"{"data":[7,{"transaction_id":"aa"}]}"#).expect("a page");
+        assert_eq!(odd.fingerprint(), None);
+        assert_eq!(odd.rows::<TokenRow>().len(), 1);
+        serde_json::from_str::<Page>("{}").expect_err("an answer without rows");
     }
 
     fn step(note: &str, is_rejected: bool, call_value: &str) -> InternalRow {
@@ -882,6 +966,15 @@ mod tests {
             !step("delegateResourceOfEnergy", false, r#"{"_":5}"#).pays(TRX_OWNER),
             "a delegation lends resources and pays no one"
         );
+        for rejected in [false, true] {
+            let row: InternalRow = serde_json::from_str(&format!(
+                r#"{{"tx_id":"ll","from_address":"{TRX_RECIPIENT_HEX}",
+                    "to_address":"{TRX_OWNER_HEX}",
+                    "data":{{"note":"suicide","rejected":{rejected}}}}}"#
+            ))
+            .expect("TronGrid leaves out the value of a step that moved nothing");
+            assert!(!row.pays(TRX_OWNER), "rejected: {rejected}");
+        }
         let row = step("call", false, r#"{"_":5}"#);
         assert_eq!((row.txid(), row.timestamp_millis()), ("ll", Some(1_786_585_806_000)));
     }

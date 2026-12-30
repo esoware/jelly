@@ -54,7 +54,7 @@ feat(engine,wallet): export activity as CSV
 
 If a lint really has to go, suppress that one line with a reason:
 
-- **Rust:** `#[expect(lint, reason = "...")]`. Never `#[allow]`, except on a module of generated code such as `jelly_tron`'s `proto.rs`, where which lints fire changes with the generator.
+- **Rust:** `#[expect(lint, reason = "...")]`. Never `#[allow]`.
 - **TypeScript:** `// oxlint-disable-next-line plugin/rule -- reason`.
 
 ### Naming
@@ -114,7 +114,7 @@ Copy is any text a user reads. That means every string the frontend renders, plu
 - Only `jelly_net` may depend on reqwest or rustls. reqwest links `rustls-platform-verifier`, which `jelly_net` never constructs, and a comment in `deny.toml` says so. Leave it. Don't switch TLS backends to get rid of it.
 - Only `jelly_win32` may use `unsafe`. Each of its functions with an unsafe block carries its own `#[expect(unsafe_code, reason = "...")]`.
 - A chain's facts live in its `ChainSpec`, its code in its crate. `ChainId` keeps only its wire string, display name, coin, decimals, and `is_utxo`, because `Amount`, `AssetMeta`, and the store need those without a table in hand.
-- A chain's quirk reaches the engine as a `ChainSpec` field or a `ChainEntry` method with a default, such as `payment_target` or `subaddress`, never as a `match` on `ChainId` in the engine. The engine names a chain only where a storage or IPC field already does.
+- A chain's quirk reaches the engine as a `ChainSpec` field or a `ChainEntry` method with a default, such as `tagged_address` or `subaddress`, never as a `match` on `ChainId` in the engine. The engine names a chain only where a storage or IPC field already does.
 - Adding a chain is a `ChainId` variant, a chain crate, and an arm in every exhaustive match that lists chains: `jelly_chains`, `ScanStream`, `ScanStream::is_reconstructible`, and `ReservationSlot` in `jelly_core`, the vault-or-database decision in `jelly_engine`, and the network names `jelly_prices` and `jelly_tokens` ask price and token providers for. Each of those matches is exhaustive so a new chain has to answer it.
 - Modules are private, and each crate re-exports its public items from `lib.rs`, so every item has exactly one path. No `pub mod`, except `#[cfg(feature = "test-util")] pub mod test_util;`. `lib.rs` holds the crate doc, the crate attributes, the module list, and the re-exports, and no other code.
 - Types that two crates share when neither depends on the other live in `jelly_core`, such as `ProxySetting`, which the engine stores and `jelly_net` routes through, or `EndpointHealth`, which `jelly_net` records and the engine stores. A storage row never derives `specta::Type`, so `jelly_store` has no `ipc` feature.

@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use crate::common::{direct_network, serve};
 
-const SPEND_KEY_FILL: u8 = 0x11;
+const SPEND_KEY_FILL: u8 = 0x07;
 const RESTORE_HEIGHT: u64 = 3_000_000;
 
 struct Harness {
@@ -128,7 +128,10 @@ async fn every_chain_builds_from_the_curated_defaults() {
         assert_eq!(built.subaddresses().is_some(), spec.has_subaddresses, "{chain}");
         assert_eq!(built.token_reader().is_some(), spec.has_tokens, "{chain}");
         assert_eq!(built.pending_tracker().is_some(), chain != ChainId::Monero, "{chain}");
-        assert_eq!(built.script_probe().is_some(), chain == ChainId::Ton, "{chain}");
+        assert_eq!(built.script_probe().is_some(), spec.script_kinds.len() > 1, "{chain}");
+        // The passes of the others send a pending payment again themselves.
+        let is_bitcoin_family = chain.is_utxo() && chain != ChainId::Zcash;
+        assert_eq!(built.resender().is_some(), is_bitcoin_family, "{chain}");
     }
 }
 
@@ -275,10 +278,10 @@ async fn an_egress_route_the_client_refuses_costs_every_chain() {
 }
 
 #[tokio::test]
-async fn the_monero_adapter_starts_at_the_requested_restore_height() {
+async fn the_monero_adapter_starts_at_the_requested_height_or_where_its_accounts_began() {
     let harness = Harness::new();
     let fresh = harness.build(&[ChainId::Monero]).await;
-    assert!(rendered(&fresh, ChainId::Monero).contains("synced_height: 0"));
+    assert!(rendered(&fresh, ChainId::Monero).contains("synced_height: 1600000"));
 
     let request = BuildRequest {
         restore_heights: BTreeMap::from([(ChainId::Monero, RESTORE_HEIGHT)]),

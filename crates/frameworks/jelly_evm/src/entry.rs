@@ -2,20 +2,19 @@ use std::fmt;
 
 use alloy::primitives::Address as EvmAddress;
 use jelly_core::{
-    Address, AddressCodec, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
-    KeyMaterial, PaymentUri, ScriptKind, SecretText, payment_uri,
+    AddressError, Amount, ChainEntry, ChainId, ChainSpec, CursorBytes, ImportedKey, KeyError,
+    KeyMaterial, PaymentRequest, PaymentUri, RequestedAsset, ScriptKind, SecretText, payment_uri,
 };
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
 
-use crate::abi;
-use crate::address::{self, EvmCodec};
+use crate::cursor::ScanCursor;
 use crate::params::EvmParams;
+use crate::{abi, address};
 
 pub struct EvmEntry {
     pub spec: &'static ChainSpec,
     pub params: &'static EvmParams,
-    pub codec: &'static EvmCodec,
     pub default_endpoints: &'static str,
 }
 
@@ -31,24 +30,39 @@ impl ChainEntry for EvmEntry {
         self.spec
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        self.codec
-    }
-
     fn default_endpoints(&self) -> &'static str {
         self.default_endpoints
     }
 
-    /// Drops payment parameters such as `value`. The send form asks for those itself.
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        let chain = self.params.chain;
         let Some(uri) = payment_uri(self.spec.uri_scheme, value) else {
-            return self.codec.validate(value);
+            return Ok(PaymentRequest::to(payee(chain, value)?));
         };
-        let target = request_target(self.params, &uri)?.trim();
-        if target.is_empty() {
-            return Err(AddressError::UnsupportedRequest { chain: self.params.chain });
+        uri.check(chain)?;
+        let (target, function) = request_target(self.params, &uri)?;
+        let amount = |name| uri.param(name).map(|text| units_of(text, chain)).transpose();
+        match (function, uri.param("address")) {
+            (None, _) if !target.is_empty() => {
+                Ok(PaymentRequest::to(payee(chain, target)?).of_coin(amount("value")?))
+            }
+            // The call moves tokens of the contract, and its `address` is who gets them.
+            (Some("transfer"), Some(recipient)) if uri.param("value").is_none() => {
+                Ok(PaymentRequest {
+                    asset: Some(RequestedAsset::Token { contract: self.token_contract(target)? }),
+                    amount: amount("uint256")?,
+                    ..PaymentRequest::to(payee(chain, recipient)?)
+                })
+            }
+            _ => Err(AddressError::UnsupportedRequest { chain }),
         }
-        self.codec.validate(target)
+    }
+
+    /// One this build can't read stops every pass, so it's replaced too.
+    fn rewind_scan(&self, cursor: &CursorBytes) -> Option<CursorBytes> {
+        let mut cursor = cursor.with_bytes(ScanCursor::decode).unwrap_or_default();
+        cursor.rewind();
+        Some(CursorBytes::new(cursor.encode()))
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {
@@ -65,10 +79,6 @@ impl ChainEntry for EvmEntry {
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
-        let chain = self.params.chain;
-        if key.kind() != KeyKind::Secp256k1 {
-            return Err(KeyError::WrongKeyKind { chain });
-        }
         Ok(EvmAddress::from(Secp256k1Key::try_from(key)?.keccak_address()).to_checksum(None))
     }
 
@@ -85,16 +95,39 @@ impl ChainEntry for EvmEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        export_web3_key(key, self.params.chain)
+        export_web3_key(key)
     }
 }
 
-/// An ERC-20 `transfer` request names the payee in its `address` parameter. Other
-/// functions are refused because their `address` isn't a payee.
-fn request_target<'u>(
+/// Refuses the zero address, which explorers name as the sender of every minted token, so it gets
+/// copied by mistake.
+fn payee(chain: ChainId, value: &str) -> Result<String, AddressError> {
+    let address = address::parse(chain, value)?;
+    if address.is_zero() {
+        return Err(AddressError::Invalid { chain });
+    }
+    Ok(address.to_checksum(None))
+}
+
+/// EIP-681 numbers are in base units and can have a fraction and an exponent, as in `2.014e18`.
+fn units_of(text: &str, chain: ChainId) -> Result<Amount, AddressError> {
+    let (number, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    // `Amount` counts the zeros at the end of a fraction as precision.
+    let number = if number.contains('.') && number.ends_with('0') {
+        let shortest = number.trim_end_matches('0');
+        shortest.strip_suffix('.').unwrap_or(shortest)
+    } else {
+        number
+    };
+    let amount = exponent.parse().ok().and_then(|exponent| Amount::parse(number, exponent).ok());
+    amount.filter(|amount| !amount.is_zero()).ok_or(AddressError::RequestedAmount { chain })
+}
+
+/// The address that an EIP-681 request names, and the function it calls there.
+fn request_target<'a>(
     params: &EvmParams,
-    uri: &'u PaymentUri<'_>,
-) -> Result<&'u str, AddressError> {
+    uri: &PaymentUri<'a>,
+) -> Result<(&'a str, Option<&'a str>), AddressError> {
     let chain = params.chain;
     let target = uri.target.strip_prefix("pay-").unwrap_or(uri.target);
     let (target, function) = match target.split_once('/') {
@@ -110,11 +143,7 @@ fn request_target<'u>(
         }
         None => target,
     };
-    match function {
-        None => Ok(address),
-        Some("transfer") => uri.param("address").ok_or(AddressError::UnsupportedRequest { chain }),
-        Some(_) => Err(AddressError::UnsupportedRequest { chain }),
-    }
+    Ok((address.trim(), function))
 }
 
 /// EIP-681 writes the chain id in decimal, and some wallets write it in hex.

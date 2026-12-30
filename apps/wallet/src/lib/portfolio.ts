@@ -4,11 +4,26 @@ import type {
     BalanceRecord,
     ChainId,
     FiatCurrency,
+    HeldReason,
 } from "@/ipc/bindings.gen.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
 import { assetChain, assetDecimals, isSameAsset, nativeAsset } from "@/lib/chain.ts"
 import { fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
+
+export const HELD_LABELS: Record<HeldReason, string> = {
+    confirming: "waiting for confirmations",
+    maturing: "locked by the network for some blocks",
+    with_tokens: "on coins with tokens, which Jelly never spends",
+    sending: "being sent",
+    reserve: "kept as the account reserve",
+    staked: "staked",
+    other_account: "in another token account, which Jelly cannot send from",
+}
+
+export function spendableAmount({ amount, held }: BalanceRecord): bigint {
+    return held.reduce((left, entry) => left - BigInt(entry.amount), BigInt(amount))
+}
 
 const WEIGHT_SCALE = 1_000_000n
 
@@ -18,6 +33,7 @@ const TENTHS_PER_WHOLE = 1000n
 
 export interface Holdings extends AssetTotal {
     chain: ChainId
+    isUnread: boolean
     tokens: readonly AssetTotal[]
 }
 
@@ -28,6 +44,8 @@ export function holdingsFor(chain: ChainId, totals: readonly AssetTotal[]): Hold
         chain,
         asset,
         amount: native?.amount ?? "0",
+        held: native?.held ?? [],
+        isUnread: native === null,
         tokens: totals.filter(
             (row) => row.asset.kind === "token" && assetChain(row.asset) === chain,
         ),
@@ -38,7 +56,7 @@ export function positionOf(holdings: Holdings, asset: AssetId): AssetTotal {
     const held = [holdings, ...holdings.tokens].find((position) =>
         isSameAsset(position.asset, asset),
     )
-    return held ?? { asset, amount: "0" }
+    return held ?? { asset, amount: "0", held: [] }
 }
 
 export function addressBalance(
@@ -56,7 +74,7 @@ export function holdsFunds(
     return balances.some((row) => addressIds.includes(row.addressId) && !isZeroAmount(row.amount))
 }
 
-export interface AssetValue extends AssetTotal {
+export interface AssetValue extends Omit<AssetTotal, "held"> {
     value: bigint
     isPriced: boolean
     isStale: boolean

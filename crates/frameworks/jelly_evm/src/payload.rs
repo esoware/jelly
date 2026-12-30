@@ -1,8 +1,7 @@
 use alloy::consensus::TxEip1559;
 use alloy::eips::eip2930::AccessList;
 use alloy::primitives::{Address, Bytes, TxKind, U256};
-use jelly_core::{Amount, AssetId, TxPayload};
-use serde::{Deserialize, Serialize};
+use jelly_core::{Amount, AssetId};
 
 use crate::abi;
 use crate::error::EvmError;
@@ -12,8 +11,7 @@ use crate::token::TokenMeta;
 
 /// Every consensus field lives in one [`TxEip1559`], so the preview, the signature
 /// hash, and the broadcast bytes can't disagree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EvmPayload {
     tx: TxEip1559,
     intent: Intent,
@@ -21,8 +19,7 @@ pub(crate) struct EvmPayload {
 
 /// A token transfer's `to` is the contract and its `value` is zero, so this
 /// records who was paid and how much.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Intent {
     pub(crate) from: Address,
     pub(crate) asset: AssetId,
@@ -35,14 +32,6 @@ pub(crate) struct Intent {
 impl EvmPayload {
     pub(crate) const fn new(tx: TxEip1559, intent: Intent) -> Self {
         Self { tx, intent }
-    }
-
-    pub(crate) fn encode(&self) -> TxPayload {
-        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payload is json"))
-    }
-
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, EvmError> {
-        serde_json::from_slice(bytes).map_err(|source| EvmError::Payload { source })
     }
 
     pub(crate) const fn tx(&self) -> &TxEip1559 {
@@ -82,15 +71,11 @@ impl Shape {
         amount: u128,
         calldata: Option<&Bytes>,
     ) -> Self {
-        match (token, calldata) {
-            (Some(metadata), Some(data)) => {
-                Self { to: metadata.address(), value: 0, input: data.clone() }
-            }
-            (Some(metadata), None) => {
+        match token {
+            Some(metadata) => {
                 Self { to: metadata.address(), value: 0, input: transfer_input(to, amount) }
             }
-            (None, Some(data)) => Self { to, value: 0, input: data.clone() },
-            (None, None) => Self { to, value: amount, input: Bytes::new() },
+            None => Self { to, value: amount, input: calldata.cloned().unwrap_or_default() },
         }
     }
 }
@@ -159,23 +144,13 @@ mod tests {
         assert_eq!(payload.intent().to, recipient, "and the preview shows the person");
         assert_eq!(payload.tx.value, U256::ZERO, "a token transfer attaches no coin");
         assert_eq!(payload.tx.input.len(), 4 + 32 + 32);
-
-        let decoded = EvmPayload::decode(payload.encode().as_bytes()).expect("decodes");
-        assert_eq!(decoded, payload);
     }
 
     #[test]
-    fn calldata_replaces_the_transfer_and_never_rides_beside_it() {
+    fn calldata_rides_beside_the_coin() {
         let data = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]);
         let raw = Shape::of(None, address(2), COIN, Some(&data));
-        assert_eq!(raw.to, address(2));
-        assert_eq!(raw.value, 0, "calldata replaces the transfer, so it carries no coin");
-        assert_eq!(raw.input, data);
-
-        let token = usdt_erc20();
-        let over_token = Shape::of(Some(token), address(2), 5, Some(&data));
-        assert_eq!(over_token.to, token.address(), "a token call still goes to the contract");
-        assert_eq!(over_token.input, data);
+        assert_eq!(raw, Shape { to: address(2), value: COIN, input: data });
     }
 
     #[test]
@@ -197,7 +172,6 @@ mod tests {
         };
         assert_eq!(built(None, native, None).calldata(), None, "a payment");
         assert_eq!(built(Some(token), usdt, None).calldata(), None, "a generated token transfer");
-        assert_eq!(built(None, native, Some(&data)).calldata(), Some(data.clone()));
-        assert_eq!(built(Some(token), usdt, Some(&data)).calldata(), Some(data));
+        assert_eq!(built(None, native, Some(&data)).calldata(), Some(data));
     }
 }

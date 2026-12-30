@@ -114,11 +114,11 @@ export function formatClock(unixSeconds: number | null): string {
 }
 
 const WORD_SEPARATOR = /[\s,;]+/u
-const LIST_NUMBER = /^[\d.):-]+/u
+const NON_LETTERS_AROUND = /^\P{Alphabetic}+|\P{Alphabetic}+$/gu
 
 export function phraseWords(phrase: string): string[] {
     return phrase
         .split(WORD_SEPARATOR)
-        .map((token) => token.replace(LIST_NUMBER, ""))
+        .map((token) => token.replaceAll(NON_LETTERS_AROUND, ""))
         .filter((word) => word !== "")
 }

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use jelly_store::{AddressRow, NewAddress};
 use jelly_vault::{BlobContent, EntryId, SecretBlob};
 use secrecy::SecretString;
 use serde::Serialize;
-use tokio::time::timeout;
+use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use crate::error::derivation_slot;
@@ -29,7 +30,7 @@ const DELETE_KEY_CONFIRMATION: &str = "DELETE";
 
 const ALLOCATION_ATTEMPTS: u32 = 8;
 
-const SCRIPT_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const SCRIPT_PROBE_RETRY: Duration = Duration::from_secs(60);
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -119,7 +120,7 @@ impl WalletEngine {
                 // Another call took the index, or the wallet holds its address as an imported key.
                 Err(CoreError::AlreadyExists { .. }) => refused.push(held),
                 Ok(added) => {
-                    self.adopt_used_scripts(&session, &added).await;
+                    self.adopt_used_scripts(&session, &added);
                     return Ok(added);
                 }
                 other => return other,
@@ -142,7 +143,7 @@ impl WalletEngine {
         }
         let bip32_path = parse_path(path.as_str())?;
         let added = self.insert_derived(&session, chain, bip32_path, script, label).await?;
-        self.adopt_used_scripts(&session, &added).await;
+        self.adopt_used_scripts(&session, &added);
         Ok(added)
     }
 
@@ -162,22 +163,7 @@ impl WalletEngine {
             attempt += 1;
             let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
             let minor = next_minor(&rows, major);
-            let address = session
-                .derive(move |session| {
-                    let account = session.account_key(chain)?;
-                    Ok::<_, CoreError>(session.entry(chain).subaddress(account, major, minor)?)
-                })
-                .await?;
-            let new = NewAddress {
-                wallet_id: session.wallet_id(),
-                chain,
-                address,
-                source: KeySource::Subaddress { major, minor },
-                script_kind: None,
-                derivation_index: Some(minor),
-                label: label.clone(),
-            };
-            match self.insert_address(new).await {
+            match self.insert_subaddress(session, chain, major, minor, label.clone()).await {
                 Err(CoreError::AlreadyExists { .. }) if attempt < ALLOCATION_ATTEMPTS => {}
                 Ok(added) => {
                     self.register_subaddress(chain, major, minor).await;
@@ -186,6 +172,32 @@ impl WalletEngine {
                 other => return other,
             }
         }
+    }
+
+    pub(crate) async fn insert_subaddress(
+        &self,
+        session: &Arc<Session>,
+        chain: ChainId,
+        major: u32,
+        minor: u32,
+        label: Option<String>,
+    ) -> Result<AddressRecord, CoreError> {
+        let address = session
+            .derive(move |session| {
+                let account = session.account_key(chain)?;
+                Ok::<_, CoreError>(session.entry(chain).subaddress(account, major, minor)?)
+            })
+            .await?;
+        let new = NewAddress {
+            wallet_id: session.wallet_id(),
+            chain,
+            address,
+            source: KeySource::Subaddress { major, minor },
+            script_kind: None,
+            derivation_index: Some(minor),
+            label,
+        };
+        self.insert_address(new).await
     }
 
     pub async fn create_imported_address(
@@ -231,7 +243,7 @@ impl WalletEngine {
             })
             .await?;
         let added = self.store_imported(&session, chain, key, label).await?;
-        self.adopt_used_scripts(&session, &added).await;
+        self.adopt_used_scripts(&session, &added);
         Ok(added)
     }
 
@@ -246,11 +258,25 @@ impl WalletEngine {
         Ok(AddressRecord::from(row))
     }
 
+    pub async fn has_pending_sends(&self, address_ids: &[i64]) -> Result<bool, CoreError> {
+        let session = self.require_session().await?;
+        let pending = self.inner.store.pending_sends(session.wallet_id()).await?;
+        Ok(pending.iter().any(|row| address_ids.contains(&row.address_id)))
+    }
+
     /// Refuses the last address of a standalone key, so deleting an address never loses a
     /// key.
     pub async fn delete_address(&self, address_id: i64) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
+        if matches!(row.source, KeySource::Subaddress { major: 0, minor: 0 })
+            && self.inner.store.list_addresses(row.wallet_id, Some(row.chain)).await?.len() > 1
+        {
+            return Err(CoreError::invalid_input(
+                "The change of every payment goes to this address, so it has to stay while the \
+                 account has other addresses.",
+            ));
+        }
         if matches!(row.source, KeySource::Imported { .. })
             && self.key_holders(session.wallet_id(), &row).await?.len() < 2
         {
@@ -279,7 +305,7 @@ impl WalletEngine {
         session.verify_password(password).await?;
         // Rows go first, so a failed vault write leaves an orphan entry, not a row without
         // its key.
-        for holder in self.key_holders(session.wallet_id(), &row).await? {
+        while let Some(holder) = self.key_holders(session.wallet_id(), &row).await?.pop() {
             self.inner.store.delete_address(holder.id).await?;
         }
         session.vault_write(move |vault| vault.remove(entry)).await?;
@@ -306,7 +332,10 @@ impl WalletEngine {
         let Some(account) = account_prefix(&bip32_path) else {
             return Ok(None);
         };
-        Ok(Some(session.derive(move |session| session.seed().xpub_at(&account)).await?))
+        let format = session.entry(row.chain).account_key_format(row.script_kind);
+        let account_key =
+            session.derive(move |session| session.seed().account_key_at(&account, format)).await?;
+        Ok(Some(account_key))
     }
 
     async fn key_holders(
@@ -319,23 +348,26 @@ impl WalletEngine {
     }
 
     /// Adds the key's other script flavors that the chain shows in use, so funds another
-    /// wallet put there show up.
-    async fn adopt_used_scripts(&self, session: &Arc<Session>, added: &AddressRecord) {
-        let adopting = session.until_locked(self.try_adopt_used_scripts(session, added));
-        match timeout(SCRIPT_PROBE_TIMEOUT, adopting).await {
-            Ok(Ok(()) | Err(CoreError::Locked)) => {}
-            Ok(Err(error)) => tracing::warn!(
-                target: TARGET,
-                chain = added.chain.as_str(),
-                %error,
-                "could not check the other script flavors of a new key"
-            ),
-            Err(_) => tracing::warn!(
-                target: TARGET,
-                chain = added.chain.as_str(),
-                "the check of a new key's other script flavors ran out of time"
-            ),
-        }
+    /// wallet put there show up. Asks until every one is answered or the wallet locks.
+    fn adopt_used_scripts(&self, session: &Arc<Session>, added: &AddressRecord) {
+        let (engine, opened, added) = (self.clone(), Arc::clone(session), added.clone());
+        session.tasks.spawn(async move {
+            let adopting = async {
+                while let Err(error) = engine.try_adopt_used_scripts(&opened, &added).await {
+                    tracing::warn!(
+                        target: TARGET,
+                        chain = added.chain.as_str(),
+                        %error,
+                        "could not check the other script flavors of a new key"
+                    );
+                    if !matches!(error, CoreError::Chain(_)) {
+                        break;
+                    }
+                    sleep(SCRIPT_PROBE_RETRY).await;
+                }
+            };
+            opened.cancel.run_until_cancelled(adopting).await
+        });
     }
 
     async fn try_adopt_used_scripts(
@@ -351,6 +383,9 @@ impl WalletEngine {
         };
         let chain = added.chain;
         let row = self.require_row(session.wallet_id(), added.id).await?;
+        if matches!(row.source, KeySource::Derived { .. }) && !probe.should_check_derived_keys() {
+            return Ok(());
+        }
         let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         let (source, derivation_index) = (row.source.clone(), row.derivation_index);
         let unheld = session
@@ -370,14 +405,16 @@ impl WalletEngine {
                 Ok::<_, CoreError>(unheld)
             })
             .await?;
-        if unheld.is_empty() {
-            return Ok(());
-        }
-        let (scripts, addresses): (Vec<ScriptKind>, Vec<Address>) = unheld.into_iter().unzip();
-        let used = probe.used(&addresses).await?;
-        for (script, address) in scripts.into_iter().zip(addresses) {
-            if !used.contains(&address) {
-                continue;
+        // One at a time, so one that fails or hangs doesn't cost the others.
+        let mut outcome = Ok(());
+        for (script, address) in unheld {
+            match probe.used(slice::from_ref(&address)).await {
+                Ok(used) if used.is_empty() => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    outcome = Err(error.into());
+                    continue;
+                }
             }
             let new = NewAddress {
                 wallet_id: session.wallet_id(),
@@ -388,12 +425,18 @@ impl WalletEngine {
                 derivation_index,
                 label: None,
             };
-            match self.insert_address(new).await {
-                Ok(_) | Err(CoreError::AlreadyExists { .. }) => {}
+            let found = match self.insert_address(new).await {
+                Ok(found) => found,
+                Err(CoreError::AlreadyExists { .. }) => continue,
                 Err(error) => return Err(error),
+            };
+            // The whole list fails on a row whose key was deleted meanwhile.
+            if let Err(error) = self.require_row(session.wallet_id(), added.id).await {
+                self.inner.store.delete_address(found.id).await?;
+                return Err(error);
             }
         }
-        Ok(())
+        outcome
     }
 
     pub(crate) async fn require_row(
@@ -483,6 +526,7 @@ impl WalletEngine {
 
     async fn insert_address(&self, new: NewAddress) -> Result<AddressRecord, CoreError> {
         let row = self.inner.store.insert_address(new).await?;
+        self.inner.chains.slot(row.chain).kick();
         Ok(AddressRecord::from(row))
     }
 

@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 
+import { NetworkSettingsButton } from "@/features/settings/network.tsx"
 import type {
     CreatedWallet,
     PassphraseInput,
@@ -10,10 +11,11 @@ import type {
     WalletColor,
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
+import { chainName } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { phraseWords } from "@/lib/format.ts"
+import { MS_PER_SECOND, phraseWords } from "@/lib/format.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { useActiveWallet, walletQueries } from "@/query/wallet.ts"
+import { useActiveWallet, walletKeys, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Checkbox } from "@/ui/checkbox.tsx"
@@ -26,11 +28,10 @@ import { SectionHeader } from "@/ui/section-header.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Textarea } from "@/ui/textarea.tsx"
+import { notify } from "@/ui/toast.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
 import { DEFAULT_WALLET_COLOR, WalletAvatar } from "@/widgets/logos.tsx"
 import { WordGrid, useSecretScreen } from "@/widgets/secret-reveal.tsx"
-
-const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, 15, 18, 21, 24])
 
 type SetupFlow = "create" | "restore"
 
@@ -65,12 +66,14 @@ interface WalletFormState {
     confirm: string
     passphrasePolicy: PassphrasePolicy
     passphrase: string
+    confirmPassphrase: string
     words: PhraseLength
     phrase: string
+    firstMoneroPayment: string
 }
 
 type WalletFormErrors = Partial<
-    Record<"name" | "password" | "confirm" | "passphrase" | "phrase", string>
+    Record<"name" | "password" | "confirm" | "passphrase" | "confirmPassphrase" | "phrase", string>
 >
 
 const EMPTY_WALLET_FORM: WalletFormState = {
@@ -80,8 +83,10 @@ const EMPTY_WALLET_FORM: WalletFormState = {
     confirm: "",
     passphrasePolicy: "none",
     passphrase: "",
+    confirmPassphrase: "",
     words: "twelve",
     phrase: "",
+    firstMoneroPayment: "",
 }
 
 const NO_ERRORS: WalletFormErrors = {}
@@ -108,14 +113,12 @@ function validateWalletForm(form: WalletFormState, flow: SetupFlow): WalletFormE
     if (form.passphrasePolicy !== "none" && form.passphrase === "") {
         errors.passphrase = "Enter a passphrase or choose no passphrase."
     }
+    if (form.passphrasePolicy !== "none" && form.confirmPassphrase !== form.passphrase) {
+        errors.confirmPassphrase = "The passphrases do not match."
+    }
 
-    if (flow === "restore") {
-        const count = phraseWords(form.phrase).length
-        if (count === 0) {
-            errors.phrase = "Paste your seed phrase."
-        } else if (!PHRASE_LENGTHS.has(count)) {
-            errors.phrase = "Enter 12, 15, 18, 21 or 24 words."
-        }
+    if (flow === "restore" && phraseWords(form.phrase).length === 0) {
+        errors.phrase = "Paste your seed phrase."
     }
 
     return errors
@@ -135,9 +138,9 @@ const PASSPHRASE_POLICY_LABELS: Record<PassphrasePolicy, string> = {
 }
 
 const PASSPHRASE_HINTS: Record<PassphrasePolicy, string> = {
-    none: "The seed phrase alone restores the wallet.",
-    stored: "Save the passphrase in this wallet. Back it up separately for recovery.",
-    prompt: "Enter it each time you unlock. Back it up or you will lose access to your funds.",
+    none: "The seed phrase alone restores the wallet. A passphrase is an optional addition to it, not your password.",
+    stored: "Save the passphrase in this wallet. Back it up separately. Without it, the seed phrase opens a different wallet.",
+    prompt: "Enter it each time you unlock. Back it up. Without it, the seed phrase opens a different wallet.",
 }
 
 interface WalletFieldsProps {
@@ -187,15 +190,31 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
                 <Field
                     label="Seed phrase"
                     error={errors.phrase}
-                    hint="Separate the words with spaces."
+                    hint="Separate the words with spaces. Close any screen sharing first."
                 >
                     <Textarea
                         rows={3}
                         autoComplete="off"
+                        spellCheck={false}
                         placeholder="Enter your seed phrase."
                         value={form.phrase}
                         onChange={(e) => {
                             onChange({ phrase: e.target.value })
+                        }}
+                    />
+                </Field>
+            ) : null}
+
+            {flow === "restore" ? (
+                <Field
+                    label="First Monero payment"
+                    hint="Jelly then scans Monero from about that day. Leave blank if you are not sure, since a later date hides older payments."
+                >
+                    <Input
+                        type="date"
+                        value={form.firstMoneroPayment}
+                        onChange={(e) => {
+                            onChange({ firstMoneroPayment: e.target.value })
                         }}
                     />
                 </Field>
@@ -227,14 +246,15 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
             </div>
 
             <div className="grid grid-cols-2 items-start gap-3">
-                <Field label="Passphrase" hint={PASSPHRASE_HINTS[form.passphrasePolicy]}>
+                <Field
+                    label="Passphrase"
+                    hint={PASSPHRASE_HINTS[form.passphrasePolicy]}
+                    className="col-span-2"
+                >
                     <Select
                         value={form.passphrasePolicy}
                         onValueChange={(policy) => {
-                            onChange({
-                                passphrasePolicy: policy,
-                                passphrase: policy === "none" ? "" : form.passphrase,
-                            })
+                            onChange({ passphrasePolicy: policy })
                         }}
                     >
                         <SelectTrigger className="w-full">
@@ -251,12 +271,32 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
                 </Field>
 
                 {form.passphrasePolicy === "none" ? null : (
-                    <Field label="Enter passphrase" error={errors.passphrase}>
+                    <Field
+                        label="Enter passphrase"
+                        error={errors.passphrase}
+                        hint={
+                            form.passphrase === form.passphrase.trim()
+                                ? undefined
+                                : "The space at the start or end is part of this passphrase."
+                        }
+                    >
                         <PasswordInput
                             autoComplete="off"
                             value={form.passphrase}
                             onChange={(e) => {
                                 onChange({ passphrase: e.target.value })
+                            }}
+                        />
+                    </Field>
+                )}
+
+                {form.passphrasePolicy === "none" ? null : (
+                    <Field label="Confirm passphrase" error={errors.confirmPassphrase}>
+                        <PasswordInput
+                            autoComplete="off"
+                            value={form.confirmPassphrase}
+                            onChange={(e) => {
+                                onChange({ confirmPassphrase: e.target.value })
                             }}
                         />
                     </Field>
@@ -274,6 +314,7 @@ interface PhraseBackupProps {
 
 function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
     const [isAcknowledged, setIsAcknowledged] = useState(false)
+    const [isVisible, setIsVisible] = useState(false)
     const words = phraseWords(phrase)
 
     useSecretScreen()
@@ -283,16 +324,32 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
             <SectionHeader
                 title={`Back up ${walletName}`}
                 description={`Write these ${String(words.length)} words on paper in this order.`}
-                actions={<CopyButton value={phrase} size="icon-sm" isSensitive />}
+                actions={
+                    <>
+                        <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                                setIsVisible(!isVisible)
+                            }}
+                        >
+                            <Icon name={isVisible ? "hide" : "reveal"} />
+                            {isVisible ? "Hide" : "Show"}
+                        </Button>
+                        <CopyButton value={phrase} size="icon-sm" isSensitive />
+                    </>
+                }
             />
 
             <Callout tone="danger" heading="Keep your seed phrase private">
                 These words can restore your wallet. Back up your passphrase too, if you use one.
-                You can view the phrase again in Security settings with your password.
+                You can view the phrase again in Security settings with your password. Most other
+                Monero wallets need the 25-word seed you can export there. Close any screen sharing
+                before you show the words.
             </Callout>
 
             <div className="-mx-3 min-h-0 flex-1 scroll-y-3">
-                <WordGrid words={words} />
+                <WordGrid words={words} isBlurred={!isVisible} />
             </div>
 
             <div className="flex shrink-0 items-center justify-between">
@@ -308,10 +365,6 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
     )
 }
 
-type CreateAttempt = { kind: "idle" } | { kind: "creating" } | { kind: "failed"; message: string }
-
-const IDLE_ATTEMPT: CreateAttempt = { kind: "idle" }
-
 interface SetupFormProps {
     onCreated: (created: CreatedWallet) => void
 }
@@ -324,63 +377,62 @@ function SetupForm({ onCreated }: SetupFormProps) {
     const [flow, setFlow] = useState<SetupFlow>("create")
     const [form, setForm] = useState<WalletFormState>(EMPTY_WALLET_FORM)
     const [hasAttempted, setHasAttempted] = useState(false)
-    const [createAttempt, setCreateAttempt] = useState<CreateAttempt>(IDLE_ATTEMPT)
 
-    const restoreWallet = useIpcMutation({
-        mutationFn: () =>
-            ipc.importSeedWallet(
-                form.name.trim(),
-                form.color,
-                form.password,
-                phraseWords(form.phrase).join(" "),
-                toPassphraseInput(form),
-            ),
-        errorTitle: FLOW_COPY.restore.failureTitle,
-        onDone: () => {
-            void navigate({ to: "/wallet", replace: true })
-        },
+    useSecretScreen(flow === "restore")
+
+    const saveRestoreDate = useIpcMutation<null, string>({
+        mutationFn: (date) => ipc.setRestoreDate("monero", Date.parse(date) / MS_PER_SECOND),
+        errorTitle: "Could not save the date of your first Monero payment",
+        invalidates: [walletKeys.root],
     })
 
     async function createWallet(): Promise<void> {
-        setCreateAttempt({ kind: "creating" })
-        try {
-            const created = await ipc.createSeedWallet(
-                form.name.trim(),
-                form.color,
-                form.password,
-                form.words,
-                toPassphraseInput(form),
-            )
-            onCreated(created)
-        } catch (error) {
-            setCreateAttempt({ kind: "failed", message: describeFailure(error) })
-        }
+        const created = await ipc.createSeedWallet(
+            form.name.trim(),
+            form.color,
+            form.password,
+            form.words,
+            toPassphraseInput(form),
+        )
+        onCreated(created)
     }
+
+    async function restoreWallet(): Promise<void> {
+        const otherChain = await ipc.importSeedWallet(
+            form.name.trim(),
+            form.color,
+            form.password,
+            phraseWords(form.phrase).join(" "),
+            toPassphraseInput(form),
+        )
+        if (form.firstMoneroPayment !== "") {
+            saveRestoreDate.mutate(form.firstMoneroPayment)
+        }
+        if (otherChain !== null) {
+            const name = chainName(otherChain)
+            notify.warning(
+                `This phrase also opens a ${name} wallet`,
+                `If it comes from one, open ${name}, choose Import key, and enter the words there.`,
+            )
+        }
+        await navigate({ to: "/wallet", replace: true })
+    }
+
+    const submit = useIpcMutation({
+        mutationFn: flow === "create" ? createWallet : restoreWallet,
+        errorTitle: null,
+    })
 
     const hasWallets = (wallets.data?.length ?? 0) > 0
     const validationErrors = validateWalletForm(form, flow)
     const errors = hasAttempted ? validationErrors : NO_ERRORS
-    const isBusy = createAttempt.kind === "creating" || restoreWallet.isPending
-    const createFailure = createAttempt.kind === "failed" ? createAttempt.message : null
-    const restoreFailure =
-        restoreWallet.error === null ? null : describeFailure(restoreWallet.error)
-    const failure = flow === "create" ? createFailure : restoreFailure
+    const isBusy = submit.isPending
+    const failure = submit.error === null ? null : describeFailure(submit.error)
 
     function handleSubmit(): void {
         setHasAttempted(true)
-        if (isBusy || Object.keys(validationErrors).length > 0) {
-            return
-        }
-
-        switch (flow) {
-            case "create": {
-                void createWallet()
-                break
-            }
-            case "restore": {
-                restoreWallet.mutate()
-                break
-            }
+        if (!isBusy && Object.keys(validationErrors).length === 0) {
+            submit.mutate()
         }
     }
 
@@ -392,8 +444,11 @@ function SetupForm({ onCreated }: SetupFormProps) {
                     variant="cards"
                     orientation="vertical"
                     onValueChange={(next) => {
-                        setFlow(next)
-                        setHasAttempted(false)
+                        if (!isBusy) {
+                            setFlow(next)
+                            setHasAttempted(false)
+                            submit.reset()
+                        }
                     }}
                     items={FLOWS.map((value) => ({
                         value,
@@ -410,11 +465,13 @@ function SetupForm({ onCreated }: SetupFormProps) {
                     }))}
                 />
 
+                <NetworkSettingsButton className="mt-auto justify-start" />
+
                 {hasWallets ? (
                     <Button
                         variant="ghost"
                         size="sm"
-                        className="mt-auto justify-start"
+                        className="justify-start"
                         disabled={isBusy}
                         onClick={() => {
                             void navigate({ to: "/unlock" })
@@ -424,7 +481,7 @@ function SetupForm({ onCreated }: SetupFormProps) {
                         {isUnlocked ? "Back to the wallet" : "Back to unlock"}
                     </Button>
                 ) : (
-                    <p className="mt-auto px-1 pb-1 text-caption text-fg-faint">
+                    <p className="px-1 pb-1 text-caption text-fg-faint">
                         Jelly stores your keys on this device.
                     </p>
                 )}

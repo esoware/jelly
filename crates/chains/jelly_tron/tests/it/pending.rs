@@ -5,20 +5,22 @@ use std::time::Duration;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope, CursorStore as _,
     Deadline, ReservationSlot, SignedTx, TxDirection, TxOutcome,
-    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
+    test_util::{
+        ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, detected, records,
+    },
 };
 use jelly_tron::{
-    Route, TronAdapter,
+    Route, TronAdapter, TronConfig,
     test_util::{OWNER, OWNER_KEY, RECIPIENT},
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, block_kept, head_after, key_material, ready, request, sender,
-    watched,
+    Answer, FakeNode, Harness, TRX, USDT_ASSET, block_kept, body_of, clock_at_head, head_after,
+    history_page, key_material, ready, request, sender, set_clock_after, transfer_row, watched,
 };
 
 /// Past the expiration of every build in these tests.
-const PAST_EXPIRY_SECS: i64 = 14_193;
+pub(crate) const PAST_EXPIRY_SECS: i64 = 14_193;
 
 async fn sent(harness: &Harness) -> SignedTx {
     let unsigned =
@@ -27,6 +29,13 @@ async fn sent(harness: &Harness) -> SignedTx {
         harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).expect("a signature");
     harness.adapter.broadcast(&signed).await.expect("an accepted broadcast");
     signed
+}
+
+async fn restarted(harness: &Harness) -> Harness {
+    let cursors = Arc::clone(&harness.cursors);
+    let restarted = Harness::carrying(&[], &harness.fake, TronConfig::default(), cursors);
+    restarted.adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
+    restarted
 }
 
 #[tokio::test]
@@ -89,6 +98,62 @@ async fn a_landed_send_is_reported_with_the_fee_the_network_charged() {
     );
 }
 
+/// The store refuses to drop a payment whose last row it lost.
+#[tokio::test]
+async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
+    const LANDED: &str = r#"{"id":"aa","blockNumber":85304890,"fee":265000}"#;
+    for (receipt, secs, outcome) in
+        [(LANDED, 0, TxOutcome::Success), ("{}", PAST_EXPIRY_SECS, TxOutcome::Failed)]
+    {
+        for has_restarted in [false, true] {
+            let fake = sender()
+                .always(Route::TransactionInfoById, Answer::body(receipt))
+                .always(Route::TransactionById, Answer::body("{}"));
+            let mut harness = ready(&fake).await;
+            let signed = sent(&harness).await;
+            fake.always(Route::NowBlock, head_after(secs));
+            harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+            let refused = harness.adapter.sync(harness.deadline(), &FakeEventSink::new()).await;
+            refused.expect_err("the store refuses the end");
+
+            harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+            if has_restarted {
+                harness = restarted(&harness).await;
+            }
+            for reported in [&[(signed.txid.clone(), outcome)][..], &[]] {
+                let sink = FakeEventSink::new();
+                harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+                let ends: Vec<_> = records(&sink.drain())
+                    .into_iter()
+                    .map(|record| (record.txid, record.outcome))
+                    .collect();
+                assert_eq!(ends, reported, "restarted: {has_restarted}");
+            }
+        }
+    }
+}
+
+/// The app can close between a broadcast and the record of it.
+#[tokio::test]
+async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
+    let fake = sender().on(Route::TransactionInfoById, Answer::body("{}"));
+    let harness = ready(&fake).await;
+    let signed = sent(&harness).await;
+    let harness = restarted(&harness).await;
+    let sink = FakeEventSink::new();
+    harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+    let [row] = detected(&sink.drain()).try_into().expect("the payment");
+    assert!(row.is_only_broadcast(), "{row:?}");
+    assert_eq!(
+        (row.txid, row.outcome, row.direction, row.timestamp, row.fee),
+        (signed.txid, TxOutcome::Unknown, TxDirection::Outgoing, None, None)
+    );
+    assert_eq!(
+        (row.asset, row.amount, row.counterparty.as_deref()),
+        (TRX, Amount::from_base_units(1_000_000), Some(RECIPIENT))
+    );
+}
+
 #[tokio::test]
 async fn a_landed_send_that_is_not_deep_enough_is_still_followed() {
     let fake = sender().on(
@@ -124,6 +189,111 @@ async fn a_landed_failure_moves_nothing_and_still_records_what_it_burned() {
     assert_eq!(record.outcome, TxOutcome::Failed);
     assert_eq!(record.amount, Amount::ZERO, "a failure never contributes to a total");
     assert_eq!(record.fee, Some(Amount::from_base_units(345_000)));
+}
+
+#[tokio::test]
+async fn bug_a_send_only_the_indexer_lists_as_failed_is_not_reported_failed() {
+    let fake = sender().on(Route::TransactionInfoById, Answer::body("{}"));
+    let harness = ready(&fake).await;
+    let signed = sent(&harness).await;
+    let [owner, recipient] = [OWNER, RECIPIENT].map(|address| hex::encode(body_of(address)));
+    let row = transfer_row(signed.txid.value(), 1_786_585_800_000, &owner, &recipient, 1_000_000)
+        .replace("SUCCESS", "OUT_OF_TIME");
+    fake.always(Route::NativeHistory, history_page(&[&row], None));
+
+    let sink = FakeEventSink::new();
+    harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+    assert_eq!(records(&sink.drain()), []);
+    assert_eq!(harness.adapter.in_flight(), 1);
+}
+
+/// The first answer to each question is one endpoint's, and the next one is another's.
+#[tokio::test]
+async fn bug_a_send_fails_only_once_a_second_endpoint_says_so() {
+    const REVERTED: &str =
+        r#"{"id":"aa","blockNumber":85304800,"fee":345000,"receipt":{"result":"REVERT"}}"#;
+    const LANDED: &str = r#"{"id":"aa","blockNumber":85304800,"receipt":{"net_usage":265}}"#;
+    for (second, outcomes, in_flight) in [
+        ("{}", &[][..], 1),
+        (REVERTED, &[TxOutcome::Failed], 0),
+        (LANDED, &[TxOutcome::Success], 0),
+    ] {
+        let fake = sender()
+            .on(Route::TransactionInfoById, Answer::body(REVERTED))
+            .on(Route::TransactionInfoById, Answer::body(second));
+        let harness = ready(&fake).await;
+        let signed = sent(&harness).await;
+        let owner = hex::encode(body_of(OWNER));
+        let listed = transfer_row(signed.txid.value(), 1_786_585_800_000, &owner, &owner, 1)
+            .replace("SUCCESS", "REVERT");
+        fake.always(Route::NativeHistory, history_page(&[&listed], None));
+
+        let sink = FakeEventSink::new();
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        let mut reported: Vec<TxOutcome> =
+            records(&sink.drain()).iter().map(|record| record.outcome).collect();
+        reported.dedup();
+        assert_eq!(reported.first(), outcomes.first(), "{second}: {reported:?}");
+        assert_eq!(harness.adapter.in_flight(), in_flight, "{second}");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_send_only_one_endpoint_knows_to_have_failed_ends_an_hour_after_its_window() {
+    const REVERTED: &str =
+        r#"{"id":"aa","blockNumber":85304800,"fee":345000,"receipt":{"result":"REVERT"}}"#;
+    const LANDED: &str = r#"{"id":"aa","blockNumber":85304800,"receipt":{"net_usage":265}}"#;
+    const HOUR_AFTER_EXPIRY: i64 = 600 + 3_600;
+    for (secs, second, outcome) in [
+        (HOUR_AFTER_EXPIRY, Answer::Transport, None),
+        (HOUR_AFTER_EXPIRY + 3, Answer::Transport, Some(TxOutcome::Failed)),
+        (HOUR_AFTER_EXPIRY + 3, Answer::body("{}"), Some(TxOutcome::Failed)),
+        (HOUR_AFTER_EXPIRY + 3, Answer::body(LANDED), Some(TxOutcome::Success)),
+    ] {
+        let fake = sender()
+            .on(Route::TransactionInfoById, Answer::body(REVERTED))
+            .on(Route::TransactionInfoById, second.clone())
+            .on(Route::TransactionById, Answer::body("{}"));
+        let harness = ready(&fake).await;
+        sent(&harness).await;
+        fake.always(Route::NowBlock, head_after(secs));
+        set_clock_after(&harness.clock, secs);
+        let sink = FakeEventSink::new();
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        let reported = records(&sink.drain()).first().map(|record| record.outcome);
+        assert_eq!(reported, outcome, "{second:?} after {secs} seconds");
+        assert_eq!(harness.adapter.in_flight(), usize::from(outcome.is_none()));
+    }
+}
+
+/// java-tron names both results of every contract call, and only a gateway in between can drop one.
+/// It has no name for a code newer than itself, and gives its number.
+#[tokio::test]
+async fn bug_a_send_has_failed_if_either_result_of_its_receipt_says_so() {
+    for (asset, results, outcome) in [
+        (USDT_ASSET, r#""result":"FAILED","receipt":{}"#, TxOutcome::Failed),
+        (USDT_ASSET, r#""result":"FAILED","receipt":{"result":"DEFAULT"}"#, TxOutcome::Failed),
+        (USDT_ASSET, r#""receipt":{"result":17}"#, TxOutcome::Failed),
+        (USDT_ASSET, r#""receipt":{}"#, TxOutcome::Success),
+        (USDT_ASSET, r#""receipt":{"result":"DEFAULT"}"#, TxOutcome::Success),
+        (USDT_ASSET, r#""receipt":{"result":"SUCCESS"}"#, TxOutcome::Success),
+        (TRX, r#""result":"FAILED","receipt":{}"#, TxOutcome::Failed),
+        (TRX, r#""receipt":{}"#, TxOutcome::Success),
+    ] {
+        let receipt = format!(r#"{{"id":"aa","blockNumber":85304800,"fee":345000,{results}}}"#);
+        let fake = sender().on(Route::TransactionInfoById, Answer::body(&receipt));
+        let harness = ready(&fake).await;
+        let unsigned = harness.adapter.build_tx(&request(asset, RECIPIENT, 1)).await.unwrap();
+        let signed = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+        harness.adapter.broadcast(&signed).await.unwrap();
+
+        let sink = FakeEventSink::new();
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        let [record] = records(&sink.drain()).try_into().expect("the send, once");
+        let moved = Amount::from_base_units(u128::from(outcome != TxOutcome::Failed));
+        assert_eq!((record.outcome, record.amount), (outcome, moved), "{asset:?}: {results}");
+        assert_eq!(harness.adapter.in_flight(), 0, "a settled block is the end of it");
+    }
 }
 
 #[tokio::test]
@@ -233,7 +403,10 @@ async fn a_send_survives_a_restart_because_it_was_written_before_the_bytes_left(
 
     let sink = FakeEventSink::new();
     restarted.sync(harness.deadline(), &sink).await.unwrap();
-    let reported = records(&sink.drain());
+    let events = sink.drain();
+    let listed = detected(&events);
+    assert!(listed[0].is_only_broadcast(), "in case the broadcast never recorded it");
+    let reported = records(&events);
     assert_eq!(reported.first().map(|record| record.txid.clone()), Some(signed.txid.clone()));
 }
 
@@ -279,7 +452,7 @@ async fn a_pass_whose_deadline_has_passed_leaves_the_send_alone() {
 
 async fn unwritable(fake: &Arc<FakeNode>) -> (TronAdapter, Arc<MemoryCursorStore>, Arc<FakeClock>) {
     let store = Arc::new(MemoryCursorStore::default());
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let adapter = TronAdapter::new(
         Arc::<FakeNode>::clone(fake),
         Arc::<MemoryCursorStore>::clone(&store),

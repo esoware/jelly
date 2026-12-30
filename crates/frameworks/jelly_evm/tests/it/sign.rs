@@ -2,18 +2,18 @@ use std::fs;
 use std::slice::from_ref;
 
 use alloy::consensus::SignableTransaction as _;
-use alloy::consensus::TxEip1559;
 use alloy::hex;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, KeyKind, TxPayload, UnsignedTx,
+    AssetId, ChainAdapter as _, ChainError, ChainId, KeyKind, TokenId, TxPayload, TxRequest,
+    UnsignedTx,
     test_util::{key_material as fill_key, key_material_of},
 };
-use jelly_evm::Method;
+use jelly_evm::{Method, test_util::unsigned_tx};
 use serde_json::Value;
 
 use crate::common::{
-    Answer, GWEI, Harness, OTHER_KEY, PEER, Setup, TEST_KEY, key_material, payment, pinned, usdt,
-    word,
+    Answer, BSC, ETH, GWEI, Harness, OTHER_KEY, PEER, Setup, TEST_KEY, key_material, payment,
+    pinned, usdt, watched, word,
 };
 
 fn vectors() -> Value {
@@ -35,41 +35,54 @@ async fn native_build(harness: &Harness) -> UnsignedTx {
     harness.adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds")
 }
 
-/// The token transfer `signing.json` pins.
-async fn token_build(harness: &Harness) -> UnsignedTx {
+/// The USDT transfer `signing.json` pins.
+async fn usdt_build(harness: &Harness) -> UnsignedTx {
     let mut request = pinned(PEER, usdt(), 2_500_000, 40 * GWEI, 2 * GWEI, 65_000);
     request.nonce = Some(12);
     harness.adapter.build_tx(&request).await.expect("the token transfer builds")
 }
 
-fn consensus(unsigned: &UnsignedTx) -> TxEip1559 {
-    #[derive(serde::Deserialize)]
-    struct Wire {
-        tx: TxEip1559,
-    }
-    let wire: Wire =
-        serde_json::from_slice(unsigned.payload.as_bytes()).expect("the payload is json");
-    wire.tx
+/// The DAI transfer `signing.json` pins.
+async fn dai_build(harness: &Harness) -> UnsignedTx {
+    let payee = "0x5322b34c88ed0691971bf52a7047448f0f4efc84";
+    let dai = AssetId::Token(TokenId::DaiErc20.into());
+    let mut request = pinned(payee, dai, 2 * ETH, 3 * GWEI, 2 * GWEI, 78_009);
+    request.nonce = Some(0);
+    harness.adapter.build_tx(&request).await.expect("the token transfer builds")
+}
+
+/// The call `signing.json` pins, which carries coin.
+async fn deposit_build(harness: &Harness) -> UnsignedTx {
+    let pool = "0x2cac916b2a963bf162f076c0a8a4a8200bcfbfb4";
+    let native = AssetId::Native(ChainId::Ethereum);
+    let mut request = pinned(pool, native, ETH / 100, 27_900_000_000, GWEI, 205_000);
+    request.nonce = Some(1);
+    request.data = Some(String::from("0xd0e30db0"));
+    harness.adapter.build_tx(&request).await.expect("the call builds")
 }
 
 #[tokio::test]
 async fn the_pinned_vectors_reproduce_byte_for_byte() {
     let file = vectors();
     let cases = file.get("cases").and_then(Value::as_array).expect("a case table");
-    assert_eq!(cases.len(), 2);
+    assert_eq!(cases.len(), 4);
 
     for case in cases {
         let field = |key: &str| case.get(key).and_then(Value::as_str).expect(key);
         let name = field("name");
-        let harness = signer_wallet(Some(10_000_000)).await;
+        let harness = signer_wallet(Some(2 * ETH)).await;
+        let sender = watched(7, ChainId::Ethereum, field("address"));
+        harness.watch(&[sender]).await.expect("the sender is watched");
         let unsigned = match field("kind") {
             "native" => native_build(&harness).await,
-            "token" => token_build(&harness).await,
+            "usdt" => usdt_build(&harness).await,
+            "dai" => dai_build(&harness).await,
+            "deposit" => deposit_build(&harness).await,
             other => panic!("{name}: no vector kind {other}"),
         };
         assert_eq!(unsigned.preview.from, [field("address")], "{name}: the sender the key derives");
 
-        let tx = consensus(&unsigned);
+        let tx = unsigned_tx(&unsigned);
         assert_eq!(
             format!("0x{}", hex::encode(tx.signature_hash())),
             field("signatureHash"),
@@ -128,15 +141,13 @@ async fn signing_refuses_a_payload_for_a_chain_id_this_build_does_not_serve() {
     let harness = signer_wallet(None).await;
     let unsigned = native_build(&harness).await;
 
-    let mut document: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
-    document["tx"]["chainId"] = Value::from("0x89");
-    let forged = UnsignedTx {
-        preview: unsigned.preview,
-        payload: TxPayload::from_bytes(serde_json::to_vec(&document).unwrap()),
-    };
-    let error = harness.adapter.sign_tx(&forged, &[key_material(TEST_KEY)]).expect_err("polygon");
+    let other = Harness::signer(Setup::on(BSC), 0).await;
+    let request = TxRequest { asset: BSC.native(), ..payment(PEER, 7) };
+    let foreign = other.adapter.build_tx(&request).await.expect("the payment builds");
+    let forged = UnsignedTx { preview: unsigned.preview, ..foreign };
+    let error = harness.adapter.sign_tx(&forged, &[key_material(TEST_KEY)]).expect_err("bsc");
     assert!(
-        matches!(error, ChainError::Unsupported(ref text) if text.to_string().contains("137")),
+        matches!(error, ChainError::Unsupported(ref text) if text.to_string().contains("56")),
         "{error:?}"
     );
 }
@@ -147,7 +158,7 @@ async fn signing_refuses_a_transaction_built_for_another_chain() {
     let unsigned = native_build(&harness).await;
     let mut preview = unsigned.preview.clone();
     preview.chain = ChainId::Bsc;
-    let foreign = UnsignedTx { preview, payload: unsigned.payload };
+    let foreign = UnsignedTx { preview, ..unsigned };
     let error =
         harness.adapter.sign_tx(&foreign, &[key_material(TEST_KEY)]).expect_err("the wrong chain");
     assert!(matches!(error, ChainError::Unsupported(_)), "{error:?}");
@@ -156,12 +167,9 @@ async fn signing_refuses_a_transaction_built_for_another_chain() {
 #[tokio::test]
 async fn a_payload_that_is_not_this_builds_is_refused_rather_than_guessed_at() {
     let harness = signer_wallet(None).await;
-    let unsigned = native_build(&harness).await;
-    let broken = UnsignedTx {
-        preview: unsigned.preview,
-        payload: TxPayload::from_bytes(b"not json".to_vec()),
-    };
-    let error = harness.adapter.sign_tx(&broken, &[key_material(TEST_KEY)]).expect_err("not json");
+    let mut unsigned = native_build(&harness).await;
+    unsigned.payload = TxPayload::new("built by another adapter");
+    let error = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).expect_err("foreign");
     assert!(matches!(error, ChainError::Internal { .. }), "{error:?}");
 }
 

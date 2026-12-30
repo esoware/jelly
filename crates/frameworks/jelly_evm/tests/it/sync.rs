@@ -1,21 +1,23 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, TxRecord,
-    WalletEvent, confirmations,
+    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CursorBytes, CursorScope,
+    CursorStore as _, CustomToken, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome,
+    TxRecord, WalletEvent, confirmations,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_evm::{EvmAdapter, EvmConfig, EvmParams, Method};
 use serde_json::Value;
+use tokio::time::timeout;
 
 use crate::common::{
-    Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness, L1_FEE_WEI, OPTIMISM, OWNER, PEER,
-    POLYGON, SECOND, SHEET_ENTRIES, SIGNER, Setup, SlowCalls, TIP, TIP_HEX, aggregate, fixture,
-    pinned, quantity, receipt, receipt_for, request, sheet, sheet_index, sheets_on, watched, word,
+    ARBITRUM, Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness, L1_FEE_WEI, OPTIMISM,
+    OWNER, PEER, POLYGON, SECOND, SHEET_ENTRIES, SIGNER, Setup, SlowCalls, TIP, TIP_HEX, aggregate,
+    fixture, pinned, quantity, receipt, receipt_for, request, sheet, sheet_index, sheets_on,
+    watched, word,
 };
 
 fn logs(key: &str) -> String {
@@ -37,7 +39,7 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
     let progress = harness.sync().await.unwrap();
     assert_eq!(progress.chain, ChainId::Ethereum);
     assert_eq!(progress.tip_height, Some(TIP));
-    assert_eq!(progress.synced_height, Some(TIP));
+    assert_eq!(harness.stored_cursor().await["forwardTo"], TIP);
 
     let drained = harness.drain();
     let balances = balances(&drained);
@@ -154,6 +156,7 @@ async fn an_unexplained_native_change_becomes_a_balance_delta_record() {
     assert_eq!(delta.direction, TxDirection::Incoming);
     assert_eq!(delta.amount.base_units(), 2 * ETH);
     assert_eq!(delta.address_id, 7);
+    assert_eq!(delta.timestamp, harness.clock.now_secs().ok(), "when the change was seen");
     assert!(delta.txid.value().starts_with("delta:"), "{}", delta.txid.value());
 }
 
@@ -518,7 +521,7 @@ async fn a_delta_judged_again_after_a_failed_pass_keeps_its_txid() {
 }
 
 #[tokio::test]
-async fn the_synced_height_is_absent_while_one_address_has_never_been_scanned() {
+async fn history_is_not_complete_while_one_address_has_never_been_scanned() {
     static NARROW_WINDOW: EvmParams = EvmParams { log_window_blocks: 32, ..*ETHEREUM };
     let mut setup = Setup::on(&NARROW_WINDOW).one_window();
     setup.config.min_log_window_blocks = 32;
@@ -530,7 +533,7 @@ async fn the_synced_height_is_absent_while_one_address_has_never_been_scanned() 
     harness.watch(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     let first = harness.sync().await.unwrap();
-    assert_eq!(first.synced_height, Some(TIP));
+    assert!(first.is_history_complete);
 
     // The fresh group sorts first and gets the refusal. The caught-up one has nothing
     // to ask for.
@@ -540,10 +543,7 @@ async fn the_synced_height_is_absent_while_one_address_has_never_been_scanned() 
         .unwrap();
     harness.node.on(Method::GetLogs, Answer::refused("block range is too large"));
     let joined = harness.sync().await.unwrap();
-    assert_eq!(
-        joined.synced_height, None,
-        "a wallet is not synced to a height one of its addresses has not reached"
-    );
+    assert!(!joined.is_history_complete, "one of its addresses has not been read");
     assert_eq!(joined.tip_height, Some(TIP), "the tip is still known");
 }
 
@@ -564,7 +564,6 @@ async fn a_pass_that_moves_nothing_writes_no_cursor() {
 async fn a_pass_over_no_addresses_reports_no_heights_without_a_round_trip() {
     let harness = Harness::ethereum();
     let progress = harness.sync().await.unwrap();
-    assert_eq!(progress.synced_height, None);
     assert_eq!(progress.tip_height, None);
     assert!(harness.node.calls().is_empty());
 }
@@ -667,20 +666,6 @@ async fn a_pass_whose_budget_has_run_out_walks_no_windows() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pass_that_cannot_finish_inside_its_budget_is_reported_rather_than_waited_on() {
-    let harness = Harness::new(Setup::default().one_window());
-    harness.watch_owner().await.unwrap();
-    harness.node.quiet(&sheet(ETH));
-    harness.node.slow_by(Duration::from_secs(300));
-
-    let error = harness.sync().await.expect_err("the budget is sixty seconds");
-    let ChainError::EndpointsDown { operation, .. } = error else {
-        panic!("unexpected {error:?}");
-    };
-    assert_eq!(operation, "a sync pass inside its deadline");
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_pass_whose_deadline_falls_during_a_log_query_returns_the_walk_it_made() {
     static LONG_HISTORY: EvmParams = EvmParams { backfill_floor: TIP - 1_000_000, ..*ETHEREUM };
     let config = EvmConfig { max_backfill_windows: 1_000, ..EvmConfig::default() };
@@ -763,8 +748,8 @@ async fn an_unreadable_scan_cursor_blocks_every_operation_and_is_never_overwritt
     assert_eq!(harness.cursors.advance_count(), 1);
 }
 
-#[tokio::test]
-async fn a_log_walk_far_behind_the_tip_has_history_left_to_read() {
+#[tokio::test(start_paused = true)]
+async fn a_log_walk_far_behind_the_tip_has_history_left_to_read_and_goes_on_at_once() {
     static SHORT_HISTORY: EvmParams =
         EvmParams { log_window_blocks: 100, backfill_floor: TIP - 99, ..*ETHEREUM };
     let mut setup = Setup::on(&SHORT_HISTORY).one_window();
@@ -775,12 +760,21 @@ async fn a_log_walk_far_behind_the_tip_has_history_left_to_read() {
     assert!(harness.sync().await.unwrap().is_history_complete);
 
     harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 350))));
-    let passes = [
-        harness.sync().await.unwrap().is_history_complete,
-        harness.sync().await.unwrap().is_history_complete,
-        harness.sync().await.unwrap().is_history_complete,
-    ];
-    assert_eq!(passes, [false, false, true], "each pass reads one window of 100 blocks");
+    let pass = async || {
+        let is_complete = harness.sync().await.unwrap().is_history_complete;
+        let woken = timeout(Duration::from_secs(1), harness.adapter.wait_activity()).await;
+        (is_complete, woken.is_ok())
+    };
+    let passes = [pass().await, pass().await, pass().await];
+    assert_eq!(
+        passes,
+        [(false, true), (false, true), (true, false)],
+        "each pass reads one window of 100 blocks"
+    );
+
+    move_tip(&harness, TIP + 1_000);
+    harness.node.always(Method::GetLogs, Answer::refused("limit exceeded"));
+    assert_eq!(pass().await, (false, false), "a host that refuses is not asked without a pause");
 }
 
 #[tokio::test]
@@ -797,6 +791,28 @@ async fn an_address_watched_before_its_first_use_has_no_older_history_to_wait_fo
     used.watch_owner().await.unwrap();
     used.node.quiet(&sheet(ETH));
     assert!(!used.sync().await.unwrap().is_history_complete);
+}
+
+/// One wrong answer of zero must not hide old history, and neither must a node that trails the walk
+/// or a walk that never began.
+#[tokio::test]
+async fn bug_an_address_found_unused_twice_has_no_older_blocks_to_walk() {
+    for (logs, at_balances, floor) in [
+        (Answer::ok("[]"), TIP, Value::from(0)),
+        (Answer::ok("[]"), TIP - 5_000, Value::from(TIP - 8_999)),
+        (Answer::refused("limit exceeded"), TIP, Value::Null),
+    ] {
+        let harness = Harness::ethereum();
+        harness.watch_owner().await.unwrap();
+        harness.node.quiet(&sheet(0));
+        harness.node.always(Method::GetLogs, logs);
+        heights(&harness, TIP, at_balances);
+        harness.sync().await.unwrap();
+        assert_ne!(harness.stored_cursor().await["backfillFrom"], 0, "after one pass");
+        heights(&harness, TIP, at_balances);
+        harness.sync().await.unwrap();
+        assert_eq!(harness.stored_cursor().await["backfillFrom"], floor);
+    }
 }
 
 #[tokio::test]
@@ -825,7 +841,8 @@ async fn a_backfill_walks_down_over_successive_passes() {
     let mut reached = u64::MAX;
     while reached > SHORT_HISTORY.backfill_floor {
         let progress = harness.sync().await.unwrap();
-        assert_eq!(progress.synced_height, Some(TIP), "the newest blocks come first");
+        let read_to = harness.stored_cursor().await["forwardTo"].clone();
+        assert_eq!(read_to, TIP, "the newest blocks come first");
         let lowest = lowest_from_block().expect("a pass short of the floor sends a window");
         assert!(lowest < reached, "the backfill moved");
         reached = lowest;
@@ -1078,4 +1095,212 @@ async fn bug_one_wrong_nonce_does_not_hide_every_later_payment() {
         "ten passes agree on nonce 3 and two more coins, but the wallet waits for a node that \
          counts to the wrong one"
     );
+}
+
+fn windows(harness: &Harness) -> Vec<(u64, u64)> {
+    let mut windows: Vec<(u64, u64)> = harness
+        .node
+        .calls_to(Method::GetLogs)
+        .iter()
+        .map(|call| {
+            let params: Value = serde_json::from_str(&call.params).expect("a log filter");
+            let bound = |name: &str| {
+                let text = params[0][name].as_str().expect("a bound").trim_start_matches("0x");
+                u64::from_str_radix(text, 16).expect("a block height")
+            };
+            (bound("fromBlock"), bound("toBlock"))
+        })
+        .collect();
+    windows.dedup();
+    windows
+}
+
+fn move_tip(harness: &Harness, tip: u64) {
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+}
+
+#[tokio::test]
+async fn bug_a_quiet_address_asks_for_no_logs() {
+    static WALKED: EvmParams = EvmParams { backfill_floor: TIP - 9_999, ..*BASE };
+    let harness = Harness::new(Setup::on(&WALKED));
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheets_on(BASE, 1, ETH));
+    let mut tip = TIP;
+    let mut pass_after = async |secs: u64| {
+        tip += secs * 1_000 / BASE.block_millis;
+        move_tip(&harness, tip);
+        harness.clock.advance(Duration::from_secs(secs));
+        assert!(harness.sync().await.unwrap().is_history_complete);
+    };
+    for _ in 0..25 {
+        pass_after(6).await;
+    }
+    harness.node.forget_calls();
+    let advances = harness.cursors.advance_count();
+    for _ in 0..10 {
+        pass_after(6).await;
+    }
+    assert_eq!(windows(&harness), [], "its balances say that nothing happened");
+    assert_eq!(harness.cursors.advance_count(), advances, "nothing was read, so nothing is stored");
+
+    let mut paid = sheets_on(BASE, 1, ETH);
+    paid[sheet_index(BASE, TokenId::UsdcBase)] = Some(1_000_000);
+    harness.node.quiet(&paid);
+    pass_after(6).await;
+    assert_eq!(windows(&harness).len(), 1, "a changed balance is looked for in the same pass");
+
+    for _ in 0..25 {
+        pass_after(6).await;
+    }
+    harness.node.forget_calls();
+    pass_after(600).await;
+    assert_eq!(windows(&harness).len(), 1, "transfers that cancel out change no balance");
+
+    harness.node.forget_calls();
+    harness.adapter.hurry();
+    pass_after(6).await;
+    assert_eq!(windows(&harness).len(), 1, "the user asked for a sync");
+}
+
+#[tokio::test]
+async fn bug_the_newest_logs_are_shown_first_after_time_away() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(ETH));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP - 100_000))));
+    harness.sync().await.unwrap();
+
+    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
+    harness.node.on(Method::GetLogs, Answer::ok(&logs("result")));
+    harness.node.forget_calls();
+    harness.sync().await.unwrap();
+    let first = &harness.node.calls_to(Method::GetLogs)[0].params;
+    assert!(first.contains(&format!("\"toBlock\":\"{TIP:#x}\"")), "{first}");
+    assert!(!harness.records().is_empty());
+    assert!(harness.stored_cursor().await["forwardTo"].as_u64() < Some(TIP), "the walk goes on");
+}
+
+#[tokio::test]
+async fn bug_a_transfer_whose_log_names_no_time_is_dated_by_its_block() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.on(Method::GetLogs, Answer::ok(&logs("result").replace("blockTimestamp", "_")));
+    harness.node.quiet(&sheet(ETH));
+    harness.node.always(Method::GetBlockByNumber, Answer::ok(r#"{"timestamp":"0x64d9b000"}"#));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    assert!(!records.is_empty());
+    for record in &records {
+        assert_eq!(record.timestamp, Some(0x64d9_b000), "{record:?}");
+    }
+    let asked = harness.node.calls_to(Method::GetBlockByNumber);
+    let blocks: HashSet<&str> = asked.iter().map(|call| call.params.as_str()).collect();
+    assert_eq!(asked.len(), blocks.len(), "each block once: {asked:?}");
+}
+
+#[tokio::test]
+async fn balances_on_base_and_arbitrum_are_read_at_a_block_of_the_pass() {
+    for (network, block) in [(BASE, TIP), (ARBITRUM, TIP - 5)] {
+        let harness = Harness::new(Setup::on(network).one_window());
+        harness.watch_owner().await.unwrap();
+        harness.node.quiet(&sheets_on(network, 1, ETH));
+        harness.sync().await.unwrap();
+        let read = &harness.node.calls_to(Method::Call)[0].params;
+        assert!(read.ends_with(&format!("\"{block:#x}\"]")), "{read}");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_coin_balance_the_aggregate_ran_out_before_is_asked_for_on_its_own() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    let mut short = sheet(0);
+    short[0] = None;
+    harness.node.quiet(&short);
+    harness.node.on(Method::Call, Answer::ok(&aggregate(&short)));
+    harness.node.always(Method::Call, Answer::ok(&word(0)));
+    harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+    harness.sync().await.unwrap();
+    assert_eq!(balances(&harness.drain())[0].2.base_units(), 5 * ETH);
+}
+
+#[tokio::test]
+async fn bug_a_token_balance_from_a_node_behind_the_last_one_is_not_reported() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.always(Method::GetLogs, Answer::ok("[]"));
+    let mut reported = Vec::new();
+    for (tip, at_balances, units) in [
+        (TIP, TIP, 0),
+        (TIP + 10, TIP + 10, 1_000),
+        (TIP + 11, TIP + 4, 0),
+        (TIP + 12, TIP + 12, 1_000),
+    ] {
+        heights(&harness, tip, at_balances);
+        let mut balances_then = sheet(5 * ETH);
+        balances_then[sheet_index(ETHEREUM, TokenId::UsdcErc20)] = Some(units);
+        harness.node.on(Method::Call, Answer::ok(&aggregate(&balances_then)));
+        harness.sync().await.unwrap();
+        let usdc = AssetId::Token(TokenId::UsdcErc20.into());
+        reported.extend(
+            balances(&harness.drain())
+                .into_iter()
+                .filter(|(_, asset, _)| *asset == usdc)
+                .map(|(_, _, balance)| balance.base_units()),
+        );
+    }
+    assert_eq!(reported, [0, 1_000, 1_000], "the third read is older than the second");
+}
+
+/// Nothing else reads the blocks from before the gap again.
+#[tokio::test]
+async fn a_transfer_reorganized_away_while_the_wallet_was_closed_is_dropped() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(ETH));
+    let recorded: Vec<Value> = serde_json::from_str(&logs("result")).unwrap();
+    let mut transfer = recorded[0].clone();
+    transfer["blockNumber"] = serde_json::json!(format!("{:#x}", TIP - 1));
+    harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([transfer]).to_string()));
+    harness.sync().await.unwrap();
+    let [recorded] = harness.records().try_into().expect("one transfer");
+
+    move_tip(&harness, TIP + 5_000);
+    harness.sync().await.unwrap();
+    let is_dropped = harness
+        .drain()
+        .into_iter()
+        .any(|event| matches!(event, WalletEvent::TxDropped(txid) if txid == recorded.txid));
+    assert!(is_dropped, "its block is read again though the newest ones are shown first");
+}
+
+/// The oldest token Jelly lists says nothing about one the user added.
+#[tokio::test]
+async fn bug_a_custom_token_is_looked_for_from_the_first_block() {
+    static SHORT: EvmParams =
+        EvmParams { log_window_blocks: 10_000_000, backfill_floor: 4_281_611, ..*ETHEREUM };
+    let bat = "0x0D8775F648430679A709E98d2b0Cb6250d2887EF";
+    let bat = CustomToken::new(ChainId::Ethereum, bat, 18).unwrap();
+    for (tokens, lowest) in [(Vec::new(), 4_281_611), (vec![bat], 0)] {
+        let node = FakeNode::new();
+        let count = SHORT.tokens.len() + tokens.len() + 1;
+        node.quiet(&vec![Some(ETH); count]);
+        let clock = Arc::new(FakeClock::default());
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let adapter = EvmAdapter::builder(
+            &SHORT,
+            Arc::<FakeNode>::clone(&node),
+            cursors,
+            Arc::<FakeClock>::clone(&clock),
+        )
+        .tokens(tokens)
+        .build();
+        adapter.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
+        let deadline = clock.deadline_in(Duration::from_secs(60));
+        let progress = adapter.sync(deadline, &FakeEventSink::new()).await.unwrap();
+        assert!(progress.is_history_complete);
+        let calls = node.calls_to(Method::GetLogs);
+        let asked = format!("\"fromBlock\":\"{lowest:#x}\"");
+        assert!(calls.iter().any(|call| call.params.contains(&asked)), "no window from {lowest}");
+    }
 }

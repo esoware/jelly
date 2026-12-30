@@ -5,14 +5,14 @@ use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
     TokenId,
 };
-use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
+use jelly_evm::{EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
 
 pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
     chain: ChainId::Optimism,
     // A sequencer block stands unless its batch fails to post to Ethereum.
     settled_confirmations: 1,
-    poll_secs: 8,
+    poll_secs: 6,
     custom_fee: CustomFee::FeeCap,
     // About $2.
     high_fee: Amount::from_base_units(900_000_000_000_000),
@@ -27,6 +27,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // the OP Stack predeploy.
     tokens: &[
         TokenId::LinkOptimism,
+        TokenId::WbtcOptimism,
         TokenId::WethOptimism,
         TokenId::EnaOptimism,
         TokenId::OpOptimism,
@@ -41,10 +42,12 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 30,
     // The tip op-geth suggests when blocks have room.
     min_priority_fee_wei: 1_000_000,
-    max_priority_fee_wei: None,
+    max_priority_fee_wei: Some(10_000_000_000),
     max_tx_gas: Some(16_777_216),
+    new_slot_gas: 20_000,
     // Covers a public node lagging the one that reported the tip.
     confirmations_target: 10,
+    balance_depth_blocks: None,
     // The OP Labs endpoint caps `eth_getLogs` at this width.
     log_window_blocks: 10_000,
     // WETH's first transfers are in block 2179, and OP and LINK moved long before Bedrock
@@ -58,7 +61,6 @@ pub const PARAMS: EvmParams = EvmParams {
 pub const ENTRY: &dyn ChainEntry = &EvmEntry {
     spec: &SPEC,
     params: &PARAMS,
-    codec: &EvmCodec::new(SPEC.chain),
     default_endpoints: include_str!("../endpoints.json"),
 };
 

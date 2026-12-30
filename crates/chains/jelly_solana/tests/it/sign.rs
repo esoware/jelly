@@ -1,13 +1,14 @@
 use std::slice::from_ref;
 
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, KeyKind, TxPayload, UnsignedTx,
+    ChainAdapter as _, ChainError, ChainId, KeyKind, TxPayload,
     test_util::{key_material, key_material_of},
 };
 use solana_signer::Signer as _;
 
 use crate::common::{
-    Harness, MAX_TRANSACTION_BYTES, OWNER_SEED, PEER, native, other_key, owner_key, request, wire,
+    Harness, MAX_TRANSACTION_BYTES, OWNER_SEED, PEER, detail, native, other_key, owner_key,
+    request, stock_usdc, usdc, wire,
 };
 
 #[tokio::test]
@@ -63,38 +64,29 @@ async fn a_seed_of_the_wrong_length_is_refused() {
     assert!(matches!(error, ChainError::Signing(_)), "{error}");
 }
 
-mod payloads {
-    use super::*;
+#[tokio::test]
+async fn a_payload_another_adapter_built_is_refused() {
+    let harness = Harness::priced().await;
+    let mut unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+    unsigned.payload = TxPayload::new("built by another adapter");
+    let error = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect_err("a foreign payload");
+    assert!(matches!(error, ChainError::Signing(_)), "{error}");
+}
 
-    fn tampered(unsigned: &UnsignedTx, edit: impl FnOnce(&mut Vec<u8>)) -> UnsignedTx {
-        let mut bytes = unsigned.payload.as_bytes().to_vec();
-        edit(&mut bytes);
-        UnsignedTx { preview: unsigned.preview.clone(), payload: TxPayload::from_bytes(bytes) }
-    }
+/// Solana plans to remove v0, whose message starts with 0x80, in SIMD-0741.
+#[tokio::test]
+async fn bug_a_send_is_a_legacy_transaction_whose_instructions_the_review_lists() {
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, true);
+    for (asset, instructions) in [(native(), 4), (usdc(), 5)] {
+        let unsigned = harness.adapter.build_tx(&request(PEER, asset, 1_000)).await.unwrap();
+        let details = &unsigned.preview.details;
+        assert_eq!(detail(details, "Message version").as_deref(), Some("legacy"));
+        let listed = details.iter().filter(|row| row.label.starts_with("Instruction ")).count();
+        assert_eq!(listed, instructions, "{asset:?}");
 
-    #[tokio::test]
-    async fn a_payload_this_build_did_not_write_is_refused() {
-        let harness = Harness::priced().await;
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-
-        let wrong_magic = tampered(&unsigned, |bytes| bytes[0] = b'X');
-        let error =
-            harness.adapter.sign_tx(&wrong_magic, &[owner_key()]).expect_err("another magic");
-        assert!(matches!(error, ChainError::Signing(_)), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_message_wanting_more_than_one_signature_is_refused() {
-        let harness = Harness::priced().await;
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        // The message follows the 20-byte fixed header and the two length-prefixed
-        // texts. The number of required signatures is the message header's first
-        // byte, right after the version prefix of a v0 message.
-        let message = 20 + 1 + "native:solana".len() + 1 + PEER.len();
-        let required_signatures = message + 1;
-        assert_eq!(unsigned.payload.as_bytes()[message], 0x80);
-        let forged = tampered(&unsigned, |bytes| bytes[required_signatures] = 2);
-        let error = harness.adapter.sign_tx(&forged, &[owner_key()]).expect_err("two signers");
-        assert!(matches!(error, ChainError::Signing(_)), "{error}");
+        let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+        let bytes = signed.raw.as_bytes();
+        assert_eq!((bytes[0], bytes[65]), (1, 1), "one signature, then a header that asks for one");
     }
 }

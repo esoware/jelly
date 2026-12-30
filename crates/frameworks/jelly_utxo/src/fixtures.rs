@@ -1,18 +1,18 @@
 use std::sync::LazyLock;
 
-use bitcoin::consensus::deserialize;
 use bitcoin::hashes::Hash as _;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
-use jelly_core::{Amount, FeeRate, ScriptKind, SendAmount};
+use jelly_core::{Address, AddressError, Amount, FeeRate, ScriptKind, SendAmount};
 
+use crate::address::AddressCodec;
 use crate::build::{BuildRequest, BuiltTx, Source, build_tx};
 use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::{
-    AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
+    AddressNote, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
 use crate::preview::PreviewQuote;
-use crate::select::{LeftOut, Selection, SelectionRequest, select_coins};
+use crate::select::{HeldCoins, LeftOut, Selection, SelectionRequest, select_coins};
 use crate::sign::sign_tx;
 use crate::test_util::{TIP, TestKey, fixture_txid, test_key, tx_paying, tx_spending, units};
 use crate::utxo::{Origin, Utxo};
@@ -34,9 +34,38 @@ pub(crate) const TEN_PER_VB: FeeRate = FeeRate::from_sat_per_kwu(2_500);
 pub(crate) const FLOOR_QUOTE: PreviewQuote = PreviewQuote {
     fast: ONE_PER_VB,
     slow_market: ONE_PER_VB,
+    is_market_read: true,
     evicted: 0,
-    left_out: LeftOut { unconfirmed: Amount::ZERO, overflow_count: 0, overflow: Amount::ZERO },
+    waits_for_slower: false,
+    left_out: LeftOut {
+        held: HeldCoins {
+            unconfirmed: Amount::ZERO,
+            maturing: Amount::ZERO,
+            blocks_left: 0,
+            with_tokens: Amount::ZERO,
+            below_fee: Amount::ZERO,
+        },
+        overflow_count: 0,
+        overflow: Amount::ZERO,
+    },
 };
+
+#[derive(Debug)]
+struct ShippedCodec(&'static dyn jelly_utxo::AddressCodec);
+
+impl AddressCodec for ShippedCodec {
+    fn validate(&self, value: &str) -> Result<Address, AddressError> {
+        self.0.validate(value)
+    }
+
+    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>> {
+        self.0.script_pubkey(value)
+    }
+
+    fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
+        self.0.address_of(script_pubkey)
+    }
+}
 
 /// The chain crates link this crate's library build, whose `UtxoParams` is a different
 /// type from the one these tests see.
@@ -66,13 +95,12 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         coinbase_maturity,
         pegout_maturity,
         address_notes,
-        address_refusals,
         fee_ceiling,
         long_term_fee_rate,
     } = *params;
     UtxoParams {
         chain,
-        codec,
+        codec: Box::leak(Box::new(ShippedCodec(codec))),
         script_kinds,
         fee_rate_unit,
         genesis,
@@ -111,14 +139,6 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         address_notes: address_notes
             .iter()
             .map(|&jelly_utxo::AddressNote { prefix, message }| AddressNote { prefix, message })
-            .collect::<Vec<_>>()
-            .leak(),
-        address_refusals: address_refusals
-            .iter()
-            .map(|&jelly_utxo::AddressRefusal { prefix, message }| AddressRefusal {
-                prefix,
-                message,
-            })
             .collect::<Vec<_>>()
             .leak(),
         fee_ceiling,
@@ -259,6 +279,7 @@ impl Scene {
             long_term_fee_rate: ONE_PER_VB,
             recipient_script_pubkey: self.theirs.script().script_pubkey(),
             change_script: self.ours.script(),
+            tip_height: TIP,
         }
     }
 
@@ -306,7 +327,7 @@ pub(crate) fn sent_original_from(
     coins: &[Utxo],
 ) -> Original {
     let built = scene.build(amount, rate, coins).expect("the scene builds the send");
-    let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()])
+    let mut tx = sign_tx(&scene.params, &built.payload, &[scene.ours.material()])
         .expect("the scene's own key signs");
     let spent: Vec<(ScriptBuf, u64)> = built
         .payload
@@ -317,7 +338,6 @@ pub(crate) fn sent_original_from(
     let funding = [tx_paying(&spent)];
     // The inputs have to name the funding fixture's outpoints for the original to
     // resolve.
-    let mut tx: Transaction = deserialize(&signed.raw).expect("a signed transaction decodes");
     for (vout, txin) in (0..).zip(&mut tx.input) {
         txin.previous_output = OutPoint { txid: funding[0].compute_txid(), vout };
     }

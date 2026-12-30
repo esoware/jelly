@@ -1,6 +1,6 @@
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount,
-    test_util::assert_refused,
+    Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TxRequest,
+    TxWarningKind, test_util::assert_refused,
 };
 use jelly_xrp::ENTRY;
 
@@ -16,7 +16,7 @@ async fn send_max_leaves_the_live_base_and_owner_reserve() {
     request.amount = SendAmount::Max;
     let quote = adapter.quote_fee(&request).await.unwrap();
     assert_eq!(quote.fee.base_units(), 10);
-    assert_eq!(quote.max_amount.unwrap().base_units(), 8_599_990);
+    assert_eq!(quote.max_amount.unwrap().base_units(), 8_600_000);
     let tx = adapter.build_tx(&request).await.unwrap();
     assert_eq!(tx.preview.amount, quote.max_amount.unwrap());
     assert!(
@@ -69,7 +69,7 @@ async fn reserve_changes_are_read_not_hardcoded() {
     request.amount = SendAmount::Max;
     assert_eq!(
         adapter.quote_fee(&request).await.unwrap().max_amount.unwrap().base_units(),
-        6_999_990
+        7_000_000
     );
 }
 
@@ -77,11 +77,41 @@ async fn reserve_changes_are_read_not_hardcoded() {
 async fn exact_payments_cannot_spend_the_reserve() {
     let adapter = Node::new().adapter().await;
     let mut request = request();
-    request.amount = SendAmount::Exact { value: Amount::from_base_units(8_600_000) };
-    assert!(matches!(
-        adapter.build_tx(&request).await.unwrap_err(),
-        ChainError::InsufficientFunds { .. }
-    ));
+    for drops in [8_600_001, 10_000_000] {
+        request.amount = SendAmount::Exact { value: Amount::from_base_units(drops) };
+        assert_refused(
+            &adapter.build_tx(&request).await.unwrap_err(),
+            "This XRP account must keep a reserve of 1.4 XRP. You can send at most 8.6 XRP.",
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_payment_the_reserve_keeps_back_names_it_and_a_short_balance_is_the_real_one() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let refused = async |amount: SendAmount| {
+        adapter.build_tx(&TxRequest { amount, ..request() }).await.unwrap_err()
+    };
+    let exact = |drops| SendAmount::Exact { value: Amount::from_base_units(drops) };
+    let kept_back = "This XRP account must keep a reserve of 1.4 XRP. You can send at most ";
+    assert_refused(&refused(exact(9_999_990)).await, &format!("{kept_back}8.6 XRP."));
+    adapter.quote_fee(&TxRequest { amount: exact(8_600_000), ..request() }).await.unwrap();
+
+    let shortfall = |error: ChainError| {
+        let ChainError::InsufficientFunds { needed, available, .. } = error else {
+            panic!("expected a shortfall, got {error:?}");
+        };
+        (needed.base_units(), available.base_units())
+    };
+    assert_eq!(shortfall(refused(exact(10_000_001)).await), (10_000_011, 10_000_000));
+
+    for balance_drops in [1_400_000, 10] {
+        node.state.lock().balance_drops = balance_drops;
+        for amount in [SendAmount::Max, exact(10)] {
+            assert_refused(&refused(amount).await, &format!("{kept_back}0 XRP."));
+        }
+    }
 }
 
 #[tokio::test]
@@ -116,6 +146,7 @@ async fn required_tags_include_zero_and_are_visible_before_signing() {
         tx.preview.details.iter().any(|row| row.label == "Destination tag" && row.value == "0")
     );
     assert_eq!(tx.preview.destination_tag, Some(0));
+    assert_eq!(tx.preview.warnings, []);
     adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
     request.destination_tag = Some(u32::MAX);
     adapter.build_tx(&request).await.unwrap();
@@ -240,4 +271,32 @@ async fn one_account_cannot_build_two_competing_payments() {
     assert_refused(&refusal, BUSY);
     adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
     adapter.build_tx(&request).await.unwrap();
+}
+
+#[tokio::test]
+async fn bug_a_clock_that_is_off_is_not_blamed_on_the_node() {
+    // The computer's clock ahead, and behind.
+    for lag_secs in [600, -600] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        node.state.lock().lag_secs = lag_secs;
+        assert_refused(
+            &adapter.build_tx(&request()).await.unwrap_err(),
+            "The newest XRP ledger does not match this computer's clock. Check the clock, or try \
+             another endpoint.",
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_payment_only_asks_about_a_missing_tag() {
+    let adapter = Node::new().adapter().await;
+    let tagged = TxRequest { destination_tag: Some(42), ..request() };
+    for (request, expected) in [(request(), &[TxWarningKind::MissingMemo][..]), (tagged, &[])] {
+        let tx = adapter.build_tx(&request).await.unwrap();
+        let kinds: Vec<TxWarningKind> =
+            tx.preview.warnings.iter().map(|warning| warning.kind).collect();
+        assert_eq!(kinds, expected, "{:?}", tx.preview.warnings);
+        adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
+    }
 }

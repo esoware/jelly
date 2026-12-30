@@ -1,9 +1,9 @@
-use jelly_core::wire_enum;
+use jelly_core::{EndpointLabel, wire_enum};
 use serde::Serialize;
 
 use crate::abi;
 use crate::address;
-use crate::cursor::{Position, Stream};
+use crate::cursor::Stream;
 
 wire_enum! {
     /// A full-node route is spelled as its java-tron method, which ends its `/wallet` path.
@@ -31,22 +31,17 @@ impl Route {
 }
 
 /// The most rows a `/v1` history page holds.
-const MAX_PAGE_ROWS: u32 = 200;
-
-pub(crate) const HISTORY_PAGE_ROWS: u32 = 50;
+pub(crate) const MAX_PAGE_ROWS: u32 = 200;
 
 /// The largest transaction java-tron accepts, 512,000 bytes, comes back twice in hex. The logs of a
 /// receipt have no limit but the energy they cost.
 pub(crate) const MAX_RESPONSE_BYTES: usize = 4_194_304;
 
-/// java-tron's `ChainConstant.BLOCK_SIZE` is 2,000,000 bytes. `TronGrid` writes each twice in hex.
-const MAX_BLOCK_ROWS_BYTES: usize = 10_485_760;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wanted {
     Anything,
-    HeadSince {
-        timestamp_millis: i64,
+    HeadNear {
+        now_millis: i64,
     },
     /// A node answers `{}` for a transaction in a block it has dropped, as for one it never saw.
     Transaction,
@@ -60,7 +55,7 @@ pub struct Request {
     query: String,
     body: Option<String>,
     wanted: Wanted,
-    max_response_bytes: usize,
+    left_out: Option<EndpointLabel>,
 }
 
 impl Request {
@@ -84,12 +79,18 @@ impl Request {
         self.wanted
     }
 
-    pub(crate) const fn max_response_bytes(&self) -> usize {
-        self.max_response_bytes
-    }
-
     pub(crate) const fn wanting(mut self, wanted: Wanted) -> Self {
         self.wanted = wanted;
+        self
+    }
+
+    pub(crate) const fn left_out(&self) -> Option<&EndpointLabel> {
+        self.left_out.as_ref()
+    }
+
+    /// For a second opinion.
+    pub(crate) fn but(mut self, left_out: Option<&EndpointLabel>) -> Self {
+        self.left_out = left_out.cloned();
         self
     }
 
@@ -100,7 +101,7 @@ impl Request {
             query: String::new(),
             body: Some(body),
             wanted: Wanted::Anything,
-            max_response_bytes: MAX_RESPONSE_BYTES,
+            left_out: None,
         }
     }
 
@@ -110,11 +111,13 @@ impl Request {
         Self::wallet(route, body)
     }
 
-    /// The fingerprint goes back verbatim, since `TronGrid` makes it URL-safe.
-    fn indexer(
+    /// The bound is inclusive. The fingerprint goes back verbatim, since `TronGrid` makes it
+    /// URL-safe, and only under the query that gave it out.
+    pub(crate) fn history(
         stream: Stream,
         address: &str,
-        mut query: String,
+        order: Order,
+        rows: u32,
         fingerprint: Option<&str>,
     ) -> Self {
         let list = match stream {
@@ -122,6 +125,12 @@ impl Request {
             Stream::Token => "transactions/trc20",
             Stream::Internal => "internal-transactions",
         };
+        let order = match order {
+            Order::OldestFirst { from_millis: Some(from) } => format!("asc&min_timestamp={from}"),
+            Order::OldestFirst { from_millis: None } => String::from("asc"),
+            Order::NewestFirst => String::from("desc"),
+        };
+        let mut query = format!("limit={rows}&order_by=block_timestamp,{order}");
         if let Some(cursor) = fingerprint {
             query.push_str("&fingerprint=");
             query.push_str(cursor);
@@ -132,14 +141,19 @@ impl Request {
             query,
             body: None,
             wanted: Wanted::Anything,
-            max_response_bytes: MAX_RESPONSE_BYTES,
+            left_out: None,
         }
     }
 
     /// `getnowblock` returns every transaction, about half a megabyte on mainnet. Without
     /// `id_or_num`, `getblock` answers the head block.
     pub(crate) fn now_block() -> Self {
-        Self::wallet_json(Route::NowBlock, &HeaderOnly { detail: false })
+        Self::wallet_json(Route::NowBlock, &HeaderOnly { id_or_num: None, detail: false })
+    }
+
+    pub(crate) fn block(number: u64) -> Self {
+        let body = HeaderOnly { id_or_num: Some(number.to_string()), detail: false };
+        Self::wallet_json(Route::NowBlock, &body)
     }
 
     pub(crate) fn chain_parameters() -> Self {
@@ -217,38 +231,18 @@ impl Request {
     pub(crate) fn broadcast_json(body: String) -> Self {
         Self::wallet(Route::BroadcastTransaction, body)
     }
+}
 
-    pub(crate) fn history(stream: Stream, address: &str, position: &Position) -> Self {
-        let &Position { ref fingerprint, reached_millis, timed_rows } = position;
-        let rows = timed_rows.unwrap_or(HISTORY_PAGE_ROWS);
-        let mut query = format!("limit={rows}&order_by=block_timestamp,desc");
-        if timed_rows.is_some()
-            && let Some(until_millis) = reached_millis
-        {
-            // Inclusive, so no row that shares the time is passed over.
-            query.push_str("&max_timestamp=");
-            query.push_str(&until_millis.to_string());
-        }
-        Self::indexer(stream, address, query, fingerprint.as_deref())
-    }
-
-    /// Blocks are three seconds apart, so a millisecond either side holds only this block
-    /// whether the indexer's bounds are inclusive or not.
-    pub(crate) fn sent_at(address: &str, timestamp_millis: i64, fingerprint: Option<&str>) -> Self {
-        let query = format!(
-            "only_from=true&min_timestamp={}&max_timestamp={}&limit={MAX_PAGE_ROWS}",
-            timestamp_millis.saturating_sub(1),
-            timestamp_millis.saturating_add(1)
-        );
-        Self {
-            max_response_bytes: MAX_BLOCK_ROWS_BYTES,
-            ..Self::indexer(Stream::Native, address, query, fingerprint)
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    OldestFirst { from_millis: Option<i64> },
+    NewestFirst,
 }
 
 #[derive(Debug, Serialize)]
 struct HeaderOnly {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_or_num: Option<String>,
     detail: bool,
 }
 
@@ -319,8 +313,7 @@ mod tests {
 
     #[test]
     fn a_transaction_read_by_id_fits_at_the_largest_size_java_tron_accepts() {
-        let answer_bytes = 512_000 * 4;
-        assert!(Request::transaction_by_id("aa").max_response_bytes() > answer_bytes);
+        const { assert!(MAX_RESPONSE_BYTES > 512_000 * 4) }
     }
 
     #[test]
@@ -351,39 +344,29 @@ mod tests {
 
     #[test]
     fn a_history_request_keeps_its_arguments_out_of_the_path() {
-        let first = Request::history(Stream::Native, "TQLC", &Position::default());
+        let upward = |from_millis| Order::OldestFirst { from_millis };
+        let first = Request::history(Stream::Native, "TQLC", upward(None), 200, None);
         assert_eq!(first.body(), None, "a history page is a GET");
         assert_eq!(first.path(), "/v1/accounts/TQLC/transactions");
-        assert_eq!(first.query(), "limit=50&order_by=block_timestamp,desc");
-        assert!(!first.path().contains('?'), "{}", first.path());
+        assert_eq!(first.query(), "limit=200&order_by=block_timestamp,asc");
 
-        let position = Position::from("Fp1".to_owned());
-        let next = Request::history(Stream::Token, "TQLC", &position);
+        let next = Request::history(Stream::Token, "TQLC", upward(Some(7)), 200, Some("Fp1"));
         assert_eq!(next.path(), "/v1/accounts/TQLC/transactions/trc20");
-        assert_eq!(next.query(), "limit=50&order_by=block_timestamp,desc&fingerprint=Fp1");
-    }
-
-    #[test]
-    fn internal_transfers_page_like_the_other_streams_and_a_parent_is_read_by_its_block() {
-        let position = Position::from("Fp1".to_owned());
-        let page = Request::history(Stream::Internal, "TQLC", &position);
-        assert_eq!(page.route(), Route::InternalHistory);
-        assert_eq!(page.body(), None);
-        assert_eq!(page.path(), "/v1/accounts/TQLC/internal-transactions");
-        assert_eq!(page.query(), "limit=50&order_by=block_timestamp,desc&fingerprint=Fp1");
-
-        let parent = Request::sent_at("TQLC", 1_786_585_806_000, None);
-        assert_eq!(parent.route(), Route::NativeHistory);
-        assert_eq!(parent.path(), "/v1/accounts/TQLC/transactions");
         assert_eq!(
-            parent.query(),
-            "only_from=true&min_timestamp=1786585805999&max_timestamp=1786585806001&limit=200"
+            next.query(),
+            "limit=200&order_by=block_timestamp,asc&min_timestamp=7&fingerprint=Fp1"
         );
+
+        let newest = Request::history(Stream::Internal, "TQLC", Order::NewestFirst, 200, None);
+        assert_eq!(newest.path(), "/v1/accounts/TQLC/internal-transactions");
+        assert_eq!(newest.query(), "limit=200&order_by=block_timestamp,desc");
     }
 
     #[test]
     fn the_head_block_is_read_without_its_transactions() {
         let request = Request::now_block();
         assert_eq!(request.body(), Some(r#"{"detail":false}"#));
+        let request = Request::block(85_304_894);
+        assert_eq!(request.body(), Some(r#"{"id_or_num":"85304894","detail":false}"#));
     }
 }

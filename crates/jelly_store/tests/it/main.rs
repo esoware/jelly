@@ -11,4 +11,5 @@ mod history;
 mod pins;
 mod schema;
 mod tokens;
+mod upgrade;
 mod wallets;

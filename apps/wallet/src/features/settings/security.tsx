@@ -239,8 +239,11 @@ const EXPORTS: readonly SecretExport[] = [
     },
 ]
 
+const FIRST_MONERO_HEIGHT = 1_600_000
+
 function ExportSecrets() {
     const { wallet } = useActiveWallet()
+    const moneroHeight = Math.max(wallet?.restoreHeights.monero ?? 0, FIRST_MONERO_HEIGHT)
     const exportDialog = useDialogPayload<SecretExport>()
     const canHaveStoredPassphrase = wallet === null || wallet.passphrasePolicy === "stored"
     const offeredExports = EXPORTS.filter(
@@ -278,6 +281,11 @@ function ExportSecrets() {
                     title={exportDialog.payload.title}
                     warning={exportDialog.payload.warning}
                     isWordGrid={exportDialog.payload.isWordGrid}
+                    note={
+                        exportDialog.payload.id === "monero"
+                            ? `Enter the restore height ${String(moneroHeight)} with the words, or the other wallet scans the whole chain.`
+                            : undefined
+                    }
                     fetchSecret={exportDialog.payload.fetchSecret}
                 />
             )}
@@ -291,7 +299,7 @@ export function SecurityView() {
             <SectionHeader
                 level="page"
                 title="Security"
-                description="Opening this wallet requires your password and this device's system keychain."
+                description="Opening this wallet requires your password and this device's system keychain. A copy of Jelly's files does not open on another computer, so back up your keys instead."
             />
 
             <div className="space-y-3">

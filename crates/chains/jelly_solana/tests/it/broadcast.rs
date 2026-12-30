@@ -8,8 +8,9 @@ use jelly_core::{
     RejectionKind, ReservationSlot, RetryPolicy, SignedTx, TxId,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
 };
+use jelly_net::NetError;
 use jelly_solana::{
-    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaError, SolanaNode,
+    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaConfig, SolanaNode,
 };
 use serde_json::json;
 
@@ -135,18 +136,45 @@ async fn a_preflight_refusal_keeps_its_log_line_and_is_not_followed() {
     }
 }
 
+/// As Agave refuses a message version it no longer takes, before it forwards anything.
+#[tokio::test]
+async fn bug_a_send_refused_as_invalid_params_is_refused_and_not_followed() {
+    let harness = Harness::priced().await;
+    let message = "invalid transaction: Transaction version is unsupported";
+    harness.node.always(Method::SendTransaction, Answer::refused(-32602, message));
+    let error = deliver(&harness).await.expect_err("a refusal");
+    let expected = (RejectionKind::Unclassified, RetryPolicy::DidNotLand);
+    assert_eq!(rejection(&error), Some(expected), "{error}");
+    assert_eq!(harness.adapter.in_flight(), 0, "nothing was forwarded");
+}
+
 #[tokio::test]
 async fn an_endpoint_that_never_answered_leaves_the_outcome_unknown() {
     let harness = Harness::priced().await;
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    harness.node.always(Method::SendTransaction, Answer::Lost);
     let error = deliver(&harness).await.expect_err("no answer");
-    assert!(
-        matches!(error, ChainError::Unresolved(ref source)
-            if matches!(**source, ChainError::EndpointsDown { .. })),
-        "{error}"
-    );
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
     assert_eq!(harness.adapter.in_flight(), 1, "unknown is not failed");
     assert_eq!(harness.node.count(Method::SendTransaction), 1, "one attempt, one endpoint");
+}
+
+#[tokio::test]
+async fn bug_a_payment_no_endpoint_was_offered_is_dropped_and_never_sent() {
+    let harness = Harness::priced().await;
+    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    let error = deliver(&harness).await.expect_err("no endpoint is up");
+    assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error}");
+    assert_eq!(harness.adapter.in_flight(), 0);
+
+    harness.node.forget_calls();
+    let restarted = Harness::over(SolanaConfig::default(), Arc::clone(&harness.cursors));
+    restarted.node.priced();
+    restarted.watch_owner().await.unwrap();
+    for harness in [&harness, &restarted] {
+        harness.sync().await.unwrap();
+        assert_eq!(harness.node.count(Method::SendTransaction), 0);
+        assert!(harness.records().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -175,7 +203,7 @@ async fn a_signed_transaction_from_another_chain_never_reaches_an_endpoint() {
 #[tokio::test]
 async fn a_first_attempt_asks_the_node_to_simulate_it() {
     let harness = Harness::priced().await;
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    harness.node.always(Method::SendTransaction, Answer::Lost);
     deliver(&harness).await.expect_err("no endpoint answered");
     let call = harness.node.calls_to(Method::SendTransaction).into_iter().next().expect("a send");
     assert!(call.contains(r#""skipPreflight":false"#), "{}", call.params);
@@ -191,12 +219,14 @@ async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     node.priced();
     let clock = Arc::new(FakeClock::default());
     let store = Arc::new(MemoryCursorStore::default());
-    let adapter = SolanaAdapter::builder(
+    let adapter = SolanaAdapter::new(
         Arc::<FakeNode>::clone(&node),
         Arc::<MemoryCursorStore>::clone(&store),
         Arc::<FakeClock>::clone(&clock),
-    )
-    .build();
+        Vec::new(),
+        None,
+        SolanaConfig::default(),
+    );
     adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
     let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
@@ -224,16 +254,18 @@ mod after_an_earlier_attempt {
         let node = FakeNode::new();
         node.priced();
         let store = Arc::new(MemoryCursorStore::default());
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::<FakeNode>::clone(&node),
             Arc::<MemoryCursorStore>::clone(&store),
             Arc::new(FakeClock::default()),
-        )
-        .build();
+            Vec::new(),
+            None,
+            SolanaConfig::default(),
+        );
         adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
         let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
         let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-        node.always(Method::SendTransaction, Answer::Unreachable);
+        node.always(Method::SendTransaction, Answer::Lost);
         adapter.broadcast(&signed).await.unwrap_err();
 
         store.reservation_refusal().store(true, Ordering::SeqCst);
@@ -259,12 +291,14 @@ mod after_an_earlier_attempt {
 async fn a_refused_send_that_cannot_be_dropped_from_the_store_is_unresolved_and_followed() {
     let node = Arc::new(FullDisk { inner: FakeNode::new(), store: Arc::default() });
     node.inner.priced();
-    let adapter = SolanaAdapter::builder(
+    let adapter = SolanaAdapter::new(
         Arc::<FullDisk>::clone(&node),
         Arc::<MemoryCursorStore>::clone(&node.store),
         Arc::new(FakeClock::default()),
-    )
-    .build();
+        Vec::new(),
+        None,
+        SolanaConfig::default(),
+    );
     adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
     let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
@@ -282,19 +316,19 @@ struct FullDisk {
 
 #[async_trait]
 impl SolanaNode for FullDisk {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
         self.inner.call(call).await
     }
 
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         self.inner.batch(calls).await
     }
 
-    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         self.inner.archive(calls).await
     }
 
-    async fn broadcast(&self, _call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+    async fn broadcast(&self, _call: &RpcCall) -> Result<BroadcastReply, NetError> {
         self.store.reservation_refusal().store(true, Ordering::SeqCst);
         BroadcastReply::read(&endpoint(), BEHIND)
     }
@@ -302,6 +336,7 @@ impl SolanaNode for FullDisk {
 
 mod overlapping_pass {
     use tokio::sync::Notify;
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -316,19 +351,19 @@ mod overlapping_pass {
 
     #[async_trait]
     impl SolanaNode for SlowRefusal {
-        async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+        async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
             self.inner.call(call).await
         }
 
-        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.inner.batch(calls).await
         }
 
-        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.inner.archive(calls).await
         }
 
-        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
             let is_first_attempt = call.params().get().contains(r#""skipPreflight":false"#);
             if is_first_attempt {
                 self.entered.notify_one();
@@ -349,12 +384,14 @@ mod overlapping_pass {
             release: Notify::new(),
         });
         let clock = Arc::new(FakeClock::default());
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::<SlowRefusal>::clone(&held),
             Arc::new(MemoryCursorStore::new()),
             Arc::<FakeClock>::clone(&clock),
-        )
-        .build();
+            Vec::new(),
+            None,
+            SolanaConfig::default(),
+        );
         adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
         let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
         let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
@@ -378,12 +415,85 @@ mod overlapping_pass {
         assert_eq!(rejection(&refused), Some(expected), "{refused}");
         assert_eq!(adapter.in_flight(), 0, "no node has it");
     }
+
+    #[derive(Debug)]
+    struct HeldHistory {
+        inner: Arc<FakeNode>,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl SolanaNode for HeldHistory {
+        async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
+            self.inner.call(call).await
+        }
+
+        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
+            if calls[0].method() == Method::GetSignaturesForAddress {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.batch(calls).await
+        }
+
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
+            self.inner.archive(calls).await
+        }
+
+        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
+            self.inner.broadcast(call).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_payment_leaves_while_a_pass_waits_on_a_request() {
+        let node = FakeNode::new();
+        node.priced();
+        let held = Arc::new(HeldHistory {
+            inner: Arc::clone(&node),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let clock = Arc::new(FakeClock::default());
+        let adapter = SolanaAdapter::new(
+            Arc::<HeldHistory>::clone(&held),
+            Arc::new(MemoryCursorStore::new()),
+            Arc::<FakeClock>::clone(&clock),
+            Vec::new(),
+            None,
+            SolanaConfig::default(),
+        );
+        adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
+        let paying = async {
+            held.entered.notified().await;
+            let sent = timeout(Duration::from_secs(5), async {
+                let payment = request(PEER, native(), 1_000);
+                let discarded = adapter.build_tx(&payment).await.unwrap();
+                adapter.pending_tracker().unwrap().discard(&discarded).await.unwrap();
+                let unsigned = adapter.build_tx(&payment).await.unwrap();
+                let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+                node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
+                adapter.broadcast(&signed).await.unwrap();
+            })
+            .await;
+            held.release.notify_one();
+            sent
+        };
+        let events = FakeEventSink::new();
+        let deadline = clock.deadline_in(Duration::from_secs(60));
+        let (progress, sent) = tokio::join!(adapter.sync(deadline, &events), paying);
+        sent.expect("the pass holds nothing a payment needs");
+        progress.unwrap();
+        assert_eq!(node.count(Method::SendTransaction), 1);
+        assert_eq!(adapter.in_flight(), 1);
+    }
 }
 
 #[tokio::test]
 async fn a_send_is_persisted_as_sent_even_when_no_endpoint_answers() {
     let harness = Harness::priced().await;
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    harness.node.always(Method::SendTransaction, Answer::Lost);
     let before = harness.cursors.reserve_count();
     deliver(&harness).await.expect_err("no endpoint answered");
     assert!(harness.cursors.reserve_count() > before, "the send was reserved");
@@ -394,5 +504,5 @@ async fn a_send_is_persisted_as_sent_even_when_no_endpoint_answers() {
         .unwrap()
         .expect("a stored blob");
     let text = blob.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).unwrap();
-    assert!(text.contains("\"sent\":true"), "{text}");
+    assert!(text.contains(r#""pending":[{"signature""#), "{text}");
 }

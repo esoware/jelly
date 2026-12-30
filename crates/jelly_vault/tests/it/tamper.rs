@@ -45,6 +45,19 @@ fn tampering_with_any_field_never_reads_as_a_wrong_password() {
     }
 }
 
+/// The file sets no upper limit, so only the header's MAC keeps one that asks for 4 TiB from
+/// reaching the KDF.
+#[test]
+fn a_huge_kdf_cost_is_corruption_before_the_kdf_runs() {
+    let fixture = filled();
+    let mut forge = fixture.forge();
+    forge.set("/kdf/m_cost_kib", Value::from(u32::MAX));
+    forge.set("/kdf/t_cost", Value::from(u32::MAX));
+    forge.write();
+    let refused = fixture.unlock();
+    assert!(matches!(refused, Err(VaultError::Corrupt { .. })), "{refused:?}");
+}
+
 #[test]
 fn a_different_master_key_cannot_verify_the_header() {
     let fixture = filled();

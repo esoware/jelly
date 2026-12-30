@@ -212,7 +212,7 @@ async fn add_my_node(services: &Services) {
 }
 
 #[tokio::test]
-async fn health_crosses_a_restart_and_a_quarantine_does_not() {
+async fn health_crosses_a_restart() {
     let directory = tempfile::tempdir().unwrap();
     let clock = manual_clock();
     let endpoint = Endpoint::parse(CHAIN, TRANSPORT, MY_NODE_URL).unwrap();
@@ -225,7 +225,7 @@ async fn health_crosses_a_restart_and_a_quarantine_does_not() {
     for _ in 0..3 {
         health.record_failure(&endpoint, &failure);
     }
-    assert_eq!(health.entry(CHAIN, MY_NODE_URL).class, HealthClass::Quarantined);
+    assert_eq!(health.entry(CHAIN, MY_NODE_URL).class, HealthClass::Degraded);
     first.shutdown().await;
 
     let second = Services::start(config(), deps_on(directory.path(), &clock)).await.unwrap();
@@ -233,14 +233,12 @@ async fn health_crosses_a_restart_and_a_quarantine_does_not() {
     let stored = written_records.first().expect("nothing was written");
     assert_eq!(stored.chain, CHAIN);
     assert_eq!(stored.url, MY_NODE_URL);
-    assert_eq!(stored.health.successes, 1);
-    assert_eq!(stored.health.failures, 3);
-    assert_eq!(stored.health.consecutive_failures, 3);
+    assert_eq!(stored.health.score_permille, 284, "one answer and three failures");
     assert_eq!(stored.health.latency_ms, Some(120));
 
     let entry = second.network().health().entry(CHAIN, MY_NODE_URL);
-    assert_eq!(entry.health, stored.health);
-    assert_ne!(entry.class, HealthClass::Quarantined, "a quarantine is a judgment about one run");
+    assert_eq!((entry.score_permille, entry.latency_ms), (284, stored.health.latency_ms));
+    assert_eq!(entry.class, HealthClass::Degraded);
     second.shutdown().await;
 
     let third = Services::start(config(), deps_on(directory.path(), &clock)).await.unwrap();
@@ -281,13 +279,13 @@ async fn a_restart_that_touches_no_endpoint_does_not_age_its_health_again() {
     let again = third_run.network().health().entry(CHAIN, MY_NODE_URL);
     third_run.shutdown().await;
     assert_eq!(
-        (again.health.score_permille, again.class),
-        (restored.health.score_permille, restored.class),
+        (again.score_permille, again.class),
+        (restored.score_permille, restored.class),
         "a run that sent the endpoint nothing should hand on a score of {} ({:?}), but the \
          next run, at the same moment, restored {} ({:?})",
-        restored.health.score_permille,
+        restored.score_permille,
         restored.class,
-        again.health.score_permille,
+        again.score_permille,
         again.class
     );
 }

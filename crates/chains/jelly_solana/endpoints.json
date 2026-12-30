@@ -8,7 +8,7 @@
             "note": "PublicNode, no key, best free option"
         },
         {
-            "url": "https://api.mainnet-beta.solana.com",
+            "url": "https://api.mainnet.solana.com",
             "transport": "http_jsonrpc",
             "note": "Official Solana RPC, heavily rate limited"
         },
@@ -18,7 +18,7 @@
             "note": "PublicNode websocket"
         },
         {
-            "url": "wss://api.mainnet-beta.solana.com",
+            "url": "wss://api.mainnet.solana.com",
             "transport": "ws_jsonrpc",
             "note": "Official Solana websocket, heavily rate limited"
         }

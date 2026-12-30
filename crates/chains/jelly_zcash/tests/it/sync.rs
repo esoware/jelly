@@ -6,18 +6,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, Deadline, ScriptKind,
-    TxDirection, TxId, TxOutcome, WalletEvent,
+    TxDirection, TxId, TxOutcome, WalletEvent, WatchedAddress,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
 };
 use jelly_keypair::Secp256k1Key;
 use jelly_net::NetError;
 use jelly_zcash::{ENTRY, Route, ZcashAdapter, ZcashError, ZcashNode};
 use serde_json::{Value, json};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
-    CHAIN, HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, pay_to_owner_pubkey,
+    CHAIN, HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, pay_to_owner_pubkey, request,
     transaction, watched,
 };
 
@@ -307,16 +307,23 @@ async fn bug_an_incoming_payment_that_expires_unmined_is_reported_as_never_landi
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn bug_repeated_passes_keep_reading_every_address_of_a_wallet_with_twenty() {
-    let node = Node::new();
+/// The owner and unused addresses.
+fn crowd(node: &Node, count: u8) -> Vec<WatchedAddress> {
     let mut addresses = vec![watched()];
-    for seed in 1..20u8 {
-        let key = Secp256k1Key::from_secret_bytes(&[seed; 32]).unwrap().key_material();
-        let address = ENTRY.address(&key, Some(ScriptKind::P2pkh)).unwrap();
+    for seed in 1..count {
+        let key =
+            Secp256k1Key::from_secret_bytes(&[seed; 32]).expect("a small scalar").key_material();
+        let address = ENTRY.address(&key, Some(ScriptKind::P2pkh)).expect("the key has an address");
         addresses.push(WatchedAddressBuilder::new(i64::from(seed) + 1, CHAIN, &address).build());
         node.state.lock().address_history.insert(address, Vec::new());
     }
+    addresses
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_repeated_passes_keep_reading_every_address_of_a_wallet_with_twenty() {
+    let node = Node::new();
+    let addresses = crowd(&node, 20);
     let adapter = paced(&node);
     adapter.set_watch_set(&addresses).await.unwrap();
     let sink = FakeEventSink::new();
@@ -356,6 +363,67 @@ async fn bug_an_address_with_more_history_pages_than_one_pass_reads_still_shows_
         "expected five passes, time enough for 300 reads, to get through 81 pages, but each one \
          started over: {outcomes:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_every_balance_shows_before_a_long_history_is_read() {
+    let node = Node::new();
+    seed_rewards(&node, 80);
+    node.state.lock().page_size = 1;
+    let adapter = paced(&node);
+    let mut addresses = crowd(&node, 3);
+    node.state.lock().refused_address = Some(RECIPIENT.to_owned());
+    addresses.insert(1, WatchedAddressBuilder::new(4, CHAIN, RECIPIENT).build());
+    adapter.set_watch_set(&addresses).await.unwrap();
+    let sink = FakeEventSink::new();
+    timed_pass(&node, &adapter, &sink).await.unwrap();
+    let shown: Vec<i64> = balances(&sink.drain()).into_iter().map(|(id, ..)| id).collect();
+    assert_eq!(shown, [1, 2, 3], "the servers refuse the address between them");
+}
+
+#[tokio::test]
+async fn bug_an_address_the_endpoints_refuse_hides_no_other() {
+    let node = Node::new();
+    node.state.lock().refused_address = Some(RECIPIENT.to_owned());
+    let adapter = node.adapter().await;
+    let refused = WatchedAddressBuilder::new(2, CHAIN, RECIPIENT).build();
+    adapter.set_watch_set(&[refused, watched()]).await.unwrap();
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.expect_err("one address is unread");
+    assert_eq!(sink.records().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_wallet_that_grew_by_sixty_addresses_still_reads_its_histories() {
+    let node = Node::new();
+    let adapter = paced(&node);
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let sink = FakeEventSink::new();
+    timed_pass(&node, &adapter, &sink).await.unwrap();
+    adapter.set_watch_set(&crowd(&node, 61)).await.unwrap();
+    let mut is_complete = false;
+    for _ in 0..12 {
+        // The engine cuts off a pass that runs on for 30 seconds.
+        let limit = PASS_BUDGET + Duration::from_secs(30);
+        let pass = timeout(limit, timed_pass(&node, &adapter, &sink)).await;
+        is_complete |= pass.is_ok_and(|progress| progress.unwrap().is_history_complete);
+    }
+    assert!(is_complete, "twelve passes leave a history unread");
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_quote_answers_while_a_pass_is_running() {
+    let node = Node::new();
+    seed_rewards(&node, 80);
+    node.state.lock().page_size = 1;
+    let adapter = paced(&node);
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let (sink, request) = (FakeEventSink::new(), request());
+    tokio::select! {
+        biased;
+        _ = timed_pass(&node, &adapter, &sink) => panic!("the quote waits for the pass"),
+        quote = adapter.quote_fee(&request) => quote.unwrap(),
+    };
 }
 
 #[derive(Debug)]
@@ -469,7 +537,7 @@ async fn a_tip_the_chain_never_reached_does_not_stop_later_passes() {
         sink.drain();
         node.state.lock().height -= false_lead_blocks;
         let progress = adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-        assert_eq!(progress.synced_height, Some(u64::from(HEIGHT)));
+        assert!(progress.is_history_complete);
         assert_eq!(sink.records().len(), 1);
     }
 }
@@ -582,7 +650,7 @@ async fn a_payment_a_reorg_undid_is_dropped_once_a_later_pass_reads_it_all() {
     assert!(!timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
     sink.drain();
     assert!(timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
-    let last = sink.records().into_iter().rfind(|record| record.txid.value() == txid);
+    let last = sink.detected().into_iter().rfind(|record| record.txid.value() == txid);
     assert_eq!(
         last.map(|record| (record.outcome, record.height)),
         Some((TxOutcome::Unknown, None))

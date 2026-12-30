@@ -7,7 +7,7 @@ use crate::error::UtxoError;
 use crate::fee::rate_for;
 use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
-use crate::select::LeftOut;
+use crate::select::{HeldCoins, LeftOut};
 use crate::utxo::value_of;
 
 const HIGH_RATE_MULTIPLE: u64 = 20;
@@ -18,7 +18,11 @@ const LOW_RATE_DIVISOR: u64 = 2;
 pub(crate) struct PreviewQuote {
     pub(crate) fast: FeeRate,
     pub(crate) slow_market: FeeRate,
+    pub(crate) is_market_read: bool,
     pub(crate) evicted: usize,
+    /// It spends the change of an unconfirmed payment that pays far less, and miners take the two
+    /// together.
+    pub(crate) waits_for_slower: bool,
     pub(crate) left_out: LeftOut,
 }
 
@@ -61,12 +65,22 @@ fn decode<'a>(params: &UtxoParams, payload: &'a UtxoPayload) -> Result<DecodedTx
         .enumerate()
         .map(|(index, txout)| PreviewOutput {
             script_pubkey: txout.script_pubkey.as_script(),
-            address: params.address_of(txout.script_pubkey.as_script()),
+            // One script has several spellings, and the user compares it with the one they gave.
+            address: if Some(index) == recipient_index {
+                Some(intent.to.clone())
+            } else {
+                params.address_of(txout.script_pubkey.as_script())
+            },
             value: value_of(txout),
             is_change: Some(index) != recipient_index
                 && txout.script_pubkey == change_script_pubkey,
         })
         .collect();
+    // The review names only the payment, so nothing else may leave the wallet.
+    let mut indexed = outputs.iter().enumerate();
+    if indexed.any(|(index, output)| !output.is_change && Some(index) != recipient_index) {
+        return Err(UtxoError::payload("an output is neither the payment nor the change"));
+    }
 
     let paid = recipient_index.map_or(Amount::ZERO, |index| outputs[index].value);
     let weight = payload.predicted_weight();
@@ -123,26 +137,19 @@ fn warnings(
         ));
     }
 
-    if !quote.left_out.unconfirmed.is_zero() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Other,
-            format!(
-                "This leaves out {} from payments that are not confirmed yet. Send it once they confirm.",
-                params.chain.format_amount(quote.left_out.unconfirmed)
-            ),
-        ));
-    }
+    let held = HeldCoins { with_tokens: Amount::ZERO, ..quote.left_out.held }.notes(params.chain);
+    warnings.extend(held.into_iter().map(|note| TxWarning::new(TxWarningKind::Note, note)));
     let overflow = params.chain.format_amount(quote.left_out.overflow);
     match quote.left_out.overflow_count {
         0 => {}
         1 => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "One transaction can't spend every coin, so this leaves out 1 coin holding {overflow}. Send the maximum again to move it."
             ),
         )),
         count => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "One transaction can't spend every coin, so this leaves out {count} coins holding {overflow}. Send the maximum again to move them."
             ),
@@ -165,12 +172,32 @@ fn warnings(
     }
 
     warnings.extend(rate_warning(params, decoded, quote, intent.pays_for.is_some()));
+    if quote.waits_for_slower {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Caution,
+            "This spends change of an earlier payment that is not confirmed yet and pays a much lower fee rate, so it can take longer to confirm.",
+        ));
+    }
 
     if let Some(replaced) = intent.replaces {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Replacement,
-            format!("This replaces {}, which is still unconfirmed.", replaced.txid),
-        ));
+        let message = if replaced.is_canceled {
+            format!(
+                "This cancels {} by returning its coins to you. Only one of the two can confirm. If the original confirms first, this one never runs and costs nothing.",
+                replaced.txid
+            )
+        } else {
+            format!("This replaces {}, which is still unconfirmed.", replaced.txid)
+        };
+        warnings.push(TxWarning::new(TxWarningKind::Replacement, message));
+        if !replaced.lift.is_zero() {
+            warnings.push(TxWarning::new(
+                TxWarningKind::Note,
+                format!(
+                    "The fee includes {} for an earlier unconfirmed payment that this one waits on.",
+                    params.chain.format_amount(replaced.lift)
+                ),
+            ));
+        }
         // Bitcoin Core refuses a bump that evicts descendants. This allows it and says
         // what it cancels.
         match quote.evicted {
@@ -212,7 +239,7 @@ pub(crate) fn conflict_warning(txid: Txid) -> TxWarning {
 
 pub(crate) fn contested_warning(params: &UtxoParams, amount: Amount) -> TxWarning {
     TxWarning::new(
-        TxWarningKind::Other,
+        TxWarningKind::Note,
         format!(
             "This leaves out {} that an earlier unconfirmed payment spends.",
             params.chain.format_amount(amount)
@@ -220,20 +247,26 @@ pub(crate) fn contested_warning(params: &UtxoParams, amount: Amount) -> TxWarnin
     )
 }
 
-/// A child's own rate is high by design.
 fn rate_warning(
     params: &UtxoParams,
     decoded: &DecodedTx<'_>,
     quote: PreviewQuote,
     is_child: bool,
 ) -> Option<TxWarning> {
+    if !quote.is_market_read {
+        return Some(TxWarning::new(
+            TxWarningKind::Caution,
+            "The current network fees could not be read. This fee may be too low to confirm.",
+        ));
+    }
+    // A child's own rate is high by design.
     if is_child {
         return None;
     }
     let rate = params.format_rate(decoded.rate);
     if decoded.rate.sat_per_kwu() < quote.slow_market.sat_per_kwu() / LOW_RATE_DIVISOR {
         return Some(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             format!(
                 "The {rate} fee rate is under half the network's slow rate of {}. Confirmation may take a long time.",
                 params.format_rate(quote.slow_market)
@@ -302,6 +335,7 @@ fn flatten(
         from: intent.sources.clone(),
         to: intent.to.clone(),
         destination_tag: None,
+        comment: None,
         amount: decoded.paid,
         fee: payload.fee(),
         rent: None,
@@ -420,10 +454,9 @@ mod tests {
     fn a_dust_output_is_warned_about_with_the_chains_own_threshold() {
         let scene = litecoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
-        let mut dusted = built.payload.psbt().clone();
         // Above Bitcoin's 294 and below Litecoin's 2940.
-        dusted.unsigned_tx.output[0].value = bitcoin::Amount::from_sat(1_000);
-        let payload = UtxoPayload::decode(&dusted.serialize()).unwrap();
+        let dust = bitcoin::Amount::from_sat(1_000);
+        let payload = built.payload.altered(|tx| tx.output[0].value = dust).unwrap();
         let rendered = preview(&scene.params, &payload, FLOOR_QUOTE).unwrap();
         let warning = rendered
             .warnings
@@ -464,7 +497,7 @@ mod tests {
         let busy = PreviewQuote { fast: TEN_PER_VB, slow_market: TEN_PER_VB, ..FLOOR_QUOTE };
         let rendered = preview(&scene.params, &built.payload, busy).unwrap();
         assert!(
-            kinds(&rendered.warnings).contains(&TxWarningKind::Other),
+            kinds(&rendered.warnings).contains(&TxWarningKind::Caution),
             "{:?}",
             rendered.warnings
         );
@@ -494,7 +527,7 @@ mod tests {
         let quiet = PreviewQuote { fast: TEN_PER_VB, slow_market: two, ..FLOOR_QUOTE };
         let rendered = preview(&ltc.params, &built.payload, quiet).unwrap();
         assert!(
-            !kinds(&rendered.warnings).contains(&TxWarningKind::Other),
+            !kinds(&rendered.warnings).contains(&TxWarningKind::Caution),
             "{:?}",
             rendered.warnings
         );
@@ -508,7 +541,7 @@ mod tests {
         };
         let rendered = preview(&btc.params, &built.payload, just_above).unwrap();
         assert!(
-            !kinds(&rendered.warnings).contains(&TxWarningKind::Other),
+            !kinds(&rendered.warnings).contains(&TxWarningKind::Caution),
             "{:?}",
             rendered.warnings
         );
@@ -568,5 +601,16 @@ mod tests {
         request.to = stranger.address();
         let built = build_tx(&scene.params, &request).unwrap();
         assert!(matches!(decode(&scene.params, &built.payload), Err(UtxoError::RecipientNotFound)));
+    }
+
+    #[test]
+    fn a_payload_with_an_output_that_is_neither_the_payment_nor_change_is_refused() {
+        let scene = bitcoin_scene();
+        let stranger = test_key(&scene.params, ScriptKind::P2wpkh, 9);
+        let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
+        let elsewhere = stranger.script_pubkey();
+        let payload = built.payload.altered(|tx| tx.output[1].script_pubkey = elsewhere).unwrap();
+        let outcome = preview(&scene.params, &payload, FLOOR_QUOTE);
+        assert!(matches!(outcome, Err(UtxoError::Payload { .. })), "{outcome:?}");
     }
 }

@@ -1,4 +1,4 @@
-use jelly_core::{ChainId, KeyError, KeyKind, test_util::key_material};
+use jelly_core::{KeyError, KeyKind, test_util::key_material};
 use jelly_keypair::{
     decode_secret_hex, encode_secret_hex, export_web3_key, import_web3_key, is_secret_hex,
     recognize_web3_key,
@@ -25,10 +25,20 @@ fn a_wif_round_trips_through_its_version_and_compression() {
 
 #[test]
 fn other_text_is_not_a_wif() {
-    for text in ["", "abc", "0x11", &"1".repeat(51)] {
-        assert!(matches!(wif_decode(text), Err(KeyError::UnknownFormat)), "{text}");
-        assert_eq!(wif_version(text), None, "{text}");
+    // Decoding the last one would take minutes.
+    for text in ["", "abc", "0x11", &"1".repeat(51), &"1".repeat(4_000_000)] {
+        assert!(matches!(wif_decode(text), Err(KeyError::UnknownFormat)), "{text:.60}");
+        assert_eq!(wif_version(text), None, "{text:.60}");
     }
+}
+
+/// From Electrum-LTC's `electrum_ltc/tests/test_bitcoin.py`. Its checksum is valid and it ends in
+/// 0xcb.
+#[test]
+fn a_key_whose_compression_byte_is_not_one_is_not_a_wif() {
+    let text = "T35S1qU6BBimysGNP3HG2FbQg9Mox1UbMDgGw5vfsgJakYaq8SfU";
+    assert!(matches!(wif_decode(text), Err(KeyError::UnknownFormat)));
+    assert_eq!(wif_version(text), None);
 }
 
 #[test]
@@ -68,7 +78,7 @@ fn a_hex_key_is_named_imported_and_exported_back() {
     assert_eq!(recognize_web3_key(SECRET_HEX), Some("32-byte hex key"));
     let imported = import_web3_key(&format!(" 0x{SECRET_HEX} "), None).expect("import");
     assert_eq!(imported.named_script, None);
-    let exported = export_web3_key(&imported.material, ChainId::Ethereum).expect("export");
+    let exported = export_web3_key(&imported.material).expect("export");
     assert_eq!(exported.as_str(), SECRET_HEX);
 }
 
@@ -85,7 +95,7 @@ fn other_text_and_other_curves_are_refused() {
     assert!(matches!(import_web3_key("0x1234", None), Err(KeyError::UnknownFormat)));
     let ed25519 = key_material(KeyKind::Ed25519Seed, 7);
     assert!(matches!(
-        export_web3_key(&ed25519, ChainId::Tron),
-        Err(KeyError::WrongKeyKind { chain: ChainId::Tron })
+        export_web3_key(&ed25519),
+        Err(KeyError::WrongKeyKind { got: KeyKind::Ed25519Seed })
     ));
 }

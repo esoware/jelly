@@ -9,7 +9,7 @@ use crate::raw::{self, Header};
 use crate::rpc::{BlockRef, ContractResult, TransactionInfo};
 
 /// java-tron's `ChainConstant.BLOCK_PRODUCED_INTERVAL`. Two blocks are never closer.
-const BLOCK_MILLIS: i64 = 3_000;
+pub(crate) const BLOCK_MILLIS: i64 = 3_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,14 +24,9 @@ pub(crate) struct Tracked {
     pub(crate) expiration_millis: i64,
     /// Signed bytes, hex, kept for a resend. A signed transaction is public.
     pub(crate) raw: String,
-    #[serde(rename = "sent")]
-    pub(crate) is_sent: bool,
     /// The block it was last reported in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) height: Option<u64>,
-    /// Offered in more than one attempt, so a refusal of one proves nothing.
-    #[serde(skip)]
-    pub(crate) is_reoffered: bool,
 }
 
 impl Tracked {
@@ -42,7 +37,7 @@ impl Tracked {
         Ok(raw::decode(&raw_data)?.header)
     }
 
-    fn record(&self, moved: Amount, outcome: TxOutcome, fee: Amount) -> TxRecordBuilder {
+    fn record(&self, moved: Amount, outcome: TxOutcome) -> TxRecordBuilder {
         let direction = if self.recipient == self.owner {
             TxDirection::SelfTransfer
         } else {
@@ -57,7 +52,10 @@ impl Tracked {
         )
         .outcome(outcome)
         .counterparty(self.recipient.clone())
-        .fee(fee)
+    }
+
+    pub(crate) fn sent_record(&self) -> TxRecord {
+        self.record(self.amount, TxOutcome::Unknown).build()
     }
 
     pub(crate) fn landed_record(&self, landed: &Landed, tip_height: u64) -> TxRecord {
@@ -66,11 +64,10 @@ impl Tracked {
         } else {
             (TxOutcome::Failed, Amount::ZERO)
         };
-        let mut record = self.record(moved, outcome, Amount::from(landed.fee_sun)).confirmed_at(
-            landed.height,
-            landed.timestamp_millis.map(millis_to_secs),
-            tip_height,
-        );
+        let mut record = self
+            .record(moved, outcome)
+            .fee(Amount::from(landed.fee_sun))
+            .confirmed_at(landed.height, landed.timestamp_millis.map(millis_to_secs), tip_height);
         if matches!(self.asset, AssetId::Token(_)) {
             record = record.read_from_call();
         }
@@ -78,7 +75,10 @@ impl Tracked {
     }
 
     pub(crate) fn expired_record(&self, head_unix_secs: i64) -> TxRecord {
-        self.record(self.amount, TxOutcome::Failed, Amount::ZERO).seen_at(head_unix_secs).build()
+        self.record(self.amount, TxOutcome::Failed)
+            .fee(Amount::ZERO)
+            .seen_at(head_unix_secs)
+            .build()
     }
 }
 
@@ -105,6 +105,16 @@ pub(crate) enum Verdict {
     Expired,
 }
 
+impl Verdict {
+    pub(crate) const fn has_failed(&self) -> bool {
+        match self {
+            Self::Landed { landed, .. } => !landed.result.is_success(),
+            Self::InFlight => false,
+            Self::Expired => true,
+        }
+    }
+}
+
 /// `is_held` while a block could still take the send.
 pub(crate) fn verdict(info: &TransactionInfo, is_held: bool, tip: &BlockRef) -> Verdict {
     if let Some(height) = info.height() {
@@ -128,7 +138,7 @@ pub(crate) fn last_height(header: &Header, tip: &BlockRef) -> u64 {
     let blocks_since = tip.number.wrapping_sub(named) % (1 << 16);
     let window_millis = header.expiration_millis.saturating_sub(header.timestamp_millis);
     let window_blocks = u64::try_from(window_millis / BLOCK_MILLIS).unwrap_or_default() + 1;
-    tip.number.saturating_sub(blocks_since) + window_blocks
+    tip.number.saturating_sub(blocks_since).saturating_add(window_blocks)
 }
 
 /// java-tron refuses a transaction whose expiration isn't after the head block's timestamp.
@@ -179,6 +189,10 @@ mod tests {
             built_on + 65_737,
             "the block's low bits come round again, which only makes the wait longer"
         );
+        let before_wrap = Header { ref_block_bytes: [0xff, 0xf0], ..header };
+        assert_eq!(last_height(&before_wrap, &tip(0x1_0002, 0)), 0xfff0 + 201);
+        let named = Header { ref_block_bytes: [0xff, 0xff], ..before_wrap };
+        assert_eq!(last_height(&named, &tip(u64::MAX, 0)), u64::MAX, "no height makes it panic");
     }
 
     #[test]
@@ -217,6 +231,5 @@ mod tests {
         assert_eq!(back, token);
         assert!(json.contains("\"1000\""), "money crosses as a decimal string");
         assert!(json.contains("\"expirationMs\":"), "{json}");
-        assert!(json.contains("\"sent\":"), "{json}");
     }
 }

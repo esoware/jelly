@@ -1,4 +1,4 @@
-use jelly_core::{Amount, AssetId, ChainError, ClockError, CoreError, KeyError};
+use jelly_core::{AddressError, Amount, AssetId, ChainError, ClockError, CoreError, KeyError};
 use jelly_net::NetError;
 
 use crate::config::{CHAIN, DUST_ZAT};
@@ -10,6 +10,10 @@ pub enum ZcashError {
     Net(#[from] NetError),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("the Zcash payment expired before it was sent")]
+    Expired,
+    #[error(transparent)]
+    Address(#[from] AddressError),
     #[error("the Zcash endpoint returned inconsistent data")]
     Protocol,
     #[error("insufficient spendable Zcash")]
@@ -37,6 +41,12 @@ pub enum ZcashError {
         zec(*amount_zat)
     )]
     Unconfirmed { amount_zat: u64 },
+    #[error(
+        "{} of the balance is of a kind Jelly cannot send, such as mining rewards. To move it, \
+         restore this wallet in one that can shield coins.",
+        zec(*amount_zat)
+    )]
+    Unspendable { amount_zat: u64 },
     #[error("Zcash key operation failed")]
     Key(#[from] KeyError),
     #[error("Zcash state storage failed")]
@@ -57,11 +67,14 @@ impl From<ZcashError> for ChainError {
     fn from(error: ZcashError) -> Self {
         match error {
             ZcashError::Net(source) => source.into(),
+            ZcashError::Expired => Self::Expired,
             error @ (ZcashError::Invalid(_)
+            | ZcashError::Address(_)
             | ZcashError::Dust { .. }
             | ZcashError::FeeBelowMinimum { .. }
             | ZcashError::FeeAboveMaximum { .. }
-            | ZcashError::Unconfirmed { .. }) => Self::invalid_input(error),
+            | ZcashError::Unconfirmed { .. }
+            | ZcashError::Unspendable { .. }) => Self::invalid_input(error),
             error @ ZcashError::Protocol => Self::rpc(error),
             ZcashError::Funds { needed_zat, available_zat } => Self::InsufficientFunds {
                 asset: AssetId::Native(CHAIN),
@@ -69,7 +82,7 @@ impl From<ZcashError> for ChainError {
                 available: Amount::from(available_zat),
             },
             ZcashError::Key(source) => Self::internal("Zcash key operation failed", source),
-            ZcashError::Storage(source) => Self::internal("Zcash state storage failed", source),
+            ZcashError::Storage(source) => source.into(),
             ZcashError::Clock(source) => Self::internal("Zcash clock", source),
             ZcashError::Internal(context) => Self::internal_without_source(context),
         }

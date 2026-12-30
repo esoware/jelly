@@ -1,14 +1,14 @@
-import type { Amount, ChainId, TxDirection, TxEntry } from "@/ipc/bindings.gen.ts"
-import { isZeroAmount } from "@/lib/amount.ts"
+import type { Amount, ChainId, KnownParty, TxDirection, TxEntry } from "@/ipc/bindings.gen.ts"
+import { isZeroAmount, pow10 } from "@/lib/amount.ts"
 import {
     assetChain,
     assetDecimals,
     assetKey,
-    assetLabel,
+    canCarryData,
     chainMeta,
     formatAssetAmount,
 } from "@/lib/chain.ts"
-import { fiatValue, formatFiat, priceForAsset } from "@/lib/fiat.ts"
+import { PRICE_DECIMALS, fiatValue, formatFiat, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 import { dayKey, formatDay, truncateMiddle } from "@/lib/format.ts"
 
@@ -22,6 +22,16 @@ export const DIRECTION_TITLES: Record<TxDirection, string> = {
 }
 
 export function txTitle(row: TxEntry, symbol: string, shouldNameNative: boolean): string {
+    if (row.call !== null) {
+        return row.call === "approval" ? "Token approval" : "Approval revoked"
+    }
+    if (row.isCancel) {
+        return "Cancellation"
+    }
+    const isCall = row.direction === "outgoing" && canCarryData(row.asset) && !hasNotRun(row)
+    if (isCall && isZeroAmount(row.amount)) {
+        return "Contract call"
+    }
     const title = row.paysFor === null ? DIRECTION_TITLES[row.direction] : "Speed-up"
     return row.asset.kind === "token" || shouldNameNative ? `${title} ${symbol}` : title
 }
@@ -29,7 +39,11 @@ export function txTitle(row: TxEntry, symbol: string, shouldNameNative: boolean)
 export const DIRECTION_PARTIES: Record<TxDirection, string> = {
     incoming: "From",
     outgoing: "To",
-    self: "Between",
+    self: "To",
+}
+
+export function partyName(party: KnownParty | null): string | null {
+    return party === null ? null : (party.name ?? "Your address")
 }
 
 export const TX_DIRECTIONS: readonly TxDirection[] = ["incoming", "outgoing", "self"]
@@ -69,13 +83,14 @@ export function txListEntries(rows: readonly TxEntry[], now: Date): TxListEntry[
     const entries: TxListEntry[] = []
     let currentDay: string | null = null
     for (const row of rows) {
-        const day = dayKey(row.timestampUnixSecs)
+        const isPending = isPendingSend(row)
+        const day = isPending ? "pending" : dayKey(row.timestampUnixSecs)
         if (day !== currentDay) {
             currentDay = day
             entries.push({
                 kind: "day",
                 key: `${day}:${txKey(row)}`,
-                label: formatDay(row.timestampUnixSecs, now),
+                label: isPending ? "Pending" : formatDay(row.timestampUnixSecs, now),
             })
         }
         entries.push({ kind: "tx", key: txKey(row), row })
@@ -89,7 +104,7 @@ export function outcomeLabel(row: TxEntry): string | null {
             return "Failed"
         }
         case "replaced": {
-            return "Replaced"
+            return row.direction === "incoming" ? "Not received" : "Replaced"
         }
         case "success":
         case "unknown": {
@@ -102,14 +117,8 @@ export function hasNotRun(row: TxEntry): boolean {
     return outcomeLabel(row) !== null
 }
 
-export function isAmountUnknown(row: TxEntry): boolean {
-    return (
-        (row.detection === "balance_delta" && row.outcome === "unknown") ||
-        (row.paysFor === null &&
-            row.confirmations <= 0 &&
-            !hasNotRun(row) &&
-            isZeroAmount(row.amount))
-    )
+export function isBalanceChange(row: TxEntry): boolean {
+    return row.detection === "balance_delta" && row.outcome === "unknown"
 }
 
 export function shownAmount(row: TxEntry): Amount | null {
@@ -120,7 +129,9 @@ export function shownDirection(row: TxEntry): TxDirection {
     return row.paysFor === null ? row.direction : "outgoing"
 }
 
-function isPendingSend(row: TxEntry): boolean {
+export const UNSEEN_LABEL = "Not seen on the network"
+
+export function isPendingSend(row: TxEntry): boolean {
     return (
         row.confirmations <= 0 &&
         !hasNotRun(row) &&
@@ -133,15 +144,23 @@ export function canBumpFee(row: TxEntry): boolean {
 }
 
 export function canCancel(row: TxEntry): boolean {
-    return isPendingSend(row) && chainMeta(assetChain(row.asset)).canCancel
+    const chain = chainMeta(assetChain(row.asset))
+    const isReturn = row.direction === "self" || (chain.canPoolSources && row.party?.isOwn === true)
+    return isPendingSend(row) && chain.canCancel && !isReturn
 }
 
-export function describeIncomingTx(row: TxEntry, prices: Prices): string {
-    if (isAmountUnknown(row)) {
-        return `Amount pending - ${assetLabel(row.asset)}`
+const CENT = pow10(PRICE_DECIMALS - 2)
+
+export function describeIncomingTx(row: TxEntry, prices: Prices): string | null {
+    const price = isPriceStale(row.asset, prices) ? null : priceForAsset(row.asset, prices)
+    const value = fiatValue(row.amount, assetDecimals(row.asset), price)
+    const isDust = value === null ? BigInt(row.amount) <= 1n : value < CENT
+    if (row.direction !== "incoming" || hasNotRun(row) || isDust) {
+        return null
     }
-    const value = fiatValue(row.amount, assetDecimals(row.asset), priceForAsset(row.asset, prices))
     const fiat = value === null ? "" : ` (${formatFiat(value, prices.currency)})`
-    const txid = truncateMiddle(row.txid, TXID_HEAD_CHARS, TXID_TAIL_CHARS)
-    return `${formatAssetAmount(row.amount, row.asset)}${fiat} - ${txid}`
+    const amount = `${formatAssetAmount(row.amount, row.asset)}${fiat}`
+    return isBalanceChange(row)
+        ? amount
+        : `${amount} - ${truncateMiddle(row.txid, TXID_HEAD_CHARS, TXID_TAIL_CHARS)}`
 }

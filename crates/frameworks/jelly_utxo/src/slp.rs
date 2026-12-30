@@ -1,12 +1,10 @@
 //! Validating SLP tokens would take the whole token graph, so like Electron Cash, the
 //! wallet holds back any output a well-formed message names.
 
-use bitcoin::Transaction;
+use bitcoin::script::Instruction;
+use bitcoin::{Script, Transaction};
 
-const OP_RETURN: u8 = 0x6a;
-const OP_PUSHDATA1: u8 = 0x4c;
-const OP_PUSHDATA2: u8 = 0x4d;
-const OP_PUSHDATA4: u8 = 0x4e;
+const OP_0: u8 = 0x00;
 
 const LOKAD_ID: &[u8] = b"SLP\x00";
 
@@ -24,12 +22,12 @@ const FIRST_BATON_VOUT: u8 = 2;
 pub(crate) fn carries_tokens(tx: &Transaction, vout: u32) -> bool {
     tx.output
         .first()
-        .and_then(|first| token_vouts(first.script_pubkey.as_bytes()))
+        .and_then(|first| token_vouts(&first.script_pubkey))
         .is_some_and(|vouts| vouts.contains(&vout))
 }
 
 /// By the specification, a malformed message carries no tokens at all.
-fn token_vouts(script: &[u8]) -> Option<Vec<u32>> {
+fn token_vouts(script: &Script) -> Option<Vec<u32>> {
     let chunks = pushes(script)?;
     let [lokad_id, type_field, kind, fields @ ..] = chunks.as_slice() else {
         return None;
@@ -132,38 +130,26 @@ fn integer(field: &[u8], min_bytes: usize, max_bytes: usize) -> Option<u64> {
 
 /// The specification admits only push opcodes `0x01` to `0x4e`, so `OP_0` and the
 /// number opcodes invalidate the whole message.
-fn pushes(script: &[u8]) -> Option<Vec<&[u8]>> {
-    let (&OP_RETURN, mut rest) = script.split_first()? else {
+fn pushes(script: &Script) -> Option<Vec<&[u8]>> {
+    if !script.is_op_return() {
         return None;
-    };
-    let mut chunks = Vec::new();
-    while let Some((&opcode, after)) = rest.split_first() {
-        let (length, after) = match opcode {
-            0x01..=0x4b => (usize::from(opcode), after),
-            OP_PUSHDATA1 => {
-                let (&length, after) = after.split_first()?;
-                (usize::from(length), after)
-            }
-            OP_PUSHDATA2 => {
-                let (length, after) = after.split_first_chunk::<2>()?;
-                (usize::from(u16::from_le_bytes(*length)), after)
-            }
-            OP_PUSHDATA4 => {
-                let (length, after) = after.split_first_chunk::<4>()?;
-                (u32::from_le_bytes(*length) as usize, after)
-            }
-            _ => return None,
-        };
-        let (data, after) = after.split_at_checked(length)?;
-        chunks.push(data);
-        rest = after;
     }
-    Some(chunks)
+    let instructions = script.instruction_indices().skip(1);
+    instructions
+        .map(|instruction| match instruction {
+            Ok((start, Instruction::PushBytes(push))) if script.as_bytes()[start] != OP_0 => {
+                Some(push.as_bytes())
+            }
+            Ok((_, Instruction::PushBytes(_) | Instruction::Op(_))) | Err(_) => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use bitcoin::ScriptBuf;
     use bitcoin::consensus::deserialize;
+    use jelly_core::test_util::{assert_reads_any, changed_bytes};
     use serde::Deserialize;
 
     use super::*;
@@ -203,7 +189,7 @@ mod tests {
         let file: Scripts = serde_json::from_str(SCRIPTS).unwrap();
         assert_eq!(file.cases.len(), 98);
         for case in &file.cases {
-            let script = hex::decode(&case.script).unwrap();
+            let script = ScriptBuf::from_hex(&case.script).unwrap();
             assert_eq!(token_vouts(&script).is_some(), case.is_valid, "{}", case.msg);
         }
     }
@@ -213,7 +199,7 @@ mod tests {
         let file: Scripts = serde_json::from_str(SCRIPTS).unwrap();
         let vouts_of = |message: &str| {
             let case = file.cases.iter().find(|case| case.msg == message).expect(message);
-            token_vouts(&hex::decode(&case.script).unwrap()).expect(message)
+            token_vouts(&ScriptBuf::from_hex(&case.script).unwrap()).expect(message)
         };
         assert_eq!(vouts_of("OK: minimal GENESIS"), [1]);
         assert_eq!(vouts_of("OK: Genesis with mint_baton_vout=255"), [1, 255]);
@@ -245,5 +231,16 @@ mod tests {
         tx.output.rotate_left(1);
         assert!((0..4).all(|vout| !carries_tokens(&tx, vout)));
         assert!(!carries_tokens(&Transaction { output: Vec::new(), ..tx }, 1));
+    }
+
+    #[test]
+    fn a_changed_script_is_read_or_refused_but_never_panics() {
+        let file: Scripts = serde_json::from_str(SCRIPTS).unwrap();
+        let scripts = file.cases.into_iter().map(|case| hex::decode(case.script).unwrap());
+        assert_reads_any(2_048, changed_bytes(scripts.collect()), |script| {
+            for vout in token_vouts(Script::from_bytes(&script)).into_iter().flatten() {
+                assert!(vout <= 255, "a message names an output by one byte");
+            }
+        });
     }
 }

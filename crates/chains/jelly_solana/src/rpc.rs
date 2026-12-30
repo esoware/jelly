@@ -32,15 +32,22 @@ wire_enum! {
     }
 }
 
+/// A node behind `min_context_slot` refuses the read.
 #[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct CommitmentQuery {
     pub(crate) commitment: Commitment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct AccountQuery {
     pub(crate) encoding: Encoding,
     pub(crate) commitment: Commitment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -49,6 +56,8 @@ pub(crate) struct PageQuery<'a> {
     pub(crate) commitment: Commitment,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) before: Option<&'a str>,
+    #[serde(rename = "minContextSlot")]
+    pub(crate) min_context_slot: u64,
 }
 
 /// Without `searchTransactionHistory`, `getSignatureStatuses` checks only a recent cache.
@@ -66,6 +75,8 @@ pub(crate) struct TxQuery {
     pub(crate) encoding: Encoding,
     pub(crate) commitment: Commitment,
     pub(crate) max_supported_transaction_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -97,6 +108,13 @@ pub(crate) struct Contextual<T> {
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub(crate) struct ReadContext {
     pub(crate) slot: u64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EpochInfo {
+    pub(crate) absolute_slot: u64,
+    pub(crate) block_height: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -230,19 +248,20 @@ pub(crate) struct ParsedAccountKey {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ParsedInstruction {
     pub(crate) program: Option<String>,
-    /// spl-memo's `parsed` is a bare string, so an unreadable shape counts as absent.
-    #[serde(default, deserialize_with = "readable_or_absent")]
+    /// An unreadable shape counts as absent.
+    #[serde(default, deserialize_with = "parsed_body")]
     pub(crate) parsed: Option<ParsedBody>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ParsedBody {
+    /// Of an spl-memo, whose `parsed` is a bare string, the memo itself.
     #[serde(rename = "type")]
     pub(crate) kind: String,
     pub(crate) info: Option<ParsedInfo>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ParsedInfo {
     pub(crate) source: Option<String>,
@@ -254,6 +273,13 @@ pub(crate) struct ParsedInfo {
     pub(crate) amount: Option<String>,
     #[serde(default, deserialize_with = "readable_or_absent")]
     pub(crate) token_amount: Option<UiTokenAmount>,
+    /// With `mint` and `owner`, from the instruction that opens a token account.
+    pub(crate) account: Option<String>,
+    pub(crate) mint: Option<String>,
+    pub(crate) owner: Option<String>,
+    /// Those inside a token `batch`.
+    #[serde(default)]
+    pub(crate) instructions: Vec<ParsedBody>,
 }
 
 impl ParsedInfo {
@@ -355,6 +381,21 @@ where
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn parsed_body<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<ParsedBody>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Parsed {
+        Body(Box<ParsedBody>),
+        Memo(String),
+        Other(IgnoredAny),
+    }
+    Ok(match Parsed::deserialize(deserializer)? {
+        Parsed::Body(body) => Some(*body),
+        Parsed::Memo(memo) => Some(ParsedBody { kind: memo, info: None }),
+        Parsed::Other(_) => None,
+    })
+}
+
 fn readable_or_absent<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -393,15 +434,20 @@ mod tests {
 
     #[test]
     fn a_page_omits_the_anchors_it_does_not_have() {
-        let bare = PageQuery { limit: 10, commitment: Commitment::Finalized, before: None };
+        let bare = PageQuery {
+            limit: 10,
+            commitment: Commitment::Finalized,
+            before: None,
+            min_context_slot: 7,
+        };
         assert_eq!(
             serde_json::to_string(&bare).expect("it serializes"),
-            r#"{"limit":10,"commitment":"finalized"}"#
+            r#"{"limit":10,"commitment":"finalized","minContextSlot":7}"#
         );
         let anchored = PageQuery { before: Some("a"), ..bare };
         assert_eq!(
             serde_json::to_string(&anchored).expect("it serializes"),
-            r#"{"limit":10,"commitment":"finalized","before":"a"}"#
+            r#"{"limit":10,"commitment":"finalized","before":"a","minContextSlot":7}"#
         );
     }
 
@@ -473,10 +519,12 @@ mod tests {
     }
 
     #[test]
-    fn a_parsed_member_that_is_not_an_object_reads_as_absent() {
+    fn a_parsed_member_that_is_neither_an_object_nor_a_memo_reads_as_absent() {
         let memo: ParsedInstruction = parse(r#"{"parsed":"invoice 42","program":"spl-memo"}"#);
-        assert!(memo.parsed.is_none());
+        assert_eq!(memo.parsed.expect("a memo").kind, "invoice 42");
         assert_eq!(memo.program.as_deref(), Some("spl-memo"));
+        let unreadable: ParsedInstruction = parse(r#"{"parsed":7,"program":"spl-memo"}"#);
+        assert!(unreadable.parsed.is_none());
 
         let transfer: ParsedInstruction =
             parse(r#"{"parsed":{"type":"transfer","info":{"lamports":5}},"program":"system"}"#);

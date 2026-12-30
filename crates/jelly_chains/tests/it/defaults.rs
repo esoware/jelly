@@ -61,7 +61,10 @@ fn every_chain_ships_defaults_on_exactly_its_declared_transports() {
             assert!(spec.transports.contains(transport), "{chain:?} ships {transport}");
         }
         for transport in spec.transports {
-            assert!(present.contains(transport), "{chain:?} is missing {transport}");
+            // The others that take a socket make a block every second or two, so they're polled.
+            let is_expected = *transport != Transport::WsJsonrpc
+                || matches!(chain, ChainId::Ethereum | ChainId::Solana);
+            assert_eq!(present.contains(transport), is_expected, "{chain:?}: {transport}");
         }
     }
 }

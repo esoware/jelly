@@ -8,6 +8,7 @@ import {
     toBaseUnits,
 } from "@/lib/amount.ts"
 import { assetKey } from "@/lib/chain.ts"
+import { SECONDS_PER_DAY } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 
 export const PRICE_DECIMALS = 12
@@ -65,6 +66,16 @@ export function fiatToBaseUnits(
     return { isOk: true, value: value.toString() }
 }
 
+function roundFiat(value: bigint, fractionDigits: number): bigint {
+    const smallest = pow10(PRICE_DECIMALS - fractionDigits)
+    return ((value + smallest / 2n) / smallest) * smallest
+}
+
+export function fiatInputText(value: bigint, currency: FiatCurrency): string {
+    const rounded = roundFiat(value, CURRENCIES[currency].fractionDigits)
+    return formatAmount(rounded, PRICE_DECIMALS, { shouldGroup: false })
+}
+
 interface FormatFiatOptions {
     isSigned?: boolean
     isPrice?: boolean
@@ -104,7 +115,8 @@ export function formatFiat(
     if (magnitude > 0n && magnitude < smallest) {
         return `${sign}<${prefix}${formatAmount(smallest, PRICE_DECIMALS, formatOptions)}`
     }
-    return `${sign}${prefix}${formatAmount(magnitude, PRICE_DECIMALS, formatOptions)}`
+    const shown = options.isPrice === true ? magnitude : roundFiat(magnitude, fractionDigits)
+    return `${sign}${prefix}${formatAmount(shown, PRICE_DECIMALS, formatOptions)}`
 }
 
 const FRESH_SECONDS = 15 * 60
@@ -129,21 +141,19 @@ function isQuoteStale(quote: Quote, judgedAtUnixSecs: number): boolean {
     return judgedAtUnixSecs - quote.asOfUnixSecs >= FRESH_SECONDS
 }
 
-export function nextStaleAtUnixSecs(
-    quotes: Readonly<Record<string, Quote>>,
-    judgedAtUnixSecs: number,
-): number | null {
-    const staleAtUnixSecs = Object.values(quotes)
-        .filter((quote) => !isQuoteStale(quote, judgedAtUnixSecs))
-        .map((quote) => quote.asOfUnixSecs + FRESH_SECONDS)
-    return staleAtUnixSecs.length === 0 ? null : Math.min(...staleAtUnixSecs)
+function shownQuote(asset: AssetId, prices: Prices): Quote | null {
+    const quote = prices.quotes[assetKey(asset)]
+    if (quote === undefined || prices.judgedAtUnixSecs - quote.asOfUnixSecs > SECONDS_PER_DAY) {
+        return null
+    }
+    return quote
 }
 
 export function priceForAsset(asset: AssetId, prices: Prices): bigint | null {
-    return prices.quotes[assetKey(asset)]?.price ?? null
+    return shownQuote(asset, prices)?.price ?? null
 }
 
 export function isPriceStale(asset: AssetId, prices: Prices): boolean {
-    const quote = prices.quotes[assetKey(asset)]
-    return quote !== undefined && isQuoteStale(quote, prices.judgedAtUnixSecs)
+    const quote = shownQuote(asset, prices)
+    return quote !== null && isQuoteStale(quote, prices.judgedAtUnixSecs)
 }

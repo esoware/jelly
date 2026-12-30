@@ -38,32 +38,26 @@ statements! {
     UPSERT_HEALTH =
         "INSERT INTO endpoint_health \
            (chain, url, score_permille, successes, failures, consecutive_failures, latency_ms, \
-            last_success, last_failure) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+            last_success) \
+         VALUES (?1, ?2, ?3, 0, 0, 0, ?4, ?5) \
          ON CONFLICT (chain, url) DO UPDATE SET \
            score_permille = excluded.score_permille, \
-           successes = excluded.successes, \
-           failures = excluded.failures, \
-           consecutive_failures = excluded.consecutive_failures, \
            latency_ms = excluded.latency_ms, \
            last_success = excluded.last_success, \
-           last_failure = excluded.last_failure, \
+           last_failure = NULL, \
            last_error = NULL";
 
     DELETE_HEALTH = "DELETE FROM endpoint_health WHERE chain = ?1 AND url = ?2";
 
     LIST_HEALTH =
-        "SELECT chain, url, score_permille, successes, failures, consecutive_failures, \
-           latency_ms, last_success, last_failure FROM endpoint_health \
-         ORDER BY chain ASC, url ASC";
+        "SELECT chain, url, score_permille, latency_ms, \
+           MAX(COALESCE(last_success, 0), COALESCE(last_failure, 0)) AS last_seen \
+         FROM endpoint_health ORDER BY chain ASC, url ASC";
 }
 
 const CHAIN: Column = Column::new(ENDPOINT, "chain");
 const HEALTH_CHAIN: Column = Column::new(HEALTH, "chain");
 const SCORE_PERMILLE: Column = Column::new(HEALTH, "score_permille");
-const SUCCESSES: Column = Column::new(HEALTH, "successes");
-const FAILURES: Column = Column::new(HEALTH, "failures");
-const CONSECUTIVE_FAILURES: Column = Column::new(HEALTH, "consecutive_failures");
 const LATENCY_MS: Column = Column::new(HEALTH, "latency_ms");
 
 fn map(row: &Row<'_>) -> Result<(ChainId, EndpointOverride), StoreError> {
@@ -82,12 +76,8 @@ fn map_health(row: &Row<'_>) -> Result<EndpointHealthRecord, StoreError> {
         url: row.get("url")?,
         health: EndpointHealth {
             score_permille: codec::int(row, SCORE_PERMILLE)?,
-            successes: codec::int(row, SUCCESSES)?,
-            failures: codec::int(row, FAILURES)?,
-            consecutive_failures: codec::int(row, CONSECUTIVE_FAILURES)?,
             latency_ms: codec::optional_int(row, LATENCY_MS)?,
-            last_success_unix_secs: row.get("last_success")?,
-            last_failure_unix_secs: row.get("last_failure")?,
+            last_seen_unix_secs: row.get("last_seen")?,
         },
     })
 }
@@ -152,15 +142,7 @@ impl Writer<'_> {
         records: &[EndpointHealthRecord],
     ) -> Result<(), StoreError> {
         for EndpointHealthRecord { chain, url, health } in records {
-            let EndpointHealth {
-                score_permille,
-                successes,
-                failures,
-                consecutive_failures,
-                latency_ms,
-                last_success_unix_secs,
-                last_failure_unix_secs,
-            } = health;
+            let EndpointHealth { score_permille, latency_ms, last_seen_unix_secs } = health;
             sql::run(
                 self.connection,
                 UPSERT_HEALTH,
@@ -168,12 +150,8 @@ impl Writer<'_> {
                     chain.as_str(),
                     url,
                     i64::from(*score_permille),
-                    codec::u64_to_db(*successes, SUCCESSES)?,
-                    codec::u64_to_db(*failures, FAILURES)?,
-                    i64::from(*consecutive_failures),
                     codec::optional_u64_to_db(*latency_ms, LATENCY_MS)?,
-                    last_success_unix_secs,
-                    last_failure_unix_secs,
+                    last_seen_unix_secs,
                 ],
             )
             .constrained(HEALTH)?;

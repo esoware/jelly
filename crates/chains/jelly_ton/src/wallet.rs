@@ -71,6 +71,8 @@ pub(crate) fn version_at(pubkey: &[u8; 32], address: &TonAddress) -> Option<Vers
 
 #[cfg(test)]
 mod tests {
+    use tonlib_core::wallet::version_helper::VersionHelper;
+
     use super::*;
 
     #[test]
@@ -94,5 +96,17 @@ mod tests {
             Version::try_from(ScriptKind::P2wpkh),
             Err(KeyError::ScriptUnsupported { script: ScriptKind::P2wpkh, .. })
         ));
+    }
+
+    #[test]
+    fn each_version_deploys_the_code_ton_publishes_for_it() {
+        // From docs.ton.org, `contracts/standard/wallets/history`.
+        for (version, code_hash) in [
+            (Version::V4r2, "feb5ff6820e2ff0d9483e7e0d62c817d846789fb4ae580c878866d959dabd5c0"),
+            (Version::V3r2, "84dafa449f98a6987789ba232358072bc0f76dc4524002a5d0918b9a75d2d599"),
+        ] {
+            let code = VersionHelper::get_code(version.wallet_version()).unwrap();
+            assert_eq!(hex::encode(code.as_ref().cell_hash().as_slice()), code_hash);
+        }
     }
 }

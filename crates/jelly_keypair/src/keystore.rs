@@ -109,6 +109,10 @@ pub(crate) fn decrypt_keystore_v3(
     let mut plain = Zeroizing::new(ciphertext);
     Aes128Ctr::new(aes_key.into(), (&iv).into()).apply_keystream(&mut plain);
 
+    // Trust Wallet and TRON's wallet-cli store a phrase the way they store a key.
+    if plain.contains(&b' ') && plain.iter().all(|byte| matches!(byte, b' ' | b'a'..=b'z' | 0)) {
+        return Err(KeyError::SeedPhrase);
+    }
     let mut secret = Zeroizing::new([0u8; 32]);
     // Before go-ethereum 7cc6b801e0 (September 2016), geth left out a key's leading zero bytes.
     // A shorter payload may be no key, such as the Ledger path TRON's wallet-cli stores.
@@ -351,6 +355,7 @@ mod tests {
                         .replace(r#""n":262144"#, r#""n":2"#)
                         .replace(r#""r":1"#, r#""r":65536"#)
                         .replace(r#""p":8"#, r#""p":65536"#),
+                    suite.scrypt.replace(r#""p":8"#, r#""p":0"#),
                     // A long derived key multiplies the rounds.
                     suite
                         .pbkdf2
@@ -415,6 +420,56 @@ mod tests {
             key.with_secret_bytes(|secret| hex::encode(secret)),
             "00fa7b3db73dc7dfdf8c5fbdb796d741e4488628c41fc4febd9160a866ba0f35"
         );
+    }
+
+    /// From wallet-core's `livepeer.json`, at geth's default cost, and `web3j.json`, whose `p` is 6
+    /// and whose password isn't ASCII.
+    #[test]
+    fn key_files_other_wallets_wrote_decrypt() {
+        const LIVEPEER: &str = r#"{"address":"21afa19812bbce1372ef0e482ff0b7c9fedd6efa","crypto":{"cipher":"aes-128-ctr","ciphertext":"4913feba8deb14512c761323e649d1b3ce721b54cdafa39afcbf5ded53440a1b","cipherparams":{"iv":"66f1c3c0e4a3165439b12ba6034b2d52"},"kdf":"scrypt","kdfparams":{"dklen":32,"n":262144,"p":1,"r":8,"salt":"98e6d03113d0e09a4d189973fd6e95009922e7d2a19202faf9581500d79154d0"},"mac":"9033a49a684613c808cf9368b9cfb5ad766c8f892b926abf0f1a23a185b1b952"},"id":"70ea3601-ee21-4e94-a7e4-66255a987d22","version":3}"#;
+        const WEB3J: &str = r#"{"address":"34bae2218c254ed190c0f5b1dd4323aee8e7da09","id":"86066d8c-8dba-4d81-afd4-934e2a2b72a2","version":3,"crypto":{"cipher":"aes-128-ctr","cipherparams":{"iv":"a4976ad73057007ad788d1f792db851d"},"ciphertext":"5e4458d69964172c492616b751d6589b4ad7da4217dcfccecc3f4e515a934bb8","kdf":"scrypt","kdfparams":{"dklen":32,"n":4096,"p":6,"r":8,"salt":"24c72d92bf88a4f7c7b3f5e3cb3620714d71fceabbb0bc6099f50c6d5d898e7c"},"mac":"c15e3035ddcaca766dfc56648978d33e94d3c57d4a5e13fcf8b5f8dbb0902900"}}"#;
+        const WEB3J_PASSWORD_HEX: &str = "2d6eefbfbd4622efbfbdefbfbd516718efbfbdefbfbdefbfbdefbfbd59efbfbd30efbfbdefbfbd3a4348efbfbd2aefbfbdefbfbd49efbfbd27efbfbd0638efbfbdefbfbdefbfbd4cefbfbd6befbfbdefbfbd6defbfbdefbfbd63efbfbd5aefbfbd61262b70efbfbdefbfbdefbfbdefbfbdefbfbdc7aa373163417cefbfbdefbfbdefbfbd44efbfbdefbfbd1d10efbfbdefbfbdefbfbd61dc9e5b124befbfbd11efbfbdefbfbd2fefbfbdefbfbd3d7c574868efbfbdefbfbdefbfbd37043b7b5c1a436471592f02efbfbd18efbfbdefbfbd2befbfbdefbfbd7218efbfbd6a68efbfbdcb8e5f3328773ec48174efbfbd67efbfbdefbfbdefbfbdefbfbdefbfbd2a31efbfbd7f60efbfbdd884efbfbd57efbfbd25efbfbd590459efbfbd37efbfbd2bdca20fefbfbdefbfbdefbfbdefbfbd39450113efbfbdefbfbdefbfbd454671efbfbdefbfbdd49fefbfbd47efbfbdefbfbdefbfbdefbfbd00efbfbdefbfbdefbfbdefbfbd05203f4c17712defbfbd7bd1bbdc967902efbfbdc98a77efbfbd707a36efbfbd12efbfbdefbfbd57c78cefbfbdefbfbdefbfbd10efbfbdefbfbdefbfbde1a1bb08efbfbdefbfbd26efbfbdefbfbd58efbfbdefbfbdc4b1efbfbd295fefbfbd0eefbfbdefbfbdefbfbd0e6eefbfbd";
+        let web3j_password = hex::decode(WEB3J_PASSWORD_HEX).expect("the password is hex");
+        let web3j_password = String::from_utf8(web3j_password).expect("the password is text");
+        for (document, password, secret) in [
+            (
+                LIVEPEER,
+                "Radchenko",
+                "09b4379d9a41a71d94ee36357bccb4d77b45e7fd9307e2c0f673dd54c0558c73",
+            ),
+            (
+                WEB3J,
+                web3j_password.as_str(),
+                "043c5429c7872502531708ec0d821c711691402caf37ef7ba78a8c506f10653b",
+            ),
+        ] {
+            let key = decrypt_keystore_v3(document, &secret_text(password)).expect("decrypt");
+            assert_eq!(key.with_secret_bytes(|bytes| hex::encode(bytes)), secret);
+        }
+    }
+
+    /// From wallet-core's `legacy-mnemonic.json`.
+    #[test]
+    fn bug_a_key_file_that_holds_a_phrase_is_named_a_seed_phrase() {
+        const LEGACY_MNEMONIC: &str = r#"{"id":"629aad29-0b22-488e-a0e7-b4219d4f311c","crypto":{"ciphertext":"64b5b416bb2bef882eb7cc63ed92c064e53c818ec46351e07ac140e5ba871596f1595fe6cad8333147fe68c031ba001b79b64dd1edd513043134217b7ffe1903ca23b1fbe823671827e3b2dff69bbd448d9cb79a3321ec8801f2a995","cipherparams":{"iv":"7aaf7eb6f4b0e7d995e8eac67e4d52eb"},"kdf":"scrypt","kdfparams":{"r":8,"p":6,"n":4096,"dklen":32,"salt":"80132842c6cde8f9d04582932ef92c3cad3ba6b41e1296ef681692372886db86"},"mac":"01816d0a5c31cd03b644f2d756ac8167c2498808040cbace8c35c46dcf06b7a1","cipher":"aes-128-ctr"},"type":"mnemonic","version":3}"#;
+        let refused = decrypt_keystore_v3(LEGACY_MNEMONIC, &secret_text("password"));
+        assert!(matches!(refused, Err(KeyError::SeedPhrase)), "{refused:?}");
+    }
+
+    /// TRON wallets write either spelling of a TRON address, and neither is a bare EVM one.
+    #[test]
+    fn a_tron_key_files_address_is_no_mismatch() {
+        let suite = vectors();
+        for address in
+            ["TQLCsShbQNXMTVCjprY64qZmEA4rBarpQp", "41f0cc5a2b8d4e7f9c1a3b5d7e9f0a2c4b6d8e0f12"]
+        {
+            let document = suite
+                .pbkdf2
+                .replace(r#""version":3"#, &format!(r#""address":"{address}","version":3"#));
+            decrypt_keystore_v3(&document, &secret_text(&suite.password)).unwrap_or_else(|error| {
+                panic!("{address}: {error}");
+            });
+        }
     }
 
     fn sealed(payload: &[u8], password: &SecretText) -> String {

@@ -4,15 +4,12 @@ use jelly_core::full_jitter;
 
 use crate::feed::PassReport;
 
-/// A timer stands still while Linux or macOS is suspended, so a wait for a wall-clock time
-/// rereads the clock this often.
-pub(crate) const CLOCK_CHECK_INTERVAL: Duration = Duration::from_mins(1);
-
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 const BACKOFF_FLOOR: Duration = Duration::from_secs(30);
 
-const BACKOFF_CEILING: Duration = Duration::from_mins(15);
+/// The user can be back online any moment.
+const BACKOFF_CEILING: Duration = Duration::from_mins(2);
 
 const MAX_SHIFT: u32 = 16;
 
@@ -80,7 +77,7 @@ mod tests {
             assert!(delay <= BACKOFF_CEILING, "{delay:?}");
             longest = longest.max(delay);
         }
-        assert!(longest > Duration::from_secs(450), "the window never neared the ceiling");
+        assert!(longest > Duration::from_secs(60), "the window never neared the ceiling");
     }
 
     #[test]
@@ -114,7 +111,7 @@ mod tests {
         let brief = Duration::from_secs(1);
         let longest =
             repeat_with(|| schedule.next_delay(nothing_answered(Some(brief)))).take(84).max();
-        assert!(longest > Some(Duration::from_secs(450)), "a brief wait replaced the backoff");
+        assert!(longest > Some(Duration::from_secs(60)), "a brief wait replaced the backoff");
     }
 
     #[test]

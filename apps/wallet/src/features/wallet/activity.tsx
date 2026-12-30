@@ -1,7 +1,9 @@
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import type { ReactNode } from "react"
 
+import { SearchInput } from "@/features/wallet/contacts.tsx"
 import {
     ConfirmationMark,
     TxAmount,
@@ -16,15 +18,19 @@ import type {
     TxEntry,
     TxQuery,
 } from "@/ipc/bindings.gen.ts"
-import { assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
+import { addressName, assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
-import { formatClock, startOfDayMs, truncateMiddle } from "@/lib/format.ts"
+import { formatClock, formatTimestamp, startOfDayMs } from "@/lib/format.ts"
 import {
     DIRECTION_PARTIES,
     DIRECTION_TITLES,
     TX_DIRECTIONS,
+    UNSEEN_LABEL,
+    isBalanceChange,
+    isPendingSend,
     isTxDirection,
     outcomeLabel,
+    partyName,
     txListEntries,
     txTitle,
 } from "@/lib/tx.ts"
@@ -42,6 +48,7 @@ import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { Row } from "@/ui/row.tsx"
 import { Spinner } from "@/ui/spinner.tsx"
+import { useSettled } from "@/ui/use-settled.ts"
 import { FiatValue } from "@/widgets/amounts.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import type { ListState } from "@/widgets/list-status.tsx"
@@ -63,10 +70,13 @@ interface TxStream {
     loadMore: () => void
 }
 
-function useTxStream(chain: ChainId, filter: TxFilter): TxStream {
+const REFRESH_MS = 60_000
+
+function useTxStream(chain: ChainId | null, filter: TxFilter, search: string): TxStream {
     const query = useInfiniteQuery({
-        ...txQueries.stream(txPageQuery({ chain, ...filter })),
+        ...txQueries.stream(txPageQuery({ chain, ...filter, search: search || null })),
         placeholderData: keepPreviousData,
+        refetchInterval: REFRESH_MS,
         select: (data) => data.pages.flatMap((page) => page.rows),
     })
 
@@ -85,9 +95,6 @@ function useTxStream(chain: ChainId, filter: TxFilter): TxStream {
 
 const ANY = "any"
 
-const ADDRESS_HEAD_CHARS = 8
-const ADDRESS_TAIL_CHARS = 5
-
 interface Choice {
     value: string
     label: string
@@ -97,10 +104,6 @@ const DIRECTION_CHOICES: readonly Choice[] = TX_DIRECTIONS.map((direction) => ({
     value: direction,
     label: DIRECTION_TITLES[direction],
 }))
-
-function addressName(row: AddressRecord): string {
-    return row.label ?? truncateMiddle(row.address, ADDRESS_HEAD_CHARS, ADDRESS_TAIL_CHARS)
-}
 
 interface ClearChipProps {
     label: string
@@ -269,7 +272,7 @@ function TxFiat({ row, className }: TxFiatProps) {
             currency={fiat.currency}
             isStale={!isHistorical && fiat.isCurrentStale}
             notice={isHistorical ? HISTORICAL_PRICE_NOTICE : undefined}
-            isSigned
+            isSigned={row.direction !== "self"}
             className={className}
         />
     )
@@ -290,6 +293,8 @@ interface TxRowProps {
 function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
     const symbol = useAssetSymbol(row.asset)
     const outcomeText = outcomeLabel(row)
+    const name = partyName(row.party)
+    const formatTime = isPendingSend(row) ? formatTimestamp : formatClock
     return (
         <Row render={<button type="button" />} onClick={onOpen}>
             <span className="relative shrink-0">
@@ -311,7 +316,8 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                 <span className="text-body">{txTitle(row, symbol, shouldShowChain)}</span>
                 <span className="flex min-w-0 items-center gap-2 text-caption text-fg-faint">
                     <span className="flex shrink-0 items-center gap-1.5 tabular-nums empty:hidden">
-                        {outcomeText === null ? (
+                        {row.isUnseen ? <span className="text-warn">{UNSEEN_LABEL}</span> : null}
+                        {outcomeText === null && !isBalanceChange(row) ? (
                             <ConfirmationMark
                                 chain={assetChain(row.asset)}
                                 confirmations={row.confirmations}
@@ -324,21 +330,22 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                                 {outcomeText}
                             </span>
                         )}
-                        {row.timestampUnixSecs === null ? null : formatClock(row.timestampUnixSecs)}
+                        {row.timestampUnixSecs === null ? null : formatTime(row.timestampUnixSecs)}
                     </span>
                     {row.counterparty === null ? null : (
                         <span className="flex min-w-0 items-center gap-1">
                             {DIRECTION_PARTIES[row.direction]}
-                            <MiddleTruncate value={row.counterparty} />
+                            {name === null ? (
+                                <MiddleTruncate value={row.counterparty} />
+                            ) : (
+                                <span className="truncate">{name}</span>
+                            )}
                         </span>
                     )}
                 </span>
             </span>
             <span className="flex shrink-0 flex-col items-end text-body">
-                <TxAmount
-                    row={row}
-                    className={outcomeText === null ? undefined : "text-fg-faint line-through"}
-                />
+                <TxAmount row={row} />
                 <TxFiat row={row} className="text-caption text-fg-faint" />
             </span>
         </Row>
@@ -361,16 +368,11 @@ function subscribeToClock(onTick: () => void): () => void {
 interface TxDayListProps {
     rows: readonly TxEntry[]
     scrollElement: HTMLElement | null
-    shouldShowChain?: boolean | undefined
+    shouldShowChain: boolean
     onOpen: (row: TxEntry) => void
 }
 
-export function TxDayList({
-    rows,
-    scrollElement,
-    shouldShowChain = false,
-    onOpen,
-}: TxDayListProps) {
+function TxDayList({ rows, scrollElement, shouldShowChain, onOpen }: TxDayListProps) {
     const todayMs = useSyncExternalStore(subscribeToClock, () => startOfDayMs(new Date()))
     const entries = useMemo(() => txListEntries(rows, new Date(todayMs)), [rows, todayMs])
     // oxlint-disable-next-line react/incompatible-library -- The compiler skips this component, so entries is memoized by hand.
@@ -423,22 +425,24 @@ export function TxDayList({
 }
 
 const SKELETON_ROWS = 4
+const SEARCH_DELAY_MS = 300
 
-interface ActivityPanelProps {
-    chain: ChainId
-    onReceive: () => void
+interface ActivityListProps {
+    chain: ChainId | null
+    filter?: TxFilter | undefined
+    search: string
+    emptyAction?: ReactNode
 }
 
-export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
-    const [chosenFilter, setChosenFilter] = useState<TxFilter>(NO_TX_FILTER)
-    const addresses = useQuery(addressQueries.list(chain))
-    const isChosenAddressGone =
-        chosenFilter.addressId !== null &&
-        addresses.data !== undefined &&
-        !addresses.data.some((row) => row.id === chosenFilter.addressId)
-    const filter = isChosenAddressGone ? { ...chosenFilter, addressId: null } : chosenFilter
+export function ActivityList({
+    chain,
+    filter = NO_TX_FILTER,
+    search,
+    emptyAction,
+}: ActivityListProps) {
     const detail = useDialogPayload<TxEntry>()
-    const feed = useTxStream(chain, filter)
+    const term = useSettled(search.trim(), SEARCH_DELAY_MS)
+    const feed = useTxStream(chain, filter, term)
     const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
     const sentinelRef = useRef<HTMLDivElement>(null)
     const { canLoadMore, loadMore } = feed
@@ -459,35 +463,29 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
         }
     }, [canLoadMore, loadMore])
 
-    const isFiltered = isTxFiltered(filter)
-    const loadingChains = useQuery(chainQueries.loading())
-    const isLoading = loadingChains.data?.includes(chain) ?? false
+    const isFiltered = term !== "" || isTxFiltered(filter)
+    const loadingChains = useQuery(chainQueries.loading()).data ?? {}
+    const isLoading =
+        chain === null ? Object.keys(loadingChains).length > 0 : Object.hasOwn(loadingChains, chain)
+    const blocksLeft = chain === null ? null : loadingChains[chain]
+    const loadingText =
+        typeof blocksLeft === "number"
+            ? `Still loading, with ${blocksLeft.toLocaleString("en-US")} blocks left to scan.`
+            : "Some activity is still loading."
     let emptyTitle = "No transactions yet"
     let emptyDescription = "Receive something and it will show up here."
     if (isFiltered) {
-        emptyTitle = "Nothing matches these filters"
+        emptyTitle = "No transactions match"
         emptyDescription = isLoading
-            ? "Some activity is still loading."
-            : "Remove a filter to see everything."
+            ? loadingText
+            : "Search by name, address, or transaction ID, or remove a filter."
     } else if (isLoading) {
         emptyTitle = "Loading activity"
-        emptyDescription = "Transactions will show up here as they load."
+        emptyDescription = loadingText
     }
 
     return (
-        <Panel className="min-w-0 flex-1">
-            <PanelHeader
-                title="Activity"
-                actions={
-                    <FilterMenu
-                        chain={chain}
-                        addresses={addresses.data ?? []}
-                        filter={filter}
-                        onFilterChange={setChosenFilter}
-                    />
-                }
-            />
-
+        <>
             <PanelBody ref={setScrollArea}>
                 <ListStatus
                     state={feed.state}
@@ -495,19 +493,13 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
                     errorTitle="Could not load the activity"
                     emptyTitle={emptyTitle}
                     emptyDescription={emptyDescription}
-                    emptyAction={
-                        isFiltered ? undefined : (
-                            <Button size="sm" variant="secondary" onClick={onReceive}>
-                                <Icon name="receive" />
-                                Receive
-                            </Button>
-                        )
-                    }
+                    emptyAction={isFiltered ? undefined : emptyAction}
                     skeletonRowCount={SKELETON_ROWS}
                 >
                     <TxDayList
                         rows={feed.rows}
                         scrollElement={scrollArea}
+                        shouldShowChain={chain === null}
                         onOpen={(row) => {
                             detail.show(row)
                         }}
@@ -517,12 +509,64 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
                         className="flex h-10 items-center justify-center text-caption text-fg-faint"
                     >
                         {feed.isLoadingMore ? <Spinner /> : null}
-                        {isLoading && !canLoadMore ? "Some activity is still loading." : null}
+                        {isLoading && !canLoadMore ? loadingText : null}
                     </div>
                 </ListStatus>
             </PanelBody>
 
-            <TxDetailDialog key={detail.key} {...detail.props} row={detail.payload} />
+            <TxDetailDialog
+                key={detail.key}
+                {...detail.props}
+                row={detail.payload}
+                addressId={filter.addressId}
+                shouldNameNative={chain === null}
+            />
+        </>
+    )
+}
+
+interface ActivityPanelProps {
+    chain: ChainId
+    onReceive: () => void
+}
+
+export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
+    const [chosenFilter, setChosenFilter] = useState<TxFilter>(NO_TX_FILTER)
+    const [search, setSearch] = useState("")
+    const addresses = useQuery(addressQueries.list(chain))
+    const isChosenAddressGone =
+        chosenFilter.addressId !== null &&
+        addresses.data !== undefined &&
+        !addresses.data.some((row) => row.id === chosenFilter.addressId)
+    const filter = isChosenAddressGone ? { ...chosenFilter, addressId: null } : chosenFilter
+
+    return (
+        <Panel className="min-w-0 flex-1">
+            <PanelHeader
+                title="Activity"
+                actions={
+                    <>
+                        <SearchInput value={search} onValueChange={setSearch} />
+                        <FilterMenu
+                            chain={chain}
+                            addresses={addresses.data ?? []}
+                            filter={filter}
+                            onFilterChange={setChosenFilter}
+                        />
+                    </>
+                }
+            />
+            <ActivityList
+                chain={chain}
+                filter={filter}
+                search={search}
+                emptyAction={
+                    <Button size="sm" variant="secondary" onClick={onReceive}>
+                        <Icon name="receive" />
+                        Receive
+                    </Button>
+                }
+            />
         </Panel>
     )
 }

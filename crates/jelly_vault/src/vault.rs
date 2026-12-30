@@ -71,18 +71,11 @@ impl Vault {
             return Err(VaultError::KeychainOccupied);
         }
 
+        // The file comes first, since one without its key can be deleted, while a key without its
+        // file could belong to a moved vault.
         let master = MasterKey::generate()?;
-        self.store.put(&self.wallet_id, &master)?;
-        let unlocked = self.provision(&master, password, blobs).inspect_err(|_| {
-            // No file was sealed under this key, so nothing needs it.
-            if let Err(cleanup_error) = self.store.delete(&self.wallet_id) {
-                tracing::warn!(
-                    target: TARGET,
-                    error = %cleanup_error,
-                    "couldn't remove the orphaned master key"
-                );
-            }
-        })?;
+        let unlocked = self.provision(&master, password, blobs)?;
+        self.store.put(&self.wallet_id, &master).inspect_err(|_| drop(self.destroy()))?;
         tracing::info!(target: TARGET, "vault created");
         Ok(unlocked)
     }
@@ -101,7 +94,11 @@ impl Vault {
         let entries = payload::decode(&plaintext)?;
         drop(plaintext);
 
-        Ok(UnlockedVault { handle: self.clone(), keys, entries })
+        let mut vault = UnlockedVault { handle: self.clone(), keys, entries };
+        if let Err(error) = vault.load_state() {
+            tracing::warn!(target: TARGET, %error, "the scan state can't be read, so it starts over");
+        }
+        Ok(vault)
     }
 
     fn read_authentic(
@@ -160,6 +157,7 @@ impl Vault {
             Err(error) => return Err(VaultError::io(&self.path, error)),
         }
         disk::remove_if_present(&self.path)?;
+        disk::remove_if_present(&self.state_path())?;
         self.store.delete(&self.wallet_id)?;
         disk::remove_if_present(&staged)?;
         tracing::warn!(target: TARGET, "vault destroyed");
@@ -168,6 +166,10 @@ impl Vault {
 
     fn staged_path(&self) -> PathBuf {
         self.path.with_added_extension("deleting")
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.path.with_added_extension("state")
     }
 
     fn provision(
@@ -182,7 +184,7 @@ impl Vault {
             .map(|blob| Ok((EntryId::generate()?, blob)))
             .collect::<Result<_, VaultError>>()?;
         let session = UnlockedVault { handle: self.clone(), keys, entries };
-        disk::create(&self.path, &session.seal()?)?;
+        disk::create(&self.path, &session.seal(false)?)?;
         Ok(session)
     }
 
@@ -270,8 +272,9 @@ impl UnlockedVault {
 
     pub fn insert(&mut self, blob: SecretBlob) -> Result<EntryId, VaultError> {
         let id = EntryId::generate()?;
+        let kind = blob.kind();
         self.entries.insert(id, blob);
-        self.persist().inspect_err(|_| {
+        self.persist(kind).inspect_err(|_| {
             self.entries.remove(&id);
         })?;
         Ok(id)
@@ -284,7 +287,7 @@ impl UnlockedVault {
             return Ok(());
         }
         let previous = mem::replace(slot, blob);
-        self.persist().inspect_err(|_| {
+        self.persist(previous.kind()).inspect_err(|_| {
             self.entries.insert(id, previous);
         })
     }
@@ -292,7 +295,7 @@ impl UnlockedVault {
     /// Earlier copies of the file still hold the entry.
     pub fn remove(&mut self, id: EntryId) -> Result<(), VaultError> {
         let removed = self.entries.remove(&id).ok_or(VaultError::EntryNotFound(id))?;
-        self.persist().inspect_err(|_| {
+        self.persist(removed.kind()).inspect_err(|_| {
             self.entries.insert(id, removed);
         })?;
         tracing::warn!(target: TARGET, entry = %id, "vault entry destroyed");
@@ -311,18 +314,48 @@ impl UnlockedVault {
         let keys = SessionKeys::derive(&master, new, &self.handle.wallet_id, kdf_params)?;
         drop(master);
         let previous = mem::replace(&mut self.keys, keys);
-        self.persist().inspect_err(|_| self.keys = previous)?;
+        self.persist(BlobKind::SeedEntropy).inspect_err(|_| self.keys = previous)?;
+        if self.find(BlobKind::MoneroScanState).is_some()
+            && let Err(error) = self.persist(BlobKind::MoneroScanState)
+        {
+            tracing::warn!(target: TARGET, %error, "the next pass has to write the scan state again");
+        }
         tracing::info!(target: TARGET, "vault password changed");
         Ok(())
     }
 
-    fn persist(&self) -> Result<(), VaultError> {
-        let path = &self.handle.path;
-        disk::replace_file(path, &self.seal()?).map_err(|error| VaultError::io(path, error))
+    /// Monero's scan changes with every block, so it has a file of its own.
+    fn persist(&self, kind: BlobKind) -> Result<(), VaultError> {
+        let is_state = kind == BlobKind::MoneroScanState;
+        let path = if is_state { self.handle.state_path() } else { self.handle.path.clone() };
+        disk::replace_file(&path, &self.seal(is_state)?)
+            .map_err(|error| VaultError::io(path, error))
     }
 
-    fn seal(&self) -> Result<Vec<u8>, VaultError> {
-        let plaintext = payload::encode(&self.entries)?;
+    /// 0.5.0 kept the scan in the vault file, so it moves out before that is written again.
+    fn load_state(&mut self) -> Result<(), VaultError> {
+        let path = self.handle.state_path();
+        if path.exists() {
+            let bytes = fs::read(&path).map_err(|error| VaultError::io(path, error))?;
+            let plaintext = VaultFile::parse(&bytes)?.open(&self.keys.cipher)?;
+            let state = payload::decode(&plaintext)?;
+            // The vault file still holds a copy until it is written again.
+            self.entries.retain(|_, blob| blob.kind() != BlobKind::MoneroScanState);
+            self.entries.extend(state);
+        } else if self.find(BlobKind::MoneroScanState).is_some() {
+            self.persist(BlobKind::MoneroScanState)?;
+        }
+        Ok(())
+    }
+
+    fn seal(&self, is_state: bool) -> Result<Vec<u8>, VaultError> {
+        let entries = self
+            .entries
+            .iter()
+            .filter(|(_, blob)| (blob.kind() == BlobKind::MoneroScanState) == is_state)
+            .map(|(id, blob)| (*id, blob.duplicate()))
+            .collect();
+        let plaintext = payload::encode(&entries)?;
         Ok(VaultFile::seal(&self.handle.wallet_id, &self.keys, plaintext)?.to_bytes())
     }
 }

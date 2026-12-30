@@ -15,10 +15,6 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
             details.push(TxDetail::new("Sequence", payment.sequence.to_string()));
             details.push(TxDetail::new("Valid through ledger", payment.last_ledger.to_string()));
             details.push(TxDetail::new("Account reserve", xrp_text(payment.reserve_drops)));
-            warnings.push(TxWarning::new(
-                TxWarningKind::Other,
-                "The account reserve stays in your wallet and cannot be sent in a payment.",
-            ));
             if payment.is_activation {
                 warnings.push(TxWarning::new(
                     TxWarningKind::AccountActivation,
@@ -49,7 +45,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     match payment.destination_tag {
         Some(tag) => details.push(TxDetail::new("Destination tag", tag.to_string())),
         None => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::MissingMemo,
             "No destination tag is included. Exchanges may require one even when the network does not. Confirm the recipient's deposit instructions.",
         )),
     }
@@ -59,6 +55,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
         from: vec![payment.from.clone()],
         to: payment.to.clone(),
         destination_tag: payment.destination_tag,
+        comment: None,
         amount: Amount::from(payment.amount_drops),
         fee: Amount::from(payment.fee_drops),
         rent: None,
