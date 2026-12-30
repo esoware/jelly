@@ -132,10 +132,10 @@ fn check_transferable(account: &RawAccount) -> Result<(), SolanaError> {
     }
     if extensions.contains(&ExtensionType::TransferFeeConfig) {
         let fees = mint.get_extension::<TransferFeeConfig>().map_err(|_| invalid())?;
-        for fee in [fees.older_transfer_fee, fees.newer_transfer_fee] {
-            if u16::from(fee.transfer_fee_basis_points) != 0 && u64::from(fee.maximum_fee) != 0 {
-                return Err(invalid());
-            }
+        // The older fee applies for two more epochs at most, and then never again.
+        let fee = fees.newer_transfer_fee;
+        if u16::from(fee.transfer_fee_basis_points) != 0 && u64::from(fee.maximum_fee) != 0 {
+            return Err(invalid());
         }
     }
     if extensions.contains(&ExtensionType::TransferHook) {
@@ -564,7 +564,7 @@ mod tests {
         [(TokenId::UsdgSpl, "usdg"), (TokenId::PaxgSpl, "paxg")];
 
     #[test]
-    fn current_or_scheduled_transfer_fees_stop_a_build() {
+    fn bug_only_the_newest_transfer_fee_stops_a_build() {
         for (id, name) in FEE_AND_HOOK_MINTS {
             let token = listed(id);
             for is_newer in [false, true] {
@@ -579,10 +579,7 @@ mod tests {
                 };
                 fee.transfer_fee_basis_points = 1u16.into();
                 fee.maximum_fee = 1u64.into();
-                assert!(
-                    matches!(token.validate_mint(&account), Err(SolanaError::TokenConfiguration)),
-                    "{name}"
-                );
+                assert_eq!(token.validate_mint(&account).is_err(), is_newer, "{name}");
             }
         }
     }

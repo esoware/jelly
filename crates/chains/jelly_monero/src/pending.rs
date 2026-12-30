@@ -81,8 +81,11 @@ impl InFlight {
     }
 
     /// The engine may never have got to store the row of its submission.
-    fn record(&self, address_id: i64, is_self: bool) -> TxRecord {
-        TxRecord::builder(
+    fn record(&self, pass: &Pass<'_>) -> Option<TxRecord> {
+        let address_id = pass.watched.attribute(self.subaddress)?;
+        let Subaddress { major, minor } = self.subaddress;
+        let is_self = pass.account.address(major, minor) == self.recipient;
+        let record = TxRecord::builder(
             ASSET,
             address_id,
             TxId::new(ASSET.chain(), hex::encode(self.txid)),
@@ -91,52 +94,13 @@ impl InFlight {
         )
         .counterparty(self.recipient.clone())
         .outcome(TxOutcome::Unknown)
-        .build()
+        .build();
+        Some(record)
     }
 }
 
-/// Kept only to replay its record until a committed scan covers it.
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
-pub(crate) struct TerminalSend {
-    pub txid: [u8; 32],
-    pub subaddress: Subaddress,
-    pub amount_piconero: u64,
-    pub recipient: String,
-    pub checkpoint: u64,
-    pub is_failed: bool,
-}
-
-impl fmt::Debug for TerminalSend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TerminalSend")
-            .field("txid", &hex::encode(self.txid))
-            .field("checkpoint", &self.checkpoint)
-            .field("is_failed", &self.is_failed)
-            .finish_non_exhaustive()
-    }
-}
-
-impl TerminalSend {
-    fn failed_record(&self, address_id: i64, seen_at: Option<i64>) -> TxRecord {
-        let mut builder = TxRecord::builder(
-            ASSET,
-            address_id,
-            TxId::new(ASSET.chain(), hex::encode(self.txid)),
-            TxDirection::Outgoing,
-            Amount::from(self.amount_piconero),
-        )
-        .fee(Amount::ZERO)
-        .counterparty(self.recipient.clone())
-        .outcome(TxOutcome::Failed);
-        if let Some(seen_at) = seen_at {
-            builder = builder.seen_at(seen_at);
-        }
-        builder.build()
-    }
-}
-
-/// The terminal sends must be durable before `settled_through` moves past them.
-pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result<(), MoneroError> {
+pub(crate) async fn follow_up(pass: &Pass<'_>) -> Result<(), MoneroError> {
+    let (mut ended, mut failed) = (Vec::new(), Vec::new());
     let waiting_sends: Vec<InFlight> = pass.state.lock().sends().to_follow_up().cloned().collect();
     for mut send in waiting_sends {
         let (tip, settled) = {
@@ -147,8 +111,8 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
             let depth = tip.saturating_sub(height);
             if txid == send.txid {
                 if depth >= REORG_WINDOW {
-                    pass.state.lock().retire_landed(&txid);
                     tracing::info!(target: TARGET, height, "a monero send landed");
+                    ended.push(send);
                 }
             } else if depth >= TRUSTED_REORG_BLOCKS {
                 // One node can make the blocks up, and a payment made again would land beside this
@@ -157,15 +121,12 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
                 if let Ok(true) | Err(MoneroError::Net(NetError::NoEndpoints { .. })) =
                     pass.node.is_known(other, txid).await
                 {
-                    pass.state.lock().retire_failed(&send.txid);
+                    failed.push(send);
                 }
             }
             continue;
         }
-        if let Some(address_id) = pass.watched.attribute(send.subaddress) {
-            let Subaddress { major, minor } = send.subaddress;
-            let is_self = pass.account.address(major, minor) == send.recipient;
-            let record = send.record(address_id, is_self);
+        if let Some(record) = send.record(pass) {
             pass.events.emit(WalletEvent::TxDetected(record)).await;
         }
 
@@ -212,30 +173,31 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
                     continue;
                 }
             }
-            pass.state.lock().retire_failed(&send.txid);
+            failed.push(send);
         } else if send.age_at(tip) <= pass.config.resend_blocks()
             && pass.state.lock().sends_mut().claim_resend(send.txid, tip)
         {
             resend(pass, &send, via).await;
         }
     }
-    let terminal = {
-        let mut state = pass.state.lock();
-        state.mark_landed_terminal_sends();
-        state.sends().terminal().to_vec()
-    };
-    let has_pruned = pass.state.lock().prune_rings();
-    if has_acknowledged || has_pruned || !terminal.is_empty() {
-        pass.blobs.write_sends(pass.state).await?;
-    }
-    for send in &terminal {
-        if send.is_failed {
-            report_failed(pass, send).await;
+    for send in &failed {
+        if let Some(mut record) = send.record(pass) {
+            record.outcome = TxOutcome::Failed;
+            record.fee = Some(Amount::ZERO);
+            record.timestamp = pass.clock.now_secs().ok();
+            pass.events.emit(WalletEvent::TxDetected(record)).await;
         }
+        pass.state.lock().release_orphaned_spends_of(&send.txid);
     }
-    let mut state = pass.state.lock();
-    for send in &terminal {
-        state.settle_through(send.checkpoint);
+    if !failed.is_empty() {
+        // If the app stops after the sends forget them, an older scan holds their coins for a week.
+        pass.blobs.write_scan(pass.state).await?;
+    }
+    ended.append(&mut failed);
+    let has_pruned = pass.state.lock().prune_rings();
+    if has_pruned || !ended.is_empty() {
+        let writer = pass.blobs.sends_writer().await;
+        writer.change(pass.state, |sends| sends.settle(&ended)).await?;
     }
     Ok(())
 }
@@ -258,51 +220,27 @@ async fn resend(pass: &Pass<'_>, send: &InFlight, via: NodeChoice<'_>) -> bool {
             .map(|delivery| delivery.reply),
         NodeChoice::Any | NodeChoice::AnyBut(_) => pass.node.broadcast(via, &transaction).await,
     };
-    let is_refused = matches!(&reply, Ok(BroadcastReply::Refused(rejection))
-        if rejection.retry.proves_absent());
     match reply {
-        Ok(BroadcastReply::Accepted) => {}
-        Ok(BroadcastReply::Refused(rejection)) => tracing::debug!(
-            target: TARGET,
-            detail = %rejection.detail,
-            "a monero resend was refused"
-        ),
-        Err(error) => tracing::debug!(
-            target: TARGET,
-            %error,
-            "a monero resend did not reach a node"
-        ),
+        Ok(BroadcastReply::Accepted) => false,
+        Ok(BroadcastReply::Refused(rejection)) => {
+            tracing::debug!(
+                target: TARGET,
+                detail = %rejection.detail,
+                "a monero resend was refused"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::debug!(target: TARGET, %error, "a monero resend did not reach a node");
+            false
+        }
     }
-    is_refused
-}
-
-async fn report_failed(pass: &Pass<'_>, send: &TerminalSend) {
-    let Some(address_id) = pass.watched.attribute(send.subaddress) else { return };
-    let seen_at = pass.clock.now_secs().ok();
-    pass.events.emit(WalletEvent::TxDetected(send.failed_record(address_id, seen_at))).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixtures::{PUBLIC_SPEND, in_flight};
-
-    fn terminal() -> TerminalSend {
-        TerminalSend {
-            txid: [0xaa; 32],
-            subaddress: Subaddress::PRIMARY,
-            amount_piconero: 500,
-            recipient: "4AAA".to_owned(),
-            checkpoint: 1,
-            is_failed: true,
-        }
-    }
-
-    #[test]
-    fn a_terminal_send_debug_line_carries_no_recipient() {
-        let terminal = terminal();
-        assert!(!format!("{terminal:?}").contains("4AAA"));
-    }
 
     #[test]
     fn a_debug_line_names_the_txid_and_carries_no_key_image_or_signed_byte() {
@@ -329,24 +267,5 @@ mod tests {
     fn a_send_with_nothing_observed_is_not_settled() {
         let state = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
         assert_eq!(in_flight([0xaa; 32], vec![[1; 32]]).settled(&state), None);
-    }
-
-    #[test]
-    fn a_failed_record_charges_no_fee_and_names_the_recipient() {
-        let record = terminal().failed_record(42, Some(1_700_000_500));
-        assert_eq!(record.outcome, TxOutcome::Failed);
-        assert_eq!(record.fee, Some(Amount::ZERO));
-        assert_eq!(record.address_id, 42);
-        assert_eq!(record.counterparty.as_deref(), Some("4AAA"));
-        assert_eq!(record.txid.value(), hex::encode([0xaa; 32]));
-        assert_eq!(record.timestamp, Some(1_700_000_500));
-    }
-
-    #[test]
-    fn a_failed_record_with_no_clock_reading_carries_no_timestamp() {
-        let record = terminal().failed_record(42, None);
-        assert_eq!(record.timestamp, None);
-        assert_eq!(record.fee, Some(Amount::ZERO));
-        assert_eq!(record.outcome, TxOutcome::Failed);
     }
 }

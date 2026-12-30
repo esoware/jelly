@@ -45,6 +45,7 @@ pub const PARAMS: EvmParams = EvmParams {
     max_priority_fee_wei: Some(1_000_000_000_000),
     // Bor doubles the cap of EIP-7825.
     max_tx_gas: Some(33_554_432),
+    new_slot_gas: 20_000,
     // Past milestone finality, plus room for a public node lagging the one that reported
     // the tip.
     confirmations_target: 16,

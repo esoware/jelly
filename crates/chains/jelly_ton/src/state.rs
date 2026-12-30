@@ -15,7 +15,6 @@ use crate::error::TonError;
 use crate::history::JettonWallet;
 use crate::jetton::LISTED;
 use crate::payload::Payment;
-use crate::sign;
 
 const TARGET: &str = "jelly::ton::state";
 const SENDS_VERSION: u8 = 1;
@@ -60,10 +59,8 @@ impl BookedPayment for Payment {
         let Some(StoredSend { payment, hash, boc }) = wire.pending else {
             return Ok(Vec::new());
         };
-        payment.validate().map_err(|error| error.to_string())?;
         let raw = STANDARD.decode(boc).map_err(|error| error.to_string())?;
         let signed = SignedTx { raw: RawTx::from_bytes(raw), txid: TxId::new(CHAIN, hash) };
-        sign::verify_stored(&payment, &signed).map_err(|error| error.to_string())?;
         Ok(vec![(payment, signed)])
     }
 }

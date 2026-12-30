@@ -11,7 +11,7 @@ use crate::error::PriceError;
 use crate::fetch::Fetch;
 use crate::llama::TokenQuote;
 use crate::quote::{QuoteRequest, Quotes};
-use crate::schedule::{CLOCK_CHECK_INTERVAL, Schedule};
+use crate::schedule::Schedule;
 use crate::switch::{wait_until_disabled, wait_until_enabled};
 use crate::ticker::Ticker;
 
@@ -75,15 +75,6 @@ impl PriceFeed {
     pub(crate) fn keep_tokens(&self, tokens: &BTreeSet<CustomToken>) {
         self.book.send_if_modified(|book| book.keep_tokens(tokens));
     }
-
-    fn expire(&self, now_unix_secs: i64) -> usize {
-        let mut discarded = 0;
-        self.book.send_if_modified(|book| {
-            discarded = book.expire(now_unix_secs);
-            discarded > 0
-        });
-        discarded
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,7 +126,7 @@ impl PricePoller {
                 () = async {
                     let report = self.poll_once().await;
                     let delay = self.schedule.next_delay(report);
-                    self.expire_during(delay).await;
+                    sleep(delay).await;
                 } => true,
             };
             if !is_running {
@@ -192,37 +183,6 @@ impl PricePoller {
         self.request.drop_pairs_missing_in(&body);
         Ok(quotes)
     }
-
-    /// The token poller publishes into the same book, which can bring the next expiry closer.
-    async fn expire_during(&self, delay: Duration) {
-        let mut book = self.feed.subscribe();
-        let waiting = sleep(delay);
-        tokio::pin!(waiting);
-        loop {
-            let until_check = self
-                .clock
-                .now_secs()
-                .ok()
-                .and_then(|now_unix_secs| book.borrow_and_update().until_expiry(now_unix_secs))
-                .map(|until_expiry| until_expiry.min(CLOCK_CHECK_INTERVAL));
-            tokio::select! {
-                () = &mut waiting => return,
-                Ok(()) = book.changed() => {}
-                () = sleep(until_check.unwrap_or_default()), if until_check.is_some() => {
-                    if let Ok(now_unix_secs) = self.clock.now_secs() {
-                        let discarded = self.feed.expire(now_unix_secs);
-                        if discarded > 0 {
-                            tracing::debug!(
-                                target: TARGET,
-                                discarded,
-                                "prices too old to show were dropped"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn log_rejections(quotes: &Quotes) {
@@ -276,18 +236,17 @@ mod tests {
 
     use async_trait::async_trait;
     use jelly_core::{
-        AssetId, ChainId, Coin, FailureKind, duration_millis,
+        AssetId, ChainId, Coin, FailureKind,
         test_util::{FailingClock, FakeClock, endpoint},
     };
     use jelly_net::NetError;
     use parking_lot::Mutex;
     use tokio::task::yield_now;
-    use tokio::time::{advance, timeout};
+    use tokio::time::advance;
 
     use super::*;
-    use crate::book::DISCARD_AFTER;
     use crate::candle::CandleRequest;
-    use crate::fixtures::{kraken_key, kraken_rate_key, rate_limited, rated_currencies, settle};
+    use crate::fixtures::{kraken_key, kraken_rate_key, rated_currencies, settle};
     use crate::llama::TokenQuoteRequest;
 
     const BTC: AssetId = AssetId::Native(ChainId::Bitcoin);
@@ -549,22 +508,6 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_record_too_old_to_show_is_dropped() {
-        let mut harness = answering_everything();
-        harness.poller.poll_once().await;
-        assert_eq!(harness.feed.snapshot().len(), PRICED_ASSETS);
-
-        harness.fetch.mute();
-        harness.clock.advance(Duration::from_hours(25));
-        let report = harness.poller.poll_once().await;
-        harness.poller.expire_during(Duration::from_secs(30)).await;
-
-        assert!(report.is_failure());
-        assert!(harness.feed.snapshot().is_empty(), "a day-old price is worse than none");
-        assert!(harness.feed.subscribe().borrow().rates().is_empty(), "a day-old rate was kept");
-    }
-
     #[tokio::test]
     async fn a_pass_that_answered_nothing_leaves_what_is_known_alone() {
         let mut harness = answering_everything();
@@ -643,60 +586,6 @@ mod tests {
         let btc = harness.feed.snapshot().get(BTC).expect("bitcoin is priced");
         assert_eq!(btc.price.to_string(), "2000000000000", "the newest quote was dropped");
         assert_eq!(btc.as_of_unix_secs, harness.clock.now_secs().expect("a sane fake clock"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_feed_resting_on_a_long_retry_after_still_drops_what_grew_too_old() {
-        let is_limiting = Arc::new(AtomicBool::new(false));
-        let script = everything_at("100.0");
-        let harness = harness(ScriptedFetch::new({
-            let is_limiting = Arc::clone(&is_limiting);
-            move |request| {
-                if is_limiting.load(Ordering::SeqCst) {
-                    Reply::RateLimited(Duration::from_hours(48))
-                } else {
-                    script(request)
-                }
-            }
-        }));
-        let (switch, enabled) = watch::channel(true);
-        let fetch = Arc::clone(&harness.fetch);
-        let clock = Arc::clone(&harness.clock);
-        let feed = harness.feed.clone();
-        let mut watcher = feed.subscribe();
-        let task = tokio::spawn(harness.poller.run(enabled));
-
-        watcher.changed().await.expect("the feed publishes its first pass");
-        is_limiting.store(true, Ordering::SeqCst);
-        // The longest jittered cadence is 75 seconds.
-        advance(Duration::from_secs(76)).await;
-        settle().await;
-        assert_eq!(fetch.count(), 2, "the second pass was not sent");
-
-        let resting_for = DISCARD_AFTER + Duration::from_hours(1);
-        clock.advance(resting_for);
-        advance(resting_for).await;
-        settle().await;
-        assert!(feed.snapshot().is_empty(), "a resting feed served a price older than a day");
-        assert!(feed.subscribe().borrow().rates().is_empty(), "a day-old rate was kept");
-
-        drop(switch);
-        task.await.expect("the task ends when the switch is dropped");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn bug_a_price_too_old_to_show_is_dropped_soon_after_the_machine_wakes() {
-        let mut harness = answering_everything();
-        harness.poller.poll_once().await;
-        let waiting = harness.poller.expire_during(Duration::from_mins(15));
-        tokio::pin!(waiting);
-        timeout(Duration::from_secs(1), &mut waiting).await.unwrap_err();
-        assert_eq!(harness.feed.snapshot().len(), PRICED_ASSETS);
-
-        let suspended_millis = duration_millis(Duration::from_hours(25));
-        harness.clock.set_unix_millis(FakeClock::DEFAULT_UNIX_MILLIS + suspended_millis);
-        timeout(Duration::from_mins(2), &mut waiting).await.unwrap_err();
-        assert!(harness.feed.snapshot().is_empty(), "a day-old price is shown after waking");
     }
 
     #[tokio::test(start_paused = true)]
@@ -790,7 +679,6 @@ mod tests {
     #[derive(Debug, Clone)]
     enum Reply {
         Body(String),
-        RateLimited(Duration),
         Unreachable,
         Stalled,
     }
@@ -851,7 +739,6 @@ mod tests {
             };
             match reply {
                 Reply::Body(body) => Ok(body),
-                Reply::RateLimited(wait) => Err(rate_limited(wait)),
                 Reply::Unreachable => Err(PriceError::Net(NetError::endpoint(
                     &endpoint(),
                     FailureKind::Connect,

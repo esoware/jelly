@@ -16,7 +16,7 @@ async fn send_max_leaves_the_live_base_and_owner_reserve() {
     request.amount = SendAmount::Max;
     let quote = adapter.quote_fee(&request).await.unwrap();
     assert_eq!(quote.fee.base_units(), 10);
-    assert_eq!(quote.max_amount.unwrap().base_units(), 8_599_990);
+    assert_eq!(quote.max_amount.unwrap().base_units(), 8_600_000);
     let tx = adapter.build_tx(&request).await.unwrap();
     assert_eq!(tx.preview.amount, quote.max_amount.unwrap());
     assert!(
@@ -69,7 +69,7 @@ async fn reserve_changes_are_read_not_hardcoded() {
     request.amount = SendAmount::Max;
     assert_eq!(
         adapter.quote_fee(&request).await.unwrap().max_amount.unwrap().base_units(),
-        6_999_990
+        7_000_000
     );
 }
 
@@ -77,11 +77,11 @@ async fn reserve_changes_are_read_not_hardcoded() {
 async fn exact_payments_cannot_spend_the_reserve() {
     let adapter = Node::new().adapter().await;
     let mut request = request();
-    for drops in [8_600_000, 10_000_000] {
+    for drops in [8_600_001, 10_000_000] {
         request.amount = SendAmount::Exact { value: Amount::from_base_units(drops) };
         assert_refused(
             &adapter.build_tx(&request).await.unwrap_err(),
-            "This XRP account must keep a reserve of 1.4 XRP. You can send at most 8.59999 XRP.",
+            "This XRP account must keep a reserve of 1.4 XRP. You can send at most 8.6 XRP.",
         );
     }
 }
@@ -95,8 +95,8 @@ async fn a_payment_the_reserve_keeps_back_names_it_and_a_short_balance_is_the_re
     };
     let exact = |drops| SendAmount::Exact { value: Amount::from_base_units(drops) };
     let kept_back = "This XRP account must keep a reserve of 1.4 XRP. You can send at most ";
-    assert_refused(&refused(exact(9_999_990)).await, &format!("{kept_back}8.59999 XRP."));
-    adapter.quote_fee(&TxRequest { amount: exact(8_599_990), ..request() }).await.unwrap();
+    assert_refused(&refused(exact(9_999_990)).await, &format!("{kept_back}8.6 XRP."));
+    adapter.quote_fee(&TxRequest { amount: exact(8_600_000), ..request() }).await.unwrap();
 
     let shortfall = |error: ChainError| {
         let ChainError::InsufficientFunds { needed, available, .. } = error else {
@@ -106,7 +106,7 @@ async fn a_payment_the_reserve_keeps_back_names_it_and_a_short_balance_is_the_re
     };
     assert_eq!(shortfall(refused(exact(10_000_001)).await), (10_000_011, 10_000_000));
 
-    for balance_drops in [1_400_010, 10] {
+    for balance_drops in [1_400_000, 10] {
         node.state.lock().balance_drops = balance_drops;
         for amount in [SendAmount::Max, exact(10)] {
             assert_refused(&refused(amount).await, &format!("{kept_back}0 XRP."));

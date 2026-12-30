@@ -1,4 +1,5 @@
 use rusqlite::{Connection, Params, Row};
+use serde_json::Value;
 
 use crate::error::StoreError;
 
@@ -70,6 +71,10 @@ pub(crate) fn run<P: Params>(
     params: P,
 ) -> Result<usize, StoreError> {
     Ok(connection.prepare_cached(sql)?.execute(params)?)
+}
+
+pub(crate) fn json_array<T: Into<Value>>(values: impl IntoIterator<Item = T>) -> String {
+    values.into_iter().collect::<Value>().to_string()
 }
 
 #[cfg(test)]

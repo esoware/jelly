@@ -122,6 +122,7 @@ pub(crate) const fn group_filter(wallet_id: i64) -> TxGroupFilter {
         txid: None,
         direction: None,
         search: None,
+        party_matches: Vec::new(),
         cursor: None,
     }
 }

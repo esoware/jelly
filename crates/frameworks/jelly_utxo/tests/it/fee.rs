@@ -68,7 +68,6 @@ async fn a_quote_prices_every_level_at_the_fee_it_builds_at() {
         let api = Arc::new(FakeFeeApi::answering(recommended()));
         let (harness, wallet) =
             synced(Setup::with_fees(&params, api), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        let tracker = harness.adapter.pending_tracker().expect("the adapter tracks pending sends");
 
         let quote = quote_over(&harness, &wallet).await.unwrap();
         let levels: Vec<FeeLevel> = quote.levels.iter().map(|row| row.level).collect();
@@ -86,7 +85,6 @@ async fn a_quote_prices_every_level_at_the_fee_it_builds_at() {
             let level = FeeSelection::Level { level: row.level };
             let built = harness.adapter.build_tx(&payment(&wallet, &params, level)).await.unwrap();
             assert_eq!(built.preview.fee, row.fee, "{} {}", params.chain, row.level);
-            tracker.discard(&built).await.unwrap();
         }
     }
 }
@@ -204,13 +202,11 @@ async fn a_quote_is_priced_by_building_the_transaction_it_would_produce() {
         let (harness, wallet) =
             synced(Setup::with_fees(&params, api), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
         let quote = quote_over(&harness, &wallet).await.unwrap();
-        let tracker = harness.adapter.pending_tracker().expect("the adapter tracks pending sends");
 
         let custom = quote.custom.clone().expect("a utxo quote names its rate");
         for fee in [FeeSelection::NORMAL, custom] {
             let built = harness.adapter.build_tx(&payment(&wallet, &params, fee)).await.unwrap();
             assert_eq!(built.preview.fee, quote.fee);
-            tracker.discard(&built).await.unwrap();
         }
         assert_eq!(quote.max_amount, None);
     }
@@ -245,7 +241,6 @@ async fn a_send_max_quote_names_what_the_build_moves() {
         let api = Arc::new(FakeFeeApi::answering(recommended()));
         let (harness, wallet) =
             synced(Setup::with_fees(&params, api), ScriptKind::P2wpkh, &[150_000, 90_000]).await;
-        let tracker = harness.adapter.pending_tracker().expect("the adapter tracks pending sends");
         for fee in [FeeSelection::NORMAL, FeeSelection::Rate { rate: "20".to_owned() }] {
             let quote = harness
                 .adapter
@@ -259,7 +254,6 @@ async fn a_send_max_quote_names_what_the_build_moves() {
                 .unwrap();
             assert_eq!(quote.max_amount, Some(built.preview.amount));
             assert_eq!(built.preview.amount.checked_add(quote.fee), Some(units(wallet.total())));
-            tracker.discard(&built).await.unwrap();
         }
     }
 }

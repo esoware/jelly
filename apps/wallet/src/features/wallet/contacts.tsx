@@ -280,8 +280,12 @@ export function ContactDialog({
     const request = deferredAddress === trimmedAddress ? validation.data : undefined
     const canonical = request?.address ?? null
     const { hasDestinationTags, hasComments } = chainMeta(chain)
-    const payeeReference =
-        trimmedOrNull(reference) ?? request?.destinationTag?.toString() ?? request?.comment ?? null
+    const linkedReference = request?.destinationTag?.toString() ?? request?.comment ?? null
+    if (request !== undefined && linkedReference !== null) {
+        setAddress(request.address)
+        setReference(linkedReference)
+    }
+    const payeeReference = trimmedOrNull(reference)
     const isDuplicate =
         canonical !== null &&
         (contacts.data ?? []).some(

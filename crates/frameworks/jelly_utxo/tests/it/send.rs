@@ -103,13 +103,6 @@ async fn change_below_the_chains_own_dust_threshold_goes_to_the_miner() {
             .unwrap();
         let change = payload(&probe).tx.output[CHANGE_VOUT as usize].value.to_sat();
         assert!(units(change) > dust);
-        harness
-            .adapter
-            .pending_tracker()
-            .expect("the adapter tracks pending sends")
-            .discard(&probe)
-            .await
-            .unwrap();
 
         let target = PAYMENT_SAT + change - leftover;
         let unsigned = harness
@@ -462,7 +455,6 @@ async fn bug_a_payment_on_top_of_a_slower_one_says_that_it_waits() {
     for (rate, is_waiting) in [("20", true), ("1", false)] {
         let request = harness.request(to, PAYMENT_SAT, rate);
         let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-        harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
         let mut warnings = unsigned.preview.warnings.iter();
         let has_warned =
             warnings.any(|warning| warning.message.contains("can take longer to confirm"));
@@ -484,11 +476,9 @@ async fn bug_a_send_max_says_that_it_leaves_dust_behind() {
         warnings,
         ["This leaves out 0.00003 BTC in coins worth less than the fee to spend them."]
     );
-    harness.adapter.pending_tracker().unwrap().discard(&everything).await.unwrap();
 
     let exact = harness.adapter.build_tx(&harness.request(to, 998_500, "10")).await.unwrap();
     assert_eq!(exact.preview.fee, units(1_500));
-    harness.adapter.pending_tracker().unwrap().discard(&exact).await.unwrap();
 
     let refused = harness.adapter.build_tx(&harness.request(to, 999_500, "10")).await;
     assert_eq!(

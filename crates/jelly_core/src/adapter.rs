@@ -115,8 +115,7 @@ pub trait TxCancel: Send + Sync + fmt::Debug {
     -> Result<UnsignedTx, ChainError>;
 }
 
-/// A chain with a `ReservationSlot` persists reservations before broadcast. Other UTXO chains
-/// hold them in memory.
+/// A chain with a `ReservationSlot` persists reservations before broadcast.
 #[async_trait]
 pub trait PendingTracker: Send + Sync + fmt::Debug {
     /// Call only when the transaction can never land, never after an ambiguous broadcast

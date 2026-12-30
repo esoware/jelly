@@ -4,7 +4,7 @@ use jelly_core::{
     TxRequest, UnsignedTx, test_util::TxRequestBuilder,
 };
 use jelly_electrum::Method;
-use jelly_utxo::test_util::{MINED_AT, TestKey, claimed, tx_paying, tx_spending_each, units};
+use jelly_utxo::test_util::{MINED_AT, TestKey, tx_paying, tx_spending_each, units};
 
 use crate::common::{
     BITCOIN, CHANGE_VOUT, Harness, ScriptLedger, Setup, at, decode, payload, quoted, watched,
@@ -148,7 +148,6 @@ async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_largest
     let mut expected = vec![wallet.coin(0), wallet.coin(1)];
     expected.sort();
     assert_eq!(spent(&unsigned), expected);
-    assert_eq!(claimed(&wallet.harness.adapter), expected, "every input is claimed");
     let payload = payload(&unsigned);
     let change = &payload.tx.output[CHANGE_VOUT as usize];
     assert_eq!(change.script_pubkey, wallet.taproot.script_pubkey());
@@ -162,14 +161,6 @@ async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_largest
         let items = if txin.previous_output == wallet.coin(1) { 1 } else { 2 };
         assert_eq!(txin.witness.len(), items, "{}", txin.previous_output);
     }
-
-    let error = wallet
-        .harness
-        .adapter
-        .build_tx(&wallet.send(&[NATIVE, TAPROOT], PAYMENT_SAT))
-        .await
-        .expect_err("the claimed coins cannot pay twice");
-    assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
 }
 
 #[tokio::test]

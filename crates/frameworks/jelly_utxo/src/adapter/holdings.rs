@@ -23,7 +23,7 @@ impl UtxoAdapter {
         self.holdings(&[]).unsettled
     }
 
-    /// Reads coins, claims, and tip under one lock, so a build never mixes those of two passes.
+    /// Reads coins, sends, and tip under one lock, so a build never mixes those of two passes.
     ///
     /// Leaves out what an unconfirmed transaction pays while a conflicting one could still confirm.
     pub(super) fn holdings(&self, sources: &[Watched]) -> Holdings {
@@ -32,15 +32,11 @@ impl UtxoAdapter {
         let sent: Vec<CursorPending> = self.sent().map(|sent| sent.pending()).collect();
         unsettled.extend(&sent);
         let tip = state.tip();
-        let mut coins: Vec<Utxo> = sources
-            .iter()
-            .flat_map(|source| state.spendable(source.address_id, &self.claims))
-            .collect();
-        let mut doomed = unsettled.rivals();
-        doomed.extend(self.claims.evicted());
+        let mut coins: Vec<Utxo> =
+            sources.iter().flat_map(|source| state.coins(source.address_id)).cloned().collect();
         drop(state);
 
-        let doomed = unsettled.with_descendants(doomed);
+        let doomed = unsettled.with_descendants(unsettled.rivals());
         coins.retain(|coin| coin.is_confirmed() || !doomed.contains(&coin.outpoint().txid));
         let spent: HashSet<OutPoint> =
             unsettled.iter().flat_map(|tx| &tx.spends).copied().collect();

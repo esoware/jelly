@@ -272,7 +272,6 @@ async fn bug_a_padded_witness_never_raises_what_a_child_pays() {
         sent.harness.sync().await.unwrap();
         let child = sent.bump(&second.txid, &at(HIGHER)).await.unwrap();
         let honest = child.preview.fee;
-        sent.harness.adapter.pending_tracker().unwrap().discard(&child).await.unwrap();
 
         for (first, second_copy, damaged) in [
             (sent.tx.clone(), padded(&second_tx), &second.txid),

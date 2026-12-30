@@ -2,21 +2,17 @@ use std::sync::Arc;
 
 use jelly_core::{KeyMaterial, RawTx, SignedTx, TxId, TxPreview};
 use jelly_keypair::Ed25519Key;
-use tonlib_core::cell::{ArcCell, Cell, CellBuilder};
-use tonlib_core::tlb_types::block::message::Message;
+use tonlib_core::cell::{ArcCell, CellBuilder};
 use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 use tonlib_core::wallet::version_helper::VersionHelper;
 
-use crate::boc;
 use crate::config::CHAIN;
 use crate::error::TonError;
 use crate::message;
 use crate::payload::Payment;
 use crate::preview;
-use crate::wallet::{Version, ton_wallet};
-
-const MISMATCH: TonError = TonError::Internal("a TON send does not match its signed message");
+use crate::wallet::ton_wallet;
 
 pub(crate) fn normalized_hash(address: &TonAddress, body: &ArcCell) -> Result<String, TonError> {
     // TEP-467 hashes `ext_in_msg_info$10` with src `addr_none$00`, the destination, an
@@ -56,54 +52,19 @@ pub(crate) fn sign(
     Ok(SignedTx { txid: TxId::new(CHAIN, txid), raw: RawTx::from_bytes(external.to_boc(true)?) })
 }
 
-/// Expects a validated `payment`.
-pub(crate) fn verify(payment: &Payment, signed: &SignedTx) -> Result<(), TonError> {
-    verify_body(payment, signed, &message::body(payment)?)
-}
-
-/// Also accepts the message an older release signed for the payment.
-pub(crate) fn verify_stored(payment: &Payment, signed: &SignedTx) -> Result<(), TonError> {
-    verify(payment, signed)
-        .or_else(|_| verify_body(payment, signed, &message::older_body(payment)?))
-}
-
-fn verify_body(payment: &Payment, signed: &SignedTx, unsigned: &Cell) -> Result<(), TonError> {
-    let cell = boc::root(signed.raw.as_bytes())?;
-    let wallet = ton_wallet(&payment.pubkey, payment.version);
-    let external = Message::from_cell(&cell)?;
-    let body = &external.body.value;
-    let signature = signature_of(payment.version, body).ok_or(MISMATCH)?;
-    let expected = VersionHelper::sign_msg(wallet.version, unsigned, &signature)?;
-    if *body.as_ref() != expected
-        || signed.txid.value() != normalized_hash(&wallet.address, body)?
-        || wallet.wrap_signed_body(expected, payment.is_deploy)? != *cell
-    {
-        return Err(MISMATCH);
-    }
-    Ok(())
-}
-
-fn signature_of(version: Version, signed: &Cell) -> Option<Vec<u8>> {
-    let mut parser = signed.parser();
-    match version {
-        Version::V5r1 => {
-            parser.load_bits(signed.bit_len().checked_sub(512)?).ok()?;
-        }
-        Version::V4r2 | Version::V3r2 => {}
-    }
-    parser.load_bytes(64).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use jelly_core::{Amount, ScriptKind, TokenId};
     use serde::Deserialize;
+    use tonlib_core::cell::Cell;
+    use tonlib_core::tlb_types::block::message::Message;
 
     use super::*;
     use crate::entry::ENTRY;
     use crate::fixtures::address;
     use crate::payload::Transfer;
+    use crate::wallet::Version;
 
     #[derive(Deserialize)]
     struct Vector {
@@ -177,7 +138,8 @@ mod tests {
 
     fn own(key: &KeyMaterial, vector: &Vector) -> Option<Payment> {
         let payment = payment(vector, Ed25519Key::try_from(key).unwrap().public_bytes());
-        payment.validate().is_ok().then_some(payment)
+        let wallet = ton_wallet(&payment.pubkey, payment.version);
+        (wallet.address == address(&payment.from)).then_some(payment)
     }
 
     #[test]
@@ -198,7 +160,6 @@ mod tests {
             let signature = signer.sign(body.cell_hash().as_slice());
             let wallet = ton_wallet(&pubkey, payment.version);
             let signed = VersionHelper::sign_msg(wallet.version, &body, &signature).unwrap();
-            assert_eq!(signature_of(payment.version, &signed).unwrap(), signature);
             let external = wallet.wrap_signed_body(signed.clone(), payment.is_deploy).unwrap();
             let actual = Message::from_cell(&external).unwrap();
             let expected = Message::from_cell(
@@ -234,26 +195,5 @@ mod tests {
             signed_count += 1;
         }
         assert_eq!(signed_count, 30, "the vectors that pay from the wallet of their key");
-    }
-
-    #[test]
-    fn a_signed_message_verifies_only_against_its_own_payment_and_hash() {
-        for vector in vectors() {
-            let key = ENTRY.import_key(&vector.seed, None).unwrap().material;
-            let Some(payment) = own(&key, &vector) else {
-                continue;
-            };
-            let signed = sign(&payment, &preview::of(&payment), &key).unwrap();
-            verify(&payment, &signed).unwrap();
-            let next = Payment { seqno: payment.seqno + 1, ..payment.clone() };
-            let rehashed = SignedTx { txid: TxId::new(CHAIN, "00"), raw: signed.raw.clone() };
-            for (payment, signed) in [(&next, &signed), (&payment, &rehashed)] {
-                assert!(
-                    matches!(verify(payment, signed), Err(TonError::Internal(_))),
-                    "{}",
-                    vector.name
-                );
-            }
-        }
     }
 }

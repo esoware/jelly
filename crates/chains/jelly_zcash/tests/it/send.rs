@@ -295,7 +295,6 @@ async fn bug_a_payment_of_the_maximum_spends_the_largest_coins_one_payment_can_h
 
     let exact = adapter.build_tx(&paying(exactly(40_000_000))).await.unwrap();
     assert_eq!(exact.preview.amount.base_units(), 40_000_000);
-    adapter.pending_tracker().unwrap().discard(&exact).await.unwrap();
     assert_refused(
         &adapter.build_tx(&paying(exactly(60_000_000))).await.unwrap_err(),
         "These addresses have too many inputs for one payment. Send a smaller amount first.",

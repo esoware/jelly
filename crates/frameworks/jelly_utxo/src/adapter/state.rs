@@ -5,7 +5,6 @@ use jelly_core::confirmations;
 use jelly_electrum::HistoryEntry;
 
 use crate::adapter::watched::Watched;
-use crate::claim::OutpointClaims;
 use crate::cursor::{CursorPending, SyncCursor};
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
@@ -61,9 +60,8 @@ impl ChainState {
         self.tip
     }
 
-    pub(super) fn spendable(&self, address_id: i64, claims: &OutpointClaims) -> Vec<Utxo> {
-        let state = self.addresses.get(&address_id);
-        state.map_or_default(|state| claims.spendable(&state.coins))
+    pub(super) fn coins(&self, address_id: i64) -> &[Utxo] {
+        self.addresses.get(&address_id).map_or_default(|state| state.coins.as_slice())
     }
 
     pub(super) fn has_listed_coins(&self, address_id: i64) -> bool {
@@ -86,8 +84,6 @@ impl ChainState {
         sightings.peek().is_some() && sightings.all(Option::is_none)
     }
 
-    /// Leaves claims alone. The engine resets the watch set before every pass, so
-    /// releasing them here would free every claimed coin each poll.
     pub(super) fn retain(&mut self, watched: &[Watched]) {
         self.addresses.retain(|id, _| watched.iter().any(|entry| entry.address_id == *id));
     }

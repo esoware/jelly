@@ -134,7 +134,7 @@ pub(crate) async fn run(
     };
     let committed =
         pass.blobs.restore_scan(pass.account.public_spend(), restore_height, lookahead).await?;
-    let has_acknowledged = {
+    {
         let mut state = pass.state.lock();
         if state.generation() == generation {
             if state.next_height() != committed.next_height()
@@ -143,11 +143,9 @@ pub(crate) async fn run(
                 carried.announced.clear();
                 carried.pooled.clear();
             }
-            state.replace_scan(committed)
-        } else {
-            false
+            state.replace_scan(committed);
         }
-    };
+    }
     let tip = pass.node.tip_height().await?;
     let late_payments = {
         let mut state = pass.state.lock();
@@ -175,7 +173,7 @@ pub(crate) async fn run(
         return Err(error);
     }
     recheck_indexes(pass, carried).await;
-    follow_up(pass, has_acknowledged).await?;
+    follow_up(pass).await?;
     let pooled = read_pool(pass, carried, tip).await.unwrap_or_else(|error| {
         tracing::debug!(target: TARGET, %error, "the monero transaction pool could not be read");
         HashSet::new()

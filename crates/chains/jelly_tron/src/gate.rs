@@ -38,8 +38,8 @@ pub(crate) struct Gate {
 
 /// Rows a stream reported placed, which a walk skips when it reads them again.
 ///
-/// They hold only while the stored cursor is the one written after them. The engine refuses or
-/// forgets a cursor when it drops the rows before it, and those rows must be reported again.
+/// They hold only while the stored cursor is the one written after them. The engine refuses a
+/// cursor when it drops the rows before it, and those rows must be reported again.
 #[derive(Debug, Default)]
 pub(crate) struct Reported {
     written: Option<StreamCursor>,

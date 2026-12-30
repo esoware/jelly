@@ -427,7 +427,7 @@ async fn bug_an_op_stack_token_send_is_quoted_the_operator_fee_of_the_gas_it_use
     let mut ask = request(PEER, AssetId::Token(TokenId::UsdcBase.into()), 1);
     let quote = harness.adapter.quote_fee(&ask).await.unwrap();
     let (limit, cap, tip) = custom_fee(&quote);
-    assert_eq!(limit, 46_109 + 97_920);
+    assert_eq!(limit, 46_109 + 20_000);
     let used_wei = 46_109 * (12 * GWEI + NORMAL_TIP_WEI + OPERATOR_WEI_PER_GAS) + L1_FEE_WEI;
     assert_eq!(quote.fee.base_units(), used_wei);
     let normal = quote.levels.iter().find(|row| row.level == FeeLevel::Normal);
@@ -635,7 +635,9 @@ async fn bug_a_token_transfer_has_the_gas_to_fill_an_empty_balance() {
             let ask = request(PEER, AssetId::Token(token.into()), 1);
             let quote = harness.adapter.quote_fee(&ask).await.unwrap();
             let limit = u128::from(custom_fee(&quote).0);
-            assert_eq!(limit, estimate + 97_920, "{:?} at {estimate}", network.chain);
+            let new_slot = if network.chain == ETHEREUM.chain { 97_920 } else { 20_000 };
+            let padded = estimate + new_slot.max(estimate / 5);
+            assert_eq!(limit, padded, "{:?} at {estimate}", network.chain);
         }
     }
 }

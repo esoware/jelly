@@ -54,7 +54,7 @@ pub(crate) async fn resolve(
     watched: &[Watched],
     request: &TxRequest,
 ) -> Result<Resolved, ZcashError> {
-    states.ensure_readable()?;
+    states.sends.ensure_readable()?;
     if request.asset != AssetId::Native(CHAIN) {
         return Err(ZcashError::Invalid("Choose Zcash."));
     }

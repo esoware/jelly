@@ -20,6 +20,8 @@ pub struct EvmParams {
     pub max_priority_fee_wei: Option<u128>,
     /// EIP-7825's cap, above which the network refuses a transaction.
     pub max_tx_gas: Option<u64>,
+    /// What an ERC-20 transfer costs more once the recipient's balance has emptied.
+    pub new_slot_gas: u64,
     /// Depth at which a tracked send stops being watched and a nonce another
     /// transaction took counts as final.
     pub confirmations_target: u32,

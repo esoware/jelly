@@ -295,7 +295,7 @@ async fn a_refused_window_advances_no_cursor() {
 }
 
 #[tokio::test]
-async fn a_dropped_window_keeps_critical_checkpoints_and_reservations() {
+async fn a_dropped_window_keeps_earlier_checkpoints_and_reservations() {
     let config = EngineConfig {
         write_attempts: NonZeroU32::MIN,
         retry_delay: Duration::from_millis(10),
@@ -313,12 +313,12 @@ async fn a_dropped_window_keeps_critical_checkpoints_and_reservations() {
     cursors.advance(scope, PLAIN, CursorBytes::copied(b"earlier")).await.unwrap();
     settled(&harness.engine).await;
     cursors.reserve(scope, PLAIN_SLOT, CursorBytes::copied(b"held")).await.unwrap();
-    let disposable = ScanStream::SolanaSignatures;
-    for stream in [disposable, ScanStream::EvmLogScan, ScanStream::ZcashTransactions] {
+    let streams =
+        [ScanStream::SolanaSignatures, ScanStream::EvmLogScan, ScanStream::ZcashTransactions];
+    for stream in streams {
         cursors.advance(scope, stream, CursorBytes::copied(b"checkpoint")).await.unwrap();
     }
     settled(&harness.engine).await;
-    assert!(is_holding(cursors.load_scan(scope, disposable).await.unwrap(), b"checkpoint"));
 
     sink.emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
         987_654,
@@ -329,9 +329,9 @@ async fn a_dropped_window_keeps_critical_checkpoints_and_reservations() {
     sink.emit(WalletEvent::TxDetected(record(id, "dropped"))).await;
 
     settled(&harness.engine).await;
-    assert_eq!(cursors.load_scan(scope, disposable).await.unwrap(), None);
+    assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
     assert!(is_holding(cursors.load_scan(scope, PLAIN).await.unwrap(), b"earlier"));
-    for stream in [ScanStream::EvmLogScan, ScanStream::ZcashTransactions] {
+    for stream in streams {
         assert!(is_holding(cursors.load_scan(scope, stream).await.unwrap(), b"checkpoint"));
     }
     assert_eq!(cursors.load_reservations(&[scope], &[PLAIN_SLOT]).await.unwrap().len(), 1);
@@ -348,16 +348,12 @@ async fn a_loss_on_another_chain_refuses_a_secret_cursor_until_its_scope_is_read
     let harness = harness_with(config).await;
     let created = harness.seed_wallet("cross-chain replay").await;
     let address = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
-    let bitcoin = CursorScope::Address(address.id);
     let cursors = test_util::cursors(&harness.engine, created.wallet.id);
     let observer = test_util::cursors(&harness.engine, created.wallet.id);
     let sink = test_util::event_sink(&harness.engine);
-    let disposable = ScanStream::SolanaSignatures;
     cursors.load_scan(WALLET, SECRET).await.unwrap();
     cursors.advance(WALLET, SECRET, CursorBytes::copied(b"committed secret scan")).await.unwrap();
-    cursors.advance(bitcoin, disposable, CursorBytes::copied(b"loss sentinel")).await.unwrap();
     settled(&harness.engine).await;
-    assert!(is_holding(observer.load_scan(bitcoin, disposable).await.unwrap(), b"loss sentinel"));
     assert!(is_holding(
         observer.load_scan(WALLET, SECRET).await.unwrap(),
         b"committed secret scan"
@@ -366,7 +362,7 @@ async fn a_loss_on_another_chain_refuses_a_secret_cursor_until_its_scope_is_read
     sink.emit(WalletEvent::TxDetected(record(987_654, "invalid bitcoin address"))).await;
     sink.emit(WalletEvent::TxDetected(record(address.id, "lost bitcoin row"))).await;
     settled(&harness.engine).await;
-    assert_eq!(observer.load_scan(bitcoin, disposable).await.unwrap(), None);
+    assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
     cursors.advance(WALLET, SECRET, CursorBytes::copied(b"stale secret scan")).await.unwrap();
     settled(&harness.engine).await;
     assert!(is_holding(

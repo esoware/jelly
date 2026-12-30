@@ -48,6 +48,7 @@ pub const PARAMS: EvmParams = EvmParams {
     max_priority_fee_wei: Some(10_000_000_000),
     // ArbOS caps the gas a transaction can use and refunds a limit above that.
     max_tx_gas: None,
+    new_slot_gas: 20_000,
     // Covers a public node lagging the one that reported the tip.
     confirmations_target: 20,
     // Offchain Labs' endpoint trails the others by up to three blocks.

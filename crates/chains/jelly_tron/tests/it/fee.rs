@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jelly_core::{Amount, ChainAdapter as _, FeeQuote, TxDetail, TxRequest};
+use jelly_core::{Amount, ChainAdapter as _, ChainError, FeeQuote, TxDetail, TxRequest};
 use jelly_tron::{
     Route,
     test_util::{OWNER, RECIPIENT},
@@ -57,11 +57,14 @@ async fn a_token_transfer_spells_out_bandwidth_energy_and_the_burn() {
 async fn a_token_contracts_deployer_pays_its_share_of_the_energy() {
     // Longer than the needle `funded` uses, so this script wins.
     let origin = format!(r#""address":"{USDT_ORIGIN}""#);
-    let fake = funded(100_000_000).always(Route::Contract, contract(USDT_ORIGIN, 0)).on_matching(
-        Route::AccountResource,
-        &origin,
-        resources(0, 0, 100_000),
-    );
+    let shared = |balance_sun| {
+        funded(balance_sun).always(Route::Contract, contract(USDT_ORIGIN, 0)).on_matching(
+            Route::AccountResource,
+            &origin,
+            resources(0, 0, 100_000),
+        )
+    };
+    let fake = shared(13_026_600);
     let ask = request(USDT_ASSET, RECIPIENT, 5_000_000);
     let quote = quote(&fake, &ask).await;
     assert_eq!(quote.fee, Amount::from_base_units(3_026_600), "30285 energy burned at 100 sun");
@@ -72,6 +75,13 @@ async fn a_token_contracts_deployer_pays_its_share_of_the_energy() {
         "130285 needed, 100000 paid by the token contract, 19 available"
     );
     assert!(detail(&rows, "Energy charge").unwrap().contains("30266 energy short"));
+
+    let short = ready(&shared(13_026_599)).await.adapter.build_tx(&ask).await;
+    assert!(
+        matches!(short, Err(ChainError::InsufficientFunds { needed, .. })
+            if needed == Amount::from_base_units(13_026_600)),
+        "the balance can't count on the deployer's energy: {short:?}"
+    );
 }
 
 #[tokio::test]

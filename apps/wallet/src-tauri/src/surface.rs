@@ -1,5 +1,5 @@
 use tauri::Wry;
-use tauri_specta::{Builder, ErrorHandlingMode, collect_commands, collect_events};
+use tauri_specta::{Builder, collect_commands, collect_events};
 
 macro_rules! jelly_commands {
     ( $( $area:ident : [ $( $name:ident ),+ $(,)? ] ),+ $(,)? ) => {
@@ -18,7 +18,6 @@ include!("../commands.rs");
 
 pub(crate) fn builder() -> Builder<Wry> {
     commands(Builder::new())
-        .error_handling(ErrorHandlingMode::Result)
         .events(collect_events![
             crate::event::BalanceChanged,
             crate::event::TxDetected,

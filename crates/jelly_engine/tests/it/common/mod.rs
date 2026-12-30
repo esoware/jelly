@@ -658,7 +658,6 @@ impl FeeBump for FakeAdapter {
 #[async_trait]
 impl PendingTracker for FakeAdapter {
     async fn discard(&self, _tx: &UnsignedTx) -> Result<(), ChainError> {
-        let _gate = self.state.gate.lock().await;
         self.state.discards.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

@@ -1,13 +1,9 @@
-use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use jelly_core::{
-    AdapterSet, ChainAdapter, ChainId, CoreError, PendingTxId, TxPreview, TxWarning, UnsignedTx,
-};
+use jelly_core::{ChainAdapter, ChainId, PendingTxId, TxPreview, TxWarning, UnsignedTx};
 use jelly_store::AddressRow;
-use parking_lot::Mutex;
 use serde::Serialize;
 
 use crate::contact::KnownParty;
@@ -30,13 +26,13 @@ pub struct PreparedTx {
 /// only the preview the user sees.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingTx {
+    pub(crate) id: PendingTxId,
     /// In the preview's source order.
     pub(crate) signers: Vec<AddressRow>,
     pub(crate) record_address_id: i64,
     pub(crate) unsigned: UnsignedTx,
     engine_warnings: Vec<TxWarning>,
-    /// Holds the outpoint locks or nonce slot, so the transaction is spendable only while
-    /// this adapter is the published one. Weak, so it never keeps a retired adapter alive.
+    /// Weak, so it never keeps a retired adapter alive.
     pub(crate) adapter: Weak<dyn ChainAdapter>,
     built_at: Moment,
     /// Once it's over, the next prepare or submit releases the reservations, not a timer.
@@ -45,6 +41,7 @@ pub(crate) struct PendingTx {
 
 impl PendingTx {
     pub(crate) fn new(
+        id: PendingTxId,
         signers: Vec<AddressRow>,
         unsigned: UnsignedTx,
         engine_warnings: Vec<TxWarning>,
@@ -54,6 +51,7 @@ impl PendingTx {
     ) -> Self {
         let record_address_id = signers.first().expect("a preview names at least one source").id;
         Self {
+            id,
             signers,
             record_address_id,
             unsigned,
@@ -64,7 +62,7 @@ impl PendingTx {
         }
     }
 
-    fn is_held_by(&self, adapter: &Arc<dyn ChainAdapter>) -> bool {
+    pub(crate) fn is_held_by(&self, adapter: &Arc<dyn ChainAdapter>) -> bool {
         ptr::addr_eq(self.adapter.as_ptr(), Arc::as_ptr(adapter))
     }
 
@@ -76,251 +74,13 @@ impl PendingTx {
         self.unsigned.chain()
     }
 
-    pub(crate) fn view(&self, id: PendingTxId) -> PreparedTx {
+    pub(crate) fn view(&self) -> PreparedTx {
         let mut preview = self.unsigned.preview.clone();
         preview.warnings.extend(self.engine_warnings.iter().cloned());
-        PreparedTx { id, preview, payee: None }
+        PreparedTx { id: self.id, preview, payee: None }
     }
 
-    fn is_expired(&self, now: Moment) -> bool {
+    pub(crate) fn is_expired(&self, now: Moment) -> bool {
         now.since(self.built_at) >= self.review
-    }
-}
-
-/// A token is removed at the point of no return and never put back, so the same preview
-/// can't reach the network twice.
-#[derive(Debug, Default)]
-pub(crate) struct PendingTxs {
-    /// `None` proves expiry or a rebuild kept this ID from being sent. A consumed or
-    /// discarded ID is absent and never authorizes an automatic retry.
-    entries: Mutex<HashMap<PendingTxId, Option<PendingTx>>>,
-}
-
-impl PendingTxs {
-    pub(crate) fn insert(&self, id: PendingTxId, tx: PendingTx) {
-        self.entries.lock().insert(id, Some(tx));
-    }
-
-    pub(crate) fn get(&self, id: PendingTxId) -> Result<PendingTx, CoreError> {
-        self.entries
-            .lock()
-            .get(&id)
-            .cloned()
-            .ok_or(CoreError::UnknownPendingTx(id))?
-            .ok_or(CoreError::RebuildRequired)
-    }
-
-    pub(crate) fn take(&self, id: PendingTxId) -> Result<PendingTx, CoreError> {
-        self.entries.lock().remove(&id).flatten().ok_or(CoreError::UnknownPendingTx(id))
-    }
-
-    /// Checks expiry and the adapter under the same lock as the spend. A refused entry
-    /// stays for [`PendingTxs::stale`] to hand out for release.
-    pub(crate) fn take_spendable(
-        &self,
-        id: PendingTxId,
-        now: Moment,
-        adapter: &Arc<dyn ChainAdapter>,
-    ) -> Result<PendingTx, CoreError> {
-        let mut entries = self.entries.lock();
-        let tx = entries
-            .get(&id)
-            .ok_or(CoreError::UnknownPendingTx(id))?
-            .as_ref()
-            .ok_or(CoreError::RebuildRequired)?;
-        if tx.is_expired(now) || !tx.is_held_by(adapter) {
-            return Err(CoreError::RebuildRequired);
-        }
-        Ok(entries.remove(&id).flatten().expect("read above under the same lock"))
-    }
-
-    pub(crate) fn stale(&self, now: Moment, adapters: &AdapterSet) -> Vec<PendingTx> {
-        self.entries
-            .lock()
-            .values_mut()
-            .filter_map(|entry| {
-                let tx = entry.as_ref()?;
-                if tx.is_expired(now)
-                    || !adapters.adapter(tx.chain()).is_some_and(|adapter| tx.is_held_by(adapter))
-                {
-                    entry.take()
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    /// The interface reviews one transaction at a time, so these are what a crashed page left.
-    pub(crate) fn abandoned(&self) -> Vec<PendingTx> {
-        self.entries.lock().drain().filter_map(|(_, tx)| tx).collect()
-    }
-
-    /// On lock the adapters holding the reservations drop with the session, so nothing
-    /// needs releasing.
-    pub(crate) fn clear(&self) {
-        self.entries.lock().clear();
-    }
-
-    #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn views(&self) -> Vec<PreparedTx> {
-        self.entries
-            .lock()
-            .iter()
-            .filter_map(|(&id, tx)| tx.as_ref().map(|tx| tx.view(id)))
-            .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::iter::once;
-
-    use async_trait::async_trait;
-    use jelly_core::{
-        ChainError, ChainOutcome, ChainSyncProgress, Deadline, DerivationPath, EventSink, FeeQuote,
-        KeyMaterial, KeySource, SignedTx, TxId, TxPayload, TxRequest, TxWarningKind,
-        WatchedAddress, test_util::FakeClock,
-    };
-
-    use super::*;
-    use crate::fixtures::preview;
-
-    #[derive(Debug)]
-    struct StandIn;
-
-    #[async_trait]
-    impl ChainAdapter for StandIn {
-        async fn set_watch_set(&self, _addresses: &[WatchedAddress]) -> Result<(), ChainError> {
-            Ok(())
-        }
-
-        async fn sync(
-            &self,
-            _deadline: Deadline,
-            _events: &dyn EventSink,
-        ) -> Result<ChainSyncProgress, ChainError> {
-            Ok(ChainSyncProgress::at_tip(ChainId::Bitcoin, 1, true))
-        }
-
-        async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
-            Err(ChainError::unsupported("the stand-in quotes nothing"))
-        }
-
-        async fn build_tx(&self, _request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-            Err(ChainError::unsupported("the stand-in builds nothing"))
-        }
-
-        fn sign_tx(&self, _tx: &UnsignedTx, _keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
-            Err(ChainError::unsupported("the stand-in signs nothing"))
-        }
-
-        async fn broadcast(&self, _tx: &SignedTx) -> Result<TxId, ChainError> {
-            Err(ChainError::unsupported("the stand-in broadcasts nothing"))
-        }
-    }
-
-    fn adapter() -> Arc<dyn ChainAdapter> {
-        Arc::new(StandIn)
-    }
-
-    fn published(adapter: &Arc<dyn ChainAdapter>) -> AdapterSet {
-        once((ChainId::Bitcoin, ChainOutcome::Built(Arc::clone(adapter)))).collect()
-    }
-
-    fn unsigned() -> UnsignedTx {
-        UnsignedTx { preview: preview(), payload: TxPayload::new(1), replaces: None }
-    }
-
-    const REVIEW: Duration = Duration::from_secs(12);
-
-    fn at(elapsed_millis: u64) -> Moment {
-        let clock = FakeClock::default();
-        clock.advance(Duration::from_millis(elapsed_millis));
-        Moment::now(&clock)
-    }
-
-    fn built(adapter: &Arc<dyn ChainAdapter>, built_millis: u64) -> PendingTx {
-        PendingTx::new(vec![row()], unsigned(), Vec::new(), adapter, at(built_millis), REVIEW)
-    }
-
-    #[test]
-    fn the_engines_warnings_are_approved_but_never_handed_to_the_signer() {
-        let warning = TxWarning::new(TxWarningKind::HighFee, "The fee is high.");
-        let warnings = vec![warning.clone()];
-        let held = PendingTx::new(vec![row()], unsigned(), warnings, &adapter(), at(0), REVIEW);
-        assert_eq!(held.unsigned.preview, preview());
-
-        let view = held.view(PendingTxId::from_bytes([1u8; PendingTxId::LEN]));
-        assert_eq!(view.preview.warnings, [warning]);
-    }
-
-    #[test]
-    fn expiry_removes_only_what_has_run_out() {
-        let pending = PendingTxs::default();
-        let adapter = adapter();
-        for (index, created) in (0u8..).zip([0, 5_000, 11_999]) {
-            pending.insert(
-                PendingTxId::from_bytes([index; PendingTxId::LEN]),
-                built(&adapter, created),
-            );
-        }
-        assert_eq!(pending.stale(at(17_000), &published(&adapter)).len(), 2);
-        assert_eq!(pending.views().len(), 1);
-    }
-
-    #[test]
-    fn an_expired_token_cannot_be_spent_and_waits_to_be_released() {
-        let pending = PendingTxs::default();
-        let adapter = adapter();
-        let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
-        pending.insert(id, built(&adapter, 0));
-
-        assert!(matches!(
-            pending.take_spendable(id, at(12_000), &adapter),
-            Err(CoreError::RebuildRequired)
-        ));
-        assert_eq!(
-            pending.stale(at(12_000), &published(&adapter)).len(),
-            1,
-            "it is still there to release"
-        );
-
-        pending.insert(id, built(&adapter, 0));
-        let last_moment = at(11_999);
-        pending.take_spendable(id, last_moment, &adapter).unwrap();
-        assert!(matches!(
-            pending.take_spendable(id, last_moment, &adapter),
-            Err(CoreError::UnknownPendingTx(_))
-        ));
-    }
-
-    #[test]
-    fn only_the_adapter_that_built_a_token_can_spend_it() {
-        let pending = PendingTxs::default();
-        let (retired, rebuilt) = (adapter(), adapter());
-        let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
-        pending.insert(id, built(&retired, 0));
-
-        assert!(matches!(
-            pending.take_spendable(id, at(0), &rebuilt),
-            Err(CoreError::RebuildRequired)
-        ));
-        assert!(pending.stale(at(0), &published(&retired)).is_empty());
-        assert_eq!(pending.stale(at(0), &published(&rebuilt)).len(), 1);
-        assert!(pending.views().is_empty());
-    }
-
-    fn row() -> AddressRow {
-        AddressRow {
-            id: 1,
-            wallet_id: 1,
-            chain: ChainId::Bitcoin,
-            address: String::from("bc1qfrom"),
-            source: KeySource::Derived { path: DerivationPath::new("m/84'/0'/0'/0/0") },
-            script_kind: None,
-            derivation_index: Some(0),
-            label: None,
-        }
     }
 }

@@ -105,6 +105,7 @@ async fn a_discarded_build_releases_its_coins() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
+    adapter.sign_tx(&unsigned, &[key()]).unwrap();
     assert_held(&adapter.build_tx(&request()).await.unwrap_err());
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     adapter.build_tx(&request()).await.unwrap();

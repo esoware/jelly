@@ -67,7 +67,7 @@ fn every_field_that_crosses_ipc_is_camel_case() {
             "`{name}` crosses IPC without a lower case initial"
         );
     }
-    assert!(names.iter().any(|name| name == "canRepairProxy"), "the scanner found {names:?}");
+    assert!(names.iter().any(|name| name == "movedTo"), "the scanner found {names:?}");
 }
 
 fn field_names(text: &str) -> Vec<String> {

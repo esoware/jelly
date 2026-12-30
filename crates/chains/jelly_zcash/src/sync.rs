@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxOutcome,
-    WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, SendStage, TxId,
+    TxOutcome, WalletEvent,
 };
 use zcash_primitives::transaction::{Transaction, coinbase::is_coinbase};
 use zcash_protocol::value::Zatoshis;
@@ -71,7 +71,7 @@ pub(crate) async fn run(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, ZcashError> {
-    states.ensure_readable()?;
+    states.sends.ensure_readable()?;
     let tip = client.tip(clock).await?;
     let tip_height = u64::from(tip.height);
     let mut cursors = BTreeMap::new();
@@ -88,6 +88,7 @@ pub(crate) async fn run(
         }
         client.expect_height(tip.height);
     }
+    states.sends.release_unsent(|held| is_settled(held.payment.expiry_height, tip.height));
     let own: BTreeSet<String> = watched.iter().map(|entry| entry.address.clone()).collect();
     let first = watched
         .iter()
@@ -437,25 +438,17 @@ impl Pass<'_> {
             events.emit(WalletEvent::TxDetected(mined)).await;
         }
 
-        let mut finished = Vec::new();
         let mut unlisted = Vec::new();
-        for send in states.held(entry.address_id) {
-            let is_past_expiry = is_settled(send.payment.expiry_height, tip_height);
-            let Some(signed) = send.signed() else {
-                if is_past_expiry {
-                    finished.push(send.payment);
-                }
-                continue;
-            };
+        for send in states.sends.at(entry.address_id) {
+            let SendStage::Sent(signed) = &send.stage else { continue };
             let txid = signed.txid.value();
             let listed = records.get(txid);
             let is_absent = listed.is_none() && !unverified.contains_key(txid);
-            let is_expired = is_complete && is_past_expiry && is_absent;
+            let is_expired =
+                is_complete && is_settled(send.payment.expiry_height, tip_height) && is_absent;
             // The engine recorded it under its first source. Any other source it was seen under has
             // a record of its own here.
-            let is_missing = send.is_sent()
-                && send.payment.sources[0].address_id == entry.address_id
-                && is_absent;
+            let is_missing = send.payment.sources[0].address_id == entry.address_id && is_absent;
             if is_missing && is_complete && tip_height < send.payment.expiry_height {
                 unlisted.push(signed.clone());
             }
@@ -470,13 +463,19 @@ impl Pass<'_> {
                 };
                 events.emit(WalletEvent::TxDetected(reported)).await;
             }
-            // One confirmation isn't the end, because a reorganization can still undo it.
-            if is_expired || listed.is_some_and(|record| record.is_settled(tip_height)) {
-                finished.push(send.payment);
+            let is_over = if is_expired {
+                // Settling ends it under every source, and only the first reports an expiry.
+                // Earlier releases settled each on its own, so the first may no longer hold it.
+                let mut sources = send.payment.sources.iter().map(|source| source.address_id);
+                let holder = sources.find(|&source| states.sends.at(source).contains(&send));
+                holder == Some(entry.address_id)
+            } else {
+                // One confirmation isn't the end, because a reorganization can still undo it.
+                listed.is_some_and(|record| record.is_settled(tip_height))
+            };
+            if is_over {
+                states.sends.settle(&signed.txid).await?;
             }
-        }
-        if !finished.is_empty() {
-            states.settle(entry.address_id, &finished).await?;
         }
         dropped.retain(|_, record| record.can_expire());
         let cursor = Cursor {

@@ -51,6 +51,8 @@ pub const PARAMS: EvmParams = EvmParams {
     min_priority_fee_wei: 100_000_000,
     max_priority_fee_wei: Some(100_000_000_000),
     max_tx_gas: Some(16_777_216),
+    // EIP-8037's price, charged from 26 January 2027 on.
+    new_slot_gas: 97_920,
     // Covers a short reorg and a public node lagging the one that reported the tip.
     confirmations_target: 12,
     balance_depth_blocks: None,

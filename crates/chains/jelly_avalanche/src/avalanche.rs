@@ -45,6 +45,8 @@ pub const PARAMS: EvmParams = EvmParams {
     max_priority_fee_wei: Some(150),
     // Only the block's own limit applies.
     max_tx_gas: None,
+    // The network charges at least half the gas limit, so more than this would raise the fee.
+    new_slot_gas: 20_000,
     // Execution settles at least five seconds after a block runs. The rest covers a
     // public node lagging the one that reported the tip.
     confirmations_target: 10,

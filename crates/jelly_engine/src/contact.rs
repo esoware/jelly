@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use jelly_core::{ChainId, CoreError, clean_reference};
-use jelly_store::{ContactEdit, ContactRow, NewContact};
+use jelly_store::{ContactEdit, ContactRow, NewContact, PartyMatch};
 use serde::Serialize;
 
 use crate::WalletEngine;
@@ -51,6 +51,25 @@ impl Parties {
         let own = self.own.get(&(chain, address.to_owned()));
         let name = contact.cloned().or_else(|| own?.clone());
         (name.is_some() || own.is_some()).then_some(KnownParty { name, is_own: own.is_some() })
+    }
+
+    /// Holds the name that [`Parties::find`] gives each against `text`.
+    pub(crate) fn matches(&self, text: &str) -> Vec<PartyMatch> {
+        let text = text.to_lowercase();
+        let own = self.own.iter().filter_map(|((chain, address), name)| {
+            Some(((*chain, address.clone(), None), name.as_ref()?))
+        });
+        let mut names: HashMap<_, _> = own.collect();
+        names.extend(self.contacts.iter().map(|(party, name)| (party.clone(), name)));
+        names
+            .into_iter()
+            .map(|((chain, address, reference), name)| PartyMatch {
+                chain,
+                address,
+                reference: reference.unwrap_or_default(),
+                is_match: name.to_lowercase().contains(&text),
+            })
+            .collect()
     }
 }
 

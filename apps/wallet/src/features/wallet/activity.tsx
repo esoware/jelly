@@ -478,7 +478,7 @@ export function ActivityList({
         emptyTitle = "No transactions match"
         emptyDescription = isLoading
             ? loadingText
-            : "Search by address or transaction ID, or remove a filter."
+            : "Search by name, address, or transaction ID, or remove a filter."
     } else if (isLoading) {
         emptyTitle = "Loading activity"
         emptyDescription = loadingText

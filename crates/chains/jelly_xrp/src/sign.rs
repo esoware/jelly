@@ -23,8 +23,8 @@ pub(crate) fn txid(bytes: &[u8]) -> String {
 }
 
 fn serialize(payment: &Payment, pubkey: &[u8; 33], signature: Option<&[u8]>) -> Vec<u8> {
-    let account = classic_account(&payment.from).expect("a validated sender decodes");
-    let destination = classic_account(&payment.to).expect("a validated recipient decodes");
+    let account = classic_account(&payment.from).expect("a payment's sender decodes");
+    let destination = classic_account(&payment.to).expect("a payment's recipient decodes");
     // Canonical binary format, with fields sorted by type code and then field code. Flags is
     // tfFullyCanonicalSig. A native amount clears bit 63 for XRP and sets bit 62 for positive.
     let (transaction_type, amount_drops) = match payment.kind {
@@ -64,9 +64,12 @@ fn serialize(payment: &Payment, pubkey: &[u8; 33], signature: Option<&[u8]>) -> 
     bytes
 }
 
-pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, SignedTx), XrpError> {
+pub(crate) fn sign<'a>(
+    tx: &'a UnsignedTx,
+    key: &KeyMaterial,
+) -> Result<(&'a Payment, SignedTx), XrpError> {
     let payment = Payment::of(&tx.payload)?;
-    if tx.preview != preview::of(&payment) {
+    if tx.preview != preview::of(payment) {
         return Err(XrpError::Invalid("The XRP payment does not match its preview."));
     }
     let not_owner = XrpError::Invalid("The signing key does not belong to this XRP account.");
@@ -78,10 +81,10 @@ pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, Signe
     if pubkey_address(&pubkey) != payment.from {
         return Err(not_owner);
     }
-    let unsigned = serialize(&payment, &pubkey, None);
+    let unsigned = serialize(payment, &pubkey, None);
     let digest = sha512_half(&SIGNING_PREFIX, &unsigned);
     let signature = signer.sign_prehash_der(&digest);
-    let bytes = serialize(&payment, &pubkey, Some(&signature));
+    let bytes = serialize(payment, &pubkey, Some(&signature));
     let txid = TxId::new(CHAIN, txid(&bytes));
     Ok((payment, SignedTx { raw: RawTx::from_bytes(bytes), txid }))
 }

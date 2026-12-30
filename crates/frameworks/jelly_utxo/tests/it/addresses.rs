@@ -7,7 +7,7 @@ use jelly_electrum::{
 };
 use jelly_utxo::{
     UtxoParams,
-    test_util::{claimed, spendable_kind, test_key},
+    test_util::{spendable_kind, test_key},
 };
 
 use crate::common::{
@@ -98,11 +98,10 @@ async fn the_form_litecoin_will_not_pay_is_refused_by_name() {
             assert!(error.to_string().contains("MWEB"), "{error}");
         }
     }
-    assert!(claimed(&harness.adapter).is_empty());
 }
 
 #[tokio::test]
-async fn a_recipient_that_is_not_an_address_is_refused_before_a_coin_is_claimed() {
+async fn a_recipient_that_is_not_an_address_is_refused() {
     let (harness, _wallet) = synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
     let error = harness
         .adapter
@@ -110,7 +109,6 @@ async fn a_recipient_that_is_not_an_address_is_refused_before_a_coin_is_claimed(
         .await
         .expect_err("not an address");
     assert!(matches!(error, ChainError::InvalidAddress(_)), "{error}");
-    assert!(claimed(&harness.adapter).is_empty());
 }
 
 #[tokio::test]
@@ -118,7 +116,6 @@ async fn a_form_litecoin_derives_no_key_for_is_still_paid() {
     let payable = rows(&address_vectors(&LITECOIN), "/payable");
     assert_eq!(payable.len(), 2);
     for row in &payable {
-        // One wallet per row, because a build holds a claim on the coin it selected.
         let (harness, wallet) =
             synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
         let address = text(row, "address");

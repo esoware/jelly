@@ -1,8 +1,8 @@
-use jelly_core::EndpointLabel;
+use jelly_core::{EndpointLabel, Rejection, RejectionKind, RetryPolicy};
 use monero_wallet::transaction::{Pruned, Transaction};
 use serde::Deserialize;
 
-use crate::broadcast::{BroadcastRefusal, BroadcastReply};
+use crate::broadcast::BroadcastReply;
 use crate::error::MoneroError;
 use crate::fee::{FEE_QUANTIZATION_MASK, FeeLadder, TIER_CEILINGS_PICONERO};
 
@@ -142,42 +142,28 @@ pub(crate) struct SendRawAnswer {
     #[serde(default)]
     fee_too_low: bool,
     #[serde(default)]
-    low_mixin: bool,
-    #[serde(default)]
-    invalid_output: bool,
-    #[serde(default)]
-    too_few_outputs: bool,
-    #[serde(default)]
-    too_big: bool,
-    #[serde(default)]
-    not_relayed: bool,
-    #[serde(default)]
     reason: String,
 }
 
 impl SendRawAnswer {
-    const fn is_set(&self, refusal: BroadcastRefusal) -> bool {
-        match refusal {
-            BroadcastRefusal::DoubleSpend => self.double_spend,
-            BroadcastRefusal::InvalidInput => self.invalid_input,
-            BroadcastRefusal::Overspend => self.overspend,
-            BroadcastRefusal::FeeTooLow => self.fee_too_low,
-            BroadcastRefusal::LowMixin => self.low_mixin,
-            BroadcastRefusal::InvalidOutput => self.invalid_output,
-            BroadcastRefusal::TooFewOutputs => self.too_few_outputs,
-            BroadcastRefusal::TooBig => self.too_big,
-            BroadcastRefusal::NotRelayed => self.not_relayed,
-            BroadcastRefusal::Unclassified => false,
-        }
-    }
-
     /// monerod answers this from `CHECK_CORE_READY`, before it reads the transaction.
     pub(crate) fn is_busy(&self) -> bool {
         self.status == "BUSY"
     }
 
-    fn refusal(&self) -> Option<BroadcastRefusal> {
-        BroadcastRefusal::ALL.into_iter().find(|refusal| self.is_set(*refusal))
+    /// monerod can set several, so the most specific goes first.
+    const fn refusal(&self) -> RejectionKind {
+        if self.double_spend {
+            RejectionKind::DoubleSpend
+        } else if self.invalid_input {
+            RejectionKind::MissingOrSpent
+        } else if self.overspend {
+            RejectionKind::InsufficientFunds
+        } else if self.fee_too_low {
+            RejectionKind::BelowRelayFee
+        } else {
+            RejectionKind::Unclassified
+        }
     }
 
     /// monerod also answers `OK` for a transaction already in its pool, so resending
@@ -186,14 +172,16 @@ impl SendRawAnswer {
         if self.status == "OK" {
             return BroadcastReply::Accepted;
         }
-        let refusal = self.refusal().unwrap_or_else(|| BroadcastRefusal::classify(&self.reason));
-        BroadcastReply::Refused(refusal.into_rejection(&self.reason))
+        let kind = self.refusal();
+        let reason = self.reason.trim();
+        let detail = if reason.is_empty() { kind.as_str() } else { reason };
+        BroadcastReply::Refused(Rejection::new(kind, RetryPolicy::DidNotLand, detail))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{RejectionKind, test_util::endpoint};
+    use jelly_core::test_util::endpoint;
     use monero_interface::FeeRate;
     use serde_json::json;
 
@@ -307,42 +295,32 @@ mod tests {
     }
 
     #[test]
-    fn a_broadcast_answer_is_read_from_its_booleans_before_its_words() {
+    fn a_broadcast_answer_is_read_from_its_booleans_and_not_its_words() {
         let ok: SendRawAnswer = serde_json::from_str(r#"{"status":"OK"}"#).expect("parses");
         assert_eq!(ok.read(), BroadcastReply::Accepted);
 
-        // The words alone would give `DidNotLand`, which frees the inputs of a first attempt.
         let reason = "transaction fee is too low";
-        for (boolean, refusal) in [
-            ("not_relayed", BroadcastRefusal::NotRelayed),
-            ("double_spend", BroadcastRefusal::DoubleSpend),
+        for (is_double_spend, sent, kind, detail) in [
+            (true, reason, RejectionKind::DoubleSpend, reason),
+            (false, reason, RejectionKind::Unclassified, reason),
+            (true, "   ", RejectionKind::DoubleSpend, "double_spend"),
         ] {
             let answer: SendRawAnswer = serde_json::from_value(
-                json!({"status": "Failed", boolean: true, "reason": reason}),
+                json!({"status": "Failed", "double_spend": is_double_spend, "reason": sent}),
             )
             .expect("parses");
-            assert_eq!(answer.read(), BroadcastReply::Refused(refusal.into_rejection(reason)));
+            let rejection = Rejection::new(kind, RetryPolicy::DidNotLand, detail);
+            assert_eq!(answer.read(), BroadcastReply::Refused(rejection));
         }
-
-        let textual: SendRawAnswer =
-            serde_json::from_str(r#"{"status":"Failed","reason":"transaction fee is too low"}"#)
-                .expect("parses");
-        let refused = textual.read();
-        assert!(
-            matches!(&refused, BroadcastReply::Refused(rejection)
-                if rejection.kind == RejectionKind::BelowRelayFee),
-            "{refused:?}"
-        );
     }
 
     #[test]
     fn the_most_specific_boolean_set_classifies_the_refusal() {
-        let several: SendRawAnswer = serde_json::from_str(
-            r#"{"status":"Failed","fee_too_low":true,"not_relayed":true,"too_big":true}"#,
-        )
-        .expect("parses");
-        assert_eq!(several.refusal(), Some(BroadcastRefusal::FeeTooLow));
+        let several: SendRawAnswer =
+            serde_json::from_str(r#"{"status":"Failed","fee_too_low":true,"overspend":true}"#)
+                .expect("parses");
+        assert_eq!(several.refusal(), RejectionKind::InsufficientFunds);
         let none: SendRawAnswer = serde_json::from_str(r#"{"status":"Failed"}"#).expect("parses");
-        assert_eq!(none.refusal(), None);
+        assert_eq!(none.refusal(), RejectionKind::Unclassified);
     }
 }

@@ -8,7 +8,7 @@ use monero_wallet::transaction::Timelock;
 
 use crate::balance::MoneroBalance;
 use crate::params::{LOCK_WINDOW, REORG_WINDOW, RETURNED_TX_BLOCKS};
-use crate::pending::{InFlight, TerminalSend};
+use crate::pending::InFlight;
 use crate::subaddress::Subaddress;
 use crate::watched::Watched;
 
@@ -175,11 +175,10 @@ pub(crate) struct DoubtedOutput {
 /// What the sends blob holds.
 ///
 /// No `Debug`, because the rings are keyed by key image.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Sends {
     in_flight: BTreeMap<[u8; 32], InFlight>,
-    terminal: Vec<TerminalSend>,
-    /// Outlives each [`TerminalSend`], since a rescan has to file the send there again.
+    /// Of the ones that ended, since a rescan has to file each there again.
     senders: BTreeMap<[u8; 32], Subaddress>,
     /// Member positions in ascending order, by the spent output's key image.
     rings: BTreeMap<[u8; 32], Vec<u64>>,
@@ -194,11 +193,10 @@ pub(crate) struct Sends {
 impl Sends {
     pub(crate) fn new(
         in_flight: Vec<InFlight>,
-        terminal: Vec<TerminalSend>,
         senders: BTreeMap<[u8; 32], Subaddress>,
         rings: BTreeMap<[u8; 32], Vec<u64>>,
     ) -> Self {
-        let mut sends = Self { terminal, senders, rings, ..Self::default() };
+        let mut sends = Self { senders, rings, ..Self::default() };
         for send in in_flight {
             sends.track(send);
         }
@@ -213,10 +211,6 @@ impl Sends {
         self.in_flight.len()
     }
 
-    pub(crate) fn terminal(&self) -> &[TerminalSend] {
-        &self.terminal
-    }
-
     pub(crate) const fn senders(&self) -> &BTreeMap<[u8; 32], Subaddress> {
         &self.senders
     }
@@ -229,8 +223,16 @@ impl Sends {
         self.in_flight.insert(send.txid, send);
     }
 
-    pub(crate) fn forget(&mut self, txid: &[u8; 32]) -> Option<InFlight> {
-        self.in_flight.remove(txid)
+    pub(crate) fn forget(&mut self, txid: &[u8; 32]) {
+        self.in_flight.remove(txid);
+    }
+
+    pub(crate) fn settle(&mut self, ended: &[InFlight]) {
+        for send in ended {
+            self.in_flight.remove(&send.txid);
+            self.resent_at.remove(&send.txid);
+            self.senders.insert(send.txid, send.subaddress);
+        }
     }
 
     pub(crate) fn begin_first_attempt(&mut self, send: InFlight) {
@@ -269,9 +271,6 @@ impl Sends {
         self.in_flight
             .get(txid)
             .map(|send| send.subaddress)
-            .or_else(|| {
-                self.terminal.iter().find(|send| send.txid == *txid).map(|send| send.subaddress)
-            })
             .or_else(|| self.senders.get(txid).copied())
     }
 
@@ -302,9 +301,6 @@ pub(crate) struct ScanState {
     /// Oldest first, at most [`REORG_WINDOW`].
     recent_blocks: VecDeque<BlockRef>,
     sends: Sends,
-    /// The scan blob carries this, so a committed scan acknowledges the terminal sends
-    /// up to it.
-    settled_through: u64,
     /// The rows of transactions in no block, each with the tip when a pool last held it.
     unmined: BTreeMap<([u8; 32], i64), u64>,
     /// Never persisted. A pass compares it to tell that its batch predates a reset.
@@ -343,7 +339,6 @@ impl ScanState {
             by_id: HashMap::new(),
             recent_blocks: VecDeque::new(),
             sends: Sends::default(),
-            settled_through: 0,
             unmined: BTreeMap::new(),
             generation: 0,
             doubted: BTreeMap::new(),
@@ -420,34 +415,11 @@ impl ScanState {
         self.sends = sends;
     }
 
-    pub(crate) const fn settled_through(&self) -> u64 {
-        self.settled_through
-    }
-
-    pub(crate) const fn settle_through(&mut self, checkpoint: u64) {
-        if checkpoint > self.settled_through {
-            self.settled_through = checkpoint;
-        }
-    }
-
-    /// Returns whether it acknowledged a terminal send.
-    pub(crate) fn replace_scan(&mut self, mut committed: Self) -> bool {
-        let Sends { terminal, senders, .. } = &mut self.sends;
-        let before = terminal.len();
-        terminal.retain(|send| {
-            let is_kept = send.checkpoint > committed.settled_through
-                || (!send.is_failed && !has_spend(&committed.outputs, send.txid));
-            if !is_kept {
-                senders.insert(send.txid, send.subaddress);
-            }
-            is_kept
-        });
-        let has_acknowledged = before != terminal.len();
+    pub(crate) fn replace_scan(&mut self, mut committed: Self) {
         committed.sends = mem::take(&mut self.sends);
         committed.doubted = mem::take(&mut self.doubted);
         committed.generation = self.generation;
         *self = committed;
-        has_acknowledged
     }
 
     pub(crate) const fn generation(&self) -> u64 {
@@ -606,8 +578,10 @@ impl ScanState {
     }
 
     pub(crate) fn has_mined(&self, txid: &[u8; 32]) -> bool {
-        self.outputs.iter().any(|output| output.output.transaction() == *txid)
-            || has_spend(&self.outputs, *txid)
+        self.outputs.iter().any(|output| {
+            output.output.transaction() == *txid
+                || output.mined_spend().is_some_and(|spend| spend.txid == *txid)
+        })
     }
 
     pub(crate) fn has_orphaned_spend(&self, txid: &[u8; 32]) -> bool {
@@ -677,19 +651,21 @@ impl ScanState {
         Some(index)
     }
 
-    /// An orphaned transaction can still be mined again while a mempool holds it, unless it lost
-    /// another coin.
+    /// An orphaned transaction can still be mined again while a mempool holds it.
     pub(crate) fn release_orphaned_spends(&mut self) {
         let Some(scanned) = self.recent_blocks.back().map(|last| last.height) else { return };
-        let terminal = &self.sends.terminal;
-        let is_failed = |txid| terminal.iter().any(|send| send.is_failed && send.txid == txid);
+        self.release_orphaned(|spend| scanned.saturating_sub(spend.height) >= RETURNED_TX_BLOCKS);
+    }
+
+    /// For a send that lost another coin for good.
+    pub(crate) fn release_orphaned_spends_of(&mut self, txid: &[u8; 32]) {
+        self.release_orphaned(|spend| spend.txid == *txid);
+    }
+
+    fn release_orphaned(&mut self, should_release: impl Fn(Spend) -> bool) {
         let mut has_released = false;
         for output in &mut self.outputs {
-            if output.spend.is_some_and(|spend| {
-                spend.is_orphaned
-                    && (scanned.saturating_sub(spend.height) >= RETURNED_TX_BLOCKS
-                        || is_failed(spend.txid))
-            }) {
+            if output.spend.is_some_and(|spend| spend.is_orphaned && should_release(spend)) {
                 output.spend = None;
                 has_released = true;
             }
@@ -766,44 +742,6 @@ impl ScanState {
             }
         }
         has_moved
-    }
-
-    pub(crate) fn retire_landed(&mut self, txid: &[u8; 32]) {
-        self.retire(txid, false);
-    }
-
-    pub(crate) fn retire_failed(&mut self, txid: &[u8; 32]) {
-        self.retire(txid, true);
-    }
-
-    fn retire(&mut self, txid: &[u8; 32], is_failed: bool) {
-        let checkpoint = self
-            .sends
-            .terminal
-            .iter()
-            .map(|send| send.checkpoint)
-            .fold(self.settled_through, u64::max)
-            + 1;
-        self.sends.resent_at.remove(txid);
-        if let Some(send) = self.sends.in_flight.remove(txid) {
-            self.sends.terminal.push(TerminalSend {
-                txid: send.txid,
-                subaddress: send.subaddress,
-                amount_piconero: send.amount_piconero,
-                recipient: send.recipient.clone(),
-                checkpoint,
-                is_failed,
-            });
-        }
-    }
-
-    /// A send abandoned for its budget can still land.
-    pub(crate) fn mark_landed_terminal_sends(&mut self) {
-        for send in &mut self.sends.terminal {
-            if send.is_failed && has_spend(&self.outputs, send.txid) {
-                send.is_failed = false;
-            }
-        }
     }
 
     /// An output spent [`REORG_WINDOW`] blocks deep can't be spent again.
@@ -970,10 +908,6 @@ impl ScanState {
     }
 }
 
-fn has_spend(outputs: &[OwnedOutput], txid: [u8; 32]) -> bool {
-    outputs.iter().any(|output| output.mined_spend().is_some_and(|spend| spend.txid == txid))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -987,65 +921,6 @@ mod tests {
 
     fn state() -> ScanState {
         ScanState::new(PUBLIC_SPEND, 100, (4, 4))
-    }
-
-    #[test]
-    fn terminal_checkpoints_are_distinct_and_acknowledged_only_by_a_committed_scan() {
-        let mut state = state();
-        for marker in [1, 2, 3] {
-            let mut send = in_flight([marker; 32], Vec::new());
-            send.subaddress = Subaddress::new(0, u32::from(marker));
-            state.sends_mut().track(send);
-        }
-        state.retire_failed(&[1; 32]);
-        let mut earlier = ScanState::new(PUBLIC_SPEND, 100, (4, 4));
-        earlier.settle_through(1);
-        state.retire_failed(&[2; 32]);
-        assert_eq!(
-            state.sends().terminal().iter().map(|send| send.checkpoint).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-        assert!(state.replace_scan(earlier));
-        assert_eq!(state.sends().terminal().len(), 1);
-        assert_eq!(state.sends().sent_from(&[2; 32]), Some(Subaddress::new(0, 2)));
-        assert_eq!(state.sends().in_flight_count(), 1);
-        state.reset_scan();
-        assert_eq!(state.sends().terminal().len(), 1);
-        assert_eq!(state.sends().in_flight_count(), 1);
-        state.retire_landed(&[3; 32]);
-        let mut reset = ScanState::new(PUBLIC_SPEND, 100, (4, 4));
-        reset.settle_through(3);
-        assert!(state.replace_scan(reset));
-        assert_eq!(
-            state.sends().terminal().len(),
-            1,
-            "a reset watermark alone cannot acknowledge a spend"
-        );
-        assert_eq!(state.sends().sent_from(&[3; 32]), Some(Subaddress::new(0, 3)));
-    }
-
-    #[test]
-    fn a_send_reported_failed_is_marked_landed_once_the_scan_sees_its_own_spend() {
-        let mut state = state();
-        let outputs = recorded_outputs();
-        let image = outputs[0].key_image();
-        for owned in outputs {
-            state.record_output(owned);
-        }
-        for marker in [1, 2] {
-            state.sends_mut().track(in_flight([marker; 32], vec![image]));
-            state.retire_failed(&[marker; 32]);
-        }
-        state.mark_landed_terminal_sends();
-        assert!(state.sends().terminal().iter().all(|send| send.is_failed), "nothing spent yet");
-
-        state.mark_spent(&image, [1; 32], 200);
-        state.mark_landed_terminal_sends();
-        assert_eq!(
-            state.sends().terminal().iter().map(|send| send.is_failed).collect::<Vec<_>>(),
-            vec![false, true],
-            "only the send whose own spend the scan saw landed"
-        );
     }
 
     #[test]

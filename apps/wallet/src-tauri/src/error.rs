@@ -92,10 +92,6 @@ impl IpcError {
     pub(crate) fn internal(message: &'static str) -> Self {
         Self::new(ErrorCode::Internal.into(), message)
     }
-
-    pub(crate) fn shutting_down() -> Self {
-        Self::internal("Jelly is shutting down.")
-    }
 }
 
 impl From<CoreError> for IpcError {

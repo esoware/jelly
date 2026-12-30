@@ -1,4 +1,4 @@
-use bitcoin::{OutPoint, Txid};
+use bitcoin::Txid;
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, DecimalError, EndpointLabel,
     FailureKind, FeeRate, KeyError, Rejection, TxId,
@@ -68,8 +68,6 @@ pub enum UtxoError {
         "Transaction {txid} waits on too many unconfirmed transactions for another to be relayed after it."
     )]
     AncestorLimit { txid: Txid },
-    #[error("Output {outpoint} is reserved by another transaction awaiting broadcast.")]
-    OutpointClaimed { outpoint: OutPoint },
     #[error("Jelly cannot spend this output type.")]
     UnspendableScript,
     #[error("the signing key belongs to a different address")]
@@ -211,7 +209,6 @@ impl UtxoError {
             | Self::NoChange { .. }
             | Self::ChangeSpent { .. }
             | Self::AncestorLimit { .. }
-            | Self::OutpointClaimed { .. }
             | Self::UnspendableScript
             | Self::WrongKey
             | Self::MissingPrevout { .. }
@@ -262,7 +259,6 @@ impl UtxoError {
             | Self::NoChange { .. }
             | Self::ChangeSpent { .. }
             | Self::AncestorLimit { .. }
-            | Self::OutpointClaimed { .. }
             | Self::UnspendableScript
             | Self::WrongKey
             | Self::MissingPrevout { .. }
@@ -332,7 +328,6 @@ impl UtxoError {
             | Self::NoChange { .. }
             | Self::ChangeSpent { .. }
             | Self::AncestorLimit { .. }
-            | Self::OutpointClaimed { .. }
             | Self::UnspendableScript
             | Self::ForeignChain { .. }
             | Self::NotWatched { .. }

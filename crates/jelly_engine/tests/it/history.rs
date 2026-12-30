@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use jelly_core::{
     Amount, AssetId, ChainId, TxDirection, TxId, TxRecord, TxRequest, WalletEvent,
     test_util::TxRequestBuilder,
@@ -95,6 +97,103 @@ async fn a_review_and_the_history_name_contacts_and_own_addresses() {
     assert_eq!(payee(&harness, to_own()).await, own_party(Some("Savings")));
     let stranger = "EQAIsixsrb93f9kDyplo_bK5OdgW5r0WCcIJZdGOUG1B282S";
     assert_eq!(payee(&harness, request(TON, from, stranger)).await, None);
+}
+
+#[tokio::test]
+async fn a_search_finds_a_contact_or_an_own_address_by_part_of_its_name() {
+    const TON: ChainId = ChainId::Ton;
+    let (harness, from) = wallet(TON).await;
+    let engine = &harness.engine;
+    let friend = format!("0:{}", "a1".repeat(32));
+    engine.add_contact(TON, &friend, None, "\u{c9}lise", None).await.unwrap();
+    let own = engine.add_address(TON, None, None).await.unwrap();
+    engine.set_address_label(own.id, Some(String::from("Savings"))).await.unwrap();
+    let stranger = format!("0:{}", "b2".repeat(32));
+    for (txid, to) in [("1", friend), ("2", own.address), ("3", stranger)] {
+        let (txid, amount) = (TxId::new(TON, txid), Amount::from_base_units(5));
+        let asset = AssetId::Native(TON);
+        let sent = TxRecord::builder(asset, from, txid, TxDirection::Outgoing, amount)
+            .counterparty(to)
+            .seen_at(1_700_000_000);
+        test_util::event_sink(engine).emit(WalletEvent::TxDetected(sent.build())).await;
+    }
+    test_util::settled(engine).await;
+    for (search, wanted) in [(" \u{e9}LIS", "1"), ("saving", "2")] {
+        for address_id in [None, Some(from)] {
+            let search = Some(search.to_owned());
+            let query = TxQuery { address_id, search, ..TxQuery::default() };
+            let rows = engine.list_txs(query).await.unwrap().rows;
+            let found: Vec<&str> = rows.iter().map(|row| row.txid.as_str()).collect();
+            assert_eq!(found, [wanted], "{address_id:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn bug_a_search_by_name_finds_only_the_payments_shown_under_that_name() {
+    const XRP: ChainId = ChainId::Xrp;
+    const EXCHANGE: &str = "rPEPPER7kfTD9w2To4CQk6UCfuHM9c6GDY";
+    const SHARED: &str = "0x000000000000000000000000000000000000dEaD";
+    let harness = harness().await;
+    harness.builder.install(&[XRP, ChainId::Ethereum, ChainId::Base]);
+    harness.seed_wallet("names").await;
+    let engine = &harness.engine;
+    let xrp = add_synced_address(&harness, XRP).await.id;
+    let ethereum = add_synced_address(&harness, ChainId::Ethereum).await.id;
+    let base = add_synced_address(&harness, ChainId::Base).await.id;
+
+    engine.add_contact(XRP, EXCHANGE, Some("1"), "Alice", None).await.unwrap();
+    engine.add_contact(XRP, EXCHANGE, None, "Exchange", None).await.unwrap();
+    engine.add_contact(ChainId::Ethereum, SHARED, None, "Alice", None).await.unwrap();
+    let mut own = Vec::new();
+    for chain in [ChainId::Ethereum, ChainId::Base] {
+        let added = engine.add_address(chain, None, None).await.unwrap();
+        engine.set_address_label(added.id, Some(String::from("Savings"))).await.unwrap();
+        own.push(added.address);
+    }
+    assert_eq!(own[0], own[1], "both networks share one address");
+    engine.add_contact(ChainId::Ethereum, &own[0], None, "Vault", None).await.unwrap();
+
+    let (sent, received) = (TxDirection::Outgoing, TxDirection::Incoming);
+    for (txid, chain, address_id, direction, party, reference) in [
+        ("tag 1", XRP, xrp, sent, EXCHANGE, "1"),
+        ("tag 2", XRP, xrp, sent, EXCHANGE, "2"),
+        ("no tag", XRP, xrp, sent, EXCHANGE, ""),
+        ("deposit", XRP, xrp, received, EXCHANGE, "1"),
+        ("ethereum", ChainId::Ethereum, ethereum, sent, SHARED, ""),
+        ("base", ChainId::Base, base, sent, SHARED, ""),
+        ("own ethereum", ChainId::Ethereum, ethereum, sent, &own[0], ""),
+        ("own base", ChainId::Base, base, sent, &own[1], ""),
+    ] {
+        let (asset, amount) = (AssetId::Native(chain), Amount::from_base_units(5));
+        let record =
+            TxRecord::builder(asset, address_id, TxId::new(chain, txid), direction, amount)
+                .counterparty(party)
+                .reference(reference)
+                .seen_at(1_700_000_000);
+        test_util::event_sink(engine).emit(WalletEvent::TxDetected(record.build())).await;
+    }
+    test_util::settled(engine).await;
+
+    let found = async |address_id: Option<i64>, search: &str| {
+        let query = TxQuery { address_id, search: Some(search.to_owned()), ..TxQuery::default() };
+        let rows = engine.list_txs(query).await.unwrap().rows;
+        rows.into_iter().map(|row| row.txid).collect::<BTreeSet<_>>()
+    };
+    for (search, wanted) in [
+        ("alice", &["tag 1", "ethereum"][..]),
+        ("exchange", &["tag 2", "no tag", "deposit"]),
+        ("vault", &["own ethereum"]),
+        ("savings", &["own base"]),
+    ] {
+        let wanted: BTreeSet<String> = wanted.iter().map(|&txid| txid.to_owned()).collect();
+        assert_eq!(found(None, search).await, wanted, "{search}");
+        let mut by_address = BTreeSet::new();
+        for address_id in [xrp, ethereum, base] {
+            by_address.extend(found(Some(address_id), search).await);
+        }
+        assert_eq!(by_address, wanted, "{search} by address");
+    }
 }
 
 #[tokio::test]

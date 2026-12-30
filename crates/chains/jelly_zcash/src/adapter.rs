@@ -1,17 +1,15 @@
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
     FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
-    TxId, TxPayload, TxRequest, UnsignedTx, WatchedAddress,
+    TxId, TxPayload, TxRequest, Undelivered, UnsignedTx, WatchedAddress,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
 
 use crate::client::ZcashClient;
-use crate::config::CHAIN;
 use crate::error::ZcashError;
 use crate::node::ZcashNode;
 use crate::payload::Payment;
@@ -29,8 +27,6 @@ pub struct ZcashAdapter {
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
     gate: Mutex<Progress>,
-    /// Txids an endpoint may have read this session. `states` forgets one once it settles.
-    submitted: RwLock<BTreeSet<String>>,
 }
 
 impl ZcashAdapter {
@@ -45,52 +41,11 @@ impl ZcashAdapter {
             clock,
             watch: RwLock::new(Arc::from([])),
             gate: Mutex::default(),
-            submitted: RwLock::default(),
         }
     }
 
     fn watch_set(&self) -> Arc<[Watched]> {
         Arc::clone(&self.watch.read())
-    }
-
-    /// Any error but [`ChainError::Unresolved`] means no endpoint read this attempt.
-    async fn submit(&self, tx: &SignedTx, can_have_landed: bool) -> Result<(), ChainError> {
-        self.states.ensure_readable()?;
-        let decoded = sign::decode(tx.raw.as_bytes())
-            .ok()
-            .filter(|decoded| tx.chain() == CHAIN && decoded.txid().to_string() == tx.txid.value())
-            .ok_or(ZcashError::Internal("a signed Zcash transaction does not match its txid"))?;
-        let payment = self.states.signed_payment(tx)?;
-        let checked = async {
-            if !sign::matches_payment(&decoded, &payment) {
-                return Err(ZcashError::Internal(
-                    "a signed Zcash transaction does not match its payment",
-                ));
-            }
-            let tip = self.client.signing_tip(self.clock.as_ref()).await?;
-            if tip.height >= payment.expiry_height || tip.branch != payment.branch() {
-                return Err(ZcashError::Expired);
-            }
-            self.states.mark_sent(&payment).await
-        };
-        if let Err(error) = checked.await {
-            // Nothing reached the network and the engine never resubmits a refused payment,
-            // so holding its coins would only block the next one.
-            self.states.release_unsent(&payment);
-            return Err(error.into());
-        }
-        let txid = tx.txid.value();
-        self.submitted.write().insert(txid.to_owned());
-        let raw_hex = hex::encode(tx.raw.as_bytes());
-        let Err(error) = self.client.broadcast(&raw_hex, txid).await else {
-            return Ok(());
-        };
-        // A pass sends a stored payment again, so one the user is told wasn't sent has to go.
-        if !can_have_landed && error.is_unsent() && self.states.withdraw(&payment).await.is_ok() {
-            self.submitted.write().remove(txid);
-            return Err(error.into());
-        }
-        Err(ChainError::unresolved(error))
     }
 
     async fn resolve(&self, request: &TxRequest) -> Result<Resolved, ZcashError> {
@@ -105,13 +60,17 @@ impl ChainAdapter for ZcashAdapter {
         let _guard = self.gate.lock().await;
         let resolved = watched::resolve(addresses)?;
         let address_ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
+        self.states.sends.ensure_readable()?;
         let current = self.watch_set();
         let admitted: Vec<i64> = resolved
             .iter()
             .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
-        self.states.load(&address_ids, &admitted).await?;
+        if !admitted.is_empty() {
+            self.states.sends.load(&admitted).await?;
+        }
+        self.states.sends.retain(&address_ids);
         *self.watch.write() = Arc::from(resolved);
         Ok(())
     }
@@ -160,30 +119,32 @@ impl ChainAdapter for ZcashAdapter {
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let _guard = self.gate.lock().await;
         let Resolved { payment, .. } = self.resolve(request).await?;
-        self.states.hold(&payment);
         let preview = preview::of(&payment);
         Ok(UnsignedTx { preview, payload: TxPayload::new(payment), replaces: None })
     }
 
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
-        self.states.ensure_readable()?;
+        self.states.sends.ensure_readable()?;
         let payment = Payment::of(tx)?;
         let signed = sign::sign(payment, &tx.preview, keys)?;
-        self.states.attach_signed(payment, &signed)?;
-        Ok(signed)
+        let address_ids = payment.sources.iter().map(|source| source.address_id).collect();
+        Ok(self.states.sends.track(address_ids, payment.clone(), signed))
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let _guard = self.gate.lock().await;
-        let txid = tx.txid.value();
-        let can_have_landed = self.submitted.read().contains(txid) || self.states.is_own_send(txid);
-        match self.submit(tx, can_have_landed).await {
-            Ok(()) => Ok(tx.txid.clone()),
-            Err(error) if can_have_landed && !matches!(error, ChainError::Unresolved(_)) => {
-                Err(ChainError::unresolved(error))
+        let attempt = async |payment: Payment| {
+            let absent = |error: ZcashError| Undelivered { error: error.into(), is_absent: true };
+            let tip = self.client.signing_tip(self.clock.as_ref()).await.map_err(absent)?;
+            if tip.height >= payment.expiry_height || tip.branch != payment.branch() {
+                return Err(absent(ZcashError::Expired));
             }
-            Err(error) => Err(error),
-        }
+            let raw_hex = hex::encode(tx.raw.as_bytes());
+            let delivered = self.client.broadcast(&raw_hex, tx.txid.value()).await;
+            delivered
+                .map_err(|error| Undelivered { is_absent: error.is_unsent(), error: error.into() })
+        };
+        self.states.sends.submit(tx, attempt).await
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
@@ -194,8 +155,8 @@ impl ChainAdapter for ZcashAdapter {
 #[async_trait]
 impl PendingTracker for ZcashAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        let _guard = self.gate.lock().await;
-        self.states.release_unsent(Payment::of(tx)?);
+        let payment = Payment::of(tx)?;
+        self.states.sends.release_unsent(|held| held.payment == *payment);
         Ok(())
     }
 }

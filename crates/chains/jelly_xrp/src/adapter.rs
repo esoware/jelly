@@ -116,7 +116,7 @@ impl ChainAdapter for XrpAdapter {
         let key = sole_key(keys)?;
         self.states.sends.ensure_readable()?;
         let (payment, signed) = sign::sign(tx, key)?;
-        self.states.sends.attach_signed(&payment, &signed)?;
+        self.states.sends.attach_signed(payment, &signed)?;
         Ok(signed)
     }
 
@@ -142,7 +142,7 @@ impl ChainAdapter for XrpAdapter {
 impl PendingTracker for XrpAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
         let payment = Payment::of(&tx.payload)?;
-        self.states.sends.release_unsent(|held| held.payment == payment);
+        self.states.sends.release_unsent(|held| held.payment == *payment);
         Ok(())
     }
 }

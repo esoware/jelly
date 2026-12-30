@@ -102,7 +102,6 @@
         "allow-get-data-dir",
         "allow-open-download-page",
         "allow-get-startup-status",
-        "allow-repair-proxy",
         "allow-get-system-route",
         "allow-get-window-backdrop",
         "allow-get-window-controls",

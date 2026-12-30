@@ -21,7 +21,7 @@ pub struct TxQuery {
     pub address_id: Option<i64>,
     pub txid: Option<String>,
     pub direction: Option<TxDirection>,
-    /// Any part of a txid or a counterparty's address.
+    /// Any part of a txid, or of a counterparty's address or name.
     pub search: Option<String>,
     pub cursor: Option<String>,
 }
@@ -93,6 +93,9 @@ impl WalletEngine {
             })
             .transpose()?;
         let wallet_id = session.wallet_id();
+        let parties = self.parties(wallet_id).await?;
+        let party_matches =
+            query.search.as_deref().map_or_default(|text| parties.matches(text.trim()));
         let search = query.search.map(|text| match query.chain {
             Some(chain) => self.inner.table.entry(chain).listed_spelling(text.trim()),
             None => text.trim().to_owned(),
@@ -106,6 +109,7 @@ impl WalletEngine {
                 txid: query.txid,
                 direction: query.direction,
                 search,
+                party_matches,
                 cursor,
             };
             let page = self.inner.store.list_txs(filter).await?;
@@ -120,6 +124,7 @@ impl WalletEngine {
                 txid: query.txid,
                 direction: query.direction,
                 search,
+                party_matches,
                 cursor,
             };
             let page = self.inner.store.list_tx_groups(filter).await?;
@@ -144,7 +149,6 @@ impl WalletEngine {
             .into_iter()
             .map(|entry| entry.into_entry(&tips))
             .collect::<Result<Vec<_>, _>>()?;
-        let parties = self.parties(wallet_id).await?;
         for row in &mut rows {
             let chain = row.asset.chain();
             let is_incoming = row.direction == TxDirection::Incoming;

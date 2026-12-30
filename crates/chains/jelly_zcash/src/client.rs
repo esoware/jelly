@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::take;
 use std::sync::Arc;
 
-use jelly_core::{Clock, is_too_young_to_lag};
+use jelly_core::{Clock, HeldSend, is_too_young_to_lag};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -397,6 +397,12 @@ impl ZcashClient {
         if rows.len() > MAX_UNSPENT_ROWS {
             return Err(ZcashError::Protocol);
         }
+        let held = states.sends.all();
+        let own: BTreeSet<&str> =
+            held.iter().filter_map(HeldSend::signed).map(|signed| signed.txid.value()).collect();
+        let inputs = held.iter().flat_map(|send| &send.payment.inputs);
+        let reserved: BTreeSet<(&str, u32)> =
+            inputs.map(|coin| (coin.txid.as_str(), coin.index)).collect();
         let mut points = BTreeSet::new();
         let mut listed = Vec::with_capacity(rows.len());
         let mut unconfirmed_zat = 0;
@@ -405,9 +411,9 @@ impl ZcashClient {
             if !points.insert((txid.clone(), index)) {
                 return Err(ZcashError::Protocol);
             }
-            if confirmations == 0 && !states.is_own_send(&txid) {
+            if confirmations == 0 && !own.contains(txid.as_str()) {
                 unconfirmed_zat = add(unconfirmed_zat, value_zat)?;
-            } else if value_zat > 0 && !states.is_reserved(&txid, index) {
+            } else if value_zat > 0 && !reserved.contains(&(txid.as_str(), index)) {
                 let address = address.to_owned();
                 listed.push((confirmations, Utxo { txid, index, value_zat, address }));
             }

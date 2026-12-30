@@ -429,8 +429,7 @@ impl ChainAdapter for MoneroAdapter {
                 return Ok(tx.txid.clone());
             }
             Ok(Delivery { reply: BroadcastReply::Refused(rejection), can_be_held_elsewhere }) => {
-                let is_absent = rejection.retry.proves_absent() && !can_be_held_elsewhere;
-                (MoneroError::Rejected(rejection), is_absent)
+                (MoneroError::Rejected(rejection), !can_be_held_elsewhere)
             }
             Err(error) => {
                 let is_unsent = error.is_unsent();
@@ -442,17 +441,13 @@ impl ChainAdapter for MoneroAdapter {
             return Err(ChainError::unresolved(error));
         }
         let writer = self.blobs.sends_writer().await;
-        let released = self.state.lock().sends_mut().forget(&txid);
-        if let Err(unwritten) = writer.write(&self.state).await {
+        if let Err(unwritten) = writer.change(&self.state, |sends| sends.forget(&txid)).await {
             tracing::warn!(
                 target: TARGET,
                 error = %unwritten,
                 "a refused monero transaction could not be released on disk"
             );
             // The next session would find it stored and send it again.
-            if let Some(send) = released {
-                self.state.lock().sends_mut().track(send);
-            }
             return Err(ChainError::unresolved(error));
         }
         Err(error.into())

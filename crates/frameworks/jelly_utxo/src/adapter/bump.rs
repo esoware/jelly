@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::slice::from_ref;
 
 use async_trait::async_trait;
 use bitcoin::{Script, Txid};
@@ -122,7 +121,7 @@ impl UtxoAdapter {
                 if !self.state.read().is_listed(&change.outpoint().txid)
                     && unsettled.spenders(&[change.outpoint()]).is_empty()
                 {
-                    coins.extend(self.claims.spendable(from_ref(change)));
+                    coins.push(change.clone());
                 }
                 0
             }
@@ -160,28 +159,18 @@ impl UtxoAdapter {
         let resolved = self.resolve_bump(txid, is_cancel).await?;
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
         let built = resolved.build(&self.params, rate)?;
-        let payload = &built.payload;
         let mut unsigned = self.unsigned(&built, &resolved.fee_context, resolved.evicted)?;
-        match resolved.bumping {
-            Bumping::Replace(ref replacing) => {
-                let owner = payload.unsigned_txid();
-                let sent = replacing.sent(&self.params);
-                let spends = sent.spends();
-                let rivals = &resolved.unsettled.conflicts(owner, &spends) - replacing.evicted();
-                unsigned.preview.warnings.extend(rivals.into_iter().map(conflict_warning));
-                // A pass that never sees the original can't settle it as replaced.
-                if !resolved.unsettled.contains(&sent.txid()) {
-                    let sources = replacing.sources().iter().map(|source| source.address_id);
-                    let signed = sent.signed();
-                    let adopted = self.sends.adopt(sources.collect(), sent, signed).await;
-                    adopted.map_err(UtxoError::Cursor)?;
-                }
-                self.claims.take_over(owner, &payload.outpoints(), &spends);
-                let spenders = resolved.unsettled.spenders(&spends);
-                self.claims.evict(owner, replacing.evicted() | &spenders);
-            }
-            Bumping::Child(_) => {
-                self.claims.claim(payload.unsigned_txid(), &payload.outpoints())?;
+        if let Bumping::Replace(ref replacing) = resolved.bumping {
+            let owner = built.payload.unsigned_txid();
+            let sent = replacing.sent(&self.params);
+            let rivals = &resolved.unsettled.conflicts(owner, &sent.spends()) - replacing.evicted();
+            unsigned.preview.warnings.extend(rivals.into_iter().map(conflict_warning));
+            // A pass that never sees the original can't settle it as replaced.
+            if !resolved.unsettled.contains(&sent.txid()) {
+                let sources = replacing.sources().iter().map(|source| source.address_id);
+                let signed = sent.signed();
+                let adopted = self.sends.adopt(sources.collect(), sent, signed).await;
+                adopted.map_err(UtxoError::Cursor)?;
             }
         }
         Ok(unsigned)

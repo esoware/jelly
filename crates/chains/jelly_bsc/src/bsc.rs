@@ -43,6 +43,7 @@ pub const PARAMS: EvmParams = EvmParams {
     min_priority_fee_wei: 50_000_000,
     max_priority_fee_wei: Some(50_000_000_000),
     max_tx_gas: Some(16_777_216),
+    new_slot_gas: 20_000,
     // Past finality, plus room for a public node lagging the one that reported the tip.
     confirmations_target: 15,
     balance_depth_blocks: None,

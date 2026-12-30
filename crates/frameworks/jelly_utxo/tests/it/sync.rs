@@ -24,7 +24,7 @@ use jelly_electrum::{
 use jelly_utxo::{
     UtxoParams,
     test_util::{
-        BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, UNKNOWN_TX, claimed, cursor_summary, signed_by,
+        BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, UNKNOWN_TX, cursor_summary, signed_by,
         test_key, tx_paying, tx_spending, tx_spending_each, units,
     },
 };
@@ -485,51 +485,6 @@ async fn a_server_on_a_chain_that_shares_litecoins_block_zero_is_refused_at_the_
         0,
         "the other chain's server was asked for the wallet's history"
     );
-}
-
-#[tokio::test]
-async fn a_pass_releases_the_claims_whose_coins_have_been_spent() {
-    for params in CHAINS {
-        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
-        harness
-            .adapter
-            .build_tx(&harness.request(wallet.theirs.address(), 50_000, "2"))
-            .await
-            .unwrap();
-        assert_eq!(claimed(&harness.adapter).len(), 1);
-
-        let spend = tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 100_000)]);
-        Ledger::new()
-            .known(&wallet.funding)
-            .confirmed(&wallet.payment, MINED_AT)
-            .confirmed(&spend, MINED_LATER)
-            .serve(&harness);
-
-        harness.sync().await.unwrap();
-        assert!(claimed(&harness.adapter).is_empty(), "the coin is gone, so the claim is too");
-    }
-}
-
-#[tokio::test]
-async fn a_built_transaction_keeps_its_claim_across_a_watch_set_replacement() {
-    for params in CHAINS {
-        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
-        let send = harness.request(wallet.theirs.address(), 50_000, "2");
-        harness.adapter.build_tx(&send).await.unwrap();
-        assert_eq!(claimed(&harness.adapter).len(), 1);
-
-        harness.watch(&[wallet.address()]).await.unwrap();
-        assert_eq!(claimed(&harness.adapter).len(), 1, "the same watch set, the same claim");
-        let error = harness
-            .adapter
-            .build_tx(&send)
-            .await
-            .expect_err("a coin committed to a pending transaction is not spendable twice");
-        assert!(
-            matches!(error, ChainError::InsufficientFunds { available, .. } if available == Amount::ZERO),
-            "{error}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -1191,7 +1146,6 @@ async fn a_coin_a_pending_send_spends_pays_only_what_no_other_coin_can() {
             payload(&unsigned).tx.input.iter().any(|txin| txin.previous_output == contested);
         assert_eq!(has_taken_it, should_take_it, "{amount}");
         assert_eq!(is_named(&unsigned, &txid), should_take_it, "{:?}", unsigned.preview.warnings);
-        restarted.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     }
     let everything =
         drain(&BITCOIN, wallet.theirs.address(), FeeSelection::Rate { rate: "2".to_owned() });
@@ -1736,9 +1690,6 @@ async fn a_mined_payment_a_reorg_took_back_is_pending_until_another_block_has_it
                 let send = harness.request(wallet.theirs.address(), 50_000, "2");
                 let built = harness.adapter.build_tx(&send).await;
                 assert_eq!(built.is_ok(), height.is_some(), "a stranger's payment has to confirm");
-                if let Ok(unsigned) = built {
-                    harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
-                }
             }
         }
     }
@@ -1997,7 +1948,6 @@ async fn bug_a_dropped_send_a_released_version_stored_ends_once_its_coin_is_spen
         let request = harness.request(wallet.theirs.address(), 50_000, "2");
         let unsigned = harness.adapter.build_tx(&request).await.unwrap();
         assert!(is_named(&unsigned, &txid), "{version}");
-        harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
 
         for (height, expected) in [(0, &[][..]), (TIP, &[TxOutcome::Replaced])] {
             Ledger::new()

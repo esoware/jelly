@@ -14,7 +14,7 @@ use crate::chains::Chains;
 use crate::config::EngineConfig;
 use crate::error::StartupError;
 use crate::events::Events;
-use crate::pending::PendingTxs;
+use crate::pending::PendingTx;
 use crate::pin::{self, PinCache};
 use crate::pump;
 use crate::session::{LockReason, SessionSlot};
@@ -78,9 +78,8 @@ pub(crate) struct Inner {
     pub(crate) data_dir: PathBuf,
     pub(crate) session: SessionSlot,
     pub(crate) chains: Chains,
-    pub(crate) pending: PendingTxs,
-    /// Serializes a send against adapter rebuilds and locks.
-    pub(crate) sends: Arc<Mutex<()>>,
+    /// Serializes a send against adapter rebuilds and locks, and holds the one under review.
+    pub(crate) sends: Arc<Mutex<Option<PendingTx>>>,
     pub(crate) events: Events,
     pub(crate) tasks: TaskTracker,
     pub(crate) cancel: CancellationToken,
@@ -139,8 +138,7 @@ impl WalletEngine {
             data_dir,
             session: SessionSlot::new(auto_lock),
             chains: Chains::default(),
-            pending: PendingTxs::default(),
-            sends: Arc::new(Mutex::new(())),
+            sends: Arc::new(Mutex::new(None)),
             events,
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),

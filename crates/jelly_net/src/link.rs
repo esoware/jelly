@@ -109,8 +109,8 @@ mod tests {
         let skipping = Matcher::builder().all("http://proxy.example").no("localhost").build();
         for route in [
             HttpRoute::Direct,
-            HttpRoute::System(Arc::new(Matcher::builder().build())),
-            HttpRoute::System(Arc::new(skipping)),
+            HttpRoute::System(Arc::new(Matcher::builder().build().into())),
+            HttpRoute::System(Arc::new(skipping.into())),
         ] {
             let client = HttpClient::routed(route).unwrap();
             tokio::select! {
@@ -128,7 +128,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let matcher =
             Matcher::builder().all(format!("http://us%40er:100%25%3Aoff@{address}")).build();
-        let client = HttpClient::routed(HttpRoute::System(Arc::new(matcher))).unwrap();
+        let client = HttpClient::routed(HttpRoute::System(Arc::new(matcher.into()))).unwrap();
         let link = PublicLink::parse("https://issuer.example/a.json").unwrap();
         let asked = async {
             let (stream, _) = listener.accept().await.unwrap();

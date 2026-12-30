@@ -30,7 +30,7 @@ pub enum StartupError {
         #[source]
         source: BoxedSource,
     },
-    #[error("The saved network settings cannot be used.")]
+    #[error("The proxy in the settings file cannot be used.")]
     NetworkSettings {
         #[source]
         source: BoxedSource,

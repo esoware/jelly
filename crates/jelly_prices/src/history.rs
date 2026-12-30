@@ -12,7 +12,7 @@ use crate::error::PriceError;
 use crate::fetch::Fetch;
 use crate::kraken::{self, RatePair};
 use crate::price::Price;
-use crate::schedule::{CLOCK_CHECK_INTERVAL, Schedule};
+use crate::schedule::Schedule;
 use crate::switch::{wait_until_disabled, wait_until_enabled};
 use crate::ticker::Ticker;
 
@@ -24,6 +24,9 @@ const HISTORY_SECS: i64 = 720 * DAY_SECS;
 /// Kraken closes a day by its own clock, so a local clock running a little fast would
 /// otherwise ask for a day that hasn't closed.
 const CLOSE_MARGIN: Duration = Duration::from_mins(1);
+/// A timer stands still while Linux or macOS is suspended, so the wait for another day rereads the
+/// clock this often.
+const CLOCK_CHECK_INTERVAL: Duration = Duration::from_mins(1);
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

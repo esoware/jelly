@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use jelly_chains::AdapterFactory;
 use jelly_core::{
-    AdapterBuilder, ChainError, ChainId, Clock, CoreError, EndpointHealthRecord, ErrorCode,
-    FiatCurrency, ProxySetting, SpkiPin, Transport,
+    ChainError, ChainId, Clock, CoreError, EndpointHealthRecord, ErrorCode, FiatCurrency,
+    ProxySetting, SpkiPin, Transport,
 };
 use jelly_engine::{
     DatabaseRebuilt, EngineConfig, EngineDeps, LockState, StartFailure, Started, StartupError,
@@ -32,18 +32,11 @@ pub struct ShellConfig {
     pub engine: EngineConfig,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ShellDeps {
     pub data_dir: PathBuf,
     pub clock: Arc<dyn Clock>,
     pub keystore: Arc<dyn MasterKeyStore>,
-}
-
-impl ShellDeps {
-    pub(crate) fn engine_deps(self, builder: Arc<dyn AdapterBuilder>) -> EngineDeps {
-        let Self { data_dir, clock, keystore } = self;
-        EngineDeps { data_dir, clock, keystore, builder, table: jelly_chains::chains() }
-    }
 }
 
 pub struct Services {
@@ -74,11 +67,11 @@ impl Services {
     /// The engine takes the factory, the network takes the engine's TLS pins, and only then
     /// can the factory take the network.
     pub async fn start(config: ShellConfig, deps: ShellDeps) -> Result<Arc<Self>, StartFailure> {
-        let clock = Arc::clone(&deps.clock);
+        let ShellDeps { data_dir, clock, keystore } = deps;
         let adapters = Arc::new(AdapterFactory::new());
+        let checked = Arc::clone(&keystore);
         // A platform credential store can block.
-        let keystore = Arc::clone(&deps.keystore);
-        spawn_blocking(move || keystore.check_available())
+        spawn_blocking(move || checked.check_available())
             .await
             .map_err(|source| StartupError::Failed {
                 context: "checking the credential store",
@@ -88,7 +81,13 @@ impl Services {
             .map_err(|error| StartFailure { error, rebuilt: None })?;
         let Started { engine, rebuilt } = WalletEngine::start(
             config.engine,
-            deps.engine_deps(Arc::<AdapterFactory>::clone(&adapters)),
+            EngineDeps {
+                data_dir,
+                clock: Arc::clone(&clock),
+                keystore,
+                builder: Arc::<AdapterFactory>::clone(&adapters),
+                table: jelly_chains::chains(),
+            },
         )
         .await?;
         if rebuilt.is_some() {
@@ -175,7 +174,7 @@ impl Services {
     }
 
     pub fn engine(&self) -> Result<WalletEngine, IpcError> {
-        self.engine.lock().clone().ok_or_else(IpcError::shutting_down)
+        self.engine.lock().clone().ok_or_else(|| IpcError::internal("Jelly is shutting down."))
     }
 
     #[cfg(feature = "test-util")]
@@ -206,8 +205,10 @@ impl Services {
     /// The price feed follows the route even while locked.
     pub async fn set_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), IpcError> {
         let _writing = self.proxy_write.lock().await;
-        let prepared =
-            self.network.prepare_proxy(proxy.clone()).map_err(|error| proxy_refused(&error))?;
+        let prepared = self.network.prepare_proxy(proxy.clone()).map_err(|error| {
+            tracing::warn!(target: TARGET, %error, "the outbound route was refused");
+            IpcError::invalid_input("That proxy address cannot be used.")
+        })?;
         self.engine()?.set_proxy(proxy).await?;
         self.network.apply_proxy(prepared);
         Ok(())
@@ -387,11 +388,6 @@ fn url_failure(error: NetError) -> IpcError {
 fn unreadable_registry(error: NetError) -> IpcError {
     tracing::error!(target: TARGET, %error, "the endpoint registry couldn't be read");
     IpcError::from(ChainError::from(error))
-}
-
-pub(crate) fn proxy_refused(error: &NetError) -> IpcError {
-    tracing::warn!(target: TARGET, %error, "the outbound route was refused");
-    IpcError::invalid_input("That proxy address cannot be used.")
 }
 
 #[cfg(test)]

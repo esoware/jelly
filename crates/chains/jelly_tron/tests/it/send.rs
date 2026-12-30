@@ -144,28 +144,24 @@ async fn a_token_transfer_with_no_trx_to_burn_is_refused() {
 }
 
 #[tokio::test]
-async fn a_token_transfer_needs_the_trx_its_padded_energy_burns_not_just_the_point_burn() {
-    let harness = ready(&funded(14_000_000)).await;
+async fn bug_a_token_transfer_needs_no_more_trx_than_it_burns() {
+    let harness = ready(&funded(13_026_599)).await;
     let error = harness
         .adapter
         .build_tx(&request(USDT_ASSET, RECIPIENT, 1_000_000))
         .await
-        .expect_err("enough for the measurement, not for the margin");
+        .expect_err("one sun short of the burn");
     let ChainError::InsufficientFunds { asset, needed, available } = error else {
-        panic!("a padded burn the balance cannot cover is an insufficient-funds refusal");
+        panic!("a burn the balance cannot cover is an insufficient-funds refusal");
     };
     assert_eq!(asset, TRX);
-    assert_eq!(needed, Amount::from_base_units(15_632_300));
-    assert_eq!(available, Amount::from_base_units(14_000_000));
+    assert_eq!(needed, Amount::from_base_units(13_026_600));
+    assert_eq!(available, Amount::from_base_units(13_026_599));
 
-    let harness = ready(&funded(15_632_300)).await;
+    let harness = ready(&funded(13_026_600)).await;
     let unsigned =
         harness.adapter.build_tx(&request(USDT_ASSET, RECIPIENT, 1_000_000)).await.unwrap();
-    assert_eq!(
-        unsigned.preview.fee,
-        Amount::from_base_units(13_026_600),
-        "the fee shown is still what the measurement burns"
-    );
+    assert_eq!(unsigned.preview.fee, Amount::from_base_units(13_026_600));
 }
 
 #[tokio::test]

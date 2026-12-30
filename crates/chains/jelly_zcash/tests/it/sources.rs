@@ -363,3 +363,40 @@ async fn bug_a_pooled_send_that_expires_unmined_is_reported_as_failed_under_ever
          tried to pay, because one left unknown keeps the whole send pending in Activity"
     );
 }
+
+#[tokio::test]
+async fn an_expired_pooled_send_is_reported_once_and_ends_when_a_pass_starts_at_its_second_source()
+{
+    for has_first_row in [true, false] {
+        let (node, adapter, second) = two_sources().await;
+        let request = pooled(&[1, SECOND_ID], 1_200_000);
+        let unsigned = adapter.build_tx(&request).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key(), second_key()]).unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+        if !has_first_row {
+            // As an earlier release left it when it stopped between the two sources.
+            let settled = CursorBytes::copied(br#"{"version":1,"pending":[]}"#);
+            let scope = CursorScope::Address(1);
+            node.cursors.reserve(scope, ReservationSlot::ZcashSends, settled).await.unwrap();
+        }
+        {
+            let mut state = node.state.lock();
+            state.height += 60;
+            state.address_history.insert(second.clone(), Vec::new());
+        }
+        let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
+        let second = WatchedAddressBuilder::new(SECOND_ID, CHAIN, &second).build();
+        adapter.set_watch_set(&[second, watched()]).await.unwrap();
+        let events = FakeEventSink::new();
+        for _ in 0..2 {
+            adapter.sync(Deadline::NEVER, &events).await.unwrap();
+        }
+        let mut ended = events.detected();
+        ended.retain(|record| record.txid == signed.txid);
+        let ended: Vec<(i64, TxOutcome)> =
+            ended.into_iter().map(|record| (record.address_id, record.outcome)).collect();
+        let expected = if has_first_row { vec![(1, TxOutcome::Failed)] } else { Vec::new() };
+        assert_eq!(ended, expected);
+        adapter.build_tx(&request).await.expect("its coins are free");
+    }
+}

@@ -6,187 +6,184 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
-	listWallets: (options?: InvokeOptions) => typedError<WalletRecord[], IpcError>(__TAURI_INVOKE("list_wallets", undefined, options)),
-	createSeedWallet: (name: string, color: WalletColor, password: string, words: PhraseLength, passphrase: PassphraseInput, options?: InvokeOptions) => typedError<CreatedWallet, IpcError>(__TAURI_INVOKE("create_seed_wallet", { name, color, password, words, passphrase }, options)),
+	listWallets: (options?: InvokeOptions) => __TAURI_INVOKE<WalletRecord[]>("list_wallets", undefined, options),
+	createSeedWallet: (name: string, color: WalletColor, password: string, words: PhraseLength, passphrase: PassphraseInput, options?: InvokeOptions) => __TAURI_INVOKE<CreatedWallet>("create_seed_wallet", { name, color, password, words, passphrase }, options),
 	/** Answers with the chain whose own wallets could have made the phrase too. */
-	importSeedWallet: (name: string, color: WalletColor, password: string, phrase: string, passphrase: PassphraseInput, options?: InvokeOptions) => typedError<ChainId | null, IpcError>(__TAURI_INVOKE("import_seed_wallet", { name, color, password, phrase, passphrase }, options)),
+	importSeedWallet: (name: string, color: WalletColor, password: string, phrase: string, passphrase: PassphraseInput, options?: InvokeOptions) => __TAURI_INVOKE<ChainId | null>("import_seed_wallet", { name, color, password, phrase, passphrase }, options),
 	/** Locks any wallet already open first, since the engine holds one session. */
-	unlockWallet: (walletId: number, password: string, passphrase: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("unlock_wallet", { walletId, password, passphrase }, options)),
-	lockWallet: (options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("lock_wallet", undefined, options)),
-	changePassword: (currentPassword: string, newPassword: string, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("change_password", { currentPassword, newPassword }, options)),
-	updateWallet: (walletId: number, name: string, color: WalletColor, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("update_wallet", { walletId, name, color }, options)),
+	unlockWallet: (walletId: number, password: string, passphrase: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("unlock_wallet", { walletId, password, passphrase }, options),
+	lockWallet: (options?: InvokeOptions) => __TAURI_INVOKE<null>("lock_wallet", undefined, options),
+	changePassword: (currentPassword: string, newPassword: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("change_password", { currentPassword, newPassword }, options),
+	updateWallet: (walletId: number, name: string, color: WalletColor, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_wallet", { walletId, name, color }, options),
 	/** `confirmation` is the wallet's own name. */
-	deleteWallet: (walletId: number, confirmation: string, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("delete_wallet", { walletId, confirmation }, options)),
+	deleteWallet: (walletId: number, confirmation: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_wallet", { walletId, confirmation }, options),
 	/** Only for a wallet whose vault file is missing or unreadable. `confirmation` is its own name. */
-	forgetWallet: (walletId: number, confirmation: string, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("forget_wallet", { walletId, confirmation }, options)),
+	forgetWallet: (walletId: number, confirmation: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("forget_wallet", { walletId, confirmation }, options),
 	/** Advisory only. Anything irreversible checks the real state itself. */
-	getLockState: (options?: InvokeOptions) => typedError<LockState, IpcError>(__TAURI_INVOKE("get_lock_state", undefined, options)),
+	getLockState: (options?: InvokeOptions) => __TAURI_INVOKE<LockState>("get_lock_state", undefined, options),
 	/**
 	 * Resets the auto-lock countdown. No other command does, so the frontend calls this on
 	 * user input.
 	 */
-	touchSession: (options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("touch_session", undefined, options)),
-	listAddresses: (chain: ChainId, options?: InvokeOptions) => typedError<AddressRecord[], IpcError>(__TAURI_INVOKE("list_addresses", { chain }, options)),
-	openAddressExplorer: (chain: ChainId, address: string, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("open_address_explorer", { chain, address }, options)),
+	touchSession: (options?: InvokeOptions) => __TAURI_INVOKE<null>("touch_session", undefined, options),
+	listAddresses: (chain: ChainId, options?: InvokeOptions) => __TAURI_INVOKE<AddressRecord[]>("list_addresses", { chain }, options),
+	openAddressExplorer: (chain: ChainId, address: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_address_explorer", { chain, address }, options),
 	/** Derives the lowest free index on the script's path, and answers with the new row's ID. */
-	addAddress: (chain: ChainId, script: ScriptKind | null, label: string | null, options?: InvokeOptions) => typedError<number, IpcError>(__TAURI_INVOKE("add_address", { chain, script, label }, options)),
-	addAddressAt: (chain: ChainId, path: DerivationPath, script: ScriptKind | null, label: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("add_address_at", { chain, path, script, label }, options)),
+	addAddress: (chain: ChainId, script: ScriptKind | null, label: string | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("add_address", { chain, script, label }, options),
+	addAddressAt: (chain: ChainId, path: DerivationPath, script: ScriptKind | null, label: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_address_at", { chain, path, script, label }, options),
 	/** The seed phrase can't restore the new key. */
-	createImportedAddress: (chain: ChainId, script: ScriptKind | null, label: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("create_imported_address", { chain, script, label }, options)),
+	createImportedAddress: (chain: ChainId, script: ScriptKind | null, label: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("create_imported_address", { chain, script, label }, options),
 	/** `key_password` is the keystore-v3 password. Every other format ignores it. */
-	importPrivateKey: (chain: ChainId, input: string, keyPassword: string | null, script: ScriptKind | null, label: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("import_private_key", { chain, input, keyPassword, script, label }, options)),
-	setAddressLabel: (addressId: number, label: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_address_label", { addressId, label }, options)),
+	importPrivateKey: (chain: ChainId, input: string, keyPassword: string | null, script: ScriptKind | null, label: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("import_private_key", { chain, input, keyPassword, script, label }, options),
+	setAddressLabel: (addressId: number, label: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_address_label", { addressId, label }, options),
 	/** Whether a payment from any of these addresses has not settled yet. */
-	hasPendingSends: (addressIds: number[], options?: InvokeOptions) => typedError<boolean, IpcError>(__TAURI_INVOKE("has_pending_sends", { addressIds }, options)),
+	hasPendingSends: (addressIds: number[], options?: InvokeOptions) => __TAURI_INVOKE<boolean>("has_pending_sends", { addressIds }, options),
 	/** Refused for the last address on a standalone key, which only `delete_key` removes. */
-	deleteAddress: (addressId: number, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("delete_address", { addressId }, options)),
-	deleteKey: (addressId: number, password: string, confirmation: string, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("delete_key", { addressId, password, confirmation }, options)),
-	readPaymentRequest: (chain: ChainId, value: string, options?: InvokeOptions) => typedError<PaymentRequest, IpcError>(__TAURI_INVOKE("read_payment_request", { chain, value }, options)),
+	deleteAddress: (addressId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_address", { addressId }, options),
+	deleteKey: (addressId: number, password: string, confirmation: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_key", { addressId, password, confirmation }, options),
+	readPaymentRequest: (chain: ChainId, value: string, options?: InvokeOptions) => __TAURI_INVOKE<PaymentRequest>("read_payment_request", { chain, value }, options),
 	/** The link that asks for `amount` of the coin, for a chain with `hasPaymentLinks`. */
-	writePaymentLink: (chain: ChainId, address: string, amount: Amount, options?: InvokeOptions) => typedError<string, IpcError>(__TAURI_INVOKE("write_payment_link", { chain, address, amount }, options)),
-	getXpub: (path: DerivationPath, options?: InvokeOptions) => typedError<string, IpcError>(__TAURI_INVOKE("get_xpub", { path }, options)),
-	getXpubForAddress: (addressId: number, options?: InvokeOptions) => typedError<string | null, IpcError>(__TAURI_INVOKE("get_xpub_for_address", { addressId }, options)),
+	writePaymentLink: (chain: ChainId, address: string, amount: Amount, options?: InvokeOptions) => __TAURI_INVOKE<string>("write_payment_link", { chain, address, amount }, options),
+	getXpub: (path: DerivationPath, options?: InvokeOptions) => __TAURI_INVOKE<string>("get_xpub", { path }, options),
+	getXpubForAddress: (addressId: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_xpub_for_address", { addressId }, options),
 	/** Sorted by chain, then address. */
-	listContacts: (options?: InvokeOptions) => typedError<ContactRecord[], IpcError>(__TAURI_INVOKE("list_contacts", undefined, options)),
+	listContacts: (options?: InvokeOptions) => __TAURI_INVOKE<ContactRecord[]>("list_contacts", undefined, options),
 	/** `reference` is the destination tag or comment that the contact needs. */
-	addContact: (chain: ChainId, address: string, reference: string | null, name: string, note: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("add_contact", { chain, address, reference, name, note }, options)),
+	addContact: (chain: ChainId, address: string, reference: string | null, name: string, note: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_contact", { chain, address, reference, name, note }, options),
 	/** The contact keeps its chain. */
-	updateContact: (contactId: number, address: string, reference: string | null, name: string, note: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("update_contact", { contactId, address, reference, name, note }, options)),
-	deleteContact: (contactId: number, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("delete_contact", { contactId }, options)),
-	listTokens: (options?: InvokeOptions) => typedError<WalletTokens, IpcError>(__TAURI_INVOKE("list_tokens", undefined, options)),
+	updateContact: (contactId: number, address: string, reference: string | null, name: string, note: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_contact", { contactId, address, reference, name, note }, options),
+	deleteContact: (contactId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_contact", { contactId }, options),
+	listTokens: (options?: InvokeOptions) => __TAURI_INVOKE<WalletTokens>("list_tokens", undefined, options),
 	/** `term` is a name, a ticker, or a contract. */
-	searchTokens: (chain: ChainId, term: string, options?: InvokeOptions) => typedError<TokenHit[], IpcError>(__TAURI_INVOKE("search_tokens", { chain, term }, options)),
+	searchTokens: (chain: ChainId, term: string, options?: InvokeOptions) => __TAURI_INVOKE<TokenHit[]>("search_tokens", { chain, term }, options),
 	/** Only for a token the last searches found. */
-	getTokenLogo: (chain: ChainId, contract: string, options?: InvokeOptions) => typedError<LogoRecord | null, IpcError>(__TAURI_INVOKE("get_token_logo", { chain, contract }, options)),
+	getTokenLogo: (chain: ChainId, contract: string, options?: InvokeOptions) => __TAURI_INVOKE<LogoRecord | null>("get_token_logo", { chain, contract }, options),
 	/** Reads the contract from the chain itself. `name` and `symbol` are what the search called it. */
-	inspectToken: (chain: ChainId, contract: string, name: string | null, symbol: string | null, options?: InvokeOptions) => typedError<TokenInspection, IpcError>(__TAURI_INVOKE("inspect_token", { chain, contract, name, symbol }, options)),
-	getTokenListing: (chain: ChainId, contract: string, options?: InvokeOptions) => typedError<TokenListing, IpcError>(__TAURI_INVOKE("get_token_listing", { chain, contract }, options)),
-	drawTokenLogo: (source: LogoSource, options?: InvokeOptions) => typedError<LogoRecord, IpcError>(__TAURI_INVOKE("draw_token_logo", { source }, options)),
+	inspectToken: (chain: ChainId, contract: string, name: string | null, symbol: string | null, options?: InvokeOptions) => __TAURI_INVOKE<TokenInspection>("inspect_token", { chain, contract, name, symbol }, options),
+	getTokenListing: (chain: ChainId, contract: string, options?: InvokeOptions) => __TAURI_INVOKE<TokenListing>("get_token_listing", { chain, contract }, options),
+	drawTokenLogo: (source: LogoSource, options?: InvokeOptions) => __TAURI_INVOKE<LogoRecord>("draw_token_logo", { source }, options),
 	/**
 	 * `logo` is the image of a [`LogoRecord`]. It's drawn again, since the webview could send
 	 * anything.
 	 */
-	addToken: (token: CustomToken, name: string, symbol: string, logo: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("add_token", { token, name, symbol, logo }, options)),
-	updateToken: (token: CustomToken, name: string, symbol: string, logo: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("update_token", { token, name, symbol, logo }, options)),
-	removeToken: (token: CustomToken, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("remove_token", { token }, options)),
-	setTokenHidden: (token: Token, isHidden: boolean, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_token_hidden", { token, isHidden }, options)),
+	addToken: (token: CustomToken, name: string, symbol: string, logo: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_token", { token, name, symbol, logo }, options),
+	updateToken: (token: CustomToken, name: string, symbol: string, logo: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_token", { token, name, symbol, logo }, options),
+	removeToken: (token: CustomToken, options?: InvokeOptions) => __TAURI_INVOKE<null>("remove_token", { token }, options),
+	setTokenHidden: (token: Token, isHidden: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_token_hidden", { token, isHidden }, options),
 	/**
 	 * Takes the wallet password even while the wallet is open. The frontend must protect the
 	 * window while it shows the phrase.
 	 */
-	exportSeedPhrase: (password: string, options?: InvokeOptions) => typedError<string, IpcError>(__TAURI_INVOKE("export_seed_phrase", { password }, options)),
-	exportSeedPassphrase: (password: string, options?: InvokeOptions) => typedError<string, IpcError>(__TAURI_INVOKE("export_seed_passphrase", { password }, options)),
-	exportSeedEntropyHex: (password: string, options?: InvokeOptions) => typedError<string, IpcError>(__TAURI_INVOKE("export_seed_entropy_hex", { password }, options)),
-	exportAccountSeed: (chain: ChainId, password: string, options?: InvokeOptions) => typedError<string, IpcError>(__TAURI_INVOKE("export_account_seed", { chain, password }, options)),
-	exportPrivateKey: (addressId: number, password: string, options?: InvokeOptions) => typedError<string, IpcError>(__TAURI_INVOKE("export_private_key", { addressId, password }, options)),
+	exportSeedPhrase: (password: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_seed_phrase", { password }, options),
+	exportSeedPassphrase: (password: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_seed_passphrase", { password }, options),
+	exportSeedEntropyHex: (password: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_seed_entropy_hex", { password }, options),
+	exportAccountSeed: (chain: ChainId, password: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_account_seed", { chain, password }, options),
+	exportPrivateKey: (addressId: number, password: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_private_key", { addressId, password }, options),
 	/** The component that shows the secret turns protection off on cleanup. */
-	setSecretScreen: (isProtected: boolean, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_secret_screen", { isProtected }, options)),
+	setSecretScreen: (isProtected: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_secret_screen", { isProtected }, options),
 	/** Builds nothing and reserves no funds. */
-	quoteFees: (request: TxRequest, options?: InvokeOptions) => typedError<FeeQuote, IpcError>(__TAURI_INVOKE("quote_fees", { request }, options)),
+	quoteFees: (request: TxRequest, options?: InvokeOptions) => __TAURI_INVOKE<FeeQuote>("quote_fees", { request }, options),
 	/** Builds a transaction. Its ID authorizes what the returned preview shows, once. */
-	prepareTx: (request: TxRequest, options?: InvokeOptions) => typedError<PreparedTx, IpcError>(__TAURI_INVOKE("prepare_tx", { request }, options)),
+	prepareTx: (request: TxRequest, options?: InvokeOptions) => __TAURI_INVOKE<PreparedTx>("prepare_tx", { request }, options),
 	/**
 	 * A wrong password or a signing failure leaves the authorization usable, and a failed broadcast
 	 * consumes it.
 	 */
-	submitTx: (pendingId: PendingTxId, password: string, options?: InvokeOptions) => typedError<TxId, IpcError>(__TAURI_INVOKE("submit_tx", { pendingId, password }, options)),
+	submitTx: (pendingId: PendingTxId, password: string, options?: InvokeOptions) => __TAURI_INVOKE<TxId>("submit_tx", { pendingId, password }, options),
 	/** Reserves no funds. A fee level is raised to the network's minimum for the change. */
-	quoteChange: (txid: TxId, change: PendingChange, fee: FeeSelection, options?: InvokeOptions) => typedError<FeeQuote, IpcError>(__TAURI_INVOKE("quote_change", { txid, change, fee }, options)),
+	quoteChange: (txid: TxId, change: PendingChange, fee: FeeSelection, options?: InvokeOptions) => __TAURI_INVOKE<FeeQuote>("quote_change", { txid, change, fee }, options),
 	/** Takes only the price from `fee`. Everything else comes from the original transaction. */
-	prepareChange: (txid: TxId, change: PendingChange, fee: FeeSelection, options?: InvokeOptions) => typedError<PreparedTx, IpcError>(__TAURI_INVOKE("prepare_change", { txid, change, fee }, options)),
+	prepareChange: (txid: TxId, change: PendingChange, fee: FeeSelection, options?: InvokeOptions) => __TAURI_INVOKE<PreparedTx>("prepare_change", { txid, change, fee }, options),
 	/** Releases whatever the adapter reserved. */
-	deletePendingTx: (pendingId: PendingTxId, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("delete_pending_tx", { pendingId }, options)),
+	deletePendingTx: (pendingId: PendingTxId, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_pending_tx", { pendingId }, options),
 	/** One keyset page. */
-	listTxs: (query: TxQuery, options?: InvokeOptions) => typedError<TxPage, IpcError>(__TAURI_INVOKE("list_txs", { query }, options)),
+	listTxs: (query: TxQuery, options?: InvokeOptions) => __TAURI_INVOKE<TxPage>("list_txs", { query }, options),
 	/**
 	 * Sends a payment again that no server has shown for a while. It stays pending whatever this
 	 * answers.
 	 */
-	resendTx: (txid: TxId, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("resend_tx", { txid }, options)),
-	openTxExplorer: (txid: TxId, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("open_tx_explorer", { txid }, options)),
-	listBalances: (options?: InvokeOptions) => typedError<BalanceRecord[], IpcError>(__TAURI_INVOKE("list_balances", undefined, options)),
-	listBalanceTotals: (options?: InvokeOptions) => typedError<AssetTotal[], IpcError>(__TAURI_INVOKE("list_balance_totals", undefined, options)),
+	resendTx: (txid: TxId, options?: InvokeOptions) => __TAURI_INVOKE<null>("resend_tx", { txid }, options),
+	openTxExplorer: (txid: TxId, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_tx_explorer", { txid }, options),
+	listBalances: (options?: InvokeOptions) => __TAURI_INVOKE<BalanceRecord[]>("list_balances", undefined, options),
+	listBalanceTotals: (options?: InvokeOptions) => __TAURI_INVOKE<AssetTotal[]>("list_balance_totals", undefined, options),
 	/** Empty while prices are off. */
-	listPrices: (options?: InvokeOptions) => typedError<PriceSnapshot, IpcError>(__TAURI_INVOKE("list_prices", undefined, options)),
+	listPrices: (options?: InvokeOptions) => __TAURI_INVOKE<PriceSnapshot>("list_prices", undefined, options),
 	/** Empty while prices are off. Each series is added as it loads. */
-	listPriceHistory: (options?: InvokeOptions) => typedError<PriceHistory, IpcError>(__TAURI_INVOKE("list_price_history", undefined, options)),
+	listPriceHistory: (options?: InvokeOptions) => __TAURI_INVOKE<PriceHistory>("list_price_history", undefined, options),
 	/** Fetched on first request and reused while fresh. Fails while prices are off. */
-	getPriceChart: (asset: AssetId, interval: CandleInterval, options?: InvokeOptions) => typedError<PriceChart, IpcError>(__TAURI_INVOKE("get_price_chart", { asset, interval }, options)),
+	getPriceChart: (asset: AssetId, interval: CandleInterval, options?: InvokeOptions) => __TAURI_INVOKE<PriceChart>("get_price_chart", { asset, interval }, options),
 	/**
 	 * Wakes sync loops instead of starting a pass, so passes can't overlap. Returns the chains
 	 * it woke.
 	 */
-	syncNow: (chain: ChainId | null, options?: InvokeOptions) => typedError<ChainId[], IpcError>(__TAURI_INVOKE("sync_now", { chain }, options)),
-	listEnabledChains: (options?: InvokeOptions) => typedError<ChainId[], IpcError>(__TAURI_INVOKE("list_enabled_chains", undefined, options)),
+	syncNow: (chain: ChainId | null, options?: InvokeOptions) => __TAURI_INVOKE<ChainId[]>("sync_now", { chain }, options),
+	listEnabledChains: (options?: InvokeOptions) => __TAURI_INVOKE<ChainId[]>("list_enabled_chains", undefined, options),
 	/**
 	 * The chains whose history isn't all read yet, with the blocks a scan has left where they are
 	 * known.
 	 */
-	listLoadingChains: (options?: InvokeOptions) => typedError<Partial<{ [key in ChainId]: number | null }>, IpcError>(__TAURI_INVOKE("list_loading_chains", undefined, options)),
+	listLoadingChains: (options?: InvokeOptions) => __TAURI_INVOKE<Partial<{ [key in ChainId]: number | null }>>("list_loading_chains", undefined, options),
 	/** The chains that keep failing to sync. */
-	listStaleChains: (options?: InvokeOptions) => typedError<StaleChain[], IpcError>(__TAURI_INVOKE("list_stale_chains", undefined, options)),
-	setChainEnabled: (chain: ChainId, isEnabled: boolean, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_chain_enabled", { chain, isEnabled }, options)),
+	listStaleChains: (options?: InvokeOptions) => __TAURI_INVOKE<StaleChain[]>("list_stale_chains", undefined, options),
+	setChainEnabled: (chain: ChainId, isEnabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_chain_enabled", { chain, isEnabled }, options),
 	/** `None` restores the shipped interval for the chain. */
-	setPollInterval: (chain: ChainId, pollSecs: number | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_poll_interval", { chain, pollSecs }, options)),
+	setPollInterval: (chain: ChainId, pollSecs: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_poll_interval", { chain, pollSecs }, options),
 	/** `None` starts the scan from block zero. */
-	setRestoreHeight: (chain: ChainId, height: number | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_restore_height", { chain, height }, options)),
+	setRestoreHeight: (chain: ChainId, height: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_restore_height", { chain, height }, options),
 	/** Stores a height some months before the date, since a block's time is only estimated. */
-	setRestoreDate: (chain: ChainId, firstUsedUnixSecs: number, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_restore_date", { chain, firstUsedUnixSecs }, options)),
+	setRestoreDate: (chain: ChainId, firstUsedUnixSecs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_restore_date", { chain, firstUsedUnixSecs }, options),
 	/** Adds what earlier reads missed and deletes nothing. */
-	readHistoryAgain: (chain: ChainId, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("read_history_again", { chain }, options)),
+	readHistoryAgain: (chain: ChainId, options?: InvokeOptions) => __TAURI_INVOKE<null>("read_history_again", { chain }, options),
 	/** Includes disabled endpoints, pinned first, then custom, then shipped. */
-	listEndpoints: (chain: ChainId, options?: InvokeOptions) => typedError<EndpointRecord[], IpcError>(__TAURI_INVOKE("list_endpoints", { chain }, options)),
+	listEndpoints: (chain: ChainId, options?: InvokeOptions) => __TAURI_INVOKE<EndpointRecord[]>("list_endpoints", { chain }, options),
 	/**
 	 * Re-enables a listed URL instead of adding it twice, and leaves its pin alone.
 	 * 
 	 * Plaintext outside loopback needs `should_allow_insecure`.
 	 */
-	addEndpoint: (chain: ChainId, url: string, shouldAllowInsecure: boolean, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("add_endpoint", { chain, url, shouldAllowInsecure }, options)),
+	addEndpoint: (chain: ChainId, url: string, shouldAllowInsecure: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_endpoint", { chain, url, shouldAllowInsecure }, options),
 	/** Removes a custom endpoint, or restores a shipped one's defaults. */
-	deleteEndpointOverride: (chain: ChainId, url: string, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("delete_endpoint_override", { chain, url }, options)),
-	setEndpointEnabled: (chain: ChainId, url: string, isEnabled: boolean, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_endpoint_enabled", { chain, url, isEnabled }, options)),
+	deleteEndpointOverride: (chain: ChainId, url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_endpoint_override", { chain, url }, options),
+	setEndpointEnabled: (chain: ChainId, url: string, isEnabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_endpoint_enabled", { chain, url, isEnabled }, options),
 	/** A pinned endpoint is listed first, and a read tries it first unless it failed a moment ago. */
-	setEndpointPinned: (chain: ChainId, url: string, isPinned: boolean, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_endpoint_pinned", { chain, url, isPinned }, options)),
+	setEndpointPinned: (chain: ChainId, url: string, isPinned: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_endpoint_pinned", { chain, url, isPinned }, options),
 	/** Checks which network the endpoint serves, or only that a REST service answers. */
-	probeEndpoint: (chain: ChainId, url: string, options?: InvokeOptions) => typedError<ProbeReport, IpcError>(__TAURI_INVOKE("probe_endpoint", { chain, url }, options)),
+	probeEndpoint: (chain: ChainId, url: string, options?: InvokeOptions) => __TAURI_INVOKE<ProbeReport>("probe_endpoint", { chain, url }, options),
 	/** Takes the key a [`ProbeReport::KeyChanged`] named, once the user confirmed it. */
-	trustEndpointKey: (chain: ChainId, url: string, spkiSha256: string, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("trust_endpoint_key", { chain, url, spkiSha256 }, options)),
-	getSettings: (options?: InvokeOptions) => typedError<AppSettings, IpcError>(__TAURI_INVOKE("get_settings", undefined, options)),
+	trustEndpointKey: (chain: ChainId, url: string, spkiSha256: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("trust_endpoint_key", { chain, url, spkiSha256 }, options),
+	getSettings: (options?: InvokeOptions) => __TAURI_INVOKE<AppSettings>("get_settings", undefined, options),
 	/** `None` removes the key. Only indexed EVM history uses it. */
-	setEtherscanApiKey: (key: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_etherscan_api_key", { key }, options)),
-	setTrongridApiKey: (key: string | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_trongrid_api_key", { key }, options)),
+	setEtherscanApiKey: (key: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_etherscan_api_key", { key }, options),
+	setTrongridApiKey: (key: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_trongrid_api_key", { key }, options),
 	/** Zero turns auto-lock off. The change applies to the open session too. */
-	setAutoLockMinutes: (minutes: number, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_auto_lock_minutes", { minutes }, options)),
+	setAutoLockMinutes: (minutes: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_auto_lock_minutes", { minutes }, options),
 	/** Also switches amount entry to fiat when on, and to units when off. */
-	setPriceFeedEnabled: (isEnabled: boolean, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_price_feed_enabled", { isEnabled }, options)),
-	setPriceChartEnabled: (isEnabled: boolean, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_price_chart_enabled", { isEnabled }, options)),
+	setPriceFeedEnabled: (isEnabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_price_feed_enabled", { isEnabled }, options),
+	setPriceChartEnabled: (isEnabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_price_chart_enabled", { isEnabled }, options),
 	/** Prices update at once from the rates already held. */
-	setFiatCurrency: (currency: FiatCurrency, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_fiat_currency", { currency }, options)),
-	setAmountEntry: (entry: AmountEntry, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_amount_entry", { entry }, options)),
+	setFiatCurrency: (currency: FiatCurrency, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_fiat_currency", { currency }, options),
+	setAmountEntry: (entry: AmountEntry, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_amount_entry", { entry }, options),
 	/**
 	 * Prices switch at once, even while locked. Chain connections follow after a debounced
 	 * adapter rebuild.
 	 */
-	setProxy: (proxy: ProxySetting | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_proxy", { proxy }, options)),
+	setProxy: (proxy: ProxySetting | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_proxy", { proxy }, options),
 	/** A window that can't blur behind itself stays solid whatever is saved. */
-	setBackdrop: (backdrop: BackdropSetting, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_backdrop", { backdrop }, options)),
-	setReducedMotionEnabled: (isEnabled: boolean, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_reduced_motion_enabled", { isEnabled }, options)),
+	setBackdrop: (backdrop: BackdropSetting, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_backdrop", { backdrop }, options),
+	setReducedMotionEnabled: (isEnabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_reduced_motion_enabled", { isEnabled }, options),
 	/** Shows a token in place of the native coin in its chain's balance panel. */
-	setShownAsset: (asset: AssetId, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("set_shown_asset", { asset }, options)),
-	getAppVersion: (options?: InvokeOptions) => typedError<string, IpcError>(__TAURI_INVOKE("get_app_version", undefined, options)),
-	getDataDir: (options?: InvokeOptions) => typedError<string, IpcError>(__TAURI_INVOKE("get_data_dir", undefined, options)),
-	openDownloadPage: (options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("open_download_page", undefined, options)),
+	setShownAsset: (asset: AssetId, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_shown_asset", { asset }, options),
+	getAppVersion: (options?: InvokeOptions) => __TAURI_INVOKE<string>("get_app_version", undefined, options),
+	getDataDir: (options?: InvokeOptions) => __TAURI_INVOKE<string>("get_data_dir", undefined, options),
+	openDownloadPage: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_download_page", undefined, options),
 	/** Answers at once, unlike the commands that wait for startup. */
-	getStartupStatus: (options?: InvokeOptions) => typedError<StartupStatus, IpcError>(__TAURI_INVOKE("get_startup_status", undefined, options)),
-	/** Takes effect once Jelly is reopened. */
-	repairProxy: (proxy: ProxySetting | null, options?: InvokeOptions) => typedError<null, IpcError>(__TAURI_INVOKE("repair_proxy", { proxy }, options)),
-	/** Answers during a proxy repair too. */
-	getSystemRoute: (options?: InvokeOptions) => typedError<SystemRoute, IpcError>(__TAURI_INVOKE("get_system_route", undefined, options)),
-	getWindowBackdrop: (options?: InvokeOptions) => typedError<WindowBackdrop, IpcError>(__TAURI_INVOKE("get_window_backdrop", undefined, options)),
-	getWindowControls: (options?: InvokeOptions) => typedError<WindowControls, IpcError>(__TAURI_INVOKE("get_window_controls", undefined, options)),
-	listChainMetadata: (options?: InvokeOptions) => typedError<ChainMeta[], IpcError>(__TAURI_INVOKE("list_chain_metadata", undefined, options)),
-	listCoinMetadata: (options?: InvokeOptions) => typedError<CoinMeta[], IpcError>(__TAURI_INVOKE("list_coin_metadata", undefined, options)),
-	listAssetMetadata: (options?: InvokeOptions) => typedError<AssetMeta[], IpcError>(__TAURI_INVOKE("list_asset_metadata", undefined, options)),
+	getStartupStatus: (options?: InvokeOptions) => __TAURI_INVOKE<StartupStatus>("get_startup_status", undefined, options),
+	getSystemRoute: (options?: InvokeOptions) => __TAURI_INVOKE<SystemRoute>("get_system_route", undefined, options),
+	getWindowBackdrop: (options?: InvokeOptions) => __TAURI_INVOKE<WindowBackdrop>("get_window_backdrop", undefined, options),
+	getWindowControls: (options?: InvokeOptions) => __TAURI_INVOKE<WindowControls>("get_window_controls", undefined, options),
+	listChainMetadata: (options?: InvokeOptions) => __TAURI_INVOKE<ChainMeta[]>("list_chain_metadata", undefined, options),
+	listCoinMetadata: (options?: InvokeOptions) => __TAURI_INVOKE<CoinMeta[]>("list_coin_metadata", undefined, options),
+	listAssetMetadata: (options?: InvokeOptions) => __TAURI_INVOKE<AssetMeta[]>("list_asset_metadata", undefined, options),
 };
 
 /** Events */
@@ -302,7 +299,7 @@ export type AssetTotal = {
 
 export type BackdropSetting = "blur" | "solid";
 
-export type BalanceChanged = null;
+export type BalanceChanged = ChainId;
 
 /**
  *  No write time, because each pass restates the balance and its age is the chain's sync
@@ -689,7 +686,7 @@ export type StaleChainsChanged = null;
 export type StartupChanged = StartupStatus;
 
 /**  `Failed` also reports `rebuilt`, since a start can replace the database and then fail. */
-export type StartupStatus = { kind: "starting" } | { kind: "ready"; rebuilt: DatabaseRebuilt | null } | { kind: "failed"; error: IpcError; canRepairProxy: boolean; rebuilt: DatabaseRebuilt | null };
+export type StartupStatus = { kind: "starting" } | { kind: "ready"; rebuilt: DatabaseRebuilt | null } | { kind: "failed"; error: IpcError; rebuilt: DatabaseRebuilt | null };
 
 /**  The system can name one proxy for TLS and another, or none, for plaintext. */
 export type SystemRoute = {
@@ -868,7 +865,7 @@ export type TxQuery = {
 	addressId: number | null,
 	txid: string | null,
 	direction: TxDirection | null,
-	/**  Any part of a txid or a counterparty's address. */
+	/**  Any part of a txid, or of a counterparty's address or name. */
 	search: string | null,
 	cursor: string | null,
 };
@@ -900,7 +897,8 @@ export type TxRequest = {
 	data: string | null,
 };
 
-export type TxUpdated = null;
+/**  `None` stands for every chain. */
+export type TxUpdated = ChainId | null;
 
 /**  `message` is shown verbatim, so it's copy. */
 export type TxWarning = {
@@ -949,15 +947,6 @@ export type WindowControls = "page" |
 "system";
 
 /* Tauri Specta runtime */
-async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {
-    try {
-        return { status: "ok", data: await result };
-    } catch (e) {
-        if (e instanceof Error) throw e;
-        return { status: "error", error: e as any };
-    }
-}
-
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;
 
 type EventEmitTo<T> = [T] extends [null] ? (target: __TAURI_EVENT.EventTarget | string) => Promise<void> : (target: __TAURI_EVENT.EventTarget | string, payload: T) => Promise<void>;

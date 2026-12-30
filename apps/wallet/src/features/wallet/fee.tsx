@@ -52,7 +52,7 @@ const QUOTE_DELAY_MS = 400
 export function useFeeQuote(
     target: QuoteTarget,
     fee: FeeSelection | null,
-    isEnabled = true,
+    isEnabled: boolean,
 ): FeeQuoteState {
     const options = txQueries.quote(target, fee)
     const hash = hashKey(options.queryKey)

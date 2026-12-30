@@ -67,10 +67,6 @@ impl PassOutcome {
         let is_complete = self.is_caught_up && !self.has_refused;
         ChainSyncProgress::at_tip(params.chain, u64::from(self.tip_height), is_complete)
     }
-
-    pub(crate) fn live_outpoints(&self) -> Vec<OutPoint> {
-        self.addresses.iter().flat_map(|address| address.coins.iter().map(Utxo::outpoint)).collect()
-    }
 }
 
 /// One server answers all of it, so the histories and the coins describe the same chain.

@@ -244,7 +244,7 @@ mod tests {
         let old_proxy = TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
         let address = old_proxy.local_addr().expect("a bound address");
         let stale = Matcher::builder().all(format!("http://{address}")).build();
-        let http = HttpClient::routed(HttpRoute::System(Arc::new(stale))).expect("a client");
+        let http = HttpClient::routed(HttpRoute::System(Arc::new(stale.into()))).expect("a client");
         let network = direct_network(&[]);
         let proxy = Some(ProxySetting::System);
         for is_rebuild in [false, true] {

@@ -8,6 +8,7 @@ import {
     toBaseUnits,
 } from "@/lib/amount.ts"
 import { assetKey } from "@/lib/chain.ts"
+import { SECONDS_PER_DAY } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 
 export const PRICE_DECIMALS = 12
@@ -140,11 +141,19 @@ function isQuoteStale(quote: Quote, judgedAtUnixSecs: number): boolean {
     return judgedAtUnixSecs - quote.asOfUnixSecs >= FRESH_SECONDS
 }
 
+function shownQuote(asset: AssetId, prices: Prices): Quote | null {
+    const quote = prices.quotes[assetKey(asset)]
+    if (quote === undefined || prices.judgedAtUnixSecs - quote.asOfUnixSecs > SECONDS_PER_DAY) {
+        return null
+    }
+    return quote
+}
+
 export function priceForAsset(asset: AssetId, prices: Prices): bigint | null {
-    return prices.quotes[assetKey(asset)]?.price ?? null
+    return shownQuote(asset, prices)?.price ?? null
 }
 
 export function isPriceStale(asset: AssetId, prices: Prices): boolean {
-    const quote = prices.quotes[assetKey(asset)]
-    return quote !== undefined && isQuoteStale(quote, prices.judgedAtUnixSecs)
+    const quote = shownQuote(asset, prices)
+    return quote !== null && isQuoteStale(quote, prices.judgedAtUnixSecs)
 }

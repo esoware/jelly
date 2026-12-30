@@ -149,7 +149,6 @@ pub(crate) async fn resolve(
         None => native_payment(client, &sender, request.amount, destination).await?,
         Some(token) => jetton_payment(inputs, &sender, request.amount, destination, token).await?,
     };
-    payment.validate()?;
     Ok((source_id, payment))
 }
 

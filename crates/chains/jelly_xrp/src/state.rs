@@ -60,7 +60,6 @@ impl BookedPayment for Payment {
         let Some(StoredSend { payment, hash, blob }) = wire.pending else {
             return Ok(Vec::new());
         };
-        payment.validate().map_err(|error| error.to_string())?;
         let raw = hex::decode(&blob).map_err(|error| error.to_string())?;
         if sign::txid(&raw) != hash {
             return Err(String::from("it does not match its hash"));

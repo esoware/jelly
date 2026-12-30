@@ -236,11 +236,13 @@ async fn token_transfer(
     );
     let cost = charge.of(&raw)?;
 
-    let padded_sun = cost.padded_burn_sun(&common.params)?;
-    if padded_sun > common.trx_balance_sun {
+    // Other callers may drain the deployer's energy first.
+    let unshared = Charge { energy: Some((energy, OriginShare::NONE)), ..charge };
+    let required_sun = unshared.of(&raw)?.burn_sun;
+    if required_sun > common.trx_balance_sun {
         return Err(TronError::InsufficientFunds {
             asset: TRX,
-            needed: Amount::from(padded_sun),
+            needed: Amount::from(required_sun),
             available: Amount::from(common.trx_balance_sun),
         });
     }

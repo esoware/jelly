@@ -1,10 +1,11 @@
 use hex::FromHex as _;
 use jelly_core::{Amount, AssetId, ChainId, TxCall, TxDetection, TxDirection, TxOutcome};
 use rusqlite::{Row, ToSql, params, params_from_iter};
+use serde_json::json;
 
 use crate::codec::{self, Column};
 use crate::error::StoreError;
-use crate::sql::{self, statements};
+use crate::sql::{self, json_array, statements};
 use crate::store::Reader;
 use crate::tx::{HEIGHT, TX};
 
@@ -64,6 +65,59 @@ macro_rules! group_direction {
     };
 }
 
+macro_rules! party_matches {
+    ($parameter:literal) => {
+        concat!(
+            "(SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3 FROM json_each(",
+            $parameter,
+            "))"
+        )
+    };
+}
+
+/// The reference of an incoming payment is for the wallet, so it names no sender.
+macro_rules! payee_reference {
+    ($row:literal) => {
+        concat!(
+            "CASE ",
+            $row,
+            ".direction WHEN 'incoming' THEN '' ELSE ifnull(",
+            $row,
+            ".reference, '') END"
+        )
+    };
+}
+
+macro_rules! is_party_match {
+    ($row:literal, $parameter:literal) => {
+        concat!(
+            "((",
+            $row,
+            ".chain, ",
+            $row,
+            ".counterparty, ",
+            payee_reference!($row),
+            ", 1) IN ",
+            party_matches!($parameter),
+            " OR (",
+            $row,
+            ".chain, ",
+            $row,
+            ".counterparty, '', 1) IN ",
+            party_matches!($parameter),
+            " AND (",
+            $row,
+            ".chain, ",
+            $row,
+            ".counterparty, ",
+            payee_reference!($row),
+            ", 0) NOT IN ",
+            party_matches!($parameter),
+            ")"
+        )
+    };
+}
+
 statements! {
     /// Filtering switched-off chains and hidden tokens here, before `LIMIT`, keeps their rows from
     /// taking a page's slots.
@@ -88,13 +142,16 @@ statements! {
             ") \
                AND (?6 IS NULL OR t.direction = ?6) \
                AND (?7 IS NULL OR instr(lower(t.txid), ?7) > 0 \
-                 OR instr(lower(t.counterparty), ?7) > 0) \
+                 OR instr(lower(t.counterparty), ?7) > 0 \
+                 OR ",
+            is_party_match!("t", "?8"),
+            ") \
                AND ",
             is_pending_send!(),
-            " = ?8 \
-               AND (t.sort_time, t.id) < (?9, ?10) \
+            " = ?9 \
+               AND (t.sort_time, t.id) < (?10, ?11) \
              ORDER BY t.sort_time DESC, t.id DESC \
-             LIMIT ?11",
+             LIMIT ?12",
         );
 
     /// The lead row is the earliest, so a group keeps its place as later rows arrive.
@@ -127,15 +184,18 @@ statements! {
                AND (?6 IS NULL OR instr(lower(t.txid), ?6) > 0 \
                  OR EXISTS (SELECT 1 FROM txs m INDEXED BY idx_txs_chain_txid \
                    WHERE m.chain = t.chain AND m.txid = t.txid AND m.wallet_id = t.wallet_id \
-                     AND m.asset = t.asset AND instr(lower(m.counterparty), ?6) > 0)) \
+                     AND m.asset = t.asset AND (instr(lower(m.counterparty), ?6) > 0 \
+                       OR ",
+            is_party_match!("m", "?7"),
+            "))) \
                AND EXISTS (SELECT 1 FROM txs p INDEXED BY idx_txs_chain_txid \
                  WHERE p.chain = t.chain AND p.txid = t.txid AND p.wallet_id = t.wallet_id \
                    AND p.asset = t.asset AND ",
             is_pending_send!(),
-            ") = ?7 \
-               AND (t.sort_time, t.id) < (?8, ?9) \
+            ") = ?8 \
+               AND (t.sort_time, t.id) < (?9, ?10) \
              ORDER BY t.sort_time DESC, t.id DESC \
-             LIMIT ?10",
+             LIMIT ?11",
         );
 
     MEMBERS =
@@ -181,6 +241,16 @@ pub struct TxRow {
     pub timestamp_unix_secs: Option<i64>,
 }
 
+/// Someone history can name as a counterparty, by address in its spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartyMatch {
+    pub chain: ChainId,
+    pub address: String,
+    /// An empty one stands for every reference that no other party at the address has.
+    pub reference: String,
+    pub is_match: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxFilter {
     pub wallet_id: i64,
@@ -194,6 +264,8 @@ pub struct TxFilter {
     pub direction: Option<TxDirection>,
     /// Any part of the txid or the counterparty, in either case.
     pub search: Option<String>,
+    /// Everyone with a name, held against `search`. A row matches by its counterparty's name too.
+    pub party_matches: Vec<PartyMatch>,
     pub cursor: Option<PageCursor>,
 }
 
@@ -207,6 +279,7 @@ impl TxFilter {
             txid: None,
             direction: None,
             search: None,
+            party_matches: Vec::new(),
             cursor: None,
         }
     }
@@ -223,6 +296,7 @@ pub struct TxGroupFilter {
     /// Matches the group's direction, not a row's.
     pub direction: Option<TxDirection>,
     pub search: Option<String>,
+    pub party_matches: Vec<PartyMatch>,
     pub cursor: Option<PageCursor>,
 }
 
@@ -320,10 +394,26 @@ fn map(row: &Row<'_>) -> Result<TxRow, StoreError> {
     })
 }
 
+fn encoded(matches: Vec<PartyMatch>) -> String {
+    json_array(matches.into_iter().map(|party| {
+        let PartyMatch { chain, address, reference, is_match } = party;
+        json!([chain.as_str(), address, reference, is_match])
+    }))
+}
+
 impl Reader<'_> {
     pub(crate) fn list_txs(&self, filter: TxFilter) -> Result<TxPage, StoreError> {
-        let TxFilter { wallet_id, chain, asset, address_id, txid, direction, search, cursor } =
-            filter;
+        let TxFilter {
+            wallet_id,
+            chain,
+            asset,
+            address_id,
+            txid,
+            direction,
+            search,
+            party_matches,
+            cursor,
+        } = filter;
         let filters = params![
             wallet_id,
             chain.map(ChainId::as_str),
@@ -332,6 +422,7 @@ impl Reader<'_> {
             txid,
             direction.map(TxDirection::as_str),
             search.map(|text| text.to_ascii_lowercase()),
+            encoded(party_matches),
         ];
         let (rows, next_cursor) = self.page(LIST, filters, cursor, map)?;
         Ok(TxPage { rows, next_cursor })
@@ -340,12 +431,21 @@ impl Reader<'_> {
     /// What a first page without a filter starts with.
     pub(crate) fn pending_sends(&self, wallet_id: i64) -> Result<Vec<TxRow>, StoreError> {
         let (any, start) = (None::<i64>, i64::MAX);
-        let filters = params![wallet_id, any, any, any, any, any, any, true, start, start, -1];
+        let filters = params![wallet_id, any, any, any, any, any, any, any, true, start, start, -1];
         sql::all(self.connection, LIST, filters, map)
     }
 
     pub(crate) fn list_tx_groups(&self, filter: TxGroupFilter) -> Result<TxGroupPage, StoreError> {
-        let TxGroupFilter { wallet_id, chain, asset, txid, direction, search, cursor } = filter;
+        let TxGroupFilter {
+            wallet_id,
+            chain,
+            asset,
+            txid,
+            direction,
+            search,
+            party_matches,
+            cursor,
+        } = filter;
         let filters = params![
             wallet_id,
             chain.map(ChainId::as_str),
@@ -353,6 +453,7 @@ impl Reader<'_> {
             txid,
             direction.map(TxDirection::as_str),
             search.map(|text| text.to_ascii_lowercase()),
+            encoded(party_matches),
         ];
         let (leads, next_cursor) = self.page(GROUP_LIST, filters, cursor, |row| {
             Ok(Lead {

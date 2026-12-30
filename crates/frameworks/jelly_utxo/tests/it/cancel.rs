@@ -6,7 +6,7 @@ use jelly_core::{
 use jelly_electrum::Method;
 use jelly_utxo::{
     UtxoParams,
-    test_util::{MINED_AT, claim_owner, signed_by, tx_paying, tx_spending_each, units},
+    test_util::{MINED_AT, signed_by, tx_paying, tx_spending_each, units},
 };
 
 use crate::common::{
@@ -117,11 +117,6 @@ impl Sent {
         let signed = self.harness.adapter.sign_tx(unsigned, &keys).expect("the wallet's key signs");
         decode(signed.raw.as_bytes())
     }
-
-    async fn discard(&self, unsigned: &UnsignedTx) {
-        let tracker = self.harness.adapter.pending_tracker().expect("the adapter tracks sends");
-        tracker.discard(unsigned).await.expect("nothing was sent");
-    }
 }
 
 fn refusal(outcome: Result<UnsignedTx, ChainError>) -> String {
@@ -146,7 +141,6 @@ async fn a_cancel_returns_every_coin_and_meets_the_nodes_rules() {
                 let quote = sent.quote(&fee).await.unwrap();
                 let unsigned = sent.build(&fee).await.unwrap();
                 let tx = sent.sign(&unsigned);
-                sent.discard(&unsigned).await;
                 assert_eq!(quote.fee, unsigned.preview.fee, "{context}");
                 let spent = |tx: &Transaction| -> Vec<OutPoint> {
                     tx.input.iter().map(|txin| txin.previous_output).collect()
@@ -305,19 +299,6 @@ async fn a_cancel_pays_for_the_later_payment_it_also_stops() {
         warnings.iter().any(|warning| warning.message.contains("also cancels a later")),
         "{warnings:?}"
     );
-}
-
-#[tokio::test]
-async fn a_cancel_holds_the_coins_of_the_payment_until_it_is_discarded() {
-    let sent = payment(&BITCOIN).await;
-    let unsigned = sent.build(&FeeSelection::NORMAL).await.unwrap();
-    let owner = payload(&unsigned).tx.compute_txid();
-    let spent = sent.original.input[0].previous_output;
-    assert_eq!(claim_owner(&sent.harness.adapter, spent), Some(owner));
-    sent.discard(&unsigned).await;
-    let request = sent.harness.request(sent.wallet.theirs.address(), 450_000, "4");
-    let error = sent.harness.adapter.build_tx(&request).await.unwrap_err();
-    assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
 }
 
 #[tokio::test]

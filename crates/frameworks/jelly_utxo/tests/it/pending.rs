@@ -1,35 +1,9 @@
 use jelly_core::{ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _};
-use jelly_utxo::test_util::claimed;
 
-use crate::common::{CHAINS, Setup, kind_of, payload, synced, watched};
+use crate::common::{CHAINS, Setup, kind_of, synced, watched};
 
 const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
-
-#[tokio::test]
-async fn a_build_claims_its_coins_and_a_discard_releases_them() {
-    for params in CHAINS {
-        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
-        let send = harness.request(wallet.theirs.address(), PAYMENT_SAT, "2");
-
-        let unsigned = harness.adapter.build_tx(&send).await.unwrap();
-        assert_eq!(claimed(&harness.adapter).len(), 1);
-        assert!(
-            harness.adapter.build_tx(&send).await.is_err(),
-            "a coin committed to a pending transaction is not spendable twice"
-        );
-
-        let tracker = harness.adapter.pending_tracker().expect("the adapter tracks pending sends");
-        tracker.discard(&unsigned).await.unwrap();
-        assert!(claimed(&harness.adapter).is_empty());
-        let again = harness.adapter.build_tx(&send).await.unwrap();
-        assert_eq!(
-            payload(&again),
-            payload(&unsigned),
-            "the same request builds the same transaction"
-        );
-    }
-}
 
 #[tokio::test]
 async fn an_unreadable_cursor_blocks_every_operation_and_is_never_overwritten() {

@@ -14,7 +14,6 @@ use jelly_electrum::{
 use jelly_keypair::{Secp256k1Key, parse_path, purpose_of, test_util::key_at};
 use serde::Deserialize;
 
-use crate::adapter::UtxoAdapter;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::{Auction, FeeMarket, UtxoParams};
@@ -450,14 +449,6 @@ pub fn decode_payload(tx: &UnsignedTx) -> DecodedPayload {
         pays_for: intent.pays_for,
         input_kinds: payload.inputs().iter().map(|input| input.script.kind().into()).collect(),
     }
-}
-
-pub fn claimed(adapter: &UtxoAdapter) -> Vec<OutPoint> {
-    adapter.claims().claimed()
-}
-
-pub fn claim_owner(adapter: &UtxoAdapter, outpoint: OutPoint) -> Option<Txid> {
-    adapter.claims().owner(outpoint)
 }
 
 pub fn spendable_kind(params: &UtxoParams, address: &str) -> Result<ScriptKind, UtxoError> {

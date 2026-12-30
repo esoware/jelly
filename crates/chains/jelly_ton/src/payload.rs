@@ -1,14 +1,9 @@
 use jelly_core::{Amount, AssetId, Clock, Token, UnsignedTx};
 use serde::{Deserialize, Serialize};
-use tonlib_core::types::TonAddress;
 
-use crate::address::TonDestination;
 use crate::config::CHAIN;
 use crate::error::TonError;
-use crate::wallet::{Version, ton_wallet};
-
-const INVALID_PAYMENT: TonError =
-    TonError::Invalid("The TON payment is not valid. Build it again.");
+use crate::wallet::Version;
 
 /// Stored in the `ton.sends` reservation, so the field names are a disk format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,38 +80,7 @@ impl Payment {
         Ok(())
     }
 
-    /// Another release can have sent a stored one, so no limit that can change is checked.
-    pub(crate) fn validate(&self) -> Result<(), TonError> {
-        let wallet = ton_wallet(&self.pubkey, self.version);
-        let from = TonDestination::parse(&self.from).map_err(|_| INVALID_PAYMENT)?;
-        let to = TonDestination::parse(&self.to).map_err(|_| INVALID_PAYMENT)?;
-        if wallet.address != from.address
-            || from.address == to.address
-            || self.fee_nanogram == 0
-            || self.valid_until == 0
-            || (self.is_deploy && self.seqno != 0)
-        {
-            return Err(INVALID_PAYMENT);
-        }
-        match self.transfer {
-            Transfer::Native { amount_nanogram, is_bounceable, .. } => {
-                if to.is_bounceable != Some(is_bounceable) || amount_nanogram == 0 {
-                    return Err(INVALID_PAYMENT);
-                }
-            }
-            Transfer::Jetton { token, ref wallet, amount, .. } => {
-                if token.chain() != CHAIN
-                    || amount.is_zero()
-                    || TonAddress::from_hex_str(wallet).is_err()
-                {
-                    return Err(INVALID_PAYMENT);
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, TonError> {
-        tx.payload.read().ok_or(INVALID_PAYMENT)
+        tx.payload.read().ok_or(TonError::Invalid("The TON payment is not valid. Build it again."))
     }
 }

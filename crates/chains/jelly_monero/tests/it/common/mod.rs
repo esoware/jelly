@@ -422,8 +422,8 @@ impl FakeNode {
         self.withheld_txids.lock().insert(txid);
     }
 
-    pub(crate) fn refuse_with(&self, refusal: Option<Rejection>) {
-        *self.refusal.lock() = refusal;
+    pub(crate) fn refuse_with(&self, refusal: Rejection) {
+        *self.refusal.lock() = Some(refusal);
     }
 
     pub(crate) fn ring_endpoints(&self) -> Vec<String> {

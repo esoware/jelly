@@ -222,7 +222,7 @@ async fn discarding_an_authorization_releases_its_reservation() {
 }
 
 #[tokio::test]
-async fn an_expired_authorization_is_refused_before_anything_evicts_it() {
+async fn an_expired_authorization_is_refused_and_released() {
     let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     harness.clock.advance(PAST_EXPIRY);
@@ -530,15 +530,11 @@ async fn a_page_token_this_build_did_not_issue_is_refused() {
 }
 
 #[tokio::test]
-async fn a_rebuild_evicts_the_authorizations_of_the_adapter_it_replaces() {
+async fn an_authorization_is_refused_after_its_adapter_is_rebuilt() {
     let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
 
     test_util::rebuild_adapters(&harness.engine).await.unwrap();
-    assert!(
-        test_util::list_pending_txs(&harness.engine).await.unwrap().is_empty(),
-        "an authorization outlived the adapter holding its reservation"
-    );
     let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{refused:?}");
     assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 0);

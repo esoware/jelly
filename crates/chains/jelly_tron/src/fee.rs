@@ -175,28 +175,6 @@ impl TxCost {
             .ok_or(TronError::Overflow { what: "a total fee" })?;
         Ok(Self { bandwidth, energy, is_activation, activation_fee_sun, burn_sun })
     }
-
-    /// The balance must hold this so only the fee limit can stop the call.
-    ///
-    /// Leaves out the deployer's share, since other callers may drain its energy first.
-    pub(crate) fn padded_burn_sun(&self, params: &ChainParams) -> Result<u64, TronError> {
-        let energy_sun = match self.energy {
-            None => 0,
-            Some(energy) => {
-                let padded = u64::try_from(with_margin(u128::from(energy.needed))?)
-                    .map_err(|_| TronError::Overflow { what: "a padded energy requirement" })?;
-                padded
-                    .saturating_sub(energy.available)
-                    .checked_mul(params.energy_price_sun)
-                    .ok_or(TronError::Overflow { what: "a padded energy fee" })?
-            }
-        };
-        self.bandwidth
-            .burn_sun
-            .checked_add(self.activation_fee_sun)
-            .and_then(|sun| sun.checked_add(energy_sun))
-            .ok_or(TronError::Overflow { what: "a padded total fee" })
-    }
 }
 
 /// Covers the full requirement, not just the shortfall.
@@ -208,17 +186,13 @@ pub(crate) fn suggested_fee_limit(
     energy_needed: u64,
     params: &ChainParams,
 ) -> Result<u64, TronError> {
-    let scaled = with_margin(u128::from(energy_needed) * u128::from(params.energy_price_sun))?;
+    let scaled = (u128::from(energy_needed) * u128::from(params.energy_price_sun))
+        .checked_mul(u128::from(100 + ENERGY_MARGIN_PERCENT))
+        .ok_or(TronError::Overflow { what: "an energy margin" })?
+        .div_ceil(100);
     let floored = scaled.max(u128::from(MIN_FEE_LIMIT_SUN));
     let capped = floored.min(u128::from(params.max_fee_limit_sun));
     Ok(u64::try_from(capped).expect("capped at a u64"))
-}
-
-fn with_margin(value: u128) -> Result<u128, TronError> {
-    value
-        .checked_mul(u128::from(100 + ENERGY_MARGIN_PERCENT))
-        .map(|scaled| scaled.div_ceil(100))
-        .ok_or(TronError::Overflow { what: "an energy margin" })
 }
 
 #[cfg(test)]
@@ -291,11 +265,6 @@ mod tests {
         let bandwidth = bandwidth_cost(345, &resources(0, 600, 0), &params).expect("a cost");
         let total = TxCost::new(bandwidth, Some(cost), false, &params).expect("a total");
         assert_eq!(total.burn_sun, 889_500);
-        assert_eq!(
-            total.padded_burn_sun(&params).expect("a padded burn"),
-            35_580 * 100,
-            "the padded burn can't count on the deployer's energy"
-        );
     }
 
     #[test]
@@ -313,29 +282,5 @@ mod tests {
             params.max_fee_limit_sun,
             "the protocol ceiling wins"
         );
-    }
-
-    #[test]
-    fn the_padded_burn_pays_for_the_margin_the_fee_limit_allows_beyond_the_staked_energy() {
-        let params = ChainParams::FALLBACK;
-        let bandwidth = bandwidth_cost(345, &resources(600, 0, 0), &params).expect("a cost");
-        let reading = EnergyReading { needed: 130_285, penalty: 100_635 };
-        let energy =
-            energy_cost(reading, OriginShare::NONE, &resources(0, 0, 19), &params).expect("a cost");
-        let total = TxCost::new(bandwidth, Some(energy), false, &params).expect("a total");
-        assert_eq!(total.burn_sun, 345_000 + 13_026_600, "the point burn");
-        assert_eq!(
-            total.padded_burn_sun(&params).expect("a padded burn"),
-            345_000 + (156_342 - 19) * 100,
-            "a fifth more energy than measured, less what the account holds"
-        );
-
-        let staked = energy_cost(reading, OriginShare::NONE, &resources(0, 0, 200_000), &params)
-            .expect("a cost");
-        let covered = TxCost::new(bandwidth, Some(staked), false, &params).expect("a total");
-        assert_eq!(covered.padded_burn_sun(&params).expect("a padded burn"), 345_000);
-
-        let plain = TxCost::new(bandwidth, None, false, &params).expect("a total");
-        assert_eq!(plain.padded_burn_sun(&params).expect("a padded burn"), plain.burn_sun);
     }
 }

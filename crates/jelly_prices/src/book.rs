@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use jelly_core::{AssetId, CustomToken, FiatCurrency, Token};
 use serde::Serialize;
@@ -7,8 +6,6 @@ use serde::Serialize;
 use crate::llama::TokenQuote;
 use crate::price::Price;
 use crate::quote::Quotes;
-
-pub(crate) const DISCARD_AFTER: Duration = Duration::from_hours(24);
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -76,17 +73,6 @@ impl PriceBook {
         PriceSnapshot { currency: self.currency, prices }
     }
 
-    pub(crate) fn until_expiry(&self, now_unix_secs: i64) -> Option<Duration> {
-        let oldest_unix_secs = self
-            .usd_prices
-            .values()
-            .chain(self.rates.values())
-            .map(|dated| dated.as_of_unix_secs)
-            .min()?;
-        let wait_secs = oldest_unix_secs - cutoff_unix_secs(now_unix_secs) + 1;
-        Some(Duration::from_secs(u64::try_from(wait_secs).unwrap_or(0)))
-    }
-
     pub(crate) fn clear(&mut self) -> bool {
         let is_held = !self.usd_prices.is_empty() || !self.rates.is_empty();
         self.usd_prices.clear();
@@ -118,9 +104,6 @@ impl PriceBook {
     pub(crate) fn apply_tokens(&mut self, quotes: &[TokenQuote], now_unix_secs: i64) -> Published {
         let mut published = Published::default();
         for &TokenQuote { token, price, as_of_unix_secs } in quotes {
-            if as_of_unix_secs < cutoff_unix_secs(now_unix_secs) {
-                continue;
-            }
             let usd = Dated { value: price, as_of_unix_secs: as_of_unix_secs.min(now_unix_secs) };
             published.tally(apply(&mut self.usd_prices, AssetId::Token(token.into()), usd));
         }
@@ -134,12 +117,6 @@ impl PriceBook {
             AssetId::Token(Token::Listed(_)) | AssetId::Native(_) => true,
         });
         self.usd_prices.len() != before
-    }
-
-    pub(crate) fn expire(&mut self, now_unix_secs: i64) -> usize {
-        let cutoff_unix_secs = cutoff_unix_secs(now_unix_secs);
-        retain_since(&mut self.usd_prices, cutoff_unix_secs)
-            + retain_since(&mut self.rates, cutoff_unix_secs)
     }
 }
 
@@ -211,14 +188,4 @@ fn apply<K: Ord>(entries: &mut BTreeMap<K, Dated>, key: K, dated: Dated) -> Appl
         Some(previous) if previous.value == dated.value => Applied::Refreshed,
         Some(_) | None => Applied::Moved,
     }
-}
-
-fn cutoff_unix_secs(now_unix_secs: i64) -> i64 {
-    now_unix_secs - i64::try_from(DISCARD_AFTER.as_secs()).expect("a day fits in an i64")
-}
-
-fn retain_since<K: Ord>(entries: &mut BTreeMap<K, Dated>, cutoff_unix_secs: i64) -> usize {
-    let before = entries.len();
-    entries.retain(|_, dated| dated.as_of_unix_secs >= cutoff_unix_secs);
-    before - entries.len()
 }

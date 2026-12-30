@@ -357,17 +357,17 @@ impl WalletEngine {
             session.cancel.cancel();
             self.inner.session.publish(LockState::Locked { reason });
         }
-        let sending = Arc::clone(&self.inner.sends).lock_owned().await;
+        let mut review = Arc::clone(&self.inner.sends).lock_owned().await;
         let Some(session) = self.inner.session.current.write().take() else {
             return;
         };
         session.tasks.close();
         let inner = Arc::clone(&self.inner);
         let retiring = self.inner.tasks.spawn(async move {
-            let _sending = sending;
             session.tasks.wait().await;
             inner.chains.retire();
-            inner.pending.clear();
+            // Nothing to release, since the adapters that held its reservations are gone.
+            *review = None;
             let wallet_id = session.wallet_id();
             drop(session);
             tracing::info!(

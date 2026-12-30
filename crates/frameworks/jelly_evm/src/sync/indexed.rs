@@ -41,8 +41,8 @@ pub(super) struct Indexing {
     /// What earlier reads emitted, which a read skips when it finds the same record again.
     ///
     /// It holds only while the stored cursor still ends where the read that filled it left it.
-    /// The engine refuses or forgets a cursor when it drops the records before it, and those
-    /// records must be emitted again.
+    /// The engine refuses a cursor when it drops the records before it, and those records must be
+    /// emitted again.
     emitted: HashSet<TxRecord>,
     emitted_to: Option<u64>,
     /// A mined transaction's receipt never changes, so each is read once.

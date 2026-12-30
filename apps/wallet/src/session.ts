@@ -198,9 +198,10 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
         }, INVALIDATE_DEBOUNCE_MS)
     }
 
-    subscribe(events.balanceChanged, () => {
+    subscribe(events.balanceChanged, (chain) => {
         scheduleInvalidation(moneyKeys.root)
         scheduleInvalidation(addressKeys.root)
+        scheduleInvalidation([...txKeys.quotes, chain])
     })
 
     subscribe(events.txDetected, (detected) => {
@@ -210,9 +211,10 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
         void announceIncoming(client, detected)
     })
 
-    subscribe(events.txUpdated, () => {
+    subscribe(events.txUpdated, (chain) => {
         scheduleInvalidation(txKeys.root)
         scheduleInvalidation(moneyKeys.root)
+        scheduleInvalidation(chain === null ? txKeys.quotes : [...txKeys.quotes, chain])
     })
 
     subscribe(events.txConfirmed, () => {

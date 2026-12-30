@@ -11,9 +11,7 @@ use jelly_core::{
     UnseenTx, UnsignedTx, test_util::balance_updates,
 };
 use jelly_electrum::{Method, test_util::Answer};
-use jelly_utxo::test_util::{
-    BLOCK_UNIX_SECONDS, MINED_AT, TIP, claimed, tx_paying, tx_spending, units,
-};
+use jelly_utxo::test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, tx_paying, tx_spending, units};
 use tokio::join;
 use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
@@ -80,7 +78,6 @@ async fn bug_a_payment_no_server_lists_is_followed_through_a_restart_and_can_be_
                 "{}: it spends the coin of a payment that may go through: {warnings:?}",
                 params.chain
             );
-            harness.adapter.pending_tracker().unwrap().discard(&next).await.unwrap();
         }
         let records = harness.events.detected();
         let [record] = records.as_slice() else { panic!("{records:?}") };
@@ -120,7 +117,6 @@ async fn a_refused_payment_is_not_kept_and_gives_its_coin_back() {
     assert!(matches!(sent, Err(ChainError::Rejected(_))), "{sent:?}");
     assert!(!is_kept(&harness).await);
     harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
-    assert_eq!(claimed(&harness.adapter), []);
     assert_eq!(build(&harness, &wallet, PAYMENT_SAT).await.preview.warnings, []);
 }
 
@@ -143,7 +139,6 @@ async fn bug_a_payment_that_may_never_have_left_does_not_lock_its_coin() {
                 assert_eq!(is_same_coin, coins.len() == 1, "{}", params.chain);
                 let has_warned = has_warned_of(&next, &signed.txid);
                 assert_eq!(has_warned, is_same_coin, "{:?}", next.preview.warnings);
-                harness.adapter.pending_tracker().unwrap().discard(&next).await.unwrap();
             }
         }
     }
@@ -246,8 +241,6 @@ async fn bug_a_payment_sent_before_a_restart_is_still_known_after_it() {
                     params.chain,
                     next.preview.warnings
                 );
-                let tracker = restarted.adapter.pending_tracker().unwrap();
-                tracker.discard(&next).await.unwrap();
             }
         }
     }

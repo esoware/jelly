@@ -1,6 +1,7 @@
 import { infiniteQueryOptions, queryOptions, skipToken } from "@tanstack/react-query"
 
 import type {
+    ChainId,
     FeeSelection,
     PendingChange,
     TxId,
@@ -9,6 +10,7 @@ import type {
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
+import { assetChain } from "@/lib/chain.ts"
 
 const QUOTE_STALE_MS = 20_000
 const QUOTE_GC_MS = 60_000
@@ -31,6 +33,17 @@ export function txPageQuery(filters: TxPageFilters): TxQuery {
 export type QuoteTarget =
     | { kind: "send"; request: TxRequest | null }
     | { kind: "change"; txid: TxId; change: PendingChange }
+
+function quoteChain(target: QuoteTarget): ChainId | null {
+    switch (target.kind) {
+        case "change": {
+            return target.txid.chain
+        }
+        case "send": {
+            return target.request === null ? null : assetChain(target.request.asset)
+        }
+    }
+}
 
 function quoteFn(target: QuoteTarget, fee: FeeSelection | null) {
     if (fee === null) {
@@ -76,7 +89,7 @@ export const txQueries = {
 
     quote: (target: QuoteTarget, fee: FeeSelection | null) =>
         queryOptions({
-            queryKey: [...txKeys.quotes, target, fee] as const,
+            queryKey: [...txKeys.quotes, quoteChain(target), target, fee] as const,
             queryFn: quoteFn(target, fee),
             retry: false,
             staleTime: QUOTE_STALE_MS,

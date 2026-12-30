@@ -81,27 +81,22 @@ fn start_services(app: &App) -> Result<(), AppError> {
 
     let deps =
         ShellDeps { data_dir, clock: Arc::new(SystemClock), keystore: Arc::new(KeyringStore) };
-    app.manage(AppState::new(deps.clone()));
-    let state = app.state::<AppState>();
+    app.manage(AppState::new(deps.data_dir.clone()));
     let handle = app.handle().clone();
-    let pump = event::startup_pump(handle.clone(), state.phases());
 
-    // The pump ends once `finish` publishes a success. After a failure `stop_startup` cancels it.
-    state.spawn_startup(async move {
-        let start = async {
-            let outcome = Services::start(ShellConfig::default(), deps).await;
-            if let Ok(services) = &outcome
-                && let Ok(engine) = services.engine()
-            {
-                window::apply_backdrop(&handle, engine.app_settings().await.backdrop);
-            }
-            let state = handle.state::<AppState>();
-            state.finish(outcome);
-            if let Some(services) = state.services_now() {
-                event::spawn_pumps(&handle, &services);
-            }
-        };
-        tokio::join!(pump, start);
+    app.state::<AppState>().spawn_startup(async move {
+        let outcome = Services::start(ShellConfig::default(), deps).await;
+        if let Ok(services) = &outcome
+            && let Ok(engine) = services.engine()
+        {
+            window::apply_backdrop(&handle, engine.app_settings().await.backdrop);
+        }
+        let state = handle.state::<AppState>();
+        state.finish(outcome);
+        event::emit_startup(&handle, state.status());
+        if let Some(services) = state.services_now() {
+            event::spawn_pumps(&handle, &services);
+        }
     });
     Ok(())
 }

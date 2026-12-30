@@ -11,6 +11,7 @@ import { FeeSection, useFeeQuote } from "@/features/wallet/fee.tsx"
 import { ReviewStep } from "@/features/wallet/send-review.tsx"
 import { useSend } from "@/features/wallet/send-state.ts"
 import type {
+    AddressRecord,
     Amount,
     ChainId,
     FeeSelection,
@@ -268,16 +269,17 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
     const fiat = useTxFiat(row)
     const ownAddresses = useQuery(addressQueries.list(chain))
     const ownRows = ownAddresses.data ?? []
-    function addressesOf(ids: readonly number[]): string[] {
-        return ids.flatMap((id) =>
-            ownRows.filter((entry) => entry.id === id).map((entry) => entry.address),
-        )
+    function rowsOf(ids: readonly number[]): AddressRecord[] {
+        return ids.flatMap((id) => ownRows.filter((entry) => entry.id === id))
     }
     const counterparties = row.counterparty === null ? [] : [row.counterparty]
     const name = partyName(row.party)
-    const [fromName, toName] = row.direction === "incoming" ? [name, null] : [null, name]
-    const senders = addressesOf(row.senderIds)
-    const receivers = addressesOf(row.receiverIds)
+    const receiverRows = rowsOf(row.receiverIds)
+    const receiverLabels = receiverRows.flatMap((entry) => entry.label ?? [])
+    const [fromName, toName] =
+        row.direction === "incoming" ? [name, receiverLabels.join(", ")] : [null, name]
+    const senders = rowsOf(row.senderIds).map((entry) => entry.address)
+    const receivers = receiverRows.map((entry) => entry.address)
     const fromAddresses = row.direction === "incoming" ? counterparties : senders
     let toAddresses = counterparties
     if (row.direction === "incoming" || (row.direction === "self" && receivers.length > 0)) {
@@ -549,8 +551,6 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
     const [fee, setFee] = useState<FeeSelection>(NORMAL_FEE)
     const txid: TxId = { chain, value: row.txid }
     const quoteTarget: QuoteTarget = { kind: "change", txid, change: replacement ?? "speed_up" }
-    const feeQuote = useFeeQuote(quoteTarget, replacement === null ? null : fee)
-
     const flow = useSend<ReplacementIntent>({
         prepare: (intent) => ipc.prepareChange(intent.txid, intent.replacement, intent.fee),
         prepareErrorTitle:
@@ -559,6 +559,8 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
                 : "Could not build the replacement",
         onSubmitted: onClose,
     })
+    const quotedFee = replacement === null ? null : fee
+    const feeQuote = useFeeQuote(quoteTarget, quotedFee, !flow.isReviewing)
 
     function begin(next: PendingChange): void {
         setFee(NORMAL_FEE)

@@ -198,10 +198,6 @@ const TRANSFER_GAS: u64 = 21_000;
 /// The estimate reflects state now, not at inclusion.
 const GAS_PADDING_PCT: u64 = 20;
 
-/// What an ERC-20 transfer costs more once the recipient's balance has emptied. This is EIP-8037's
-/// price, which Ethereum charges from 26 January 2027 on. It is 20,000 elsewhere.
-const NEW_SLOT_GAS: u64 = 97_920;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GasLimit {
     limit: u64,
@@ -232,7 +228,7 @@ impl GasLimit {
     ) -> Result<Self, EvmError> {
         let gas = Self::new(estimate, GasSource::Estimated, params)?;
         let padding_pct = if estimate == TRANSFER_GAS { 0 } else { GAS_PADDING_PCT };
-        let new_slot = if is_token_transfer { NEW_SLOT_GAS } else { 0 };
+        let new_slot = if is_token_transfer { params.new_slot_gas } else { 0 };
         let padding = (estimate.saturating_mul(padding_pct) / 100).max(new_slot);
         let padded = estimate.saturating_add(padding);
         Ok(Self { limit: params.max_tx_gas.map_or(padded, |cap_gas| padded.min(cap_gas)), ..gas })

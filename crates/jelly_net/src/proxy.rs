@@ -32,6 +32,9 @@ const NO_SUCH_PROXY: &str = "http://proxy.invalid";
 /// A new Tor circuit can take longer than a direct connection.
 pub(crate) const PROXIED_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(windows)]
+const WINDOWS_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
 const MAX_CONNECT_HEAD_BYTES: usize = 8 * 1024;
 
 /// The Connection Attempt Delay of RFC 8305, section 5.
@@ -57,12 +60,12 @@ pub struct SystemRoute {
 
 impl SystemRoute {
     pub fn read() -> Self {
-        Self::of(&system_matcher())
+        Self::of(&SystemProxy::read())
     }
 
-    fn of(matcher: &Matcher) -> Self {
+    fn of(system: &SystemProxy) -> Self {
         let no_such_proxy = Url::parse(NO_SUCH_PROXY).expect("a url");
-        let kind = |target: &str| match intercepted(matcher, &Url::parse(target).expect("a url")) {
+        let kind = |target: &str| match intercepted(system, &Url::parse(target).expect("a url")) {
             None => RouteKind::Direct,
             Some(proxy) if proxy == no_such_proxy => RouteKind::Unreadable,
             Some(_) => RouteKind::Proxy,
@@ -71,36 +74,79 @@ impl SystemRoute {
     }
 }
 
-/// `from_system` takes a proxy it can't read for no proxy at all. Here it leads nowhere instead.
-fn system_matcher() -> Matcher {
-    let matcher = Matcher::from_system();
-    let SystemRoute { tls, plaintext } = SystemRoute::of(&matcher);
-    let has_direct = tls == RouteKind::Direct || plaintext == RouteKind::Direct;
-    let has_unread_variable =
-        ["ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
-            .into_iter()
-            .any(|name| env::var(name).is_ok_and(|address| is_unread(&address)));
-    if has_direct && (has_unread_variable || has_unread_setting()) {
-        return Matcher::builder().all(NO_SUCH_PROXY).build();
+pub(crate) struct SystemProxy {
+    matcher: Matcher,
+    windows_proxy: String,
+}
+
+impl From<Matcher> for SystemProxy {
+    fn from(matcher: Matcher) -> Self {
+        Self { matcher, windows_proxy: String::new() }
     }
-    matcher
+}
+
+impl SystemProxy {
+    /// `from_system` takes a proxy it can't read for no proxy at all. Here it leads nowhere instead.
+    fn read() -> Self {
+        let system = Self { matcher: Matcher::from_system(), windows_proxy: windows_proxy() };
+        let SystemRoute { tls, plaintext } = SystemRoute::of(&system);
+        let has_direct = tls == RouteKind::Direct || plaintext == RouteKind::Direct;
+        let has_unread_variable =
+            ["ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+                .into_iter()
+                .any(|name| env::var(name).is_ok_and(|address| is_unread(&address)));
+        // Windows can name a proxy per protocol.
+        let has_unread_proxy = has_unread_variable || is_unread(&system.windows_proxy);
+        if has_direct && (has_unread_proxy || has_unread_setting()) {
+            return Matcher::builder().all(NO_SUCH_PROXY).build().into();
+        }
+        system
+    }
+
+    /// Windows lists a plain HTTP proxy for TLS targets as `https=host:port`, and hyper-util reads
+    /// that as a proxy reached over TLS.
+    fn intercept(&self, target: &str) -> Result<Option<(String, Option<Credentials>)>, NetError> {
+        let target = target.parse().map_err(|source| NetError::config(UNMATCHABLE, source))?;
+        let Some(intercept) = self.matcher.intercept(&target) else {
+            return Ok(None);
+        };
+        let mut address = intercept.uri().to_string();
+        if let Some(host) = address.strip_prefix("https://") {
+            let listed = format!("https={}", host.trim_end_matches('/'));
+            if self.windows_proxy.split(';').any(|entry| entry.trim() == listed) {
+                address = format!("http://{host}");
+            }
+        }
+        Ok(Some((address, Credentials::intercepted(&intercept))))
+    }
 }
 
 fn is_unread(address: &str) -> bool {
     let read = Matcher::builder().all(address).build();
-    !address.is_empty() && SystemRoute::of(&read).tls != RouteKind::Proxy
+    !address.is_empty() && SystemRoute::of(&read.into()).tls != RouteKind::Proxy
 }
 
-/// Windows can also name a proxy per protocol or a script.
+/// `from_system` leaves out the script of Windows.
 #[cfg(windows)]
 fn has_unread_setting() -> bool {
-    let path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    windows_registry::CURRENT_USER.open(path).is_ok_and(|key| {
-        let has_script = key.get_string("AutoConfigURL").is_ok_and(|url| !url.is_empty());
-        let is_enabled = key.get_u32("ProxyEnable").is_ok_and(|flag| flag != 0);
-        has_script
-            || (is_enabled && key.get_string("ProxyServer").is_ok_and(|text| is_unread(&text)))
-    })
+    windows_registry::CURRENT_USER
+        .open(WINDOWS_SETTINGS)
+        .is_ok_and(|key| key.get_string("AutoConfigURL").is_ok_and(|url| !url.is_empty()))
+}
+
+#[cfg(windows)]
+fn windows_proxy() -> String {
+    windows_registry::CURRENT_USER
+        .open(WINDOWS_SETTINGS)
+        .ok()
+        .filter(|key| key.get_u32("ProxyEnable").is_ok_and(|flag| flag != 0))
+        .and_then(|key| key.get_string("ProxyServer").ok())
+        .unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+const fn windows_proxy() -> String {
+    String::new()
 }
 
 /// `from_system` leaves out the SOCKS proxy and the script of macOS.
@@ -123,7 +169,7 @@ const fn has_unread_setting() -> bool {
 pub(crate) enum HttpRoute {
     Direct,
     Named(Url),
-    System(Arc<Matcher>),
+    System(Arc<SystemProxy>),
 }
 
 impl HttpRoute {
@@ -133,7 +179,7 @@ impl HttpRoute {
         };
         Ok(match named_url(proxy)? {
             Some(url) => Self::Named(url),
-            None => Self::System(Arc::new(system_matcher())),
+            None => Self::System(Arc::new(SystemProxy::read())),
         })
     }
 
@@ -158,7 +204,7 @@ impl HttpRoute {
         match self {
             Self::Direct => None,
             Self::Named(proxy) => Some(proxy.clone()),
-            Self::System(matcher) => intercepted(matcher, url),
+            Self::System(system) => intercepted(system, url),
         }
     }
 
@@ -169,11 +215,10 @@ impl HttpRoute {
 }
 
 /// The proxy `url` goes through, with its credentials in the address, where reqwest reads them.
-fn intercepted(matcher: &Matcher, url: &Url) -> Option<Url> {
-    let intercept = matcher.intercept(&url.as_str().parse().ok()?)?;
-    let mut proxy = Url::parse(&intercept.uri().to_string())
-        .or_else(|_| Url::parse(NO_SUCH_PROXY))
-        .expect("the fallback is a url");
+fn intercepted(system: &SystemProxy, url: &Url) -> Option<Url> {
+    let (address, credentials) = system.intercept(url.as_str()).ok()??;
+    let mut proxy =
+        Url::parse(&address).or_else(|_| Url::parse(NO_SUCH_PROXY)).expect("the fallback is a url");
     // reqwest looks the target up on this machine for `socks4` and `socks5`.
     let by_name = match proxy.scheme() {
         "socks4" => Some("socks4a"),
@@ -183,7 +228,7 @@ fn intercepted(matcher: &Matcher, url: &Url) -> Option<Url> {
     if let Some(scheme) = by_name {
         proxy.set_scheme(scheme).expect("one socks scheme can replace another");
     }
-    if let Some(credentials) = Credentials::intercepted(&intercept) {
+    if let Some(credentials) = credentials {
         credentials.write_to(&mut proxy);
     }
     Some(proxy)
@@ -284,7 +329,7 @@ struct ProxyRoute {
 
 fn proxy_route(proxy: &ProxySetting, endpoint: &Endpoint) -> Result<Option<ProxyRoute>, NetError> {
     let Some(url) = named_url(proxy)? else {
-        return system_route(&system_matcher(), endpoint);
+        return system_route(&SystemProxy::read(), endpoint);
     };
     Ok(Some(route_of(&url).expect("named_url passes only a host and a scheme route_of speaks")))
 }
@@ -293,20 +338,17 @@ fn proxy_route(proxy: &ProxySetting, endpoint: &Endpoint) -> Result<Option<Proxy
 ///
 /// A route this dialer can't speak is refused, because connecting directly would bypass the
 /// proxy.
-fn system_route(matcher: &Matcher, endpoint: &Endpoint) -> Result<Option<ProxyRoute>, NetError> {
+fn system_route(system: &SystemProxy, endpoint: &Endpoint) -> Result<Option<ProxyRoute>, NetError> {
     let (host, port) = endpoint.host_port();
     let scheme = if endpoint.is_plaintext() { "http" } else { "https" };
-    let destination = format!("{scheme}://{}/", authority(host, port))
-        .parse()
-        .map_err(|source| NetError::config(UNMATCHABLE, source))?;
-    let Some(intercept) = matcher.intercept(&destination) else {
+    let destination = format!("{scheme}://{}/", authority(host, port));
+    let Some((address, credentials)) = system.intercept(&destination)? else {
         return Ok(None);
     };
-    let url = Url::parse(&intercept.uri().to_string())
-        .map_err(|source| NetError::config(UNUSABLE, source))?;
+    let url = Url::parse(&address).map_err(|source| NetError::config(UNUSABLE, source))?;
     let route = route_of(&url)
         .ok_or_else(|| NetError::config(UNUSABLE, io::Error::from(io::ErrorKind::Unsupported)))?;
-    Ok(Some(ProxyRoute { credentials: Credentials::intercepted(&intercept), ..route }))
+    Ok(Some(ProxyRoute { credentials, ..route }))
 }
 
 fn authority(host: &str, port: u16) -> String {
@@ -560,7 +602,7 @@ mod tests {
     }
 
     fn system(all_proxy: &str) -> Result<Option<ProxyRoute>, NetError> {
-        system_route(&Matcher::builder().all(all_proxy).build(), &tls_endpoint())
+        system_route(&Matcher::builder().all(all_proxy).build().into(), &tls_endpoint())
     }
 
     #[test]
@@ -614,7 +656,7 @@ mod tests {
         }
         let matcher = Matcher::builder().http("http=127.0.0.1:8080").build();
         assert_eq!(
-            SystemRoute::of(&matcher),
+            SystemRoute::of(&matcher.into()),
             SystemRoute { tls: RouteKind::Direct, plaintext: RouteKind::Unreadable }
         );
     }
@@ -632,8 +674,25 @@ mod tests {
         ] {
             let matcher = Matcher::builder().http(server).https(server).build();
             let read = SystemRoute { tls: kind, plaintext: kind };
-            assert_eq!(SystemRoute::of(&matcher), read, "{server}");
+            assert_eq!(SystemRoute::of(&matcher.into()), read, "{server}");
             assert_eq!(is_unread(server), kind != RouteKind::Proxy, "{server}");
+        }
+    }
+
+    #[test]
+    fn bug_a_windows_proxy_for_tls_targets_is_asked_in_plain_http() {
+        for (setting, address) in [
+            ("http=127.0.0.1:8080;https=127.0.0.1:8443", "http://127.0.0.1:8443/"),
+            ("https=127.0.0.1:8443 ; http=127.0.0.1:8080", "http://127.0.0.1:8443/"),
+            ("http=127.0.0.1:8080;https=127.0.0.1:9443", "https://127.0.0.1:8443/"),
+            ("", "https://127.0.0.1:8443/"),
+        ] {
+            let system = SystemProxy {
+                matcher: Matcher::builder().https("https://127.0.0.1:8443/").build(),
+                windows_proxy: setting.to_owned(),
+            };
+            let read = system.intercept("https://target.invalid").unwrap();
+            assert_eq!(read, Some((address.to_owned(), None)), "{setting}");
         }
     }
 
@@ -645,33 +704,37 @@ mod tests {
 
     #[test]
     fn a_tls_endpoint_takes_the_https_proxy_and_a_plaintext_one_the_http_proxy() {
-        let matcher = Matcher::builder()
+        let system = Matcher::builder()
             .https("http://secure.example:3128")
             .http("http://plain.example:3128")
             .all("socks5h://everything.example:1080")
-            .build();
+            .build()
+            .into();
         assert_eq!(
-            system_route(&matcher, &tls_endpoint()).expect("an https proxy"),
+            system_route(&system, &tls_endpoint()).expect("an https proxy"),
             Some(route("secure.example", 3128, ProxyProtocol::HttpConnect))
         );
         assert_eq!(
-            system_route(&matcher, &plaintext_endpoint()).expect("an http proxy"),
+            system_route(&system, &plaintext_endpoint()).expect("an http proxy"),
             Some(route("plain.example", 3128, ProxyProtocol::HttpConnect))
         );
     }
 
     #[test]
     fn no_proxy_sends_a_listed_host_direct() {
-        let matcher =
-            Matcher::builder().all("socks5h://127.0.0.1:9050").no("example, 127.0.0.0/8").build();
-        assert_eq!(system_route(&matcher, &tls_endpoint()).expect("no proxy"), None);
-        assert_eq!(system_route(&matcher, &plaintext_endpoint()).expect("no proxy"), None);
+        let system = Matcher::builder()
+            .all("socks5h://127.0.0.1:9050")
+            .no("example, 127.0.0.0/8")
+            .build()
+            .into();
+        assert_eq!(system_route(&system, &tls_endpoint()).expect("no proxy"), None);
+        assert_eq!(system_route(&system, &plaintext_endpoint()).expect("no proxy"), None);
 
         let elsewhere =
             Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, "ssl://node.invalid:50002")
                 .expect("an electrum endpoint");
         assert_eq!(
-            system_route(&matcher, &elsewhere).expect("a socks proxy"),
+            system_route(&system, &elsewhere).expect("a socks proxy"),
             Some(route("127.0.0.1", 9050, ProxyProtocol::Socks5))
         );
     }
@@ -732,7 +795,8 @@ mod tests {
         for address in ["http://proxy.1", "http://proxy.example:31280000"] {
             let matcher = Matcher::builder().all(address).build();
             let destination = Url::parse("https://issuer.example/a.json").expect("a url");
-            let proxy = intercepted(&matcher, &destination).expect("a proxy that never answers");
+            let proxy =
+                intercepted(&matcher.into(), &destination).expect("a proxy that never answers");
             assert_eq!(proxy.host_str(), Some("proxy.invalid"), "{address}");
             system(address).expect_err(address);
         }
@@ -747,7 +811,8 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
             let address = listener.local_addr().expect("a bound address");
             let matcher = Matcher::builder().all(format!("{scheme}://{address}")).build();
-            let client = HttpClient::routed(HttpRoute::System(Arc::new(matcher))).expect(scheme);
+            let route = HttpRoute::System(Arc::new(matcher.into()));
+            let client = HttpClient::routed(route).expect(scheme);
             let asked = async {
                 let (mut stream, _) = listener.accept().await?;
                 if scheme == "socks5" {

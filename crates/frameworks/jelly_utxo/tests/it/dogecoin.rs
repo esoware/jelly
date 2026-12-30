@@ -88,7 +88,6 @@ async fn a_rate_below_the_recommendation_is_slow_and_below_the_relay_floor_is_re
         "{:?}",
         slow.preview.warnings
     );
-    harness.adapter.pending_tracker().expect("pending").discard(&slow).await.unwrap();
 
     let error = harness
         .adapter

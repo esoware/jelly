@@ -1,4 +1,4 @@
-use jelly_core::{AssetId, ChainId, Coin, CustomFee, FeeLevel, ProxySetting, ScriptKind, Token};
+use jelly_core::{AssetId, ChainId, Coin, CustomFee, FeeLevel, ScriptKind, Token};
 use jelly_net::SystemRoute;
 use serde::Serialize;
 use specta::Type;
@@ -87,16 +87,6 @@ pub(crate) async fn get_startup_status(
     Ok(state.status())
 }
 
-/// Takes effect once Jelly is reopened.
-#[tauri::command]
-pub(crate) async fn repair_proxy(
-    state: State<'_, AppState>,
-    proxy: Option<ProxySetting>,
-) -> Result<(), IpcError> {
-    state.repair_proxy(proxy).await
-}
-
-/// Answers during a proxy repair too.
 #[tauri::command]
 pub(crate) async fn get_system_route() -> Result<SystemRoute, IpcError> {
     Ok(SystemRoute::read())

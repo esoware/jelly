@@ -1,6 +1,7 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { Fragment, useState } from "react"
 
+import { ProxyEditor } from "@/features/settings/proxy-editor.tsx"
 import type {
     ChainId,
     EndpointOrigin,
@@ -29,7 +30,6 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Switch } from "@/ui/switch.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
-import { ProxyEditor } from "@/widgets/proxy-editor.tsx"
 
 const ORIGIN_LABELS: Record<EndpointOrigin, string> = {
     pinned: "Pinned",

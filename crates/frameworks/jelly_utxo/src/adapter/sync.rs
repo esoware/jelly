@@ -90,7 +90,6 @@ impl UtxoAdapter {
             let progress = outcome.progress(params);
             let is_caught_up = outcome.is_caught_up;
             let is_stuck = !unread.is_empty() || outcome.has_unsigned;
-            let live = outcome.live_outpoints();
             let mut state = ChainState::at_tip(outcome.tip_height);
             for pass in outcome.addresses {
                 let entry = &mut scripts[pass.index];
@@ -120,8 +119,7 @@ impl UtxoAdapter {
             };
             let ended: Vec<Txid> = followed.iter().map(SentTx::txid).filter(has_ended).collect();
             *self.state.write() = state;
-            // After the state, or a build could read a spent coin whose claim is already gone.
-            self.claims.retain_live(&live);
+            // After the state, or a build could read a spent coin whose send is already gone.
             for txid in ended {
                 self.sends.settle(&params.txid(txid)).await.map_err(UtxoError::Cursor)?;
             }

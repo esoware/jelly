@@ -1,6 +1,5 @@
 use std::future::pending;
 use std::mem::replace;
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -20,8 +19,8 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    BUSY, Ending, Node, RECIPIENT, SECRET, USDT_SECRET, key, key_of, outbound, replay_usdt,
-    request, row, three_passes, watched, watched_as,
+    BUSY, Ending, Node, RECIPIENT, USDT_SECRET, key, key_of, outbound, replay_usdt, request, row,
+    three_passes, watched, watched_as,
 };
 
 #[tokio::test]
@@ -367,66 +366,6 @@ async fn a_send_expires_by_the_nodes_time_and_not_the_local_clock() {
             .any(|record| record.txid == signed.txid && record.outcome == TxOutcome::Failed)
     );
     adapter.build_tx(&request()).await.unwrap();
-}
-
-#[tokio::test]
-async fn a_stored_send_whose_amount_was_changed_is_refused_on_restart() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let tx = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
-    adapter.broadcast(&signed).await.unwrap();
-    let saved = node.saved_sends().await.unwrap();
-    let mut document: Value = saved.with_bytes(|bytes| serde_json::from_slice(bytes)).unwrap();
-    document["pending"]["payment"]["transfer"]["amount_nanogram"] = json!(42);
-    node.cursors
-        .reserve(
-            CursorScope::Address(1),
-            ReservationSlot::TonSends,
-            CursorBytes::new(serde_json::to_vec(&document).unwrap()),
-        )
-        .await
-        .unwrap();
-    let error = node.try_adapter().await.unwrap_err();
-    assert!(matches!(error, ChainError::Internal { .. }), "{error:?}");
-}
-
-#[tokio::test]
-async fn a_send_to_the_zero_account_an_older_release_stored_still_settles() {
-    // Written by Jelly 0.4.0, whose signed message leaves the zero account out.
-    let rows: Vec<Value> =
-        serde_json::from_str(include_str!("../fixtures/zero_account_sends.json")).unwrap();
-    for row in rows {
-        let script: ScriptKind = serde_json::from_value(row["script"].clone()).unwrap();
-        let watched = watched_as(SECRET, script);
-        let node = Node::new();
-        let store = async |sends: &Value| {
-            let bytes = CursorBytes::new(serde_json::to_vec(sends).unwrap());
-            node.cursors
-                .reserve(CursorScope::Address(1), ReservationSlot::TonSends, bytes)
-                .await
-                .unwrap();
-        };
-        let mut readdressed = row["sends"].clone();
-        readdressed["pending"]["payment"]["to"] =
-            json!(TonAddress::new(0, [5; 32].into()).to_base64_url_flags(true, false));
-        store(&readdressed).await;
-        let refusing = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
-        let error = refusing.set_watch_set(from_ref(&watched)).await.unwrap_err();
-        assert!(matches!(error, ChainError::Internal { .. }), "{error:?}");
-
-        store(&row["sends"]).await;
-        let adapter = node.adapter_watching(watched).await;
-        assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
-        node.clock.advance(Duration::from_secs(301));
-        let events = FakeEventSink::new();
-        adapter.sync(Deadline::NEVER, &events).await.unwrap();
-        let records = events.records();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].txid.value(), row["sends"]["pending"]["hash"]);
-        assert_eq!((records[0].outcome, records[0].amount.base_units()), (TxOutcome::Failed, 10));
-        assert!(node.saved_sends().await.unwrap().with_bytes(|bytes| bytes.ends_with(b":null}")));
-    }
 }
 
 #[tokio::test]

@@ -202,15 +202,15 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
         kind: "send",
         request: quoteBuilt?.isOk === true ? quoteBuilt.request : null,
     }
-    const feeQuote = useFeeQuote(quoteTarget, fee)
-    const sendBuilt = requestFor(trimmedTo, fee)
-    const formErrors: SendFormErrors = shouldShowErrors && !sendBuilt.isOk ? sendBuilt.errors : {}
-
     const flow = useSend<TxRequest>({
         prepare: ipc.prepareTx,
         prepareErrorTitle: "Could not build the transaction",
         onSubmitted: onSent,
     })
+
+    const feeQuote = useFeeQuote(quoteTarget, fee, !flow.isReviewing)
+    const sendBuilt = requestFor(trimmedTo, fee)
+    const formErrors: SendFormErrors = shouldShowErrors && !sendBuilt.isOk ? sendBuilt.errors : {}
 
     const isReady = addresses.isSuccess && sourceAddresses.length > 0
 
