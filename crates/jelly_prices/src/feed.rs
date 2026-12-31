@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use jelly_core::{Clock, CustomToken, FiatCurrency};
 use tokio::sync::watch;
-use tokio::time::sleep;
 
 use crate::book::{PriceBook, PriceSnapshot, Published};
 use crate::error::PriceError;
@@ -133,11 +132,7 @@ impl PricePoller {
                 () = async {
                     self.network_returned.mark_unchanged();
                     let report = self.poll_once().await;
-                    let delay = self.schedule.next_delay(report);
-                    tokio::select! {
-                        Ok(()) = self.network_returned.changed(), if report.is_failure() => {}
-                        () = sleep(delay) => {}
-                    }
+                    self.schedule.rest(report, &mut self.network_returned).await;
                     let _ = unlocked.wait_for(|&is_unlocked| is_unlocked).await;
                 } => true,
             };
@@ -252,7 +247,7 @@ mod tests {
     use jelly_net::NetError;
     use parking_lot::Mutex;
     use tokio::task::yield_now;
-    use tokio::time::advance;
+    use tokio::time::{advance, sleep};
 
     use super::*;
     use crate::candle::CandleRequest;

@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::EndpointLabel;
-use jelly_net::{Connect, Endpoint, HttpClient, HttpRequest, Identity, NetError, unparsed};
+use jelly_net::{
+    Connect, Endpoint, HttpClient, HttpRequest, Identity, JsonRpcRequest, NetError,
+    json_rpc_decode, unparsed,
+};
 use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
 use monero_epee::{Epee, EpeeEntry, HEADER, Type, VERSION};
 use monero_interface::{
@@ -22,7 +25,6 @@ use monero_wallet::io::VarInt;
 use monero_wallet::primitives::keccak256;
 use monero_wallet::transaction::{Pruned, Transaction};
 use parking_lot::Mutex;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::join;
@@ -164,11 +166,11 @@ impl JellyTransport {
     async fn call(
         &self,
         route: &str,
-        params: &Value,
+        body: &str,
         budget_bytes: usize,
     ) -> Result<Vec<u8>, NetError> {
         let limit = (budget_bytes * 8 + 65_535).min(MAX_ANSWER_BYTES);
-        self.send(route, params.to_string().as_bytes(), Some(limit)).await
+        self.send(route, body.as_bytes(), Some(limit)).await
     }
 
     /// Nodes of 2026 send zeros for each hash, which monero issue 10120 reports, and the library
@@ -544,14 +546,11 @@ impl DaemonEndpoint {
         params: &Value,
         budget_bytes: usize,
     ) -> Result<T, NetError> {
-        #[derive(Deserialize)]
-        struct Answer<T> {
-            result: Option<T>,
-        }
-        let call = json!({ "jsonrpc": "2.0", "method": method, "params": params, "id": 0 });
-        let answer = self.transport.call("json_rpc", &call, budget_bytes).await?;
-        let answer: Answer<T> = self.parsed(&answer)?;
-        answer.result.ok_or_else(|| NetError::protocol(self.label(), UNUSABLE))
+        let request = JsonRpcRequest::new(0, method, params)?;
+        let answer = self.transport.call("json_rpc", request.as_str(), budget_bytes).await?;
+        let answer =
+            str::from_utf8(&answer).map_err(|_| NetError::protocol(self.label(), UNUSABLE))?;
+        json_rpc_decode(self.label(), answer)
     }
 
     async fn rpc<T: DeserializeOwned>(
@@ -560,7 +559,7 @@ impl DaemonEndpoint {
         params: &Value,
         budget_bytes: usize,
     ) -> Result<T, NetError> {
-        let answer = self.transport.call(route, params, budget_bytes).await?;
+        let answer = self.transport.call(route, &params.to_string(), budget_bytes).await?;
         self.parsed(&answer)
     }
 

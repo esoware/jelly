@@ -212,17 +212,37 @@ macro_rules! group_list {
     };
 }
 
-// The statements for pending sends and for one transaction are sorted in Rust, since no index that
-// finds their rows supplies the order.
-statements! {
-    LIST =
+macro_rules! settled_list {
+    ($chain:literal) => {
         list!(
-            concat!("txs t WHERE NOT ", is_pending_send!()),
+            concat!("txs t WHERE ", $chain, "NOT ", is_pending_send!()),
             "0",
             " AND (t.sort_time, t.id) < (?9, ?10) \
               ORDER BY t.sort_time DESC, t.id DESC \
               LIMIT ?11"
-        );
+        )
+    };
+}
+
+macro_rules! settled_group_list {
+    ($chain:literal) => {
+        group_list!(
+            concat!("txs t WHERE ", $chain, "NOT ", is_group_pending!()),
+            "0",
+            " AND (t.sort_time, t.id) < (?8, ?9) \
+              ORDER BY t.sort_time DESC, t.id DESC \
+              LIMIT ?10"
+        )
+    };
+}
+
+// The statements for pending sends and for one transaction are sorted in Rust, since no index that
+// finds their rows supplies the order.
+statements! {
+    LIST = settled_list!("");
+
+    /// `SQLite` can't seek an index on a chain that may be null.
+    LIST_CHAIN = settled_list!("t.chain = ?2 AND ");
 
     LIST_PENDING = list!(concat!("txs t WHERE ", is_pending_send!()), "1", "");
 
@@ -234,14 +254,9 @@ statements! {
             ""
         );
 
-    GROUP_LIST =
-        group_list!(
-            concat!("txs t WHERE NOT ", is_group_pending!()),
-            "0",
-            " AND (t.sort_time, t.id) < (?8, ?9) \
-              ORDER BY t.sort_time DESC, t.id DESC \
-              LIMIT ?10"
-        );
+    GROUP_LIST = settled_group_list!("");
+
+    GROUP_LIST_CHAIN = settled_group_list!("t.chain = ?2 AND ");
 
     GROUP_LIST_PENDING =
         group_list!(
@@ -511,7 +526,8 @@ impl Reader<'_> {
         if chain.is_some() && txid.is_some() && cursor.is_none() {
             return Ok(TxPage { rows: self.unpaged(LIST_TX, filters, map)?, next_cursor: None });
         }
-        let (rows, next_cursor) = self.page(LIST_PENDING, LIST, filters, cursor, map)?;
+        let settled = if chain.is_some() { LIST_CHAIN } else { LIST };
+        let (rows, next_cursor) = self.page(LIST_PENDING, settled, filters, cursor, map)?;
         Ok(TxPage { rows, next_cursor })
     }
 
@@ -563,7 +579,8 @@ impl Reader<'_> {
         let (leads, next_cursor) = if chain.is_some() && txid.is_some() && cursor.is_none() {
             (self.unpaged(GROUP_LIST_TX, filters, lead)?, None)
         } else {
-            self.page(GROUP_LIST_PENDING, GROUP_LIST, filters, cursor, lead)?
+            let settled = if chain.is_some() { GROUP_LIST_CHAIN } else { GROUP_LIST };
+            self.page(GROUP_LIST_PENDING, settled, filters, cursor, lead)?
         };
 
         let mut groups = Vec::with_capacity(leads.len());

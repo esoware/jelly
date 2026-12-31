@@ -37,11 +37,7 @@ impl WalletEngine {
         let chain = request.asset.chain();
         let adapter = self.adapter(chain)?;
         let quote = session.until_locked(adapter.quote_fee(&request)).await?;
-        // Taken before the comparison, since a rebuild publishes its adapter and then cancels this.
-        let running = self.inner.chains.supervision.lock().get(&chain).cloned();
-        let is_published =
-            self.adapter(chain).is_ok_and(|published| Arc::ptr_eq(&published, &adapter));
-        if let Some(running) = running.filter(|_| is_published) {
+        if let Some(running) = self.inner.chains.supervision_of(chain, &adapter) {
             session.tasks.spawn(async move {
                 running.run_until_cancelled(adapter.read_ahead(&request)).await;
             });

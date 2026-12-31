@@ -112,7 +112,7 @@ impl PassLog {
 pub(crate) struct Chains {
     adapters: RwLock<Arc<AdapterSet>>,
     slots: Mutex<HashMap<ChainId, Arc<ChainSlot>>>,
-    pub(crate) supervision: Mutex<BTreeMap<ChainId, CancellationToken>>,
+    supervision: Mutex<BTreeMap<ChainId, CancellationToken>>,
     rebuild: AsyncMutex<()>,
     /// Chains waiting for a rebuild. The next one takes them all, so requests don't queue behind
     /// each other.
@@ -150,6 +150,21 @@ impl Chains {
     pub(crate) fn slot(&self, chain: ChainId) -> Arc<ChainSlot> {
         let mut guard = self.slots.lock();
         Arc::clone(guard.entry(chain).or_insert_with(|| Arc::new(ChainSlot::default())))
+    }
+
+    /// `None` once a rebuild has replaced `adapter`.
+    pub(crate) fn supervision_of(
+        &self,
+        chain: ChainId,
+        adapter: &Arc<dyn ChainAdapter>,
+    ) -> Option<CancellationToken> {
+        // Taken before the comparison, since a rebuild publishes its adapter and then cancels this.
+        let running = self.supervision.lock().get(&chain).cloned()?;
+        let is_published = matches!(
+            self.adapters().outcome(chain),
+            Some(ChainOutcome::Built(published)) if Arc::ptr_eq(published, adapter)
+        );
+        is_published.then_some(running)
     }
 
     pub(crate) fn retire(&self) {

@@ -16,7 +16,7 @@ use crate::connect::{Connect, Identity, IdentityCheck};
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::jsonrpc::{
-    JsonRpcBatch, JsonRpcError, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch,
+    JsonRpcBatch, JsonRpcError, JsonRpcRequest, json_rpc_decode_batch, json_rpc_decode_result,
     json_rpc_refusal, json_rpc_result,
 };
 use crate::proxy::HttpRoute;
@@ -347,8 +347,7 @@ impl HttpEndpoint {
         request: &JsonRpcRequest,
         timeout: impl Into<Option<Duration>>,
     ) -> Result<T, NetError> {
-        let request = HttpRequest::post_json(request.as_str()).with_timeout(timeout);
-        json_rpc_decode(self.label(), &self.send("", request).await?.into_rpc_body()?)
+        json_rpc_decode_result(self.label(), &self.rpc_raw(request, timeout).await?)
     }
 
     pub async fn rpc_raw(

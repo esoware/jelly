@@ -20,11 +20,11 @@ use zcash_transparent::{
     bundle::{OutPoint, TxOut},
 };
 
-use crate::address::{is_pay_to_pubkey, script, script_pubkey};
+use crate::address::{listed_address, script, script_pubkey};
 use crate::config::branch_at;
 use crate::error::ZcashError;
 use crate::node::ZcashNode;
-use crate::payload::{Utxo, hash_bytes, txid_text};
+use crate::payload::{Source, Utxo, hash_bytes, txid_text};
 use crate::route::Route;
 use crate::sign;
 use crate::state::States;
@@ -478,18 +478,14 @@ impl ZcashClient {
 
     async fn unspent(
         &self,
-        address: &str,
+        source: &Source,
         tip: &SigningTip,
         states: &States,
         clock: &dyn Clock,
     ) -> Result<CoinRows, ZcashError> {
         // The change of a payment shows as soon as an endpoint lists it.
-        let is_paying = || {
-            let held = states.sends.all();
-            held.iter()
-                .flat_map(|send| &send.payment.sources)
-                .any(|source| source.address == address)
-        };
+        let is_paying = || states.sends.has_any_at(source.address_id);
+        let address = source.address.as_str();
         let mut kept = self.kept_coins.lock().await;
         if kept.generation != tip.generation {
             kept.rows.clear();
@@ -525,12 +521,12 @@ impl ZcashClient {
 
     pub(crate) async fn coins(
         &self,
-        address: &str,
+        source: &Source,
         tip: &SigningTip,
         states: &States,
         clock: &dyn Clock,
     ) -> Result<Coins, ZcashError> {
-        let rows = self.unspent(address, tip, states, clock).await?;
+        let rows = self.unspent(source, tip, states, clock).await?;
         let held = states.sends.all();
         let own: BTreeSet<&str> =
             held.iter().filter_map(HeldSend::signed).map(|signed| signed.txid.value()).collect();
@@ -584,7 +580,7 @@ impl ZcashClient {
                 .and_then(|index| funding.legacy_outputs.get(index))
                 .ok_or(ZcashError::Protocol)?;
             let is_key_hash = output.script_pubkey() == &scripts[coin.address.as_str()];
-            if (!is_key_hash && !is_pay_to_pubkey(output, &coin.address))
+            if listed_address(output).as_ref() != Some(&coin.address)
                 || u64::from(output.value()) != coin.value_zat
             {
                 return Err(ZcashError::Protocol);

@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use jelly_core::{Clock, CustomToken};
 use tokio::sync::watch;
-use tokio::time::sleep;
 
 use crate::feed::{PassOutcome, PassReport, PriceFeed};
 use crate::fetch::Fetch;
@@ -57,11 +56,7 @@ impl TokenPoller {
                 () = async {
                     self.network_returned.mark_unchanged();
                     let report = self.poll_once(&requests).await;
-                    let delay = self.schedule.next_delay(report);
-                    tokio::select! {
-                        Ok(()) = self.network_returned.changed(), if report.is_failure() => {}
-                        () = sleep(delay) => {}
-                    }
+                    self.schedule.rest(report, &mut self.network_returned).await;
                 }, if !requests.is_empty() => true,
             };
             if !is_running {
@@ -114,7 +109,7 @@ mod tests {
     use jelly_core::{AssetId, ChainId, FiatCurrency, test_util::FakeClock};
     use parking_lot::Mutex;
     use tokio::sync::Notify;
-    use tokio::time::advance;
+    use tokio::time::{advance, sleep};
 
     use super::*;
     use crate::candle::CandleRequest;
