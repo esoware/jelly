@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use alloy::primitives::{Address, B256};
 use jelly_core::{TxRecord, WalletEvent};
@@ -37,6 +37,7 @@ pub(super) fn due(
     let params = inputs.params;
     let sweep_blocks = params.blocks_in(inputs.config.history_sweep.as_secs());
     let most_unread = sweep_blocks.min(params.log_window_blocks / 2);
+    let floor = inputs.tokens.first_block(params);
     let mut due = Vec::new();
     for (entry, sheet) in watched.iter().zip(&sheets.rows) {
         let (known, read_to) = news.entry(entry.address_id).or_default();
@@ -46,8 +47,7 @@ pub(super) fn due(
         }
         let cursor = &cursors[&entry.address_id];
         // Nothing is left to find below the newest blocks of an address nobody has used.
-        let is_quiet = (sheet.is_unused()
-            || cursor.is_backfill_complete(inputs.tokens.first_block(params)))
+        let is_quiet = (sheet.is_unused() || cursor.is_backfill_complete(floor))
             && cursor
                 .forward_to
                 .is_some_and(|done| done >= *read_to && tip.saturating_sub(done) < most_unread);
@@ -265,30 +265,28 @@ async fn read_window(
         Frontier::Forward => window.from,
         Frontier::Backfill => window.to,
     };
-    let mut logs = Vec::new();
-    let mut reached = window.to;
-    for filter in filters(inputs.params, inputs.tokens, owners, window) {
-        let Some(answer) = inputs.in_time(inputs.client.logs(&filter, least)).await else {
-            return Ok(None);
-        };
-        let (found, height) = answer?;
-        logs.extend(found);
-        reached = reached.min(height);
-    }
+    let filters = filters(inputs.params, inputs.tokens, owners, window);
+    let Some(answer) = inputs.in_time(inputs.client.logs(&filters, least)).await else {
+        return Ok(None);
+    };
+    let (mut logs, height) = answer?;
+    let reached = window.to.min(height);
     // Some nodes leave the time out of a log.
-    let undated: BTreeSet<u64> = logs
+    let mut undated: Vec<u64> = logs
         .iter()
         .filter(|log| log.block_timestamp.is_none())
         .filter_map(|log| log.block_number)
         .collect();
-    for heights in undated.into_iter().collect::<Vec<_>>().chunks(RECEIPT_BATCH) {
-        let times = inputs.in_time(inputs.client.block_times(heights)).await;
-        let Some(Ok(times)) = times else { break };
-        for (height, time) in heights.iter().zip(times) {
-            for log in logs.iter_mut().filter(|log| log.block_number == Some(*height)) {
-                log.block_timestamp = log.block_timestamp.or(time);
-            }
-        }
+    undated.sort_unstable();
+    undated.dedup();
+    let mut times = HashMap::new();
+    for heights in undated.chunks(RECEIPT_BATCH) {
+        let found = inputs.in_time(inputs.client.block_times(heights)).await;
+        let Some(Ok(found)) = found else { break };
+        times.extend(heights.iter().copied().zip(found));
+    }
+    for log in logs.iter_mut().filter(|log| log.block_timestamp.is_none()) {
+        log.block_timestamp = log.block_number.and_then(|height| *times.get(&height)?);
     }
     Ok(Some((logs, reached)))
 }

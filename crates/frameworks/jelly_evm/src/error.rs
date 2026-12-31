@@ -127,10 +127,11 @@ pub enum EvmError {
 
 /// BNB Smart Chain's form sets both to one gas price.
 fn least_price(max_fee_wei: u128, tip_wei: u128) -> String {
-    let (max_fee, tip) = (gwei(max_fee_wei), gwei(tip_wei));
-    if max_fee == tip {
+    let tip = gwei(tip_wei);
+    if max_fee_wei == tip_wei {
         return format!("gas price to at least {tip}");
     }
+    let max_fee = gwei(max_fee_wei);
     format!("fee per gas to at least {max_fee} and the priority fee to at least {tip}")
 }
 
@@ -410,12 +411,25 @@ fn is_range_complaint(message: &str) -> bool {
     !is_behind_head(&text) && NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
-/// A refusal no window would fix. The BNB Chain data seeds answer a bare
-/// `limit exceeded` to every log query, and a pruned node answers `header not found`
-/// below the history it keeps.
+/// A refusal no window would fix. A pruned node answers `header not found` below the history it
+/// keeps.
 fn is_log_refusal(message: &str) -> bool {
-    let text = message.trim().to_ascii_lowercase();
-    text == "limit exceeded" || text.contains("header not found") || is_behind_head(&text)
+    let text = message.to_ascii_lowercase();
+    serves_no_logs(&text) || text.contains("header not found") || is_behind_head(&text)
+}
+
+/// The BNB Chain data seeds answer these to every log query, the longer one in a batch.
+fn serves_no_logs(lowercase: &str) -> bool {
+    lowercase.trim() == "limit exceeded"
+        || lowercase.contains("eth_getlogs in batch triggered rate limit")
+}
+
+/// Whether the host would refuse any other log or receipt read too.
+pub(crate) fn is_outright_refusal(error: &NetError) -> bool {
+    if let NetError::Rpc { message, .. } = error {
+        return serves_no_logs(&message.to_ascii_lowercase());
+    }
+    matches!(error, NetError::Status { status: 403, .. })
 }
 
 /// Gateways such as Pocket Network's can route to a backend far behind the tip, whose
@@ -434,8 +448,11 @@ fn is_revert(code: i64, message: &str) -> bool {
         "invalid jump destination",
         "evm error: invalidjump",
     ];
+    if code == GETH_REVERT_CODE {
+        return true;
+    }
     let text = message.to_ascii_lowercase();
-    code == GETH_REVERT_CODE || NEEDLES.iter().any(|needle| text.contains(needle))
+    NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
 const GETH_REVERT_CODE: i64 = 3;
@@ -531,6 +548,26 @@ mod tests {
         assert_eq!(classify_logs(&refusal), Outcome::Skip);
         let error = EvmError::from_net(Method::GetLogs, refusal);
         assert!(!error.is_window_too_wide(), "{error:?}");
+    }
+
+    #[test]
+    fn only_a_refusal_that_holds_for_every_read_is_outright() {
+        for refusal in [
+            NetError::Status { endpoint: endpoint(), status: 403 },
+            rpc(-32005, "limit exceeded"),
+            rpc(-32005, "method eth_getLogs in batch triggered rate limit"),
+        ] {
+            assert!(is_outright_refusal(&refusal), "{refusal}");
+            assert_eq!(classify_logs(&refusal), Outcome::Skip, "{refusal}");
+        }
+        for passing in [
+            NetError::Status { endpoint: endpoint(), status: 413 },
+            NetError::rate_limited(&endpoint()),
+            rpc(-32602, "eth_getLogs block range is too large"),
+            rpc(-32000, "header not found"),
+        ] {
+            assert!(!is_outright_refusal(&passing), "{passing}");
+        }
     }
 
     #[test]

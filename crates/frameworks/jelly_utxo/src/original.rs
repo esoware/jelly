@@ -14,7 +14,7 @@ use jelly_keypair::verification_context;
 use crate::error::UtxoError;
 use crate::fee;
 use crate::prevout::PrevoutMap;
-use crate::script::{SpendableScript, UtxoScript};
+use crate::script::{SpendableScript, UtxoScript, script_kind_of};
 use crate::utxo::{Origin, Utxo, sum, value_of};
 
 #[derive(Debug, Clone)]
@@ -129,7 +129,7 @@ fn signature(
     prevouts: &[TxOut],
 ) -> Option<bool> {
     let TxOut { value, script_pubkey: ref script } = prevouts[index];
-    let kind = SpendableScript::new(script.clone()).ok()?.kind();
+    let kind = script_kind_of(script)?;
     let pushes = txin.script_sig.instructions().map(|part| match part {
         Ok(Instruction::PushBytes(push)) => Some(push.as_bytes()),
         Ok(Instruction::Op(_)) | Err(_) => None,

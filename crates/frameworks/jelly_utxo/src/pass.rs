@@ -213,13 +213,13 @@ impl Snapshot {
 
     /// A payment from somebody else needs only the first, which names the sender. An exchange can
     /// pay out from hundreds.
-    fn parents(&self, tx: &Transaction) -> Vec<Txid> {
+    fn parents(&self, txid: &Txid, tx: &Transaction) -> Vec<Txid> {
         if tx.is_coinbase() {
             return Vec::new();
         }
         let mut parents: Vec<Txid> =
             tx.input.iter().map(|txin| txin.previous_output.txid).collect();
-        let is_mined = self.heights.get(&tx.compute_txid()).is_some_and(Option::is_some);
+        let is_mined = self.heights.get(txid).is_some_and(Option::is_some);
         if is_mined && !parents.iter().any(|parent| self.heights.contains_key(parent)) {
             parents.truncate(1);
         }
@@ -228,16 +228,17 @@ impl Snapshot {
 
     /// Call once nothing of the round itself is missing.
     pub(crate) fn missing_parents(&self, round: &Round, fetched: &Fetched) -> Vec<Txid> {
-        let read = round.txids.iter().filter_map(|txid| fetched.txs.get(txid));
-        let parents: BTreeSet<Txid> = read.flat_map(|tx| self.parents(tx)).collect();
+        let read = round.txids.iter().filter_map(|txid| Some((txid, fetched.txs.get(txid)?)));
+        let parents: BTreeSet<Txid> = read.flat_map(|(txid, tx)| self.parents(txid, tx)).collect();
         fetched.lacking(&parents)
     }
 
     /// What no server returned, or not with the parents that say who paid.
     pub(crate) fn unread(&self, round: &Round, fetched: &Fetched) -> BTreeSet<Txid> {
-        let is_read = |txid: &Txid| {
-            fetched.txs.get(txid).is_some_and(|tx| fetched.lacking(&self.parents(tx)).is_empty())
+        let has_parents = |txid: &Txid, tx: &Transaction| {
+            self.parents(txid, tx).iter().all(|parent| fetched.txs.contains_key(parent))
         };
+        let is_read = |txid: &Txid| fetched.txs.get(txid).is_some_and(|tx| has_parents(txid, tx));
         round.txids.iter().filter(|txid| !is_read(txid)).copied().collect()
     }
 }
@@ -440,38 +441,41 @@ fn refreshed(
         heights,
     };
     let known = || entry.cursor.iter().flat_map(SyncCursor::pending);
+    let is_shallow = |height: Option<u32>| {
+        confirmations(height.map(u64::from), u64::from(tip_height)) < CONFIRMATION_WATCH_DEPTH
+    };
     let mut records = Vec::new();
     let mut remembered: Vec<CursorPending> = Vec::new();
     let mut read_history = Vec::with_capacity(history.len());
     for item in history {
         if entry.has_read(item) {
-            remembered.extend(known().filter(|tx| tx.txid == item.txid).cloned());
+            let same = known().filter(|tx| tx.txid == item.txid && is_shallow(tx.height));
+            remembered.extend(same.cloned());
         } else if let Some(spends) = spends.get(&item.txid) {
             let tx = &funding.txs[&item.txid];
             let confirmed = item.height.map(|height| Confirmed {
                 height,
                 unix_seconds: headers.get(&height).map(|header| i64::from(header.time)),
             });
+            let prevouts = funding.prevouts;
             let (record, fee) =
-                tx_record(params, &viewpoint, tx, funding.prevouts, confirmed, tip_height);
-            remembered.push(CursorPending {
-                txid: item.txid,
-                direction: record.direction,
-                spends: spends.clone(),
-                fee,
-                height: item.height,
-                unlisted_since: None,
-            });
+                tx_record(params, &viewpoint, item.txid, tx, prevouts, confirmed, tip_height);
+            if is_shallow(item.height) {
+                remembered.push(CursorPending {
+                    txid: item.txid,
+                    direction: record.direction,
+                    spends: spends.clone(),
+                    fee,
+                    height: item.height,
+                    unlisted_since: None,
+                });
+            }
             records.push(record);
         } else {
             continue;
         }
         read_history.push(*item);
     }
-    remembered.retain(|tx| {
-        let depth = confirmations(tx.height.map(u64::from), u64::from(tip_height));
-        depth < CONFIRMATION_WATCH_DEPTH
-    });
     for left in known() {
         if settled.contains(&left.txid) {
             records.push(settled_record(params, entry.address_id, left));
@@ -546,6 +550,9 @@ fn settled_pending(
         } else {
             gone.extend([tx]);
         }
+    }
+    if gone.is_empty() {
+        return BTreeSet::new();
     }
     let read = read.iter().filter(|(txid, _)| !gone.contains(txid));
     rivals.extend(read.map(|(txid, spends)| Rival {

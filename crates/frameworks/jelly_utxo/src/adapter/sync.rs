@@ -4,8 +4,9 @@ use std::sync::atomic::Ordering;
 use bitcoin::{OutPoint, Script, Txid};
 use jelly_core::{
     AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
-    HeldReason, HeldSend, TxOutcome, WalletEvent,
+    HeldReason, HeldSend, TxOutcome, TxRecord, WalletEvent,
 };
+use jelly_electrum::MAX_BATCH;
 
 use crate::adapter::UtxoAdapter;
 use crate::adapter::client::Horizon;
@@ -27,8 +28,12 @@ const TARGET: &str = "jelly::utxo::sync";
 /// The history one round decodes before it saves. A first sync of a busy address takes many.
 const ROUND_TXS: usize = 400;
 
-const TX_CHUNK: usize = 100;
-const HEADER_CHUNK: usize = 200;
+/// The first round of an address no pass has read, so its balance doesn't wait for the rest.
+const FIRST_ROUND_TXS: usize = 2 * MAX_BATCH;
+
+/// Whole pairs of batches, since the client sends two at a time.
+const TX_CHUNK: usize = 6 * MAX_BATCH;
+const HEADER_CHUNK: usize = 10 * MAX_BATCH;
 
 impl UtxoAdapter {
     /// Never advances a cursor past records that haven't been emitted.
@@ -74,8 +79,10 @@ impl UtxoAdapter {
             self.report_unlisted(sent, &scripts, &snapshot, events).await;
         }
         let is_late = deadline.is_expired(self.clock.as_ref());
+        let has_new = scripts.iter().any(|entry| entry.cursor.is_none());
+        let mut limit = if has_new { FIRST_ROUND_TXS } else { ROUND_TXS };
         loop {
-            let mut round = snapshot.next_round(&scripts, ROUND_TXS);
+            let mut round = snapshot.next_round(&scripts, limit);
             if !self.fetch_round(&snapshot, &round, fetched, deadline).await? {
                 self.is_behind.store(!is_late, Ordering::Release);
                 let tip = u64::from(snapshot.tip.height);
@@ -85,12 +92,17 @@ impl UtxoAdapter {
             let unread = snapshot.unread(&round, fetched);
             round.txids.retain(|txid| !unread.contains(txid));
             let outcome = pass::reconcile(params, &scripts, &snapshot, &round, fetched, events);
-            fetched.keep_later(&round);
-
-            let progress = outcome.progress(params);
             let is_caught_up = outcome.is_caught_up;
             let is_stuck = !unread.is_empty() || outcome.has_unsigned;
+            // The next round can share parents and blocks with a short one.
+            if is_caught_up || is_stuck || limit == ROUND_TXS {
+                fetched.keep_later(&round);
+            }
+            limit = ROUND_TXS;
+
+            let progress = outcome.progress(params);
             let mut state = ChainState::at_tip(outcome.tip_height);
+            let sending: HashSet<OutPoint> = self.sent().flat_map(|sent| sent.spends()).collect();
             for pass in outcome.addresses {
                 let entry = &mut scripts[pass.index];
                 let history = &snapshot.histories[pass.index];
@@ -103,8 +115,8 @@ impl UtxoAdapter {
                         "an unspent entry the server listed was dropped"
                     );
                 }
-                let balance = self.balance(&pass, snapshot.tip.height);
-                publish(params, events, &pass, balance).await;
+                let balance = self.balance(&pass, &sending, snapshot.tip.height);
+                publish(params, events, &pass.dropped, pass.records, balance).await;
                 if entry.cursor.as_ref() != Some(&pass.cursor) {
                     self.store_cursor(pass.address_id, &pass.cursor).await?;
                 }
@@ -158,7 +170,8 @@ impl UtxoAdapter {
         snapshot: &Snapshot,
         events: &dyn EventSink,
     ) {
-        if snapshot.heights.contains_key(&sent.txid()) {
+        let txid = sent.txid();
+        if snapshot.heights.contains_key(&txid) {
             return;
         }
         let own_scripts: Vec<&Script> =
@@ -177,16 +190,21 @@ impl UtxoAdapter {
                 own_scripts: &own_scripts,
                 heights: &snapshot.heights,
             };
+            let tip_height = snapshot.tip.height;
             let (mut record, _) =
-                tx_record(&self.params, &viewpoint, &sent.tx, &prevouts, None, snapshot.tip.height);
+                tx_record(&self.params, &viewpoint, txid, &sent.tx, &prevouts, None, tip_height);
             record.outcome = TxOutcome::Unknown;
             record.is_whole = false;
             events.emit(WalletEvent::TxDetected(record)).await;
         }
     }
 
-    fn balance(&self, pass: &AddressPass, tip_height: u32) -> BalanceUpdate {
-        let sending: HashSet<OutPoint> = self.sent().flat_map(|sent| sent.spends()).collect();
+    fn balance(
+        &self,
+        pass: &AddressPass,
+        sending: &HashSet<OutPoint>,
+        tip_height: u32,
+    ) -> BalanceUpdate {
         let asset = AssetId::Native(self.params.chain);
         let mut balance = BalanceUpdate::new(pass.address_id, asset, Utxo::total(&pass.coins));
         for coin in &pass.coins {
@@ -291,17 +309,20 @@ impl UtxoAdapter {
 async fn publish(
     params: &UtxoParams,
     events: &dyn EventSink,
-    pass: &AddressPass,
+    dropped: &[Txid],
+    records: Vec<TxRecord>,
     balance: BalanceUpdate,
 ) {
     // A record without a height leaves the one its row holds, so this goes before a settled one.
-    for txid in &pass.dropped {
+    for txid in dropped {
         events.emit(WalletEvent::TxDropped(params.txid(*txid))).await;
     }
-    for record in &pass.records {
-        events.emit(WalletEvent::TxDetected(record.clone())).await;
-        if record.confirmations > 0 && record.confirmations <= CONFIRMATION_WATCH_DEPTH {
-            events.emit(WalletEvent::TxConfirmed(record.txid.clone())).await;
+    for record in records {
+        let is_fresh = record.confirmations > 0 && record.confirmations <= CONFIRMATION_WATCH_DEPTH;
+        let confirmed = is_fresh.then(|| record.txid.clone());
+        events.emit(WalletEvent::TxDetected(record)).await;
+        if let Some(txid) = confirmed {
+            events.emit(WalletEvent::TxConfirmed(txid)).await;
         }
     }
     events.try_emit(WalletEvent::BalanceChanged(balance));

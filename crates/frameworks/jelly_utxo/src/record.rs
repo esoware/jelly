@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use bitcoin::{Script, Transaction, Txid};
+use bitcoin::{Script, Transaction, TxOut, Txid};
 use jelly_core::{Amount, AssetId, TxDirection, TxRecord};
 
 use crate::params::{BumpMethod, UtxoParams};
@@ -34,20 +34,18 @@ fn summarize(
     own_scripts: &[&Script],
     prevouts: &PrevoutMap,
 ) -> TxSummary {
+    let spent = || tx.input.iter().filter_map(|txin| prevouts.get(txin.previous_output));
+    let is_here = |txout: &TxOut| params.locking(&txout.script_pubkey).script == script_pubkey;
+    let address_of = |txout: &TxOut| params.address_of(&txout.script_pubkey);
+
     let mut ours_in = Amount::ZERO;
-    let mut sender = None;
     let mut payer: Option<&Script> = None;
     let mut has_other_payer = false;
     let mut has_stranger = false;
-    // It spends the last one's first output and the peg-ins, whose addresses nobody has keys for.
-    let is_hogex = params.is_hogex(tx);
-
-    for previous in tx.input.iter().filter_map(|txin| prevouts.get(txin.previous_output)) {
+    for previous in spent() {
         let locking = params.locking(previous.script_pubkey.as_script()).script;
         if locking == script_pubkey {
             ours_in = sum([ours_in, value_of(previous)]);
-        } else if sender.is_none() && !is_hogex {
-            sender = params.address_of(previous.script_pubkey.as_script());
         }
         if own_scripts.contains(&locking) {
             payer.get_or_insert(locking);
@@ -59,22 +57,9 @@ fn summarize(
 
     let mut ours_out = Amount::ZERO;
     let mut to_others = Amount::ZERO;
-    let mut recipient = None;
-    let mut stranger = None;
     for txout in &tx.output {
-        let value = value_of(txout);
-        let locking = params.locking(txout.script_pubkey.as_script()).script;
-        if locking == script_pubkey {
-            ours_out = sum([ours_out, value]);
-        } else {
-            to_others = sum([to_others, value]);
-            if recipient.is_none() {
-                recipient = params.address_of(txout.script_pubkey.as_script());
-            }
-            if stranger.is_none() && !own_scripts.contains(&locking) {
-                stranger = params.address_of(txout.script_pubkey.as_script());
-            }
-        }
+        let total = if is_here(txout) { &mut ours_out } else { &mut to_others };
+        *total = sum([*total, value_of(txout)]);
     }
 
     let fee = prevouts.fee_of(tx);
@@ -82,22 +67,35 @@ fn summarize(
     // so the wallet's share stays inside the amount.
     let is_shared = has_stranger && payer.is_some();
     let paid_fee = fee.filter(|_| payer == Some(script_pubkey) && !is_shared);
-    let paid = stranger.or(recipient);
+
+    // Nobody has keys for what a HogEx spends, the last one's first output and the peg-ins.
+    let sender = || {
+        if params.is_hogex(tx) {
+            return None;
+        }
+        spent().filter(|previous| !is_here(previous)).find_map(address_of)
+    };
+    let recipient = || {
+        let others = || tx.output.iter().filter(|txout| !is_here(txout));
+        let is_stranger =
+            |txout: &&TxOut| !own_scripts.contains(&params.locking(&txout.script_pubkey).script);
+        others().filter(is_stranger).find_map(address_of).or_else(|| others().find_map(address_of))
+    };
 
     let (direction, amount, counterparty) = if ours_in.is_zero() {
-        (TxDirection::Incoming, ours_out, sender)
+        (TxDirection::Incoming, ours_out, sender())
     } else if !has_other_payer && !is_shared {
         if to_others.is_zero() {
             (TxDirection::SelfTransfer, ours_out, None)
         } else {
-            (TxDirection::Outgoing, to_others, paid)
+            (TxDirection::Outgoing, to_others, recipient())
         }
     } else {
         let cost = sum([ours_out, paid_fee.unwrap_or(Amount::ZERO)]);
         match ours_in.checked_sub(cost) {
-            Some(lost) if !lost.is_zero() => (TxDirection::Outgoing, lost, paid),
+            Some(lost) if !lost.is_zero() => (TxDirection::Outgoing, lost, recipient()),
             Some(_) => (TxDirection::SelfTransfer, ours_out, None),
-            None => (TxDirection::Incoming, cost.saturating_sub(ours_in), sender),
+            None => (TxDirection::Incoming, cost.saturating_sub(ours_in), sender()),
         }
     };
 
@@ -113,18 +111,13 @@ fn can_be_speed_up(
     prevouts: &PrevoutMap,
 ) -> bool {
     let [output] = tx.output.as_slice() else { return false };
-    let owners: Option<Vec<&Script>> = tx
-        .input
-        .iter()
-        .map(|txin| {
-            let previous = prevouts.get(txin.previous_output)?;
-            Some(params.locking(previous.script_pubkey.as_script()).script)
-        })
-        .collect();
-    owners.is_some_and(|owners| {
-        owners.first() == Some(&params.locking(output.script_pubkey.as_script()).script)
-            && owners.iter().all(|owner| own_scripts.contains(owner))
-    })
+    let paid = params.locking(&output.script_pubkey).script;
+    let mut owners = tx.input.iter().map(|txin| {
+        let previous = prevouts.get(txin.previous_output)?;
+        Some(params.locking(&previous.script_pubkey).script)
+    });
+    owners.clone().next().flatten() == Some(paid)
+        && owners.all(|owner| owner.is_some_and(|owner| own_scripts.contains(&owner)))
 }
 
 /// A parent mined in the same block counts, since only a child of an unconfirmed parent
@@ -150,6 +143,7 @@ pub(crate) struct Viewpoint<'a> {
 pub(crate) fn tx_record(
     params: &UtxoParams,
     viewpoint: &Viewpoint<'_>,
+    txid: Txid,
     tx: &Transaction,
     prevouts: &PrevoutMap,
     confirmed: Option<Confirmed>,
@@ -168,7 +162,7 @@ pub(crate) fn tx_record(
     let mut builder = TxRecord::builder(
         AssetId::Native(params.chain),
         address_id,
-        params.txid(tx.compute_txid()),
+        params.txid(txid),
         direction,
         amount,
     )
@@ -324,7 +318,8 @@ mod tests {
             heights: &HashMap::from([(child.input[0].previous_output.txid, parent_height)]),
         };
         let at = Confirmed { height: 102, unix_seconds: None };
-        let (record, _) = tx_record(params, &viewpoint, child, prevouts, Some(at), 110);
+        let txid = child.compute_txid();
+        let (record, _) = tx_record(params, &viewpoint, txid, child, prevouts, Some(at), 110);
         record
     }
 

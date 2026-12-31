@@ -8,8 +8,8 @@ use alloy::primitives::{Bytes, U256};
 use async_trait::async_trait;
 use jelly_core::{Clock, Deadline, EndpointLabel};
 use jelly_net::{
-    BestAnswer, Endpoint, HttpEndpoint, JsonRpcBatch, JsonRpcRequest, NetError, Outcome, Pool,
-    Standing,
+    BestAnswer, Endpoint, EndpointOrigin, HttpEndpoint, JsonRpcBatch, JsonRpcRequest, NetError,
+    Outcome, Pool, Standing,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -28,7 +28,7 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Every supported network makes blocks far faster than this.
 const MAX_TIP_AGE_SECS: u64 = 120;
 
-const STUCK_FOR: Duration = Duration::from_mins(10);
+const ASKED_LAST_FOR: Duration = Duration::from_mins(10);
 
 #[derive(Debug)]
 pub struct RpcCall {
@@ -73,52 +73,47 @@ impl RpcCall {
     }
 
     /// Checked inside the pool, so it moves on from an endpoint whose answer nobody can use.
-    fn accepts(&self, answer: &RawValue) -> bool {
-        fn reads<T: DeserializeOwned>(answer: &RawValue) -> bool {
-            serde_json::from_str::<T>(answer.get()).is_ok()
-        }
-        match self.method {
-            Method::ChainId
-            | Method::GetBalance
-            | Method::GetTransactionCount
-            | Method::EstimateGas => reads::<U256>(answer),
-            Method::BlockNumber => height_of(answer).is_some(),
-            Method::Call => reads::<Bytes>(answer),
-            // Geth leaves out the base fees when it has no blocks to report.
-            Method::FeeHistory => serde_json::from_str::<FeeHistory>(answer.get())
-                .is_ok_and(|history| !history.base_fee_per_gas.is_empty()),
-            Method::GetLogs => reads::<Vec<LogEntry>>(answer),
-            Method::GetTransactionReceipt => reads::<Option<Receipt>>(answer),
-            Method::GetTransactionByHash => reads::<Option<KnownTx>>(answer),
-            Method::GetBlockByNumber => reads::<Option<BlockHead>>(answer),
-            // The node has the bytes by now, whatever it answers.
-            Method::SendRawTransaction => true,
-        }
-    }
-
     fn checked(
         &self,
         endpoint: &EndpointLabel,
         answer: Box<RawValue>,
     ) -> Result<Box<RawValue>, NetError> {
-        if !self.accepts(&answer) {
-            return Err(NetError::protocol(endpoint, "the answer cannot be used"));
+        fn reads<T: DeserializeOwned>(answer: &RawValue) -> bool {
+            serde_json::from_str::<T>(answer.get()).is_ok()
         }
-        let is_behind = self.method == Method::BlockNumber
-            && height_of(&answer).is_some_and(|height| height < self.least_height);
-        if is_behind {
-            let detail = "it has not reached the block this request needs";
-            return Err(NetError::passed_over(endpoint, detail));
+        let is_usable = match self.method {
+            Method::ChainId
+            | Method::GetBalance
+            | Method::GetTransactionCount
+            | Method::EstimateGas => reads::<U256>(&answer),
+            Method::BlockNumber => {
+                let height = serde_json::from_str::<U256>(answer.get()).ok();
+                let height = height.and_then(|height| u64::try_from(height).ok());
+                if height.is_some_and(|height| height < self.least_height) {
+                    let detail = "it has not reached the block this request needs";
+                    return Err(NetError::passed_over(endpoint, detail));
+                }
+                height.is_some()
+            }
+            Method::Call => reads::<Bytes>(&answer),
+            // Geth leaves out the base fees when it has no blocks to report.
+            Method::FeeHistory => serde_json::from_str::<FeeHistory>(answer.get())
+                .is_ok_and(|history| !history.base_fee_per_gas.is_empty()),
+            Method::GetLogs => reads::<Vec<LogEntry>>(&answer),
+            Method::GetTransactionReceipt => reads::<Option<Receipt>>(&answer),
+            Method::GetTransactionByHash => reads::<Option<KnownTx>>(&answer),
+            Method::GetBlockByNumber => reads::<Option<BlockHead>>(&answer),
+            // The node has the bytes by now, whatever it answers.
+            Method::SendRawTransaction => true,
+        };
+        if !is_usable {
+            return Err(NetError::protocol(endpoint, "the answer cannot be used"));
         }
         if self.should_exist && answer.get() == RawValue::NULL.get() {
             return Err(NetError::set_aside(endpoint, "it no longer has what this request needs"));
         }
         Ok(answer)
     }
-}
-
-fn height_of(answer: &RawValue) -> Option<u64> {
-    serde_json::from_str::<U256>(answer.get()).ok()?.try_into().ok()
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +175,8 @@ pub struct PooledNode {
     clock: Arc<dyn Clock>,
     /// Endpoints whose newest block was old, and when to stop asking them last.
     stuck_until: Mutex<HashMap<EndpointLabel, Deadline>>,
+    /// The same for shipped endpoints that refused a method outright.
+    refusing_until: Mutex<HashMap<Method, HashMap<EndpointLabel, Deadline>>>,
 }
 
 impl PooledNode {
@@ -192,15 +189,33 @@ impl PooledNode {
         if chain != params.chain {
             return Err(EvmError::ForeignChain { chain });
         }
-        Ok(Self { pool, clock, stuck_until: Mutex::default() })
+        Ok(Self { pool, clock, stuck_until: Mutex::default(), refusing_until: Mutex::default() })
     }
 
     /// An endpoint stuck on an old block goes on answering, and keeps what is sent to it from every
     /// other node, so it is asked last.
-    fn standing(&self, endpoint: &Endpoint) -> Standing {
-        let until = self.stuck_until.lock().get(endpoint.label()).copied();
-        let is_stuck = until.is_some_and(|until| !until.is_expired(self.clock.as_ref()));
-        if is_stuck { Standing::Fallback } else { Standing::Preferred }
+    fn standing(&self, endpoint: &Endpoint, method: Method) -> Standing {
+        let label = endpoint.label();
+        let is_running = |until: &Deadline| !until.is_expired(self.clock.as_ref());
+        let is_stuck = self.stuck_until.lock().get(label).is_some_and(is_running);
+        let is_refusing = || {
+            let refusing_until = self.refusing_until.lock();
+            refusing_until.get(&method).and_then(|until| until.get(label)).is_some_and(is_running)
+        };
+        if is_stuck || is_refusing() { Standing::Fallback } else { Standing::Preferred }
+    }
+
+    /// `PublicNode` takes three seconds to refuse a log filter that names more than ten contracts.
+    /// An endpoint the user chose keeps its place, because the next one would see their addresses.
+    fn note_refusal(&self, endpoint: &Endpoint, method: Method, error: &NetError) {
+        if matches!(method, Method::GetLogs | Method::GetTransactionReceipt)
+            && endpoint.origin() == EndpointOrigin::Default
+            && error::is_outright_refusal(error)
+        {
+            let until = self.clock.deadline_in(ASKED_LAST_FOR);
+            let mut refusing_until = self.refusing_until.lock();
+            refusing_until.entry(method).or_default().insert(endpoint.label().clone(), until);
+        }
     }
 
     /// The height of the first endpoint with a recent block, or the newest of the old ones.
@@ -223,12 +238,12 @@ impl PooledNode {
             });
             let is_old = |time: &u64| now_secs.saturating_sub(*time) > MAX_TIP_AGE_SECS;
             let Some(time) = time.filter(is_old) else { return Ok(answered) };
-            let until = self.clock.deadline_in(STUCK_FOR);
+            let until = self.clock.deadline_in(ASKED_LAST_FOR);
             self.stuck_until.lock().insert(endpoint.label().clone(), until);
             Err(best.set_aside(endpoint.label(), time, answered))
         };
         let method = height.method();
-        let standing = |endpoint: &Endpoint| self.standing(endpoint);
+        let standing = |endpoint: &Endpoint| self.standing(endpoint, method);
         let answered = self.pool.call_ranked(method.as_str(), classify_batch, standing, run).await;
         let answered = best.settle(answered).map_err(|error| EvmError::from_net(method, error))?;
         // With every block old, the other reads go to the endpoint with the newest one too.
@@ -256,23 +271,20 @@ impl PooledNode {
         let method = call.method();
         let request = document(1, call)?;
         let classify = Self::classifier(method);
-        let run = move |endpoint: Arc<HttpEndpoint>| {
-            let request = request.clone();
-            async move {
-                let answer = endpoint.rpc::<Box<RawValue>>(&request, REQUEST_TIMEOUT).await;
-                // A host over its limit never passed the bytes on, so another may take them.
-                // Solana's nodes answer the same code when behind, so `jelly_net` leaves it.
-                if let Err(NetError::Rpc { endpoint, code: -32_005 | -32_097, message }) = &answer
-                    && method == Method::SendRawTransaction
-                    && BroadcastRefusal::classify(message) == BroadcastRefusal::Unclassified
-                {
-                    return Err(NetError::rate_limited(endpoint));
-                }
-                let result = call.checked(endpoint.label(), answer?)?;
-                Ok(Answered::new(endpoint.label().clone(), vec![result]))
+        let run = async |endpoint: Arc<HttpEndpoint>| {
+            let answer = endpoint.rpc::<Box<RawValue>>(&request, REQUEST_TIMEOUT).await;
+            // A host over its limit never passed the bytes on, so another may take them.
+            // Solana's nodes answer the same code when behind, so `jelly_net` leaves it.
+            if let Err(NetError::Rpc { endpoint, code: -32_005 | -32_097, message }) = &answer
+                && method == Method::SendRawTransaction
+                && BroadcastRefusal::classify(message) == BroadcastRefusal::Unclassified
+            {
+                return Err(NetError::rate_limited(endpoint));
             }
+            let result = call.checked(endpoint.label(), answer?)?;
+            Ok(Answered::new(endpoint.label().clone(), vec![result]))
         };
-        let standing = |endpoint: &Endpoint| self.standing(endpoint);
+        let standing = |endpoint: &Endpoint| self.standing(endpoint, method);
         let answered = match attempts {
             Attempts::UntilAnswered => {
                 self.pool.call_ranked(method.as_str(), classify, standing, run).await
@@ -316,16 +328,18 @@ impl EvmNode for PooledNode {
         } else {
             (calls[0].method(), classify_batch)
         };
-        let standing = |endpoint: &Endpoint| self.standing(endpoint);
+        let run = async |endpoint: Arc<HttpEndpoint>| {
+            let answers = endpoint
+                .rpc_batch(&batch, REQUEST_TIMEOUT)
+                .await
+                .and_then(|answers| results_of(calls, endpoint.label(), answers));
+            let results = answers
+                .inspect_err(|error| self.note_refusal(endpoint.endpoint(), method, error))?;
+            Ok(Answered::new(endpoint.label().clone(), results))
+        };
+        let standing = |endpoint: &Endpoint| self.standing(endpoint, method);
         self.pool
-            .call_ranked(method.as_str(), classify, standing, move |endpoint: Arc<HttpEndpoint>| {
-                let batch = batch.clone();
-                async move {
-                    let answers = endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?;
-                    let results = results_of(calls, endpoint.label(), answers)?;
-                    Ok(Answered::new(endpoint.label().clone(), results))
-                }
-            })
+            .call_ranked(method.as_str(), classify, standing, run)
             .await
             .map_err(|error| EvmError::from_net(method, error))
     }
@@ -383,7 +397,7 @@ fn document(id: u64, call: &RpcCall) -> Result<JsonRpcRequest, EvmError> {
 mod tests {
     use alloy::primitives::B256;
     use jelly_core::{SystemClock, Transport, test_util::endpoint};
-    use jelly_net::test_util::{LoopbackHttp, http_pool};
+    use jelly_net::test_util::{LoopbackHttp, http_pool, http_pool_over};
 
     use super::*;
     use crate::fixtures::ETHEREUM;
@@ -401,6 +415,33 @@ mod tests {
             let send = RpcCall::new(Method::SendRawTransaction, &("0x02",));
             let sent = node.broadcast(&send).await;
             assert!(sent.is_ok(), "{code}: the second host takes it: {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shipped_host_that_refuses_logs_is_asked_for_them_last_and_for_the_rest_first() {
+        const BALANCE: &str = r#"[{"jsonrpc":"2.0","id":1,"result":"0x1"}]"#;
+        const REFUSAL: &str = r#"[{"jsonrpc":"2.0","error":{"code":-32602,"message":"A maximum of 10 addresses is allowed."},"id":1}]"#;
+        for (origin, log_queries) in [(EndpointOrigin::Default, 1), (EndpointOrigin::User, 3)] {
+            let refusing = LoopbackHttp::start(|request| {
+                let is_log_query = request.body.contains("eth_getLogs");
+                if is_log_query { ("403 Forbidden", REFUSAL) } else { ("200 OK", BALANCE) }
+            });
+            let whole = LoopbackHttp::json_rpc(|_, _| Ok(serde_json::json!([])));
+            let (refusing, whole) = (refusing.await.unwrap(), whole.await.unwrap());
+            let (chain, transport) = (ETHEREUM.chain, Transport::HttpJsonrpc);
+            let endpoints = [&refusing, &whole].map(|service| {
+                Endpoint::parse(chain, transport, service.url()).unwrap().with_origin(origin)
+            });
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+            let pool = http_pool_over(chain, transport, Arc::clone(&clock), endpoints.into());
+            let node = PooledNode::new(&ETHEREUM, pool, clock).unwrap();
+            for _ in 0..3 {
+                node.batch(&[RpcCall::new(Method::GetBalance, &[(); 0])]).await.unwrap();
+                node.batch(&[RpcCall::new(Method::GetLogs, &[(); 0])]).await.unwrap();
+            }
+            let asked = (refusing.requests().len(), whole.requests().len());
+            assert_eq!(asked, (log_queries + 3, 3), "{origin}");
         }
     }
 

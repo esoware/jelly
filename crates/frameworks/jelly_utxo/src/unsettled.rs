@@ -32,6 +32,10 @@ impl Unsettled {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.txs.is_empty()
+    }
+
     pub(crate) fn contains(&self, txid: &Txid) -> bool {
         self.txs.contains_key(txid)
     }

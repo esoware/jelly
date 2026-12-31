@@ -219,7 +219,8 @@ pub fn test_key(params: &UtxoParams, kind: ScriptKind, seed: u8) -> TestKey {
         .expect("every fixture seed makes a scalar")
         .public_compressed();
     let address = params.key_address(kind, &pubkey).expect("the chain derives the fixture's kind");
-    let script = params.spendable_script(&address).expect("a derived address is spendable");
+    let script_pubkey = params.script_pubkey(&address).expect("a derived address has a script");
+    let script = params.spendable_script(script_pubkey).expect("a derived address is spendable");
     TestKey { secret, pubkey, address, script }
 }
 
@@ -279,7 +280,8 @@ pub fn signed_by(
         pays_for: None,
     };
     let unlimited = UtxoParams { fee_ceiling: Amount::MAX, ..*params };
-    let payload = UtxoPayload::assemble(&unlimited, tx, &spent, intent)
+    let coins: Vec<&Utxo> = spent.iter().collect();
+    let payload = UtxoPayload::assemble(&unlimited, tx, &coins, intent)
         .expect("the inputs cover the outputs");
     let materials: Vec<KeyMaterial> = keys.iter().map(|key| key.material()).collect();
     sign_tx(params, &payload, &materials).expect("the keys own every input")
@@ -452,7 +454,7 @@ pub fn decode_payload(tx: &UnsignedTx) -> DecodedPayload {
 }
 
 pub fn spendable_kind(params: &UtxoParams, address: &str) -> Result<ScriptKind, UtxoError> {
-    Ok(params.spendable_script(address)?.kind().into())
+    Ok(params.spendable_script(params.script_pubkey(address)?)?.kind().into())
 }
 
 pub fn cursor_summary(bytes: &[u8]) -> Option<(Amount, usize)> {

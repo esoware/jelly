@@ -2,9 +2,9 @@ use std::sync::LazyLock;
 
 use bitcoin::hashes::Hash as _;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
-use jelly_core::{Address, AddressError, Amount, FeeRate, ScriptKind, SendAmount};
+use jelly_core::{AddressError, Amount, FeeRate, ScriptKind, SendAmount};
 
-use crate::address::AddressCodec;
+use crate::address::{AddressCodec, ParsedAddress};
 use crate::build::{BuildRequest, BuiltTx, Source, build_tx};
 use crate::error::UtxoError;
 use crate::original::Original;
@@ -54,12 +54,9 @@ pub(crate) const FLOOR_QUOTE: PreviewQuote = PreviewQuote {
 struct ShippedCodec(&'static dyn jelly_utxo::AddressCodec);
 
 impl AddressCodec for ShippedCodec {
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        self.0.validate(value)
-    }
-
-    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>> {
-        self.0.script_pubkey(value)
+    fn parse(&self, value: &str) -> Result<ParsedAddress, AddressError> {
+        let jelly_utxo::ParsedAddress { canonical, script } = self.0.parse(value)?;
+        Ok(ParsedAddress { canonical, script })
     }
 
     fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
@@ -287,11 +284,11 @@ impl Scene {
         SelectionRequest { amount: SendAmount::Max, ..self.selection(0, rate) }
     }
 
-    pub(crate) fn select(
+    pub(crate) fn select<'a>(
         &self,
         request: &SelectionRequest<'_>,
-        coins: &[Utxo],
-    ) -> Result<Selection, UtxoError> {
+        coins: &'a [Utxo],
+    ) -> Result<Selection<'a>, UtxoError> {
         select_coins(&self.params, request, coins)
     }
 }

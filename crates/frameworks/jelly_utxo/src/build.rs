@@ -19,7 +19,7 @@ pub(crate) struct Source<'a> {
 
 pub(crate) fn participants(
     sources: &[Source<'_>],
-    inputs: &[Utxo],
+    inputs: &[&Utxo],
     has_change: bool,
 ) -> Vec<String> {
     sources
@@ -104,7 +104,7 @@ pub(crate) fn build_tx(
 
 pub(crate) fn assemble(
     params: &UtxoParams,
-    inputs: &[Utxo],
+    inputs: &[&Utxo],
     outputs: Vec<TxOut>,
     tip_height: u32,
 ) -> Result<Transaction, UtxoError> {

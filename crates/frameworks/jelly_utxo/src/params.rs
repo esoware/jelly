@@ -2,9 +2,7 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::{
     BlockHash, CompressedPublicKey, Script, ScriptBuf, Sequence, Transaction, Txid, WitnessVersion,
 };
-use jelly_core::{
-    AddressError, Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream, ScriptKind, TxId,
-};
+use jelly_core::{Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream, ScriptKind, TxId};
 use jelly_electrum::{Checkpoint, ElectrumChain};
 
 use crate::address::AddressCodec;
@@ -153,27 +151,20 @@ impl UtxoParams {
     }
 
     pub fn script_pubkey(&self, address: &str) -> Result<ScriptBuf, UtxoError> {
-        let checked = self.codec.validate(address)?;
-        let script = self
-            .codec
-            .script_pubkey(checked.value())
-            .ok_or(AddressError::Invalid { chain: self.chain })?;
-        Ok(ScriptBuf::from(script))
+        Ok(self.codec.parse(address)?.script)
     }
 
     /// A P2SH output reads as wrapped segwit, which a chain without segwit never
     /// derives.
-    pub(crate) fn spendable_script(&self, address: &str) -> Result<SpendableScript, UtxoError> {
-        let script = SpendableScript::new(self.script_pubkey(address)?)?;
+    pub(crate) fn spendable_script(
+        &self,
+        script_pubkey: ScriptBuf,
+    ) -> Result<SpendableScript, UtxoError> {
+        let script = SpendableScript::new(script_pubkey)?;
         if !self.script_kinds.contains(&ScriptKind::from(script.kind())) {
             return Err(UtxoError::UnspendableScript);
         }
         Ok(script)
-    }
-
-    /// Every external address, watch rows and recipients alike, passes through here.
-    pub fn canonical(&self, address: &str) -> Result<String, UtxoError> {
-        Ok(self.codec.validate(address)?.into_value())
     }
 
     pub(crate) fn locking<'a>(&self, script_pubkey: &'a Script) -> Locking<'a> {

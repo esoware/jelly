@@ -1,6 +1,5 @@
 use std::fmt;
 
-use bitcoin::ScriptBuf;
 use jelly_core::{
     AccountKeyFormat, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError,
     KeyMaterial, PaymentRequest, ScriptKind, SecretText, check_requestable, payment_uri,
@@ -45,7 +44,7 @@ impl ChainEntry for UtxoEntry {
         let chain = self.spec.chain;
         let trimmed = value.trim();
         let Some(uri) = payment_uri(self.spec.uri_scheme, trimmed) else {
-            return Ok(PaymentRequest::to(self.params.codec.validate(trimmed)?.into_value()));
+            return Ok(PaymentRequest::to(self.params.codec.parse(trimmed)?.canonical));
         };
         uri.check(chain)?;
         // A request with only a lightning invoice has no address at all.
@@ -56,14 +55,14 @@ impl ChainEntry for UtxoEntry {
         if amount.is_some_and(|amount| amount > self.params.max_money) {
             return Err(AddressError::RequestedAmount { chain });
         }
-        let address = self.params.codec.validate(uri.target)?;
-        Ok(PaymentRequest::to(address.into_value()).of_coin(amount))
+        let address = self.params.codec.parse(uri.target)?;
+        Ok(PaymentRequest::to(address.canonical).of_coin(amount))
     }
 
     fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
         let ChainSpec { chain, uri_scheme, .. } = *self.spec;
-        let script = self.params.codec.script_pubkey(address);
-        let script = ScriptBuf::from(script.ok_or(AddressError::Invalid { chain })?);
+        let parsed = self.params.codec.parse(address);
+        let script = parsed.map_err(|_| AddressError::Invalid { chain })?.script;
         let least = self.params.dust_threshold(&script);
         check_requestable(chain, amount, least, self.params.max_money)?;
         let scheme = format!("{uri_scheme}:");
@@ -72,7 +71,7 @@ impl ChainEntry for UtxoEntry {
     }
 
     fn script_pubkey(&self, address: &str) -> Option<Vec<u8>> {
-        self.params.codec.script_pubkey(address)
+        Some(self.params.codec.parse(address).ok()?.script.into_bytes())
     }
 
     fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {

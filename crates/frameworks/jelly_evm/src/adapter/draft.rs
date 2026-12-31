@@ -77,14 +77,25 @@ impl EvmAdapter {
             if token.address() == to {
                 return Err(EvmError::OwnContract);
             }
-            if token.is_custom() && draft.original_gas_limit.is_none() {
+        }
+        let check_scale = async {
+            if let Some(token) = token
+                && token.is_custom()
+                && draft.original_gas_limit.is_none()
+            {
                 let facts = self.client.token_facts(token.address()).await?;
                 if facts.is_none_or(|facts| facts.decimals != token.decimals()) {
                     return Err(EvmError::Rescaled);
                 }
             }
-        }
-        let (read, market) = self.preflight(from, token, overrides.pins_the_fee()).await?;
+            Ok(())
+        };
+        // Not `try_join!`, because a contract that is gone fails the balance read too, and only the
+        // check says what to do about it.
+        let (checked, preflight) =
+            join!(check_scale, self.preflight(from, token, overrides.pins_the_fee()));
+        checked?;
+        let (read, market) = preflight?;
 
         let (nonce, missing_nonce, replaces, outgoing, waits_for) = {
             let ledger = self.ledger.lock();

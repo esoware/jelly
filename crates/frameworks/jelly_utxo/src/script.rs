@@ -77,7 +77,7 @@ impl SpendableScript {
 /// P2SH is read as BIP-49 wrapped segwit, the only P2SH a single-key wallet
 /// derives. Any other P2SH fails at signing, because its redeem script can't be
 /// recovered from the output script.
-fn script_kind_of(script_pubkey: &Script) -> Option<UtxoScript> {
+pub(crate) fn script_kind_of(script_pubkey: &Script) -> Option<UtxoScript> {
     if script_pubkey.is_p2tr() {
         Some(UtxoScript::P2tr)
     } else if script_pubkey.is_p2wpkh() {

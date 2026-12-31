@@ -604,6 +604,30 @@ async fn a_change_made_while_the_wallet_was_closed_is_news_after_a_restart() {
 }
 
 #[tokio::test]
+async fn an_address_paid_while_the_wallet_was_closed_is_read_before_the_quiet_ones() {
+    let history = FakeHistory::new();
+    history.serve(EMPTY_PAGE, EMPTY_PAGE);
+    let harness = Harness::new(Setup::with_history(Arc::clone(&history)));
+    let both =
+        [watched(7, ChainId::Ethereum, OWNER), watched(8, ChainId::Ethereum, common::SECOND)];
+    harness.watch(&both).await.unwrap();
+    let mut sheets = sheets_on(ETHEREUM, 2, ETH);
+    harness.node.quiet(&sheets);
+    harness.sync().await.unwrap();
+    let before = history.reads().len();
+
+    let harness = harness.carrying(&[]);
+    harness.watch(&both).await.unwrap();
+    sheets[SHEET_ENTRIES] = Some(2 * ETH);
+    harness.node.quiet(&sheets);
+    harness.sync().await.unwrap();
+    let reads = history.reads();
+    let paid: Address = common::SECOND.parse().unwrap();
+    assert_eq!(reads.len(), before + 4, "both are due: {reads:?}");
+    assert_eq!(reads[before].0, paid, "{reads:?}");
+}
+
+#[tokio::test]
 async fn a_change_is_read_every_pass_for_two_minutes_and_then_left_to_the_rereads() {
     let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();

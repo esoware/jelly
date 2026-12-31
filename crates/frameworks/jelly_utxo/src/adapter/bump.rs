@@ -139,15 +139,15 @@ impl UtxoAdapter {
         let resolved = self.resolve_bump(txid, goal).await?;
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
         let built = resolved.build(&self.params, rate)?;
+        let fee = built.payload.fee();
         let levels = quote::level_fees(&self.params, &resolved.fee_context, |level_rate| {
-            Ok(resolved.build(&self.params, level_rate.max(resolved.floor))?.payload.fee())
+            let level_rate = level_rate.max(resolved.floor);
+            if level_rate == rate {
+                return Ok(fee);
+            }
+            Ok(resolved.build(&self.params, level_rate)?.payload.fee())
         });
-        Ok(FeeQuote {
-            fee: built.payload.fee(),
-            custom: Some(quote::custom(rate)),
-            max_amount: None,
-            levels,
-        })
+        Ok(FeeQuote { fee, custom: Some(quote::custom(rate)), max_amount: None, levels })
     }
 
     async fn prepare_bump(
@@ -159,15 +159,17 @@ impl UtxoAdapter {
         let resolved = self.resolve_bump(txid, goal).await?;
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
         let built = resolved.build(&self.params, rate)?;
-        let mut unsigned = self.unsigned(&built, &resolved.fee_context, resolved.evicted)?;
+        let owner = built.payload.unsigned_txid();
+        let mut unsigned = self.unsigned(built, &resolved.fee_context, resolved.evicted)?;
         if let Bumping::Replace(ref replacing) = resolved.bumping {
-            let owner = built.payload.unsigned_txid();
-            let sent = replacing.sent(&self.params);
-            let rivals = &resolved.unsettled.conflicts(owner, &sent.spends()) - replacing.evicted();
+            let original = replacing.original();
+            let conflicts = resolved.unsettled.conflicts(owner, &original.spends());
+            let rivals = &conflicts - replacing.evicted();
             unsigned.preview.warnings.extend(rivals.into_iter().map(conflict_warning));
             // A pass that never sees the original can't settle it as replaced.
-            if !resolved.unsettled.contains(&sent.txid()) {
+            if !resolved.unsettled.contains(&original.txid()) {
                 let sources = replacing.sources().iter().map(|source| source.address_id);
+                let sent = replacing.sent(&self.params);
                 let signed = sent.signed();
                 let adopted = self.sends.adopt(sources.collect(), sent, signed).await;
                 adopted.map_err(UtxoError::Cursor)?;

@@ -111,13 +111,18 @@ impl EvmClient {
     /// the logs they have.
     pub(crate) async fn logs(
         &self,
-        filter: &LogFilter,
+        filters: &[LogFilter],
         least: u64,
     ) -> Result<(Vec<LogEntry>, u64), EvmError> {
-        let calls = [RpcCall::height(least), RpcCall::new(Method::GetLogs, &(filter,))];
+        let mut calls = vec![RpcCall::height(least)];
+        calls.extend(filters.iter().map(|filter| RpcCall::new(Method::GetLogs, &(filter,))));
         let answered = self.node.batch(&calls).await?;
         let height = height_at(&answered, 0)?;
-        Ok((answered.decode_at(1, Method::GetLogs)?, height))
+        let mut logs = Vec::new();
+        for index in 1..calls.len() {
+            logs.extend(answered.decode_at::<Vec<LogEntry>>(index, Method::GetLogs)?);
+        }
+        Ok((logs, height))
     }
 
     pub(crate) async fn block_times(&self, heights: &[u64]) -> Result<Vec<Option<u64>>, EvmError> {
@@ -273,14 +278,10 @@ impl EvmClient {
             abi::symbol_calldata(),
         ]
         .map(|calldata| abi::call3(contract, calldata));
-        let call = RpcCall::new(
-            Method::Call,
-            &(
-                CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls.to_vec())),
-                BlockNumberOrTag::Latest,
-            ),
-        );
-        let rows = self.aggregated(&self.node.call(&call).await?, calls.len())?;
+        let asked = calls.len();
+        let read = CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls.into()));
+        let call = RpcCall::new(Method::Call, &(read, BlockNumberOrTag::Latest));
+        let rows = self.aggregated(&self.node.call(&call).await?, asked)?;
         let [decimals, balance, name, symbol] = rows.as_slice() else {
             unreachable!("one row comes back for each call")
         };

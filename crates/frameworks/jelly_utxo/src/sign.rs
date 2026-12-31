@@ -1,7 +1,7 @@
 use bitcoin::hashes::{Hash as _, sha256d};
 use bitcoin::script::{Builder, PushBytesBuf};
 use bitcoin::sighash::{EcdsaSighashType, Prevouts, SighashCache, TapSighashType};
-use bitcoin::{CompressedPublicKey, Script, ScriptBuf, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{Script, ScriptBuf, Transaction, TxIn, TxOut, WPubkeyHash, Witness};
 use jelly_core::KeyMaterial;
 use jelly_keypair::Secp256k1Key;
 
@@ -53,7 +53,7 @@ impl Signer {
     fn new(params: &UtxoParams, source: &str, key: &KeyMaterial) -> Result<Self, UtxoError> {
         let key = Secp256k1Key::try_from(key)
             .map_err(|_| UtxoError::signing("the key is not a secp256k1 scalar"))?;
-        let script = params.spendable_script(source)?;
+        let script = params.spendable_script(params.script_pubkey(source)?)?;
         if params.key_address(script.kind().into(), &key.public_compressed())? != source {
             return Err(UtxoError::WrongKey);
         }
@@ -89,9 +89,8 @@ impl Signer {
             UtxoScript::P2shP2wpkh => {
                 // The sighash takes the `OP_0 <keyhash>` redeem script, not the P2SH
                 // output.
-                let public_key = CompressedPublicKey::from_slice(&self.key.public_compressed())
-                    .expect("a key's own point");
-                let redeem = UtxoScript::P2wpkh.script_pubkey(&public_key);
+                let key_hash = WPubkeyHash::hash(&self.key.public_compressed());
+                let redeem = ScriptBuf::new_p2wpkh(&key_hash);
                 txin.witness = self.segwit_v0(cache, index, &redeem, value)?;
                 txin.script_sig = pushes([redeem.into_bytes()]);
             }
@@ -173,7 +172,7 @@ fn fork_id_digest(
 mod tests {
     use bitcoin::consensus::deserialize;
     use bitcoin::secp256k1::{Message, Parity, XOnlyPublicKey, ecdsa as ecdsa_sig, schnorr};
-    use bitcoin::{Amount as BtcAmount, PublicKey, ecdsa};
+    use bitcoin::{Amount as BtcAmount, CompressedPublicKey, PublicKey, ecdsa};
     use jelly_core::{FeeRate, KeyKind, ScriptKind, test_util::key_material};
     use jelly_keypair::verification_context;
     use serde::Deserialize;

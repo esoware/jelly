@@ -13,7 +13,7 @@ use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::UtxoParams;
 use crate::payload::{Intent, UtxoPayload};
-use crate::select::{Eligible, LeftOut, ordered_candidates};
+use crate::select::{LeftOut, ordered_candidates};
 use crate::utxo::{Utxo, sum, tx_out};
 use crate::{fee, weight};
 
@@ -60,16 +60,14 @@ impl Package {
     pub(crate) fn rate(&self) -> FeeRate {
         let mut slowest_first = self.ancestors.clone();
         slowest_first.sort_by_key(Unconfirmed::rate);
-        let mut members = vec![self.parent];
-        let mut rate = Lifted::of(&members).rate();
+        let mut lifted = Lifted::of([&self.parent]);
         for ancestor in slowest_first {
-            if ancestor.rate() >= rate {
+            if ancestor.rate() >= lifted.rate() {
                 break;
             }
-            members.push(ancestor);
-            rate = Lifted::of(&members).rate();
+            lifted.add(&ancestor);
         }
-        rate
+        lifted.rate()
     }
 }
 
@@ -90,10 +88,14 @@ impl Lifted {
     fn of<'a>(members: impl IntoIterator<Item = &'a Unconfirmed>) -> Self {
         let mut lifted = Self { fee: Amount::ZERO, vsize: 0 };
         for member in members {
-            lifted.fee = sum([lifted.fee, member.fee]);
-            lifted.vsize += member.weight.to_vbytes_ceil();
+            lifted.add(member);
         }
         lifted
+    }
+
+    fn add(&mut self, member: &Unconfirmed) {
+        self.fee = sum([self.fee, member.fee]);
+        self.vsize += member.weight.to_vbytes_ceil();
     }
 
     fn rate(self) -> FeeRate {
@@ -142,19 +144,19 @@ pub(crate) fn build_child(
     fee::check_relay_floor(params, request.fee_rate, request.relay_floor)?;
     let to = &request.sources[0];
     let dust = params.dust_threshold(to.script.script_pubkey());
-    let mut extras = ordered_candidates(request.extras, request.fee_rate, Eligible::Confirmed)
-        .into_iter()
-        .filter(|coin| {
-            coin.outpoint() != request.change.outpoint()
-                && coin.is_selectable(params, request.tip_height)
-        });
+    let extras = request.extras.iter().filter(|coin| {
+        coin.is_confirmed()
+            && coin.outpoint() != request.change.outpoint()
+            && coin.is_selectable(params, request.tip_height)
+    });
+    let mut extras = ordered_candidates(extras, request.fee_rate).into_iter();
 
-    let mut inputs = vec![request.change.clone()];
+    let mut inputs = vec![request.change];
+    let mut available = request.change.value();
     let value = loop {
-        let weight =
-            weight::predict_weight(inputs.iter().map(Utxo::kind), [to.script.script_pubkey()]);
+        let kinds = inputs.iter().map(|coin| coin.kind());
+        let weight = weight::predict_weight(kinds, [to.script.script_pubkey()]);
         let child = child_fee(package, request.fee_rate, request.relay_floor, weight);
-        let available = Utxo::total(&inputs);
         if let Some(value) = available.checked_sub(child).filter(|value| *value >= dust) {
             break value;
         }
@@ -162,6 +164,7 @@ pub(crate) fn build_child(
             return Err(UtxoError::InsufficientFunds { needed: sum([child, dust]), available });
         };
         inputs.push(coin);
+        available = sum([available, coin.value()]);
     };
     let tx = assemble(
         params,

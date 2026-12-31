@@ -31,7 +31,7 @@ fn an_address_is_canonicalised_before_it_is_used() {
         for row in &rows(&address_vectors(&params), "/canonical") {
             let input = text(row, "input");
             assert_eq!(
-                params.canonical(&input).unwrap(),
+                params.codec.parse(&input).unwrap().canonical,
                 text(row, "output"),
                 "{}: {}",
                 params.chain,
@@ -47,7 +47,7 @@ fn an_address_from_another_network_or_a_broken_one_is_refused() {
         for row in &rows(&address_vectors(&params), "/invalid") {
             let address = text(row, "address");
             assert!(
-                params.canonical(&address).is_err(),
+                params.codec.parse(&address).is_err(),
                 "{}: {address} was accepted but {}",
                 params.chain,
                 text(row, "note")
@@ -66,7 +66,7 @@ fn an_address_this_build_cannot_spend_from_is_still_a_valid_address() {
     }
     for (params, address) in cases {
         let chain = params.chain;
-        let canonical = params.canonical(&address).unwrap();
+        let canonical = params.codec.parse(&address).unwrap().canonical;
         assert_eq!(canonical, address, "{chain}");
         let script_pubkey = params.script_pubkey(&canonical).unwrap();
         assert_eq!(

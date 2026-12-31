@@ -9,7 +9,6 @@ use super::{EvmAdapter, txid_of};
 use crate::error::EvmError;
 use crate::fee::Overrides;
 use crate::ledger::Tracked;
-use crate::sign::Envelope;
 use crate::token::TokenTable;
 use crate::watched;
 
@@ -17,27 +16,22 @@ use crate::watched;
 struct Replacing {
     from_address_id: i64,
     original: Tracked,
-    gas_limit: Option<u64>,
+    gas_limit: u64,
 }
 
 impl EvmAdapter {
     fn replacing(&self, txid: &TxId) -> Result<Replacing, EvmError> {
         let id = txid_of(txid)?;
         let not_ours = || EvmError::NotOurs { txid: txid.value().to_owned() };
-        let original = self
-            .ledger
-            .lock()
-            .entry(id)
-            .filter(|entry| entry.is_sent())
-            .cloned()
-            .ok_or_else(not_ours)?;
+        let original = self.ledger.lock().entry(id).cloned().ok_or_else(not_ours)?;
+        let envelope = original.sent().ok_or_else(not_ours)?;
         if original.landing.is_some() {
             return Err(EvmError::AlreadyConfirmed { txid: txid.value().to_owned() });
         }
         let from_address_id =
             watched::address_of(&self.watch_set(), original.from).ok_or_else(not_ours)?;
-        let sent = original.sent().map(Envelope::tx).transpose()?;
-        Ok(Replacing { from_address_id, original, gas_limit: sent.map(|tx| tx.gas_limit) })
+        let gas_limit = envelope.tx()?.gas_limit;
+        Ok(Replacing { from_address_id, original, gas_limit })
     }
 }
 
@@ -62,7 +56,7 @@ impl Replacing {
             at_most: is_send_max.then_some(paid),
             overrides: Overrides { calldata: self.original.calldata, ..price },
             is_cancel,
-            original_gas_limit: self.gas_limit,
+            original_gas_limit: Some(self.gas_limit),
         })
     }
 
@@ -78,7 +72,7 @@ impl Replacing {
             at_most: None,
             overrides: self.price(fee)?,
             is_cancel: true,
-            original_gas_limit: self.gas_limit,
+            original_gas_limit: Some(self.gas_limit),
         })
     }
 }

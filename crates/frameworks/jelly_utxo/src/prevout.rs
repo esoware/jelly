@@ -29,11 +29,10 @@ impl PrevoutMap {
     }
 
     pub(crate) fn fee_of(&self, tx: &Transaction) -> Option<Amount> {
-        let spent: Vec<Amount> = tx
-            .input
-            .iter()
-            .map(|txin| self.get(txin.previous_output).map(value_of))
-            .collect::<Option<_>>()?;
-        sum(spent).checked_sub(sum(tx.output.iter().map(value_of)))
+        let mut spent = Amount::ZERO;
+        for txin in &tx.input {
+            spent = sum([spent, value_of(self.get(txin.previous_output)?)]);
+        }
+        spent.checked_sub(sum(tx.output.iter().map(value_of)))
     }
 }

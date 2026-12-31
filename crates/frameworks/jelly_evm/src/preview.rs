@@ -65,11 +65,7 @@ pub(crate) fn of(
         TxDetail::new("Transaction type", "EIP-1559 (type 2)"),
         TxDetail::new(
             "Calldata",
-            if calldata.is_empty() {
-                String::from("None")
-            } else {
-                format!("0x{}", hex::encode(calldata))
-            },
+            if calldata.is_empty() { String::from("None") } else { hex::encode_prefixed(calldata) },
         ),
         TxDetail::new("Calldata bytes", calldata.len().to_string()),
     ];

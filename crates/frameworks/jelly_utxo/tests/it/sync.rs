@@ -1552,6 +1552,31 @@ async fn bug_a_second_batch_of_block_headers_does_not_wait_for_the_first() {
     assert_eq!(harness.records().len(), 21);
 }
 
+#[tokio::test]
+async fn a_first_sync_shows_the_balance_before_it_reads_all_of_a_long_history() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let [ours, theirs] = [1, 2].map(|seed| harness.key(kind_of(&BITCOIN), seed));
+    let funding = tx_paying(&vec![(theirs.script_pubkey(), 2_000); 60]);
+    let payments: Vec<Transaction> =
+        (0..60).map(|vout| tx_spending(&funding, vout, &[(ours.script_pubkey(), 1_000)])).collect();
+    // The oldest pays the only coin that is left.
+    let ledger = (0..).zip(&payments).fold(Ledger::new().known(&funding), |ledger, (age, paid)| {
+        ledger.confirmed(paid, MINED_AT - 2 * age)
+    });
+    ledger.unspent(&payments[59], 0, 1_000, MINED_AT - 2 * 59).serve(&harness);
+    harness.watch(&[watched(&BITCOIN, 7, ours.address())]).await.unwrap();
+    assert!(harness.sync().await.unwrap().is_history_complete);
+
+    assert_eq!(harness.calls(Method::GetTransaction), 61, "nothing is downloaded twice");
+    let emitted = harness.drain();
+    let is_balance = |event: &WalletEvent| matches!(event, WalletEvent::BalanceChanged(_));
+    let shown = emitted.iter().position(is_balance).expect("a balance");
+    let (before, after) = emitted.split_at(shown);
+    assert_eq!((records(before).len(), records(after).len()), (41, 19));
+    let reported = balances(after);
+    assert_eq!(reported, [(7, AssetId::Native(BITCOIN.chain), units(1_000)); 2]);
+}
+
 /// An exchange pays from hundreds of coins, and only the first is read to name it.
 #[tokio::test]
 async fn a_mined_payout_costs_one_parent() {

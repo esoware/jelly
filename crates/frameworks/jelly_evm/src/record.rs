@@ -429,10 +429,10 @@ pub(crate) fn weth9_rows(
 /// A token row names who the tokens left, not who sent the transaction, because an
 /// approved spender or a solver can move them. Only `native` says who sent it, so only
 /// then does the row carry a fee.
-pub(crate) fn of_tokens(
+pub(crate) fn of_tokens<'a>(
     tokens: &TokenTable,
     entry: &Watched,
-    rows: &[TokenRow],
+    rows: impl IntoIterator<Item = &'a TokenRow>,
     native: &[NativeRow],
     receipt_fee_wei: &HashMap<B256, u128>,
     tip: u64,

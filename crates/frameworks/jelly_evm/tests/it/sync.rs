@@ -685,8 +685,7 @@ async fn a_pass_whose_deadline_falls_during_a_log_query_returns_the_walk_it_made
     adapter.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
     let events = FakeEventSink::new();
 
-    // A window is two queries, so the thirty-first is part way through when the
-    // deadline passes.
+    // A window takes a second, so one is part way through when the deadline passes.
     let deadline = clock.deadline_in(Duration::from_millis(60_500));
     let progress = adapter.sync(deadline, &events).await;
     assert!(progress.is_ok(), "a pass that ran out of time stops with what it has: {progress:?}");
@@ -826,16 +825,9 @@ async fn a_backfill_walks_down_over_successive_passes() {
     harness.watch_owner().await.unwrap();
     harness.node.quiet(&sheet(ETH));
     let lowest_from_block = || {
-        let windows = harness.node.calls_to(Method::GetLogs);
+        let lowest = windows(&harness).into_iter().map(|(from, _)| from).min();
         harness.node.forget_calls();
-        windows
-            .iter()
-            .map(|call| {
-                let params: Value = serde_json::from_str(&call.params).unwrap();
-                let from = params[0]["fromBlock"].as_str().unwrap().trim_start_matches("0x");
-                u64::from_str_radix(from, 16).unwrap()
-            })
-            .min()
+        lowest
     };
 
     let mut reached = u64::MAX;
@@ -863,13 +855,7 @@ async fn bug_a_pass_far_behind_the_tip_never_asks_for_more_blocks_than_the_netwo
     harness.sync().await.unwrap();
 
     let mut highest = 0;
-    for call in harness.node.calls_to(Method::GetLogs) {
-        let params: Value = serde_json::from_str(&call.params).unwrap();
-        let bound = |name: &str| {
-            let text = params[0][name].as_str().expect("a bound").trim_start_matches("0x");
-            u64::from_str_radix(text, 16).expect("a block height")
-        };
-        let (from, to) = (bound("fromBlock"), bound("toBlock"));
+    for (from, to) in windows(&harness) {
         assert!(
             to - from < OPTIMISM.log_window_blocks,
             "blocks {from} to {to} are {} blocks",
@@ -965,7 +951,26 @@ async fn bug_income_mined_while_the_wallet_was_closed_is_not_dated_when_it_opens
     );
 }
 
-/// A window on Polygon is four queries, and over Tor each can take seven seconds.
+/// Walking the logs of an address, or listing its history, can take the rest of a pass.
+#[tokio::test(start_paused = true)]
+async fn balances_are_reported_before_the_history_is_read() {
+    let node = FakeNode::new();
+    node.quiet(&sheet(ETH));
+    let clock = Arc::new(FakeClock::default());
+    let slow = SlowCalls::new(node, &clock, Method::GetLogs, Duration::from_secs(60));
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let adapter =
+        EvmAdapter::builder(ETHEREUM, slow, cursors, Arc::<FakeClock>::clone(&clock)).build();
+    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
+    let events = FakeEventSink::new();
+
+    let pass = adapter.sync(clock.deadline_in(Duration::from_secs(120)), &events);
+    let ended = timeout(Duration::from_secs(1), pass).await;
+    assert!(ended.is_err(), "the first log query is still on its way: {ended:?}");
+    assert_eq!(balances(&events.drain()).len(), SHEET_ENTRIES);
+}
+
+/// Over Tor a request can take seven seconds.
 #[tokio::test(start_paused = true)]
 async fn bug_a_pass_whose_deadline_falls_in_a_slow_log_window_still_reports_its_balances() {
     let sheet = sheets_on(POLYGON, 1, ETH);
@@ -979,7 +984,7 @@ async fn bug_a_pass_whose_deadline_falls_in_a_slow_log_window_still_reports_its_
     adapter.set_watch_set(&[watched(7, ChainId::Polygon, OWNER)]).await.unwrap();
     let events = FakeEventSink::new();
 
-    let progress = adapter.sync(clock.deadline_in(Duration::from_secs(120)), &events).await;
+    let progress = adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await;
     let reported = balances(&events.drain()).len();
     assert!(
         progress.is_ok() && reported == sheet.len(),

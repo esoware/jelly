@@ -39,6 +39,9 @@ pub(super) fn quote(
 ) -> Result<FeeQuote, UtxoError> {
     let (fee, max_amount) = price(params, plan, fee_context, rate)?;
     let levels = level_fees(params, fee_context, |level_rate| {
+        if level_rate == rate {
+            return Ok(fee);
+        }
         price(params, plan, fee_context, level_rate).map(|(level_fee, _)| level_fee)
     });
     Ok(FeeQuote { fee, custom: Some(custom(rate)), max_amount, levels })

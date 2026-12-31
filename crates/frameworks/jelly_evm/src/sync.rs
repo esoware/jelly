@@ -19,7 +19,9 @@ use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
-use self::balances::{Expected, Explained, Sheet, expect_credits, judge_balances, read_sheets};
+use self::balances::{
+    Expected, Explained, Sheet, expect_credits, judge_balances, read_sheets, report_balances,
+};
 use self::indexed::{Indexed, Indexing, indexed_history};
 use self::logs::{due, log_history};
 use self::sends::{Polled, poll_sends};
@@ -121,7 +123,7 @@ impl Carried {
 /// from an unexplained one.
 ///
 /// The sheet comes before history, because an indexed pass reads only addresses whose sheet shows
-/// news.
+/// news. So does its report, because the history of one address alone can take the rest of the pass.
 pub(crate) async fn run(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -152,6 +154,7 @@ pub(crate) async fn run(
         poll_sends(inputs, watched, tip, &mut cursors, carried).await?;
     expect_credits(&mut carried.expected, credits, inputs.clock);
     let sheets = read_sheets(inputs, watched, tip, &mut carried.missing_until).await?;
+    let current = report_balances(inputs, watched, &sheets, &cursors, carried);
     for (entry, _) in watched.iter().zip(&sheets.rows).filter(|(_, sheet)| sheet.is_unused()) {
         let cursor = cursors.entry(entry.address_id).or_default();
         // Only the second time, because one node can answer zero by mistake.
@@ -198,8 +201,9 @@ pub(crate) async fn run(
     }
 
     let native = inputs.params.native();
+    let expected = &mut carried.expected;
     let changes =
-        judge_balances(inputs, watched, &sheets, &mut cursors, &spends, carried, &indexed);
+        judge_balances(inputs.clock, &current, &sheets, &mut cursors, &spends, expected, indexed);
     // A claim needs `from < height <= at`, so `native_since` is a lower bound on the sheets' block
     // and `at` an upper one.
     let judged_at = tip.max(sheets.height);

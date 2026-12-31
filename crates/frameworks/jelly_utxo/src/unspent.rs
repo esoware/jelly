@@ -71,20 +71,25 @@ impl Funding<'_> {
     /// What `tx` provably spends, or `None` if the wallet never signed for one of its coins. A
     /// server can make up such a transaction, and that must not settle a payment of the wallet.
     pub(crate) fn spends(&self, tx: &Transaction) -> Option<Vec<OutPoint>> {
-        let spent = |txin: &TxIn| self.prevouts.get(txin.previous_output).cloned();
-        let prevouts: Option<Vec<TxOut>> = tx.input.iter().map(spent).collect();
-        let signed = prevouts.map_or_default(|prevouts| signatures(tx, &prevouts));
-        let mut spends = Vec::with_capacity(tx.input.len());
-        for (index, txin) in tx.input.iter().enumerate() {
-            let Some(txout) = self.prevouts.get(txin.previous_output) else { continue };
-            // Electron Cash signs with a Schnorr scheme that libsecp256k1 doesn't have.
-            let needs_signature = self.owns(txout) && !self.params.has_fork_id;
-            if needs_signature && signed.get(index).copied().flatten().is_none() {
+        let spent = |txin: &TxIn| {
+            let outpoint = txin.previous_output;
+            Some((outpoint, self.prevouts.get(outpoint)?))
+        };
+        let known: Vec<(OutPoint, &TxOut)> = tx.input.iter().filter_map(spent).collect();
+        // Electron Cash signs with a Schnorr scheme that libsecp256k1 doesn't have.
+        let needs_signature = |txout: &TxOut| !self.params.has_fork_id && self.owns(txout);
+        if known.iter().any(|(_, txout)| needs_signature(txout)) {
+            if known.len() < tx.input.len() {
                 return None;
             }
-            spends.push(txin.previous_output);
+            let prevouts: Vec<TxOut> = known.iter().map(|&(_, txout)| txout.clone()).collect();
+            let signed = signatures(tx, &prevouts);
+            let mut inputs = signed.iter().zip(&prevouts);
+            if inputs.any(|(signed, txout)| signed.is_none() && needs_signature(txout)) {
+                return None;
+            }
         }
-        Some(spends)
+        Some(known.into_iter().map(|(outpoint, _)| outpoint).collect())
     }
 }
 

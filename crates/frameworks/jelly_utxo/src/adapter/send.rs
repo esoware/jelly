@@ -10,6 +10,7 @@ use crate::adapter::client::UtxoClient;
 use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
 use crate::adapter::watched::{Watched, sources_of};
+use crate::address::ParsedAddress;
 use crate::build::{BuildRequest, BuiltTx, build_tx};
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
@@ -39,8 +40,7 @@ impl Plan {
         holdings: Holdings,
         request: &TxRequest,
     ) -> Result<Self, UtxoError> {
-        let to = params.canonical(&request.to)?;
-        let to_script = params.script_pubkey(&to)?;
+        let ParsedAddress { canonical: to, script: to_script } = params.codec.parse(&request.to)?;
         let tip_height = tip_height(client, holdings.tip).await?;
         Ok(Self { sources, to, to_script, amount: request.amount, holdings, tip_height })
     }
@@ -116,7 +116,7 @@ pub(super) fn build(
 /// exactly what gets signed.
 pub(super) fn unsigned(
     params: &UtxoParams,
-    built: &BuiltTx,
+    built: BuiltTx,
     fee_context: &FeeContext,
     evicted: usize,
     waits_for_slower: bool,
@@ -134,7 +134,7 @@ pub(super) fn unsigned(
         txid: params.txid(replaced.txid),
         is_canceled: replaced.is_canceled,
     });
-    Ok(UnsignedTx { preview, payload: TxPayload::new(built.payload.clone()), replaces })
+    Ok(UnsignedTx { preview, payload: TxPayload::new(built.payload), replaces })
 }
 
 pub(super) fn payload_of<'a>(
