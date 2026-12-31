@@ -73,7 +73,8 @@ async function announceIncoming(
     chain: ChainId,
     detected: readonly DetectedTx[],
 ): Promise<void> {
-    const lock = client.getQueryData(walletQueries.lockState().queryKey)
+    const lockKey = walletQueries.lockState().queryKey
+    const lock = client.getQueryData(lockKey)
     if (lock?.kind !== "unlocked") {
         return
     }
@@ -85,12 +86,10 @@ async function announceIncoming(
             return
         }
         const query = txPageQuery({ chain, txid: otherTxids.length === 0 ? txid : null })
-        const page = await client.query({
-            ...txQueries.page(query),
-            staleTime: 0,
-            gcTime: 0,
-            retry: false,
-        })
+        const page = await ipc.listTxs(query)
+        if (client.getQueryData(lockKey) !== lock) {
+            return
+        }
         const newsKeys = new Set(news.map((tx) => txKey({ txid: tx.txid.value, asset: tx.asset })))
         const prices = currentPrices()
         const descriptions = page.rows
@@ -192,10 +191,10 @@ async function resumeSession(client: QueryClient): Promise<void> {
 
 function retryFailures(client: QueryClient): void {
     attempt("Network return", () => ipc.networkReturned())
-    void client.refetchQueries({
-        type: "active",
-        predicate: ({ state }) => state.status === "error",
-    })
+    void client.refetchQueries(
+        { type: "active", predicate: ({ state }) => state.status === "error" },
+        { cancelRefetch: false },
+    )
 }
 
 function watchNetworkReturn(client: QueryClient): void {
@@ -269,12 +268,15 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
 
     subscribe(events.staleChainsChanged, () => {
         scheduleInvalidation(chainQueries.stale().queryKey)
-        void client.refetchQueries({
-            queryKey: txKeys.quotes,
-            type: "active",
-            predicate: ({ state }) =>
-                hasCode(state.error, "endpoints_down") || hasCode(state.error, "rpc"),
-        })
+        void client.refetchQueries(
+            {
+                queryKey: txKeys.quotes,
+                type: "active",
+                predicate: ({ state }) =>
+                    hasCode(state.error, "endpoints_down") || hasCode(state.error, "rpc"),
+            },
+            { cancelRefetch: false },
+        )
     })
 
     subscribe(events.startupChanged, recordStartupStatus)

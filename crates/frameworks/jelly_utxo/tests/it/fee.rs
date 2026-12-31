@@ -631,6 +631,49 @@ async fn a_fee_service_is_not_left_alone_while_the_server_names_no_price() {
     }
 }
 
+#[tokio::test]
+async fn a_fee_service_is_not_left_alone_while_the_servers_histogram_is_empty() {
+    for params in AUCTIONED {
+        let api = Arc::new(FakeFeeApi::silent());
+        let (harness, wallet) =
+            synced(Setup::with_fees(&params, Arc::clone(&api)), ScriptKind::P2wpkh, &[FUNDING_SAT])
+                .await;
+        harness.serve(Method::EstimateFee, "-1");
+        harness.serve(Method::FeeHistogram, "[]");
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote), params.min_tx_fee, "{}", params.chain);
+
+        api.set_answer(Some(recommended()));
+        harness.clock.advance(Duration::from_secs(30));
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote), recommended().half_hour, "{}", params.chain);
+        assert_eq!(api.calls(), 2, "{}", params.chain);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_histogram_is_no_price_while_the_fee_service_is_left_alone() {
+    let [estimate, service] = [kwu(3_750), recommended().half_hour];
+    for params in AUCTIONED {
+        let api = Arc::new(FakeFeeApi::silent());
+        let (harness, wallet) =
+            synced(Setup::with_fees(&params, Arc::clone(&api)), ScriptKind::P2wpkh, &[FUNDING_SAT])
+                .await;
+        harness.serve(Method::EstimateFee, "0.00015");
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote), estimate, "{}", params.chain);
+
+        api.set_answer(Some(recommended()));
+        harness.serve(Method::EstimateFee, "-1");
+        harness.serve(Method::FeeHistogram, "[]");
+        for (wait_secs, rate, calls) in [(30, estimate, 1), (5, service, 2)] {
+            harness.clock.advance(Duration::from_secs(wait_secs));
+            let quote = quote_over(&harness, &wallet).await.unwrap();
+            assert_eq!((quoted_rate(&quote), api.calls()), (rate, calls), "{}", params.chain);
+        }
+    }
+}
+
 /// Fails like a host that accepts the connection and never answers.
 #[derive(Debug)]
 struct HungFeeApi {

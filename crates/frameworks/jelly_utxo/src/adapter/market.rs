@@ -43,7 +43,8 @@ pub(super) struct FeeContext {
     levels: [FeeRate; 3],
     /// How soon each level aims to confirm, where the source of the rates says so.
     pub(super) target_blocks: Option<[u16; 3]>,
-    /// False when no fee source answered. The levels are then only the floor.
+    /// False when no fee source answered, or only with an empty histogram while the fee service was
+    /// left alone. The levels are then only the floor.
     pub(super) is_market_read: bool,
     /// Floored only at the relay floor, so a custom rate is judged slow against what
     /// the network takes, not what this wallet pays.
@@ -155,7 +156,8 @@ async fn bid(
     clock: &dyn Clock,
 ) -> FeeContext {
     let chain = params.chain.as_str();
-    let fee_api = fee_api.filter(|_| backoff.is_due(clock));
+    let is_service_paused = !backoff.is_due(clock);
+    let fee_api = fee_api.filter(|_| !is_service_paused);
     let recommendation = async {
         let answer = fee_api?.recommended().await;
         answer
@@ -215,7 +217,7 @@ async fn bid(
         return settle([slow, normal, fast], Some(auction.target_blocks));
     }
 
-    match client.fee_histogram().await {
+    let is_market_read = match client.fee_histogram().await {
         Ok(buckets) => {
             let read = auction
                 .target_blocks
@@ -223,16 +225,18 @@ async fn bid(
             if let [Some(slow), Some(normal), Some(fast)] = read {
                 return settle([slow, normal, fast], Some(auction.target_blocks));
             }
-            return settle([relay_floor; 3], None);
+            // An empty histogram makes the floor the market only once the fee service had its say.
+            !is_service_paused
         }
         Err(error) => {
             tracing::debug!(target: TARGET, chain, %error, "no histogram from the server");
+            false
         }
-    }
+    };
 
     // Nobody named a price, so the next quote asks the fee service too.
     *backoff = Backoff::default();
-    FeeContext { is_market_read: false, ..settle([relay_floor; 3], None) }
+    FeeContext { is_market_read, ..settle([relay_floor; 3], None) }
 }
 
 #[derive(Debug)]

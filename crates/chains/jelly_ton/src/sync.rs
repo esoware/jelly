@@ -166,7 +166,12 @@ impl Pass<'_> {
         let entry = self.entry;
         let head = &account.last_transaction_id;
         cursor.drop_false_head(Stream::Wallet, head.lt);
-        cursor.mark_seen(tip, account, self.clock);
+        cursor.mark_seen(
+            tip,
+            account,
+            self.clock,
+            self.states.uncut.lock().entry((entry.address_id, None)).or_default(),
+        );
         let is_resolved = self.find_jettons(&mut cursor, tip).await?;
         // Before any row goes out, so a pass cut short still says which tokens it read with.
         self.states.advance(entry.address_id, &cursor).await?;
@@ -426,7 +431,13 @@ impl Pass<'_> {
             }
         };
         let jetton = &mut cursor.jettons[index];
-        jetton.mark_seen(seen, tip, &account, self.clock);
+        jetton.mark_seen(
+            seen,
+            tip,
+            &account,
+            self.clock,
+            self.states.uncut.lock().entry((self.entry.address_id, Some(token))).or_default(),
+        );
         let is_recognized = jetton.is_recognized();
         // The tokens of a payment leave this wallet some blocks after the payment leaves the owner.
         if !self.has_send {
@@ -557,7 +568,11 @@ impl Pass<'_> {
                 records.push(record);
             }
             self.report(reading).await;
-            if landed.is_some() {
+            if let Some(HeldSend { payment, .. }) = landed {
+                // Before the send is let go, since a quote can read the jetton wallet right after.
+                if let AssetId::Token(token) = payment.asset() {
+                    self.states.mark_paid(self.entry.address_id, token, tx.lt);
+                }
                 self.states.sends.settle(&txid).await?;
             }
             expected = tx.previous;

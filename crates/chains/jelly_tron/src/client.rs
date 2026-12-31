@@ -226,7 +226,7 @@ impl TronClient {
         mined_millis: i64,
         head: &Head,
     ) -> Result<Lookup<TransactionInfo>, TronError> {
-        self.look_everywhere(Request::transaction_info_by_id, txid, mined_millis, head).await
+        self.look_everywhere(Request::transaction_info_by_id(txid), mined_millis, head).await
     }
 
     /// Counts the pool too, which tells an in-flight send from a dead one.
@@ -236,8 +236,9 @@ impl TronClient {
         mined_millis: i64,
         head: &Head,
     ) -> Result<bool, TronError> {
+        let request = Request::transaction_by_id(txid);
         let held: Lookup<TransactionRow> =
-            self.look_everywhere(Request::transaction_by_id, txid, mined_millis, head).await?;
+            self.look_everywhere(request, mined_millis, head).await?;
         Ok(held.row.is_found() || !held.is_conclusive)
     }
 
@@ -245,14 +246,13 @@ impl TronClient {
     /// While the archive is out of reach, the one that reported the head has the last word.
     async fn look_everywhere<T: DeserializeOwned>(
         &self,
-        request: fn(&str) -> Request,
-        txid: &str,
+        request: Request,
         mined_millis: i64,
         head: &Head,
     ) -> Result<Lookup<T>, TronError> {
-        match self.look_up(request(txid), None, head).await {
+        match self.look_up(request.clone(), None, head).await {
             Err(_) if is_kept(mined_millis, head) => {
-                self.look_up(request(txid), Some(mined_millis), head).await
+                self.look_up(request, Some(mined_millis), head).await
             }
             other => other,
         }

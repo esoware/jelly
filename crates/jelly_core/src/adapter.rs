@@ -42,7 +42,7 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError>;
 
     /// Fetches what [`ChainAdapter::build_tx`] would wait for, once `request` has a quote. Must be
-    /// cancellation-safe, since a lock drops it.
+    /// cancellation-safe, since a lock or a rebuild drops it.
     async fn read_ahead(&self, _request: &TxRequest) {}
 
     /// Must decode everything the user authorizes in the preview.

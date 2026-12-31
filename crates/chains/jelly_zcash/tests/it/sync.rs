@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, Deadline, ScriptKind,
-    TxDirection, TxId, TxOutcome, WalletEvent, WatchedAddress,
+    TxDirection, TxId, TxOutcome, TxRequest, WalletEvent, WatchedAddress,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
 };
 use jelly_keypair::Secp256k1Key;
@@ -52,6 +52,11 @@ impl ZcashNode for PacedNode {
 
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
         self.node.broadcast(raw_hex).await
+    }
+
+    /// As if another endpoint had the block.
+    fn expect_height(&self, height: u32) {
+        self.node.state.lock().height = height;
     }
 }
 
@@ -474,6 +479,41 @@ async fn bug_a_quote_answers_while_a_pass_is_running() {
         _ = timed_pass(&node, &adapter, &sink) => panic!("the quote waits for the pass"),
         quote = adapter.quote_fee(&request) => quote.unwrap(),
     };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_turns_down_a_tip_without_waiting_for_the_coins_a_quote_reads() {
+    let node = Node::new();
+    let adapter = paced(&node);
+    let addresses = crowd(&node, 3);
+    for unused in &addresses[1..] {
+        node.state.lock().address_coins.insert(unused.address.value().to_owned(), json!([]));
+    }
+    adapter.set_watch_set(&addresses).await.unwrap();
+    let sink = FakeEventSink::new();
+    timed_pass(&node, &adapter, &sink).await.unwrap();
+
+    node.state.lock().height -= 1;
+    let request = TxRequest { from_address_ids: vec![1, 2, 3], ..request() };
+    // The quote reads coins for six seconds, and the pass has its tip after five.
+    let pass = async {
+        sleep(READ_PACE / 2).await;
+        timed_pass(&node, &adapter, &sink).await
+    };
+    let (quote, refused) =
+        tokio::join!(adapter.quote_fee(&request), timeout(Duration::from_millis(5_500), pass));
+    quote.unwrap();
+    refused.expect("a payment would have dropped the pass").expect_err("the endpoint is behind");
+
+    node.state.lock().reads.clear();
+    adapter.build_tx(&request).await.unwrap();
+    let coins = addresses.iter().map(|entry| Route::Unspent(entry.address.value()));
+    let reads: Vec<String> = [Route::Status, Route::Block(HEIGHT)]
+        .into_iter()
+        .chain(coins)
+        .map(|route| format!("{route:?}"))
+        .collect();
+    assert_eq!(node.state.lock().reads, reads, "nothing the endpoint said is used");
 }
 
 #[derive(Debug)]

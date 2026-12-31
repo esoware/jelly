@@ -716,3 +716,20 @@ async fn a_restore_asks_for_more_blocks_at_a_time_while_answers_are_quick() {
     harness.sync().await;
     assert!(asked.lock().iter().all(|&blocks| blocks <= 400), "it isn't tried again");
 }
+
+#[tokio::test]
+async fn a_node_that_stops_short_is_asked_for_the_rest_and_for_no_more_at_a_time() {
+    let harness = Harness::unsynced(MoneroConfig { batch_blocks: 100, ..config() }).await;
+    harness.node.stop_after_blocks(150);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    harness.node.time_out_blocks_when(move |range| {
+        seen.lock().push(range.end() - range.start() + 1);
+        false
+    });
+    let (progress, _) = harness.sync().await;
+    assert_eq!(synced_height(progress), Some(harness.tip));
+    let asked = mem::take(&mut *asked.lock());
+    assert_eq!(asked[..2], [100, 200]);
+    assert!(asked.iter().all(|&blocks| blocks <= 200), "150 say nothing about 400: {asked:?}");
+}

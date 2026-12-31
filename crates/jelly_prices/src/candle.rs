@@ -5,7 +5,7 @@ use serde::{Serialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
 use crate::error::PriceError;
-use crate::kraken::{self, Decimal, Listed, Pair, RatePair};
+use crate::kraken::{self, Listed, Pair, RatePair};
 use crate::price::Price;
 use crate::ticker::Ticker;
 
@@ -124,13 +124,13 @@ impl CandleRequest {
         now_unix_secs: i64,
     ) -> Result<Vec<Candle>, PriceError> {
         let raw_rows = self.pair.find(result).ok_or(PriceError::Absent)?;
-        let rows: Vec<Row<'_>> = serde_json::from_str(raw_rows.get())?;
+        let rows: Vec<Row> = serde_json::from_str(raw_rows.get())?;
         let mut candles = BTreeMap::new();
         for (open_unix_secs, open, high, low, close, _, _, _) in rows {
             if open_unix_secs > now_unix_secs || open_unix_secs % self.interval.secs() != 0 {
                 continue;
             }
-            let candle = quote_candle(open_unix_secs, [&open.0, &high.0, &low.0, &close.0])
+            let candle = quote_candle(open_unix_secs, [&open, &high, &low, &close])
                 .filter(Candle::is_bounded)
                 .and_then(|quoted| match self.pair.listed {
                     Listed::AsQuoted => Some(quoted),
@@ -155,8 +155,7 @@ fn quote_candle(open_unix_secs: i64, [open, high, low, close]: [&str; 4]) -> Opt
 }
 
 // Kraken's rows are `[time, open, high, low, close, vwap, volume, count]`.
-type Row<'a> =
-    (i64, Decimal<'a>, Decimal<'a>, Decimal<'a>, Decimal<'a>, IgnoredAny, IgnoredAny, IgnoredAny);
+type Row = (i64, String, String, String, String, IgnoredAny, IgnoredAny, IgnoredAny);
 
 #[cfg(test)]
 mod tests {

@@ -200,7 +200,12 @@ impl PooledNode {
         let is_stuck = self.stuck_until.lock().get(label).is_some_and(is_running);
         let is_refusing = || {
             let refusing_until = self.refusing_until.lock();
-            refusing_until.get(&method).and_then(|until| until.get(label)).is_some_and(is_running)
+            // A label has no path, so a URL of the user's own can share it.
+            endpoint.origin() == EndpointOrigin::Default
+                && refusing_until
+                    .get(&method)
+                    .and_then(|until| until.get(label))
+                    .is_some_and(is_running)
         };
         if is_stuck || is_refusing() { Standing::Fallback } else { Standing::Preferred }
     }
@@ -328,9 +333,11 @@ impl EvmNode for PooledNode {
         } else {
             (calls[0].method(), classify_batch)
         };
+        // Geth runs the log queries of a batch one after another, so only the pool limits them.
+        let timeout = (!is_log_read).then_some(REQUEST_TIMEOUT);
         let run = async |endpoint: Arc<HttpEndpoint>| {
             let answers = endpoint
-                .rpc_batch(&batch, REQUEST_TIMEOUT)
+                .rpc_batch(&batch, timeout)
                 .await
                 .and_then(|answers| results_of(calls, endpoint.label(), answers));
             let results = answers
@@ -442,6 +449,24 @@ mod tests {
             }
             let asked = (refusing.requests().len(), whole.requests().len());
             assert_eq!(asked, (log_queries + 3, 3), "{origin}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_a_shipped_url_does_not_move_the_users_own_url_on_that_host() {
+        let (chain, transport) = (ETHEREUM.chain, Transport::HttpJsonrpc);
+        let shipped = Endpoint::parse(chain, transport, "https://node.example").unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let pool = http_pool_over(chain, transport, Arc::clone(&clock), vec![shipped.clone()]);
+        let node = PooledNode::new(&ETHEREUM, pool, clock).unwrap();
+
+        let refusal = NetError::Status { endpoint: shipped.label().clone(), status: 403 };
+        node.note_refusal(&shipped, Method::GetLogs, &refusal);
+        assert_eq!(node.standing(&shipped, Method::GetLogs), Standing::Fallback);
+        for origin in [EndpointOrigin::User, EndpointOrigin::Pinned] {
+            let keyed = Endpoint::parse(chain, transport, "https://node.example/key").unwrap();
+            let standing = node.standing(&keyed.with_origin(origin), Method::GetLogs);
+            assert_eq!(standing, Standing::Preferred, "{origin}");
         }
     }
 

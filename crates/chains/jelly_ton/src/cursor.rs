@@ -24,7 +24,7 @@ pub(crate) fn deserialize_address<'de, D: Deserializer<'de>>(
 }
 
 /// The next endpoint can answer from an earlier block.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Seen {
     tip: u64,
@@ -45,15 +45,25 @@ impl Seen {
     }
 
     /// A block without `account`'s last transaction is older than the first one seen with it, so
-    /// that one stays, unless a slow clock cut its time.
-    fn followed_by(self, tip: u64, account: &Account, clock: &dyn Clock) -> Self {
+    /// that one stays. A slow clock can cut its time to before the transaction, so it has to be
+    /// `last_uncut`, the last one this run took with a whole time.
+    fn followed_by(
+        self,
+        tip: u64,
+        account: &Account,
+        clock: &dyn Clock,
+        last_uncut: &mut Self,
+    ) -> Self {
         let lt = account.last_transaction_id.lt;
-        let utime = account.seen_utime(clock);
-        if lt == self.lt && utime == account.sync_utime {
-            self
-        } else {
-            self.advanced_to(tip, lt, utime)
+        if lt == self.lt && self == *last_uncut {
+            return self;
         }
+        let utime = account.seen_utime(clock);
+        let seen = self.advanced_to(tip, lt, utime);
+        if utime == account.sync_utime {
+            *last_uncut = seen;
+        }
+        seen
     }
 
     fn advanced_to(self, tip: u64, lt: u64, utime: u32) -> Self {
@@ -248,8 +258,9 @@ impl JettonCursor {
         tip: u64,
         account: &Account,
         clock: &dyn Clock,
+        last_uncut: &mut Seen,
     ) {
-        let Seen { tip, utime, .. } = before.followed_by(tip, account, clock);
+        let Seen { tip, utime, .. } = before.followed_by(tip, account, clock, last_uncut);
         self.balance_tip = tip;
         self.balance_utime = utime;
     }
@@ -335,8 +346,14 @@ impl Cursor {
         self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
     }
 
-    pub(crate) fn mark_seen(&mut self, tip: u64, account: &Account, clock: &dyn Clock) {
-        self.seen = self.seen.followed_by(tip, account, clock);
+    pub(crate) fn mark_seen(
+        &mut self,
+        tip: u64,
+        account: &Account,
+        clock: &dyn Clock,
+        last_uncut: &mut Seen,
+    ) {
+        self.seen = self.seen.followed_by(tip, account, clock, last_uncut);
     }
 
     /// Starts over when a walk began at a head that a node made up, since the logical time of an

@@ -83,46 +83,46 @@ impl HttpClient {
         Ok(Self { inner, public, route })
     }
 
-    pub async fn send<'a>(
+    pub async fn send(
         &self,
-        endpoint: &'a Endpoint,
+        endpoint: &Endpoint,
         path: &str,
         request: HttpRequest<'_>,
-    ) -> Result<HttpResponse<'a>, NetError> {
+    ) -> Result<HttpResponse, NetError> {
         let url = endpoint.join(path, "");
         self.send_to(endpoint.label(), &url, request).await
     }
 
     /// Takes a finished URL. A caller with an [`Endpoint`] uses [`HttpClient::send`],
     /// which keeps an API key in the endpoint's query.
-    pub async fn send_to<'a>(
+    pub async fn send_to(
         &self,
-        label: &'a EndpointLabel,
+        label: &EndpointLabel,
         url: &str,
         request: HttpRequest<'_>,
-    ) -> Result<HttpResponse<'a>, NetError> {
+    ) -> Result<HttpResponse, NetError> {
         send_with(&self.inner, label, url, request).await
     }
 
     /// For a URL from someone with no standing. A proxy looks the host up on its own network, and
     /// a direct connection reaches only public addresses.
-    pub(crate) async fn send_public<'a>(
+    pub(crate) async fn send_public(
         &self,
-        label: &'a EndpointLabel,
+        label: &EndpointLabel,
         url: &Url,
         request: HttpRequest<'_>,
-    ) -> Result<HttpResponse<'a>, NetError> {
+    ) -> Result<HttpResponse, NetError> {
         let client = if self.route.is_direct(url) { &self.public } else { &self.inner };
         send_with(client, label, url.clone(), request).await
     }
 }
 
-async fn send_with<'a>(
+async fn send_with(
     client: &reqwest::Client,
-    label: &'a EndpointLabel,
+    label: &EndpointLabel,
     url: impl IntoUrl,
     request: HttpRequest<'_>,
-) -> Result<HttpResponse<'a>, NetError> {
+) -> Result<HttpResponse, NetError> {
     let mut builder = match request.method {
         HttpMethod::Get => client.get(url),
         HttpMethod::Post => client.post(url),
@@ -142,7 +142,7 @@ async fn send_with<'a>(
     let status = response.status().as_u16();
     let retry_after = RetryAfter::of(response.headers());
     let body = read_body(label, response, request.timeout, request.max_bytes).await?;
-    Ok(HttpResponse { label, status, body, retry_after })
+    Ok(HttpResponse { label: label.clone(), status, body, retry_after })
 }
 
 async fn read_body(
@@ -246,14 +246,14 @@ impl<'a> HttpRequest<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub struct HttpResponse<'a> {
-    label: &'a EndpointLabel,
+pub struct HttpResponse {
+    label: EndpointLabel,
     status: u16,
     body: Vec<u8>,
     retry_after: Option<RetryAfter>,
 }
 
-impl<'a> HttpResponse<'a> {
+impl HttpResponse {
     pub const fn status(&self) -> u16 {
         self.status
     }
@@ -264,29 +264,29 @@ impl<'a> HttpResponse<'a> {
 
     pub fn into_body(self) -> Result<String, NetError> {
         let (label, body) = self.into_success()?;
-        String::from_utf8(body).map_err(|_| NetError::protocol(label, "the response is not utf-8"))
+        String::from_utf8(body).map_err(|_| NetError::protocol(&label, "the response is not utf-8"))
     }
 
     /// Some hosts send a JSON-RPC error under an HTTP status of its own, such as Pocket Network's
     /// 500 for what a node refused. The statuses left out say more than such a body would.
     fn into_rpc_body(self) -> Result<String, NetError> {
         if !matches!(self.status, 200..300 | 413 | 429 | 503)
-            && let Some(error) = json_rpc_refusal(self.label, &self.body)
+            && let Some(error) = json_rpc_refusal(&self.label, &self.body)
         {
             return Err(error);
         }
         self.into_body()
     }
 
-    fn into_success(self) -> Result<(&'a EndpointLabel, Vec<u8>), NetError> {
+    fn into_success(self) -> Result<(EndpointLabel, Vec<u8>), NetError> {
         match self.status {
             200..300 => Ok((self.label, self.body)),
             429 => Err(NetError::RateLimited {
-                endpoint: self.label.clone(),
+                endpoint: self.label,
                 retry_after: self.retry_after,
                 message: stated_reason(&self.body),
             }),
-            status => Err(NetError::refused(self.label.clone(), status, self.retry_after)),
+            status => Err(NetError::refused(self.label, status, self.retry_after)),
         }
     }
 }
@@ -328,7 +328,7 @@ impl HttpEndpoint {
         &self,
         path: &str,
         request: HttpRequest<'_>,
-    ) -> Result<HttpResponse<'_>, NetError> {
+    ) -> Result<HttpResponse, NetError> {
         self.client.send(&self.endpoint, path, request).await
     }
 
@@ -337,7 +337,7 @@ impl HttpEndpoint {
         path: &str,
         query: &str,
         request: HttpRequest<'_>,
-    ) -> Result<HttpResponse<'_>, NetError> {
+    ) -> Result<HttpResponse, NetError> {
         let url = self.endpoint.join(path, query);
         self.client.send_to(self.label(), &url, request).await
     }

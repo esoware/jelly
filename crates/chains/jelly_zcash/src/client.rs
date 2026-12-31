@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::take;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{Clock, ClockError, Deadline, HeldSend, is_too_young_to_lag};
@@ -52,6 +53,8 @@ pub(crate) struct ZcashClient {
     node: Arc<dyn ZcashNode>,
     /// Checked against their ids, so a coin's value comes from here without another read.
     decoded: Mutex<BTreeMap<String, Arc<Funding>>>,
+    /// Rises when a pass finds an endpoint off, and nothing kept from before that is used again.
+    generation: AtomicU64,
     kept_tip: AsyncMutex<Option<Kept<Tip>>>,
     kept_coins: AsyncMutex<KeptCoins>,
 }
@@ -80,11 +83,13 @@ impl<T> Kept<T> {
 /// With their confirmations.
 type CoinRows = Arc<[(u32, Utxo)]>;
 
-/// Both by address.
 #[derive(Debug, Default)]
 struct KeptCoins {
+    /// Of the tip all the rows were read after.
+    generation: u64,
+    /// By address.
     rows: BTreeMap<String, Kept<CoinRows>>,
-    /// Of the newest history page. Once it changes, the rows are out of date.
+    /// Of the newest history page, by address. Once it changes, the rows are out of date.
     snapshots: BTreeMap<String, Snapshot>,
 }
 
@@ -110,6 +115,8 @@ pub(crate) struct Tip {
     unix_secs: i64,
     backend_height: u32,
     next_branch: Option<String>,
+    /// From before the read.
+    generation: u64,
 }
 
 impl Tip {
@@ -150,7 +157,7 @@ impl Tip {
                 "The Zcash indexer is catching up with a network upgrade. Try again shortly.",
             ));
         }
-        Ok(SigningTip { height: self.height, branch })
+        Ok(SigningTip { height: self.height, branch, generation: self.generation })
     }
 }
 
@@ -158,6 +165,7 @@ impl Tip {
 pub(crate) struct SigningTip {
     pub(crate) height: u32,
     pub(crate) branch: BranchId,
+    generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -364,17 +372,17 @@ impl ZcashClient {
         Self {
             node,
             decoded: Mutex::default(),
+            generation: AtomicU64::default(),
             kept_tip: AsyncMutex::default(),
             kept_coins: AsyncMutex::default(),
         }
     }
 
-    /// A pass calls this once an endpoint was off, so what is kept of its answers goes too.
-    pub(crate) async fn expect_height(&self, height: u32) {
-        let mut kept = self.kept_tip.lock().await;
-        self.forget_coins().await;
-        *kept = None;
+    /// A pass calls this once an endpoint was off, so what is kept of its answers goes too. Not
+    /// async, since a payment drops a waiting pass and is then built on what is kept.
+    pub(crate) fn expect_height(&self, height: u32) {
         self.node.expect_height(height);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) async fn forget_coins(&self) {
@@ -385,13 +393,20 @@ impl ZcashClient {
         Status::read(&self.node.get(Route::Status).await?)
     }
 
-    async fn tip_of(&self, status: Status) -> Result<Tip, ZcashError> {
+    async fn tip_of(&self, status: Status, generation: u64) -> Result<Tip, ZcashError> {
         let Status { height, backend_height, next_branch } = status;
         let block = self.node.get(Route::Block(height)).await?;
         let hash = block.get("hash").and_then(Value::as_str).ok_or(ZcashError::Protocol)?;
         hash_bytes(hash)?;
         let unix_secs = block.get("time").and_then(Value::as_i64).ok_or(ZcashError::Protocol)?;
-        Ok(Tip { height, hash: hash.to_owned(), unix_secs, backend_height, next_branch })
+        Ok(Tip {
+            height,
+            hash: hash.to_owned(),
+            unix_secs,
+            backend_height,
+            next_branch,
+            generation,
+        })
     }
 
     pub(crate) async fn tip(&self, clock: &dyn Clock) -> Result<Tip, ZcashError> {
@@ -407,7 +422,8 @@ impl ZcashClient {
         kept: &mut Option<Kept<Tip>>,
         clock: &dyn Clock,
     ) -> Result<Tip, ZcashError> {
-        let mut tip = self.tip_of(self.status().await?).await?;
+        let generation = self.generation.load(Ordering::Acquire);
+        let mut tip = self.tip_of(self.status().await?, generation).await?;
         for _ in 0..3 {
             if tip.fresh_age_secs(clock)?.is_some() {
                 break;
@@ -417,7 +433,7 @@ impl ZcashClient {
             if next.height <= tip.height {
                 break;
             }
-            tip = self.tip_of(next).await?;
+            tip = self.tip_of(next, generation).await?;
         }
         *kept = Some(Kept::new(tip.clone(), TIP_KEPT_SECS, clock)?);
         Ok(tip)
@@ -434,6 +450,7 @@ impl ZcashClient {
     ) -> Result<SigningTip, ZcashError> {
         let mut kept = self.kept_tip.lock().await;
         if let Some(recent) = kept.as_ref()
+            && recent.value.generation == self.generation.load(Ordering::Acquire)
             && recent.is_fresh(clock)?
             && let Ok(tip) = recent.value.for_signing(clock)
         {
@@ -476,6 +493,7 @@ impl ZcashClient {
     async fn unspent(
         &self,
         address: &str,
+        tip: &SigningTip,
         states: &States,
         clock: &dyn Clock,
     ) -> Result<CoinRows, ZcashError> {
@@ -487,6 +505,10 @@ impl ZcashClient {
                 .any(|source| source.address == address)
         };
         let mut kept = self.kept_coins.lock().await;
+        if kept.generation != tip.generation {
+            kept.rows.clear();
+            kept.generation = tip.generation;
+        }
         if let Some(recent) = kept.rows.get(address)
             && recent.is_fresh(clock)?
             && !is_paying()
@@ -518,10 +540,11 @@ impl ZcashClient {
     pub(crate) async fn coins(
         &self,
         address: &str,
+        tip: &SigningTip,
         states: &States,
         clock: &dyn Clock,
     ) -> Result<Coins, ZcashError> {
-        let rows = self.unspent(address, states, clock).await?;
+        let rows = self.unspent(address, tip, states, clock).await?;
         let held = states.sends.all();
         let own: BTreeSet<&str> =
             held.iter().filter_map(HeldSend::signed).map(|signed| signed.txid.value()).collect();

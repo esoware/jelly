@@ -361,22 +361,18 @@ async fn scan_forward(
     spawn_fetch(pass, &mut fetching, start, budget_end, carried.request_blocks);
 
     while let Some(joined) = fetching.join_next().await {
-        let Fetched { answer, took_millis } = joined.map_err(|_| MoneroError::ScanTask)?;
-        let (mut blocks, endpoint) = match answer {
-            Ok(answer) => {
-                carried.note_answer(took_millis);
-                answer
-            }
-            Err(error) => {
-                carried.note_failure(pass.config, &error);
-                return Err(error);
-            }
-        };
+        let Fetched { to, answer, took_millis } = joined.map_err(|_| MoneroError::ScanTask)?;
+        let (mut blocks, endpoint) =
+            answer.inspect_err(|error| carried.note_failure(pass.config, error))?;
         if blocks.is_empty() {
             break;
         }
         let links = links_of(&blocks);
         let batch_end = links.last().expect("a batch with blocks has links").height;
+        // A node that stopped short was only quick about a part.
+        if batch_end == to {
+            carried.note_answer(took_millis);
+        }
         let frontier = batch_end + 1;
         if frontier <= budget_end && !pass.deadline.is_expired(pass.clock.as_ref()) {
             spawn_fetch(pass, &mut fetching, frontier, budget_end, carried.request_blocks);
@@ -415,6 +411,8 @@ async fn scan_forward(
 }
 
 struct Fetched {
+    /// The last block asked for.
+    to: u64,
     answer: Result<(Vec<ScannableBlock>, String), MoneroError>,
     took_millis: u64,
 }
@@ -432,7 +430,7 @@ fn spawn_fetch(
     fetching.spawn(async move {
         let started_millis = clock.elapsed_millis();
         let answer = node.blocks(NodeChoice::Any, from..=to).await;
-        Fetched { answer, took_millis: clock.elapsed_millis() - started_millis }
+        Fetched { to, answer, took_millis: clock.elapsed_millis() - started_millis }
     });
 }
 

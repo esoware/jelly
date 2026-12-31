@@ -60,12 +60,24 @@ const COUNT_BYTES: usize = 3;
 /// The most monerod queues.
 const MAX_ANSWER_BYTES: usize = 100 * 1024 * 1024;
 
+/// Hard fork 9 ended the Borromean range proofs. One takes six kilobytes for each output, and only
+/// pruned blocks leave them out.
+const FIRST_BLOCK_WITH_SMALL_PROOFS: usize = 1_686_275;
+
+/// The most read at once from a node that may have to be asked for the prunable hashes.
+///
+/// A batch sized by whole blocks would not arrive in time with them. No fewer than
+/// `MoneroConfig::batch_blocks`, because a recheck needs every block it asks for.
+const MAX_BLOCKS_WITH_HASHES: usize = 100;
+
 const UNUSABLE: &str = "the daemon's answer cannot be used";
 
 /// What a node is asked for to read its blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum BlockReading {
+    /// Pruned, until an answer shows whether the node sends the prunable hashes.
     #[default]
+    Untried,
     Pruned,
     /// For a node that leaves the prunable hashes out of pruned blocks. Whole blocks take about a
     /// third more bytes than the hashes do, but one request instead of one per hundred
@@ -169,6 +181,9 @@ impl JellyTransport {
     ) -> Result<(), NetError> {
         let places = ends_of(answer, b"\x0dprunable_hash\x0a\x80");
         if !places.iter().any(|&at| answer.get(at..at + 32) == Some(&[0; 32])) {
+            if !places.is_empty() {
+                *self.block_reading.lock() = BlockReading::Pruned;
+            }
             return Ok(());
         }
         let txids_at = |at: usize| {
@@ -202,7 +217,7 @@ impl JellyTransport {
             // Every node sends zeros for a version 1 transaction, which has no such hash.
             if has_left_out {
                 let mut reading = self.block_reading.lock();
-                if *reading == BlockReading::Pruned {
+                if *reading != BlockReading::PrunedAndHashes {
                     *reading = BlockReading::Whole;
                 }
             }
@@ -272,13 +287,28 @@ impl DaemonEndpoint {
         Ok(NodeTip { height, is_synchronized: answer.synchronized })
     }
 
+    /// Can stop after `MAX_BLOCKS_WITH_HASHES`.
     pub(crate) async fn scannable_blocks(
         &self,
         range: RangeInclusive<usize>,
     ) -> Result<Vec<ScannableBlock>, NetError> {
-        let end = *range.end() as u64;
-        let answer = ProvidesScannableBlocks::contiguous_scannable_blocks(self, range);
-        self.checked_at(end, answer.await).await
+        let (first, last) = range.into_inner();
+        loop {
+            let reading = *self.transport.block_reading.lock();
+            let end = match reading {
+                BlockReading::Pruned | BlockReading::Whole => last,
+                BlockReading::Untried | BlockReading::PrunedAndHashes => {
+                    last.min(first + MAX_BLOCKS_WITH_HASHES - 1)
+                }
+            };
+            let answer = ProvidesScannableBlocks::contiguous_scannable_blocks(self, first..=end);
+            let answer = self.checked_at(end as u64, answer.await).await;
+            let has_refused_whole_blocks = reading == BlockReading::Whole
+                && *self.transport.block_reading.lock() == BlockReading::PrunedAndHashes;
+            if !has_refused_whole_blocks {
+                return answer;
+            }
+        }
     }
 
     async fn whole_blocks(
@@ -578,14 +608,13 @@ impl ProvidesUnvalidatedScannableBlocks for DaemonEndpoint {
         range: RangeInclusive<usize>,
     ) -> Result<Vec<UnvalidatedScannableBlock>, InterfaceError> {
         let reading = *self.transport.block_reading.lock();
-        // monerod ignores a `start_height` of zero.
-        if reading == BlockReading::Whole && *range.start() > 0 {
-            let answer = self.whole_blocks(range.clone()).await;
+        if reading == BlockReading::Whole && *range.start() >= FIRST_BLOCK_WITH_SMALL_PROOFS {
+            let answer = self.whole_blocks(range).await;
             // How monerod answers for a block it pruned.
-            if !matches!(answer, Err(NetError::Status { status: 500, .. })) {
-                return answer.map_err(|error| self.transport.stash(error));
+            if matches!(answer, Err(NetError::Status { status: 500, .. })) {
+                *self.transport.block_reading.lock() = BlockReading::PrunedAndHashes;
             }
-            *self.transport.block_reading.lock() = BlockReading::PrunedAndHashes;
+            return answer.map_err(|error| self.transport.stash(error));
         }
         ProvidesUnvalidatedScannableBlocks::contiguous_scannable_blocks(&self.daemon, range).await
     }
@@ -961,6 +990,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn bug_a_long_batch_never_waits_for_the_prunable_hashes_of_all_its_blocks() {
+        const FIRST_BLOCK: usize = 1_790_151;
+        const HUNDRED: &str = "max_block_count\x05d\0\0";
+        const ALL: &str = "max_block_count\x05\0\x02\0";
+        let range = FIRST_BLOCK..=FIRST_BLOCK + 511;
+        let blocks = include_bytes!("../tests/fixtures/mainnet_blocks_without_hashes.bin");
+        let hashes = include_bytes!("../tests/fixtures/mainnet_prunable_hashes.bin");
+        let (hashes, []) = hashes.as_chunks::<32>() else { panic!("a hash is 32 bytes") };
+        let mut with_hashes = blocks.to_vec();
+        for (at, hash) in ends_of(blocks, b"\x0dprunable_hash\x0a\x80").into_iter().zip(hashes) {
+            with_hashes[at..at + 32].copy_from_slice(hash);
+        }
+        for (case, answer, reading, next_call, next_count) in [
+            ("no hashes", &blocks[..], BlockReading::Untried, WHOLE, ALL),
+            ("a pruned chain", &blocks[..], BlockReading::PrunedAndHashes, PRUNED, HUNDRED),
+            ("hashes", &with_hashes[..], BlockReading::Untried, PRUNED, ALL),
+        ] {
+            let server = serving_blocks(answer.to_vec(), hashes.to_vec()).await;
+            let daemon = open(&server).await;
+            *daemon.transport.block_reading.lock() = reading;
+            let read = daemon.scannable_blocks(range.clone()).await.expect("the first blocks");
+            assert_eq!(read.len(), 100, "{case}");
+            assert_eq!(calls(&server)[1], PRUNED, "{case}");
+            assert!(server.requests()[1].body.contains(HUNDRED), "{case}");
+
+            let asked = server.requests().len();
+            let _outcome = daemon.scannable_blocks(range.clone()).await;
+            assert_eq!(calls(&server)[asked], next_call, "{case}");
+            assert!(server.requests()[asked].body.contains(next_count), "{case}");
+        }
+    }
+
     /// What a mainnet node answered on 2026-12-31 without `prune`, for the blocks that
     /// `mainnet_binary_answers.json` holds pruned.
     const WHOLE_BLOCKS: &[u8] = include_bytes!("../tests/fixtures/mainnet_whole_blocks.bin");
@@ -1098,6 +1160,18 @@ mod tests {
         assert_eq!(calls[..3], [OPENED, PRUNED, TRANSACTIONS]);
         assert_eq!(calls[3..6], [WHOLE, PRUNED, TRANSACTIONS]);
         assert_eq!(calls[6..], [PRUNED, TRANSACTIONS]);
+    }
+
+    #[tokio::test]
+    async fn blocks_with_borromean_range_proofs_are_never_asked_for_whole() {
+        let server = leaving_out_hashes(|_| ("200 OK", WHOLE_BLOCKS.to_vec())).await;
+        let daemon = open_for_whole_blocks(&server).await;
+        for (first, expected) in [(1_686_274, PRUNED), (1_686_275, WHOLE)] {
+            let asked = calls(&server).len();
+            let refused = daemon.scannable_blocks(first..=first + 1).await.map(drop);
+            assert!(matches!(refused, Err(NetError::Protocol { .. })), "it has later ones");
+            assert_eq!(calls(&server)[asked], expected, "from block {first}");
+        }
     }
 
     #[tokio::test]

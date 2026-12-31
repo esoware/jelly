@@ -622,6 +622,65 @@ async fn a_slow_clock_does_not_let_a_node_behind_the_last_one_bring_an_old_balan
 }
 
 #[tokio::test]
+async fn a_node_behind_the_last_one_is_refused_again_once_a_slow_clock_is_set_right() {
+    let row: Value = serde_json::from_str(include_str!("../fixtures/settlement.json")).unwrap();
+    for is_restarted in [false, true] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        {
+            let mut state = node.state.lock();
+            state.lag_secs = -90;
+            state.position = row["transaction_id"].clone();
+            state.pages.push_back(json!([row]));
+        }
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        let adapter = if is_restarted { node.adapter().await } else { adapter };
+        // The clock is set right, and five seconds pass.
+        node.clock.advance(Duration::from_secs(95));
+        node.state.lock().lag_secs = 0;
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        {
+            // Its block is ten seconds older than the first one with the transaction.
+            let mut state = node.state.lock();
+            state.lag_secs = 15;
+            state.tip -= 1;
+            state.position = json!({"lt":"0","hash":ZERO_HASH});
+            state.balance_nanogram = 1;
+        }
+        let events = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &events).await.unwrap();
+        let read = events.drain();
+        assert!(read.is_empty(), "restarted: {is_restarted}, {read:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_old_jetton_balance_is_refused_again_once_a_slow_clock_is_set_right() {
+    let node = Node::new();
+    let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+    let rows: Vec<Value> =
+        serde_json::from_str(include_str!("../fixtures/usdt_wallet.json")).unwrap();
+    let events = FakeEventSink::new();
+    for (passed_secs, lag_secs, tip, newest, balance, announced) in
+        [(0, -90, 100, 0, 42, &[42][..]), (95, 0, 101, 0, 42, &[42]), (0, 15, 99, 1, 10, &[])]
+    {
+        node.clock.advance(Duration::from_secs(passed_secs));
+        {
+            let mut state = node.state.lock();
+            state.lag_secs = lag_secs;
+            state.tip = tip;
+            let jetton = state.jetton(TokenId::UsdtJetton);
+            jetton.status = String::from("active");
+            jetton.balance = balance;
+            jetton.position = rows[newest]["transaction_id"].clone();
+            jetton.pages = [json!(rows[newest..])].into();
+        }
+        adapter.sync(Deadline::NEVER, &events).await.unwrap();
+        assert_eq!(usdt_balances(&events), announced, "at block {tip}");
+    }
+}
+
+#[tokio::test]
 async fn bug_a_wrong_jetton_wallet_from_one_node_does_not_hide_the_balance_for_good() {
     let node = Node::new();
     {

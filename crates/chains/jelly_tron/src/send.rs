@@ -2,7 +2,6 @@ use jelly_core::{
     Amount, AssetId, Clock, FeeQuote, FeeSelection, SendAmount, Token, TxPayload, TxRequest,
     UnsignedTx,
 };
-use tokio::{join, try_join};
 
 use crate::abi;
 use crate::address;
@@ -10,7 +9,7 @@ use crate::client::TronClient;
 use crate::config::{TRX, TronConfig};
 use crate::error::TronError;
 use crate::fee::{self, Charge, OriginShare, TxCost};
-use crate::params::{ChainParams, ParamCache};
+use crate::params::ChainParams;
 use crate::payload::TronPayload;
 use crate::preview;
 use crate::raw::{self, Header};
@@ -66,14 +65,14 @@ impl Plan {
 pub(crate) struct Inputs<'a> {
     pub(crate) client: &'a TronClient,
     pub(crate) config: &'a TronConfig,
-    pub(crate) params: &'a ParamCache,
+    pub(crate) params: ChainParams,
     pub(crate) tokens: &'a TokenTable,
     pub(crate) clock: &'a dyn Clock,
     /// `None` for a quote, which is never signed.
     pub(crate) states: Option<&'a States>,
 }
 
-/// At most two reads go out at once, because the endpoint pacer admits only a small burst.
+/// The reads are sequential because the endpoint pacer admits only a small burst.
 pub(crate) async fn resolve(
     inputs: &Inputs<'_>,
     request: &TxRequest,
@@ -93,35 +92,30 @@ pub(crate) async fn resolve(
 
     let client = inputs.client;
     let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
-    let (params, head) =
-        join!(inputs.params.get(client, inputs.clock), client.newest_head(inputs.clock, None));
-    let head = head?;
+    let head = client.newest_head(inputs.clock, None).await?;
     if now_millis
         .is_some_and(|now| head.block.timestamp_millis.abs_diff(now) > MAX_CLOCK_GAP_MILLIS)
     {
         return Err(TronError::ClockMismatch);
     }
-    let (resources, account) =
-        try_join!(client.resources(&sender.address), client.account(&sender.address))?;
+    let resources = client.resources(&sender.address).await?;
+    let account = client.account(&sender.address).await?;
     if !account.can_sign_alone(&sender.body) {
         return Err(TronError::KeyCannotSignAlone);
     }
-    let header = async {
-        let Some(states) = inputs.states else {
-            return Header::from_block(&head.block, inputs.config.expiration);
-        };
+    let mut header = Header::from_block(&head.block, inputs.config.expiration)?;
+    if let Some(states) = inputs.states {
         let named = client.reference_block(&head).await;
-        let mut header = Header::from_block(&named, inputs.config.expiration)?;
+        header = Header::from_block(&named, inputs.config.expiration)?;
         header.timestamp_millis = states.claim_timestamp(header.timestamp_millis);
-        Ok(header)
-    };
+    }
 
     let common = Common {
         asset: request.asset,
         from: sender.body,
         to,
         amount: request.amount,
-        params,
+        params: inputs.params,
         resources,
         trx_balance_sun: account.balance_sun(),
     };
@@ -145,10 +139,9 @@ struct Common {
 async fn native_transfer(
     client: &TronClient,
     common: &Common,
-    header: impl Future<Output = Result<Header, TronError>>,
+    header: Header,
 ) -> Result<Plan, TronError> {
-    let to = common.to.to_string();
-    let (recipient, header) = try_join!(client.account(&to), header)?;
+    let recipient = client.account(&common.to.to_string()).await?;
     let charge = Charge {
         is_activation: !recipient.is_activated(),
         energy: None,
@@ -185,7 +178,7 @@ async fn native_transfer(
 async fn token_transfer(
     client: &TronClient,
     common: &Common,
-    header: impl Future<Output = Result<Header, TronError>>,
+    header: Header,
     token: Token,
 ) -> Result<Plan, TronError> {
     if let Token::Custom(custom) = token
@@ -193,9 +186,8 @@ async fn token_transfer(
     {
         return Err(TronError::Rescaled);
     }
-    let to = common.to.to_string();
-    let (recipient, held) =
-        try_join!(client.account(&to), client.token_balance(&common.from, token))?;
+    let recipient = client.account(&common.to.to_string()).await?;
+    let held = client.token_balance(&common.from, token).await?;
     let amount = match common.amount {
         SendAmount::Max => held,
         SendAmount::Exact { value } => value,
@@ -211,25 +203,21 @@ async fn token_transfer(
         });
     }
 
-    // The share only lowers the quoted burn and the balance check ignores it, so none is safe.
-    let origin = async {
-        Ok(client.origin_share(&common.from, token).await.unwrap_or_else(|error| {
-            tracing::debug!(
-                target: TARGET,
-                %error,
-                "the deployer's energy share is unknown, so the quote charges the caller for all \
-                 of it"
-            );
-            OriginShare::NONE
-        }))
-    };
     // A recipient that holds none of the token costs about twice the energy, for a fresh
     // storage slot.
-    let energy = client.measure_transfer(&common.from, token, &common.to, amount);
-    let (energy, origin) = try_join!(energy, origin)?;
+    let energy = client.measure_transfer(&common.from, token, &common.to, amount).await?;
+    // The share only lowers the quoted burn and the balance check ignores it, so none is safe.
+    let origin = client.origin_share(&common.from, token).await.unwrap_or_else(|error| {
+        tracing::debug!(
+            target: TARGET,
+            %error,
+            "the deployer's energy share is unknown, so the quote charges the caller for all of it"
+        );
+        OriginShare::NONE
+    });
     let fee_limit_sun = i64::try_from(fee::suggested_fee_limit(energy.needed, &common.params)?)
         .expect("at most the network maximum, an i64");
-    let header = Header { fee_limit_sun, ..header.await? };
+    let header = Header { fee_limit_sun, ..header };
 
     let charge = Charge {
         // A TRC-20 transfer never activates the recipient, since the balance lives in contract

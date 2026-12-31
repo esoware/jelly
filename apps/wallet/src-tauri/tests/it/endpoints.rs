@@ -1,16 +1,20 @@
+use std::fs;
+use std::net::TcpListener;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use jelly_core::{ChainId, Transport, test_util::FakeClock};
+use jelly_core::{ChainId, PhraseLength, Transport, WalletColor, test_util::FakeClock};
+use jelly_engine::{PassphraseInput, test_util};
 use jelly_lib::{Services, ShellDeps};
 use jelly_net::{Endpoint, EndpointOrigin, HealthClass, NetError};
+use rusqlite::Connection;
 use tokio::sync::Notify;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
-use crate::common::{config, deps};
+use crate::common::{PASSWORD, config, deps, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 const TRANSPORT: Transport = Transport::ElectrumSsl;
@@ -169,6 +173,48 @@ async fn a_reload_that_read_before_a_concurrent_edit_does_not_revert_it() {
         "the user disabled {shipped} and the database says so, yet the registry that the pools \
          and the endpoint list read still has it enabled"
     );
+}
+
+/// The wallet's traffic goes to a local proxy that never answers.
+#[tokio::test]
+async fn a_chain_whose_reload_failed_is_rebuilt_with_the_next_edited_chain() {
+    let directory = tempfile::tempdir().unwrap();
+    let silent_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let settings = format!(
+        r#"{{"isPriceFeedEnabled":false,"proxy":{{"kind":"socks5h","url":"socks5h://{}"}}}}"#,
+        silent_proxy.local_addr().unwrap()
+    );
+    fs::write(directory.path().join("settings.json"), settings).unwrap();
+    let services = Services::start(config(), deps(directory.path())).await.unwrap();
+    let engine = services.engine().unwrap();
+    engine
+        .create_seed_wallet(
+            "first",
+            WalletColor::default(),
+            secret(PASSWORD),
+            PhraseLength::Twelve,
+            PassphraseInput::None,
+        )
+        .await
+        .unwrap();
+    let before = test_util::adapter(&engine, ChainId::Ethereum).unwrap();
+
+    let database = Connection::open(directory.path().join("jelly.sqlite")).unwrap();
+    database.execute_batch("ALTER TABLE endpoint_overrides RENAME TO unreadable").unwrap();
+    services.endpoints_changed(ChainId::Ethereum).await.unwrap_err();
+    database.execute_batch("ALTER TABLE unreadable RENAME TO endpoint_overrides").unwrap();
+    drop(database);
+    services.endpoints_changed(ChainId::Bitcoin).await.unwrap();
+
+    let rebuilt = async {
+        while Arc::ptr_eq(&before, &test_util::adapter(&engine, ChainId::Ethereum).unwrap()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let outcome = timeout(Duration::from_secs(10), rebuilt).await;
+    assert!(outcome.is_ok(), "Ethereum still runs on the endpoints from before its edit");
+    drop(engine);
+    services.shutdown().await;
 }
 
 #[tokio::test]

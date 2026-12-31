@@ -133,6 +133,11 @@ impl Pacer {
         lane.wait(&policy, now_millis)
     }
 
+    pub(crate) fn is_cooling_down(&self, url: &str) -> bool {
+        let now_millis = self.clock.elapsed_millis();
+        self.lanes.lock().get(url).is_some_and(|lane| lane.cooldown_until_millis > now_millis)
+    }
+
     pub(crate) fn try_acquire(&self, url: &str) -> Result<OwnedSemaphorePermit, Refusal> {
         let policy = self.policy_of(url);
         let now_millis = self.clock.elapsed_millis();
@@ -275,6 +280,24 @@ mod tests {
         assert!(pacer.try_acquire(URL).is_err(), "the second attempt has no slot");
         drop(held);
         drop(pacer.try_acquire(URL).expect("the slot came back"));
+    }
+
+    #[test]
+    fn an_endpoint_cools_down_after_a_failure_and_not_for_want_of_a_token() {
+        let clock = Arc::new(FakeClock::default());
+        let pacer = pacer(&clock);
+        assert!(!pacer.is_cooling_down(URL), "nothing was asked of it yet");
+        for _ in 0..2u8 {
+            drop(pacer.try_acquire(URL).expect("a token"));
+        }
+        pacer.try_acquire(URL).expect_err("the burst is spent");
+        assert!(!pacer.is_cooling_down(URL), "it never failed");
+
+        pacer.record_failure(URL, clock.elapsed_millis(), RetryAfter::parse("60"));
+        clock.advance(Duration::from_secs(59));
+        assert!(pacer.is_cooling_down(URL), "a second is left");
+        clock.advance(Duration::from_secs(1));
+        assert!(!pacer.is_cooling_down(URL), "the minute is over");
     }
 
     #[test]

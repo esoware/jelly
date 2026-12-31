@@ -104,7 +104,7 @@ impl TronAdapter {
         let inputs = Inputs {
             client: &self.client,
             config: &self.config,
-            params: &self.params,
+            params: self.params.get(&self.client, self.clock.as_ref()).await,
             tokens: &self.tokens,
             clock: self.clock.as_ref(),
             states,

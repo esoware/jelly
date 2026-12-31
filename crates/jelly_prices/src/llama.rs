@@ -1,7 +1,6 @@
 //! Kraken lists no market for a token a user adds, so `DefiLlama`, which prices one from its
 //! pools, answers for those.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jelly_core::{ChainId, CustomToken, EndpointLabel};
@@ -61,7 +60,7 @@ impl TokenQuoteRequest {
 
     /// Leaves out a token the answer has no usable price for, which is ordinary.
     pub(crate) fn decode(&self, body: &str) -> Result<Vec<TokenQuote>, PriceError> {
-        let answer: Answer<'_> = serde_json::from_str(body)?;
+        let answer: Answer = serde_json::from_str(body)?;
         let priced = self.tokens.iter().filter_map(|(key, token)| {
             let coin = answer.coins.get(key).filter(|coin| coin.is_usable(*token))?;
             let price = price(coin.price.get())?;
@@ -79,27 +78,25 @@ pub(crate) struct TokenQuote {
 }
 
 #[derive(Debug, Deserialize)]
-struct Answer<'a> {
-    #[serde(borrow)]
-    coins: BTreeMap<String, Coin<'a>>,
+struct Answer {
+    coins: BTreeMap<String, Coin>,
 }
 
 /// The numbers stay text, so no price passes through a float.
 #[derive(Debug, Deserialize)]
-struct Coin<'a> {
-    #[serde(borrow)]
-    price: &'a RawValue,
+struct Coin {
+    price: Box<RawValue>,
     /// When a rarely traded token last had a price, which can be hours ago.
     timestamp: i64,
-    #[serde(borrow)]
-    confidence: Option<&'a RawValue>,
+    confidence: Option<Box<RawValue>>,
     decimals: Option<u8>,
 }
 
-impl Coin<'_> {
+impl Coin {
     fn is_usable(&self, token: CustomToken) -> bool {
         let is_confident = self
             .confidence
+            .as_deref()
             .is_some_and(|confidence| price(confidence.get()) >= price(MIN_CONFIDENCE));
         is_confident && self.decimals.is_none_or(|decimals| decimals == token.decimals())
     }
@@ -110,9 +107,9 @@ fn price(number: &str) -> Option<Price> {
 }
 
 /// JSON writes a small number as `2.08e-10`, which [`Price::quote`] refuses.
-fn plain_decimal(number: &str) -> Option<Cow<'_, str>> {
+fn plain_decimal(number: &str) -> Option<String> {
     let Some((mantissa, exponent)) = number.split_once(['e', 'E']) else {
-        return Some(Cow::Borrowed(number));
+        return Some(number.to_owned());
     };
     let exponent: i32 = exponent.parse().ok()?;
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -137,7 +134,7 @@ fn plain_decimal(number: &str) -> Option<Cow<'_, str>> {
         let (whole, fraction) = digits.split_at(usize::try_from(point).ok()?);
         format!("{whole}.{fraction}")
     };
-    Some(Cow::Owned(plain))
+    Some(plain)
 }
 
 const fn network(chain: ChainId) -> Option<&'static str> {

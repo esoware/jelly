@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{Amount, Clock, RawTx, Token, TokenFacts};
@@ -43,6 +44,7 @@ pub(crate) const UNREASONABLE_FEE: TonError =
 #[derive(Debug)]
 pub(crate) struct TonClient {
     node: Arc<dyn TonNode>,
+    has_refused_full_page: AtomicBool,
 }
 
 /// In the node's shape, which the sync cursor also stores.
@@ -227,7 +229,7 @@ fn stack_number(entry: Option<&Value>) -> Result<u128, TonError> {
 
 impl TonClient {
     pub(crate) fn new(node: Arc<dyn TonNode>) -> Self {
-        Self { node }
+        Self { node, has_refused_full_page: AtomicBool::new(false) }
     }
 
     pub(crate) async fn tip(&self) -> Result<u64, TonError> {
@@ -451,7 +453,8 @@ impl TonClient {
         position: &Position,
         stop_lt: u64,
     ) -> Result<Vec<AccountTx>, TonError> {
-        let mut limit = if stop_lt == 0 { FULL_PAGE_LIMIT } else { RECENT_PAGE_LIMIT };
+        let is_full = stop_lt == 0 && !self.has_refused_full_page.load(Ordering::Relaxed);
+        let mut limit = if is_full { FULL_PAGE_LIMIT } else { RECENT_PAGE_LIMIT };
         let page = loop {
             let params = json!({
                 "address": non_bounceable(address),
@@ -463,6 +466,11 @@ impl TonClient {
             match self.node.call(Method::GetTransactions, params).await {
                 Err(TonError::Net(NetError::TooLarge { .. })) if limit > 1 => {
                     limit = (limit / 4).max(1);
+                }
+                // ton-http-api refuses the whole page when its node no longer holds the oldest row.
+                Err(TonError::Net(error)) if limit > RECENT_PAGE_LIMIT && error.has_answer() => {
+                    self.has_refused_full_page.store(true, Ordering::Relaxed);
+                    limit = RECENT_PAGE_LIMIT;
                 }
                 page => break page?,
             }
@@ -559,6 +567,42 @@ mod tests {
         assert_eq!(stack_address(Some(&entry)).unwrap(), TonAddress::new(0, rewritten.into()));
     }
 
+    fn client_over(server: &LoopbackHttp) -> TonClient {
+        let http = HttpClient::new(None).expect("an http client");
+        let clock = Arc::new(SystemClock);
+        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, clock, &[server.url()]);
+        TonClient::new(Arc::new(PooledNode::new(pool, http)))
+    }
+
+    #[tokio::test]
+    async fn a_server_that_holds_too_few_rows_for_a_full_page_still_serves_the_newest() {
+        let limit_of = |body: &str| {
+            let call: Value = serde_json::from_str(body).expect("a json request");
+            call["params"]["limit"].as_u64().expect("the call limits its page")
+        };
+        let position = Position { lt: 9, hash: [0; 32] };
+        let row = json!({"utime": 1, "data": "", "transaction_id": position});
+        let server = LoopbackHttp::start(move |request| {
+            if limit_of(&request.body) > 32 {
+                return ("500 Internal Server Error", String::from(r#"{"ok":false}"#));
+            }
+            ("200 OK", json!({"ok": true, "result": [row]}).to_string())
+        })
+        .await
+        .expect("a loopback server");
+        let client = client_over(&server);
+
+        for _ in 0..2 {
+            let page = client.transactions(&TonAddress::NULL, &position, 0).await.unwrap();
+            assert_eq!(page.len(), 1);
+        }
+        let mut limits: Vec<u64> =
+            server.requests().iter().map(|request| limit_of(&request.body)).collect();
+        // The pool asks its only server twice.
+        limits.dedup();
+        assert_eq!(limits, [100, 32], "a full page is asked for once");
+    }
+
     #[tokio::test]
     async fn bug_a_page_of_the_largest_messages_the_network_allows_is_read() {
         // `size_limits_config` allows a message of 2^21 bits, and TON Center writes the body twice.
@@ -578,10 +622,7 @@ mod tests {
         })
         .await
         .expect("a loopback server");
-        let http = HttpClient::new(None).expect("an http client");
-        let clock = Arc::new(SystemClock);
-        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, clock, &[server.url()]);
-        let client = TonClient::new(Arc::new(PooledNode::new(pool, http)));
+        let client = client_over(&server);
 
         let page = client.transactions(&TonAddress::NULL, &position, 0).await;
         assert!(page.is_ok(), "the walk can never get past this page: {page:?}");

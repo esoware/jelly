@@ -43,8 +43,9 @@ pub struct Services {
     network: Arc<Network>,
     proxy_write: AsyncMutex<()>,
     /// Held from a reload's table read to its registry write, so a stale reload can't land
-    /// after a newer one.
-    endpoint_reload: AsyncMutex<()>,
+    /// after a newer one. Keeps the chains of a failed reload, since the next one loads their
+    /// rows too.
+    endpoint_reload: AsyncMutex<Vec<ChainId>>,
     prices: Prices,
     prices_path: PathBuf,
     token_index: TokenIndex,
@@ -162,7 +163,7 @@ impl Services {
             engine: Mutex::new(Some(engine)),
             network,
             proxy_write: AsyncMutex::new(()),
-            endpoint_reload: AsyncMutex::new(()),
+            endpoint_reload: AsyncMutex::new(Vec::new()),
             prices,
             prices_path,
             token_index,
@@ -244,9 +245,11 @@ impl Services {
 
     pub async fn endpoints_changed(&self, chain: ChainId) -> Result<(), IpcError> {
         let engine = self.engine()?;
-        let _reloading = self.endpoint_reload.lock().await;
+        let mut edited = self.endpoint_reload.lock().await;
+        edited.push(chain);
         load_endpoint_overrides(&engine, self.network.registry()).await?;
-        engine.endpoints_changed(&[chain]);
+        engine.endpoints_changed(&edited);
+        edited.clear();
         Ok(())
     }
 

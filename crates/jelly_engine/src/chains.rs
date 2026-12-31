@@ -112,7 +112,7 @@ impl PassLog {
 pub(crate) struct Chains {
     adapters: RwLock<Arc<AdapterSet>>,
     slots: Mutex<HashMap<ChainId, Arc<ChainSlot>>>,
-    supervision: Mutex<BTreeMap<ChainId, CancellationToken>>,
+    pub(crate) supervision: Mutex<BTreeMap<ChainId, CancellationToken>>,
     rebuild: AsyncMutex<()>,
     /// Chains waiting for a rebuild. The next one takes them all, so requests don't queue behind
     /// each other.

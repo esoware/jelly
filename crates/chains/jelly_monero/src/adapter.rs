@@ -89,6 +89,11 @@ impl<T> Cached<T> {
     }
 }
 
+struct RingSource {
+    distribution: Arc<Distribution>,
+    is_kept: bool,
+}
+
 impl fmt::Debug for MoneroAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let guard = self.state.lock();
@@ -172,13 +177,14 @@ impl MoneroAdapter {
         Ok(ladder)
     }
 
-    async fn distribution(&self, major: u32) -> Result<Arc<Distribution>, MoneroError> {
+    async fn ring_source(&self, major: u32) -> Result<RingSource, MoneroError> {
         let mut guard = self.distribution.lock().await;
         let now_millis = self.clock.elapsed_millis();
         let oldest_height = self.state.lock().tip_height().saturating_sub(MAX_RING_LAG_BLOCKS);
         if let Some(cached) = guard.as_ref()
             && cached.is_fresh(now_millis, DISTRIBUTION_TTL)
             && cached.value.height() >= oldest_height
+            && !self.node.is_cooling_down(cached.value.endpoint())
         {
             let has_unlocked_since = self.state.lock().has_unlocked_since(
                 major,
@@ -186,14 +192,14 @@ impl MoneroAdapter {
                 timelock_now_secs(self.clock.as_ref()),
             );
             if !has_unlocked_since {
-                return Ok(Arc::clone(&cached.value));
+                return Ok(RingSource { distribution: Arc::clone(&cached.value), is_kept: true });
             }
         }
         // A node that hasn't reached this height refuses it, and the pool asks the next one.
         let height = self.node.tip_height().await?.max(oldest_height);
         let fetched = Arc::new(self.node.distribution(height).await?);
         *guard = Some(Cached { value: Arc::clone(&fetched), at_millis: now_millis });
-        Ok(fetched)
+        Ok(RingSource { distribution: fetched, is_kept: false })
     }
 
     async fn forget_distribution(&self, failed: &Arc<Distribution>) {
@@ -233,6 +239,32 @@ impl MoneroAdapter {
             balance: guard.account_balance(major, ring_height, now),
             scan_gap: ring_height.max(guard.tip_height()).saturating_sub(guard.synced_height()),
         }
+    }
+
+    async fn build_from(
+        &self,
+        distribution: &Arc<Distribution>,
+        parsed: &send::Request,
+        priority: Option<MoneroPriority>,
+        rate: FeeRate,
+    ) -> Result<UnsignedTx, MoneroError> {
+        let plan = self.plan(parsed, priority, rate, distribution.height());
+        let rings = RingMaker {
+            node: self.node.as_ref(),
+            distribution,
+            state: &self.state,
+            blobs: &self.blobs,
+        };
+        let built = send::build(&rings, &self.config, &self.account, &plan).await;
+        if let Err(error) = &built
+            && error.is_ring_node_fault()
+        {
+            self.forget_distribution(distribution).await;
+        }
+        if matches!(built, Err(MoneroError::Decoys)) {
+            self.node.distrust(distribution.endpoint());
+        }
+        built
     }
 
     fn remember_signed(&self, send: InFlight) {
@@ -371,7 +403,7 @@ impl ChainAdapter for MoneroAdapter {
         if !is_payable || self.distribution.try_lock().is_err() {
             return;
         }
-        if let Err(error) = self.distribution(major).await {
+        if let Err(error) = self.ring_source(major).await {
             tracing::debug!(
                 target: TARGET,
                 %error,
@@ -382,24 +414,14 @@ impl ChainAdapter for MoneroAdapter {
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let parsed = send::Request::parse(request, &self.watched.read())?;
+        let major = parsed.subaddress.major;
         let pricing = async { self.ladder().await?.resolve(parsed.fee) };
-        let ((priority, rate), distribution) =
-            try_join!(pricing, self.distribution(parsed.subaddress.major))?;
-        let plan = self.plan(&parsed, priority, rate, distribution.height());
-        let rings = RingMaker {
-            node: self.node.as_ref(),
-            distribution: &distribution,
-            state: &self.state,
-            blobs: &self.blobs,
-        };
-        let built = send::build(&rings, &self.config, &self.account, &plan).await;
-        if let Err(error) = &built
-            && error.is_ring_node_fault()
-        {
-            self.forget_distribution(&distribution).await;
-        }
-        if matches!(built, Err(MoneroError::Decoys)) {
-            self.node.distrust(distribution.endpoint());
+        let ((priority, rate), source) = try_join!(pricing, self.ring_source(major))?;
+        let mut built = self.build_from(&source.distribution, &parsed, priority, rate).await;
+        // Its node can have gone since the quote that read it.
+        if source.is_kept && matches!(built, Err(MoneroError::Net(_))) {
+            let source = self.ring_source(major).await?;
+            built = self.build_from(&source.distribution, &parsed, priority, rate).await;
         }
         Ok(built?)
     }

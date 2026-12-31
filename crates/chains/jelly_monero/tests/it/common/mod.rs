@@ -257,6 +257,7 @@ pub(crate) struct FakeNode {
     /// What the node behind [`OTHER_ENDPOINT`] has instead.
     other_blocks: Mutex<Option<Chain>>,
     is_distrusted: AtomicBool,
+    is_cooling_down: AtomicBool,
     outputs_through: Mutex<Box<dyn Fn(u64) -> u64 + Send + Sync>>,
     real_outputs: Mutex<HashMap<u64, [Point; 2]>>,
     published: Mutex<Vec<Vec<u8>>>,
@@ -280,6 +281,7 @@ pub(crate) struct FakeNode {
     distribution_calls: AtomicUsize,
     block_endpoints: Mutex<Vec<String>>,
     blocks_served: AtomicUsize,
+    max_blocks_at_once: AtomicUsize,
     before_blocks: Mutex<Option<BlocksHook>>,
     should_time_out: Mutex<Option<BlocksPredicate>>,
     before_broadcast: Mutex<Option<BroadcastHook>>,
@@ -317,6 +319,7 @@ impl FakeNode {
             blocks: Mutex::new(BTreeMap::new()),
             other_blocks: Mutex::new(None),
             is_distrusted: AtomicBool::new(false),
+            is_cooling_down: AtomicBool::new(false),
             outputs_through: Mutex::new(Box::new(outputs_through)),
             real_outputs: Mutex::new(HashMap::new()),
             published: Mutex::new(Vec::new()),
@@ -337,6 +340,7 @@ impl FakeNode {
             distribution_calls: AtomicUsize::new(0),
             block_endpoints: Mutex::new(Vec::new()),
             blocks_served: AtomicUsize::new(0),
+            max_blocks_at_once: AtomicUsize::new(usize::MAX),
             before_blocks: Mutex::new(None),
             should_time_out: Mutex::new(None),
             before_broadcast: Mutex::new(None),
@@ -357,6 +361,10 @@ impl FakeNode {
         should_time_out: impl Fn(&RangeInclusive<u64>) -> bool + Send + Sync + 'static,
     ) {
         *self.should_time_out.lock() = Some(Box::new(should_time_out));
+    }
+
+    pub(crate) fn stop_after_blocks(&self, count: usize) {
+        self.max_blocks_at_once.store(count, Ordering::SeqCst);
     }
 
     pub(crate) fn hook_broadcasts(
@@ -482,6 +490,10 @@ impl FakeNode {
         *self.outputs_through.lock() = Box::new(outputs_through);
     }
 
+    pub(crate) fn cool_ring_node_down(&self) {
+        self.is_cooling_down.store(true, Ordering::SeqCst);
+    }
+
     pub(crate) fn time_out_rings_until_distribution(&self, count: usize) {
         self.rings_time_out_until.store(count, Ordering::SeqCst);
     }
@@ -550,6 +562,7 @@ impl MoneroNode for FakeNode {
         if self.should_time_out.lock().as_ref().is_some_and(|should| should(&range)) {
             return Err(timed_out());
         }
+        let range = range.take(self.max_blocks_at_once.load(Ordering::SeqCst));
         let blocks: Vec<ScannableBlock> = self.read_chain(endpoint, |chain| {
             range.filter_map(|height| chain.get(&height).cloned()).collect()
         });
@@ -570,6 +583,10 @@ impl MoneroNode for FakeNode {
 
     fn distrust(&self, endpoint: &str) {
         self.is_distrusted.store(endpoint == ENDPOINT, Ordering::SeqCst);
+    }
+
+    fn is_cooling_down(&self, endpoint: &str) -> bool {
+        endpoint == ENDPOINT && self.is_cooling_down.load(Ordering::SeqCst)
     }
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {

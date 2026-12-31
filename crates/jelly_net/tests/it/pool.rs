@@ -1286,6 +1286,49 @@ async fn a_silent_shipped_server_holds_a_read_up_only_until_the_next_dial() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_silent_server_is_blamed_only_after_its_whole_delay() {
+    for (last_connects_in, score) in
+        [(Duration::ZERO, UNTRIED), (NEXT_DIAL_DELAY + Duration::from_millis(100), ONE_FAILURE)]
+    {
+        let harness = overlapping(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
+        let connector = &harness.connector;
+        let first_fails_in = NEXT_DIAL_DELAY + Duration::from_millis(500);
+        connector.connect_delays.lock().extend([
+            (ENDPOINT_A.to_owned(), first_fails_in),
+            (ENDPOINT_C.to_owned(), last_connects_in),
+        ]);
+        connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
+        connector.silent_connect_urls.lock().push(ENDPOINT_B.to_owned());
+
+        let answered = harness.pool.call("head", rotate, echo).await;
+        assert_eq!(answered.expect("c answers"), ENDPOINT_C);
+        let silent = harness.health().entry(harness.pool.chain(), ENDPOINT_B);
+        assert_eq!(silent.score_permille, score, "{last_connects_in:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_dial_leaves_alone_a_server_that_another_read_has_connected_to() {
+    let harness = overlapping(&[ENDPOINT_A, ENDPOINT_B]);
+    let connector = &harness.connector;
+    connector.connect_delays.lock().insert(ENDPOINT_A.to_owned(), Duration::from_secs(1));
+    let second_read = async {
+        sleep(Duration::from_millis(500)).await;
+        connector.silent_connect_urls.lock().push(ENDPOINT_A.to_owned());
+        harness.pool.call("head", rotate, echo).await
+    };
+
+    let (first, second) = tokio::join!(harness.pool.call("head", rotate, echo), second_read);
+
+    assert_eq!(first.expect("a answers"), ENDPOINT_A);
+    assert_eq!(second.expect("b answers"), ENDPOINT_B);
+    assert_eq!(harness.health().entry(harness.pool.chain(), ENDPOINT_A).score_permille, ONE_ANSWER);
+    let again = harness.pool.call_at(ENDPOINT_A, "head", rotate, echo).await;
+    assert_eq!(again.expect("a is still connected"), ENDPOINT_A);
+    assert_eq!(*connector.connects.lock(), [ENDPOINT_A, ENDPOINT_A, ENDPOINT_B]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_server_that_connects_within_the_delay_is_the_only_one_dialed() {
     let harness = overlapping(&[ENDPOINT_A, ENDPOINT_B]);
     let delay = Duration::from_millis(1_900);

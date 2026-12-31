@@ -188,6 +188,27 @@ async fn bug_a_retry_after_a_failed_request_asks_for_the_same_ring() {
 }
 
 #[tokio::test]
+async fn a_build_replaces_the_node_of_a_read_ahead_that_has_gone_and_keeps_the_ring() {
+    let harness = Harness::new().await;
+    harness.adapter.read_ahead(&harness.request(Some(1_000))).await;
+    harness.node.time_out_rings_until_distribution(2);
+    let [ring] = &rings_in(&abandoned(&harness, 1_000).await)[..] else { panic!("one input") };
+    let requests = harness.node.ring_requests();
+    assert_eq!((requests.len(), harness.node.distribution_calls()), (2, 2));
+    assert!(requests.iter().all(|seen| ring.iter().all(|position| seen.contains(position))));
+}
+
+#[tokio::test]
+async fn a_build_does_not_wait_for_the_node_of_a_read_ahead_to_cool_down() {
+    let harness = Harness::new().await;
+    let request = harness.request(Some(1_000));
+    harness.adapter.read_ahead(&request).await;
+    harness.node.cool_ring_node_down();
+    harness.adapter.build_tx(&request).await.expect("another node serves the ring");
+    assert_eq!(harness.node.distribution_calls(), 2, "the counts come from the node asked");
+}
+
+#[tokio::test]
 async fn bug_members_a_node_denies_are_replaced_without_asking_again() {
     let harness = Harness::new().await;
     let real: Vec<u64> = harness.outputs.iter().map(WalletOutput::index_on_blockchain).collect();

@@ -75,9 +75,14 @@ pub(crate) struct States {
     /// The engine takes a read of the stored cursor for the start of a pass, so a payment reads this
     /// once there is one.
     known: Mutex<BTreeMap<i64, (Seen, Vec<JettonWallet>)>>,
+    /// The last mark of each account whose time no slow clock cut.
+    pub(crate) uncut: Mutex<BTreeMap<(i64, Option<Token>), Seen>>,
     /// The added jettons whose decimals a payment has compared.
     pub(crate) checked: Mutex<BTreeSet<Token>>,
     pub(crate) recent: Mutex<Recent>,
+    /// The logical time each jetton was last paid at. The tokens leave their wallet some blocks
+    /// later, in a transaction with a higher one.
+    paid: Mutex<BTreeMap<(i64, Token), u64>>,
     /// How often each history was read, so those a pass left out go first in the next.
     pub(crate) turns: Mutex<BTreeMap<i64, usize>>,
     /// Whether the last pass to reach each address read all of it.
@@ -94,8 +99,10 @@ impl States {
             cursors,
             custom,
             known: Mutex::default(),
+            uncut: Mutex::default(),
             checked: Mutex::default(),
             recent: Mutex::default(),
+            paid: Mutex::default(),
             turns: Mutex::default(),
             read: Mutex::default(),
             asked: Mutex::default(),
@@ -133,9 +140,15 @@ impl States {
         }
     }
 
+    pub(crate) fn mark_paid(&self, address_id: i64, token: Token, lt: u64) {
+        self.paid.lock().insert((address_id, token), lt);
+    }
+
     pub(crate) fn keep_holding(&self, address_id: i64, token: Token, holding: Holding) {
-        if !self.sends.has_any_at(address_id) {
-            self.recent.lock().holdings.insert((address_id, token), holding);
+        let key = (address_id, token);
+        let is_paid_out = self.paid.lock().get(&key).is_none_or(|paid_lt| holding.lt > *paid_lt);
+        if is_paid_out && !self.sends.has_any_at(address_id) {
+            self.recent.lock().holdings.insert(key, holding);
         }
     }
 

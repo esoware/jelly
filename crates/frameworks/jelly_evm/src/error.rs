@@ -1,8 +1,8 @@
 use alloy::primitives::Address;
 use alloy::sol_types;
 use jelly_core::{
-    AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError,
-    Rejection,
+    AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, FailureKind,
+    KeyError, Rejection,
 };
 use jelly_net::{NetError, Outcome};
 
@@ -156,11 +156,12 @@ impl EvmError {
             {
                 Self::LogWindowTooWide { endpoint }
             }
-            // A narrower window helps only once no host served this one.
+            // A narrower window helps only once no host served this one, a slow host included.
             NetError::AllFailed { ref attempts, .. }
                 if method == Method::GetLogs
-                    && let Some(refused) =
-                        attempts.iter().find(|attempt| is_range_complaint(&attempt.message)) =>
+                    && let Some(refused) = attempts.iter().find(|attempt| {
+                        attempt.kind == FailureKind::Timeout || is_range_complaint(&attempt.message)
+                    }) =>
             {
                 Self::LogWindowTooWide { endpoint: refused.endpoint.clone() }
             }
@@ -467,7 +468,7 @@ const GETH_REVERT_CODE: i64 = 3;
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::test_util::endpoint;
+    use jelly_core::{EndpointAttempt, test_util::endpoint};
     use jelly_net::RetryAfter;
 
     use super::*;
@@ -549,6 +550,28 @@ mod tests {
         assert_eq!(classify(&oversized()), Outcome::Rotate);
         let error = EvmError::from_net(Method::GetBalance, oversized());
         assert!(matches!(error, EvmError::Net(NetError::TooLarge { .. })), "{error:?}");
+    }
+
+    #[test]
+    fn a_log_window_a_host_ran_out_of_time_on_is_narrowed_and_an_unreachable_one_is_not() {
+        for (kind, is_narrowed) in [
+            (FailureKind::Timeout, true),
+            (FailureKind::Connect, false),
+            (FailureKind::Server, false),
+        ] {
+            let attempt = |kind| EndpointAttempt::new(endpoint(), kind, "no answer");
+            let failed = |method: Method| {
+                let error = NetError::AllFailed {
+                    chain: ChainId::Base,
+                    operation: method.as_str(),
+                    attempts: vec![attempt(FailureKind::Client), attempt(kind)],
+                    has_sent: true,
+                };
+                EvmError::from_net(method, error)
+            };
+            assert_eq!(failed(Method::GetLogs).is_window_too_wide(), is_narrowed, "{kind}");
+            assert!(!failed(Method::GetBalance).is_window_too_wide(), "{kind}");
+        }
     }
 
     #[test]

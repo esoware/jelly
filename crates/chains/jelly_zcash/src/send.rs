@@ -69,7 +69,7 @@ pub(crate) async fn resolve(
     let mut listed = Vec::new();
     let mut unconfirmed_zat = 0;
     for source in &sources {
-        let held = client.coins(&source.address, states, clock).await?;
+        let held = client.coins(&source.address, &tip, states, clock).await?;
         listed.extend(held.listed);
         unconfirmed_zat = add(unconfirmed_zat, held.unconfirmed_zat)?;
     }

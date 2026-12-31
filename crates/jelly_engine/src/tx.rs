@@ -34,12 +34,18 @@ impl WalletEngine {
     pub async fn quote_fees(&self, request: TxRequest) -> Result<FeeQuote, CoreError> {
         let session = self.require_session().await?;
         let (request, _sources) = self.resolve_request(&session, request).await?;
-        let adapter = self.adapter(request.asset.chain())?;
+        let chain = request.asset.chain();
+        let adapter = self.adapter(chain)?;
         let quote = session.until_locked(adapter.quote_fee(&request)).await?;
-        let cancel = session.cancel.clone();
-        session.tasks.spawn(async move {
-            cancel.run_until_cancelled(adapter.read_ahead(&request)).await;
-        });
+        // Taken before the comparison, since a rebuild publishes its adapter and then cancels this.
+        let running = self.inner.chains.supervision.lock().get(&chain).cloned();
+        let is_published =
+            self.adapter(chain).is_ok_and(|published| Arc::ptr_eq(&published, &adapter));
+        if let Some(running) = running.filter(|_| is_published) {
+            session.tasks.spawn(async move {
+                running.run_until_cancelled(adapter.read_ahead(&request)).await;
+            });
+        }
         Ok(quote)
     }
 

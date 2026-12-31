@@ -171,6 +171,8 @@ struct Dial<'a> {
     candidate: Candidate<'a>,
     turn: Deadline,
     started_millis: u64,
+    /// Still open when the delay ran out. A dial that fails brings in the next one sooner.
+    is_overdue: bool,
 }
 
 pub struct Pool<C> {
@@ -226,6 +228,10 @@ impl<C: Send + Sync + 'static> Pool<C> {
 
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints
+    }
+
+    pub fn is_cooling_down(&self, url: &str) -> bool {
+        self.runtime.pacer().is_cooling_down(url)
     }
 
     /// The intervals of shipped endpoints are for a caller without a key.
@@ -397,6 +403,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                         candidate,
                         turn: deadline.min(self.clock().deadline_in(self.timeouts.per_attempt)),
                         started_millis: self.clock().elapsed_millis(),
+                        is_overdue: false,
                     };
                     dialing.push(dial);
                     opening.push(async move {
@@ -409,10 +416,13 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 let head_start = next_dial_delay.filter(|_| !is_next_due).unwrap_or(Duration::MAX);
                 let Ok(finished) = timeout(head_start, opening.next()).await else {
                     is_next_due = true;
+                    for open in &mut dialing {
+                        open.is_overdue = true;
+                    }
                     continue;
                 };
                 let Some((dial, permit, opened)) = finished else { break };
-                let Dial { candidate, turn, started_millis } = dial;
+                let Dial { candidate, turn, started_millis, .. } = dial;
                 let endpoint = candidate.endpoint;
                 is_next_due = true;
                 let place = dialing
@@ -431,6 +441,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                             queue.push_front(open.candidate);
                         }
                         silent.truncate(place);
+                        silent.retain(|open| open.is_overdue);
                         let left = turn.remaining(self.clock());
                         within(endpoint.label(), left, f(connection)).await.map_err(Failed::Request)
                     }
@@ -692,6 +703,14 @@ impl<C: Send + Sync + 'static> Pool<C> {
         }
         for dial in silent {
             let endpoint = dial.candidate.endpoint;
+            // A concurrent walk can have connected to it since.
+            let is_connected = matches!(
+                self.admissions.lock().get(endpoint.url()),
+                Some(Admission::Verified { connection: Some(_) })
+            );
+            if is_connected {
+                continue;
+            }
             let waited_millis = self.clock().elapsed_millis() - dial.started_millis;
             let error = NetError::timed_out(endpoint.label(), Duration::from_millis(waited_millis));
             if self.penalize(endpoint, operation, dial.started_millis, &error) {

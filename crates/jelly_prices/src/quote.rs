@@ -4,7 +4,7 @@ use jelly_core::FiatCurrency;
 use serde::Deserialize;
 
 use crate::error::PriceError;
-use crate::kraken::{self, Decimal, Listed, Pair, RatePair};
+use crate::kraken::{self, Listed, Pair, RatePair};
 use crate::price::{Price, QuoteRejection};
 use crate::ticker::Ticker;
 
@@ -52,7 +52,7 @@ impl QuoteRequest {
         Ok(self.quotes_in(&result))
     }
 
-    fn quotes_in(&self, result: &BTreeMap<String, Entry<'_>>) -> Quotes {
+    fn quotes_in(&self, result: &BTreeMap<String, Entry>) -> Quotes {
         let mut quotes = Quotes::default();
         for &ticker in &self.tickers {
             match last_trade(result, Pair::asset(ticker)) {
@@ -72,27 +72,26 @@ impl QuoteRequest {
 
 /// Every field but `t` starts with a price.
 #[derive(Debug, Deserialize)]
-struct Entry<'a> {
+struct Entry {
     /// The last trade.
-    #[serde(borrow, default)]
-    c: Vec<Decimal<'a>>,
+    #[serde(default)]
+    c: Vec<String>,
     /// The best bid.
-    #[serde(borrow, default)]
-    b: Vec<Decimal<'a>>,
+    #[serde(default)]
+    b: Vec<String>,
     /// The best ask.
-    #[serde(borrow, default)]
-    a: Vec<Decimal<'a>>,
+    #[serde(default)]
+    a: Vec<String>,
     /// How many trades there were today, then in the last 24 hours.
     #[serde(default)]
     t: Vec<u64>,
 }
 
-fn last_trade(result: &BTreeMap<String, Entry<'_>>, pair: Pair) -> Result<Price, QuoteRejection> {
+fn last_trade(result: &BTreeMap<String, Entry>, pair: Pair) -> Result<Price, QuoteRejection> {
     // A trade older than a day is no current price.
     let entry = pair.find(result).filter(|entry| entry.t.get(1) != Some(&0));
     let entry = entry.ok_or(QuoteRejection::Absent)?;
-    let first =
-        |prices: &[Decimal<'_>]| Price::quote(&prices.first().ok_or(QuoteRejection::Absent)?.0);
+    let first = |prices: &[String]| Price::quote(prices.first().ok_or(QuoteRejection::Absent)?);
     let (last, bid, ask) = (first(&entry.c)?, first(&entry.b)?, first(&entry.a)?);
     if bid > ask {
         return Err(QuoteRejection::Absent);

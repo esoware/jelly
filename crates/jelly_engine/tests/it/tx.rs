@@ -10,7 +10,7 @@ use jelly_core::{
 use jelly_engine::{PassphraseInput, PendingChange, TxQuery, test_util};
 use jelly_keypair::test_util::TEST_PHRASE;
 use tokio::task::yield_now;
-use tokio::time::{pause, sleep, timeout};
+use tokio::time::{advance, pause, sleep, timeout};
 
 use crate::common::{
     Harness, OTHER_PASSWORD, PASSWORD, Step, add_synced_address, detected_so_far, harness,
@@ -713,6 +713,41 @@ async fn neither_a_quote_nor_a_lock_waits_for_what_is_read_ahead() {
     pause();
     let locked = timeout(Duration::from_secs(5), harness.engine.lock_wallet()).await;
     assert!(locked.is_ok(), "the wallet is still {:?}", harness.engine.lock_state_now());
+}
+
+#[tokio::test]
+async fn what_is_read_ahead_ends_when_a_rebuild_replaces_its_adapter() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_read_ahead.store(true, Ordering::SeqCst);
+    harness.engine.quote_fees(request(from)).await.unwrap();
+    state.read_ahead_started.notified().await;
+
+    let replaced = harness.builder.weak(CHAIN);
+    test_util::rebuild_adapters(&harness.engine).await.unwrap();
+    let ended = timeout(Duration::from_secs(10), async {
+        while replaced.upgrade().is_some() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(ended.await.is_ok(), "the old route or endpoint is still in use");
+}
+
+#[tokio::test]
+async fn a_quote_that_outlasts_its_adapter_reads_nothing_ahead() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_reads.store(true, Ordering::SeqCst);
+    let engine = harness.engine.clone();
+    let quoting = tokio::spawn(async move { engine.quote_fees(request(from)).await });
+    state.read_started.notified().await;
+    test_util::rebuild_adapters(&harness.engine).await.unwrap();
+
+    pause();
+    advance(Duration::from_secs(3600)).await;
+    quoting.await.unwrap().unwrap();
+    yield_now().await;
+    assert_eq!(state.read_aheads.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
