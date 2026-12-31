@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend,
     SendStage, Token, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
@@ -152,7 +154,7 @@ impl Pass<'_> {
         let entry = self.entry;
         let head = &account.last_transaction_id;
         cursor.drop_false_head(Stream::Wallet, head.lt);
-        cursor.mark_seen(tip, head.lt, account.seen_utime(self.clock));
+        cursor.mark_seen(tip, account, self.clock);
         let is_resolved = self.find_jettons(&mut cursor, tip).await?;
         // Before any row goes out, so a pass cut short still says which tokens it read with.
         self.states.advance(entry.address_id, &cursor).await?;
@@ -382,7 +384,8 @@ impl Pass<'_> {
         let wallet = jetton.wallet.clone();
         let account = self.client.account(&wallet, tip).await?;
         let head = &account.last_transaction_id;
-        if jetton.seen().is_newer_than(tip, head.lt, account.sync_utime) {
+        let seen = jetton.seen();
+        if seen.is_newer_than(tip, head.lt, account.sync_utime) {
             return Ok(self.states.is_read(self.entry.address_id));
         }
         cursor.drop_false_head(Stream::Jetton(index), head.lt);
@@ -411,14 +414,14 @@ impl Pass<'_> {
             }
         };
         let jetton = &mut cursor.jettons[index];
-        jetton.mark_seen(tip, account.seen_utime(self.clock));
+        jetton.mark_seen(seen, tip, &account, self.clock);
         let is_recognized = jetton.is_recognized();
         self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
             self.entry.address_id,
             AssetId::Token(token),
             jetton.balance(),
         )));
-        // Otherwise only the time it was seen has changed, which the end of the pass stores.
+        // Otherwise at most the time it was seen has changed, which the end of the pass stores.
         if has_new_balance {
             self.states.advance(self.entry.address_id, cursor).await?;
         }
@@ -444,10 +447,16 @@ impl Pass<'_> {
             Stream::Wallet => None,
             Stream::Jetton(index) => Some(cursor.jettons[index].jetton_wallet()),
         };
+        // Only the end of a jetton send needs it, and it would change the cursor in every pass.
+        let head_utime = match &jetton_wallet {
+            Some(wallet) if cursor.returns.has_send_of(wallet.token) => reader.sync_utime,
+            Some(_) | None => 0,
+        };
         let mut failure = None;
+        let mut has_read_page = false;
         cursor.walk_mut(stream).begin(head, floor);
         for _ in 0..PAGES_PER_PASS {
-            cursor.walk_mut(stream).mark_head(head.lt, reader.sync_utime);
+            cursor.walk_mut(stream).mark_head(head.lt, head_utime);
             if self.deadline.is_expired(self.clock) {
                 break;
             }
@@ -459,6 +468,7 @@ impl Pass<'_> {
             match self.read_page(reader, wallet, position, stop_lt, &mut cursor.returns).await {
                 Ok((previous, utime)) => {
                     cursor.walk_mut(stream).mark_read(previous, utime);
+                    has_read_page = true;
                     self.states.advance(self.entry.address_id, cursor).await?;
                 }
                 Err(error) => {
@@ -474,7 +484,14 @@ impl Pass<'_> {
                 }
             }
         }
-        failure.map_or_else(|| Ok(cursor.walk_mut(stream).is_at(head.lt)), Err)
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let walk = cursor.walk_mut(stream);
+        if has_read_page && walk.unread().is_some() {
+            self.states.is_behind.store(true, Ordering::Release);
+        }
+        Ok(walk.is_at(head.lt))
     }
 
     async fn read_page(

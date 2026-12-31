@@ -1,9 +1,9 @@
 use bitcoin::consensus::deserialize;
 use bitcoin::hashes::{Hash as _, sha256};
-use bitcoin::{Transaction, Txid};
+use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use jelly_electrum::{
     ElectrumError, HistoryEntry, Method, Tip,
-    test_util::{Answer, FakeElectrum},
+    test_util::{Answer, Call, FakeElectrum, script_hash},
 };
 
 use crate::common::{
@@ -182,6 +182,59 @@ mod scripts {
         assert_eq!(asked(&[mined], &one).await, 0, "the last answer already hashed to it");
         fake.on(Method::ScripthashSubscribe, Answer::HangUp);
         assert_eq!(asked(&[mined], &one).await, 1, "a new socket can be another server");
+    }
+
+    fn listening(entries: &[(&str, i32)], status: String) -> FakeElectrum {
+        let fake = FakeElectrum::new();
+        fake.always(Method::HeadersSubscribe, Answer::Result(raw(BLOCK_HEADER, "/tip")));
+        fake.always(Method::ScripthashSubscribe, Answer::Result(status));
+        fake.always(Method::GetHistory, listing(entries));
+        fake
+    }
+
+    #[tokio::test]
+    async fn the_first_histories_on_a_connection_are_read_without_their_statuses() {
+        let mined = [(GENESIS_COINBASE_TXID, 900_000)];
+        for is_watched in [false, true] {
+            let fake = listening(&mined, status_of(&mined));
+            let client = fake.client().await.expect("the fake negotiates");
+            if is_watched {
+                client.watch(&[&script()]).await.expect("a fresh registration resolves");
+            }
+            for (statuses, histories) in [(0, 1), (1, 0)] {
+                fake.forget_calls();
+                client.histories(&[&script()]).await.expect("a history");
+                assert_eq!(fake.calls_to(Method::ScripthashSubscribe).len(), statuses);
+                assert_eq!(fake.calls_to(Method::GetHistory).len(), histories);
+            }
+        }
+    }
+
+    /// A payment that came between the two would go unnoticed.
+    #[tokio::test]
+    async fn an_address_added_to_a_connection_is_subscribed_before_its_history_is_read() {
+        let (first, added) = (script(), ScriptBuf::from_bytes(vec![7; 22]));
+        let call = |method: Method, script: &Script| Call {
+            method,
+            params: format!("[\"{}\"]", script_hash(script)),
+        };
+        for is_first_known in [true, false] {
+            let fake = listening(&[], "null".to_owned());
+            let client = fake.client().await.expect("the fake negotiates");
+            if is_first_known {
+                client.histories(&[&first]).await.expect("a history");
+            } else {
+                client.watch(&[&first]).await.expect("a fresh registration resolves");
+            }
+            fake.forget_calls();
+            client.histories(&[&first, &added]).await.expect("two histories");
+
+            let subscribed =
+                [&first, &added].map(|script| call(Method::ScripthashSubscribe, script));
+            let unread = if is_first_known { vec![&added] } else { vec![&first, &added] };
+            let read = unread.into_iter().map(|script| call(Method::GetHistory, script));
+            assert_eq!(fake.calls(), subscribed.into_iter().chain(read).collect::<Vec<Call>>());
+        }
     }
 
     #[tokio::test]

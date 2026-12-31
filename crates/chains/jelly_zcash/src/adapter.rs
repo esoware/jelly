@@ -50,7 +50,13 @@ impl ZcashAdapter {
 
     async fn resolve(&self, request: &TxRequest) -> Result<Resolved, ZcashError> {
         let watched = self.watch_set();
-        send::resolve(&self.client, &self.states, self.clock.as_ref(), &watched, request).await
+        let resolved =
+            send::resolve(&self.client, &self.states, self.clock.as_ref(), &watched, request).await;
+        // An answer that can't be right is asked for again at the next try.
+        if matches!(resolved, Err(ZcashError::Protocol)) {
+            self.client.forget_coins().await;
+        }
+        resolved
     }
 }
 
@@ -135,6 +141,7 @@ impl ChainAdapter for ZcashAdapter {
         let _guard = self.gate.lock().await;
         let attempt = async |payment: Payment| {
             let absent = |error: ZcashError| Undelivered { error: error.into(), is_absent: true };
+            self.client.forget_coins().await;
             let tip = self.client.signing_tip(self.clock.as_ref()).await.map_err(absent)?;
             if tip.height >= payment.expiry_height || tip.branch != payment.branch() {
                 return Err(absent(ZcashError::Expired));

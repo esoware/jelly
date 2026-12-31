@@ -4,7 +4,7 @@ import type { RegisteredRouter } from "@tanstack/react-router"
 
 import { events } from "@/ipc/bindings.gen.ts"
 import type { ChainId, DetectedTx, LockState, StartupStatus } from "@/ipc/bindings.gen.ts"
-import { ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
+import { hasCode, ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
 import { installCustomTokens } from "@/lib/chain.ts"
 import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { isHiddenAsset } from "@/lib/token.ts"
@@ -204,7 +204,7 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
         }
         scheduledHashes.add(hash)
         const timer = setInterval(() => {
-            if (client.isFetching({ queryKey: key, type: "active" }) > 0) {
+            if (client.isFetching({ queryKey: key }) > 0) {
                 return
             }
             clearInterval(timer)
@@ -249,6 +249,12 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
 
     subscribe(events.staleChainsChanged, () => {
         scheduleInvalidation(chainQueries.stale().queryKey)
+        void client.refetchQueries({
+            queryKey: txKeys.quotes,
+            type: "active",
+            predicate: ({ state }) =>
+                hasCode(state.error, "endpoints_down") || hasCode(state.error, "rpc"),
+        })
     })
 
     subscribe(events.startupChanged, recordStartupStatus)

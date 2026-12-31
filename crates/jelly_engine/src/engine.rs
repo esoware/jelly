@@ -168,7 +168,7 @@ impl WalletEngine {
     }
 
     /// A slow subscriber lags instead of stalling the sync pass.
-    pub fn subscribe(&self) -> broadcast::Receiver<WalletEvent> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<WalletEvent>> {
         self.inner.events.subscribe()
     }
 

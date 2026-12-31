@@ -34,6 +34,7 @@ impl Prices {
         currency: FiatCurrency,
         is_enabled: bool,
         tokens: watch::Receiver<BTreeSet<CustomToken>>,
+        unlocked: watch::Receiver<bool>,
         fetch: Arc<dyn Fetch>,
         clock: Arc<dyn Clock>,
     ) -> (Self, [PriceLoop; 3]) {
@@ -47,7 +48,7 @@ impl Prices {
         let loops: [PriceLoop; 3] = [
             Box::pin(history_loader.run(enabled.clone())),
             Box::pin(token_poller.run(tokens, enabled.clone())),
-            Box::pin(poller.run(enabled)),
+            Box::pin(poller.run(enabled, unlocked)),
         ];
         (Self { quotes, history, charts, switch }, loops)
     }
@@ -147,6 +148,7 @@ mod tests {
             FiatCurrency::Usd,
             false,
             watch::channel(BTreeSet::new()).1,
+            watch::channel(true).1,
             Arc::<RefusingFetch>::clone(&fetch),
             Arc::new(FakeClock::default()),
         );
@@ -168,6 +170,7 @@ mod tests {
             FiatCurrency::Usd,
             true,
             watch::channel(BTreeSet::new()).1,
+            watch::channel(true).1,
             Arc::<RefusingFetch>::clone(&fetch),
             Arc::new(FakeClock::default()),
         );

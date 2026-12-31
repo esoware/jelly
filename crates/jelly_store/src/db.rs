@@ -23,7 +23,8 @@ const DAMAGED_SUFFIX: &str = ".sqlite";
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
-const IDLE_READERS: usize = 2;
+/// A burst of reads ends sooner in a queue for these than with a connection for each.
+pub(crate) const READERS: usize = 4;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const READ_AHEAD_BYTES: usize = 1 << 20;
 
@@ -57,10 +58,7 @@ impl ReadPool {
             .unchecked_transaction()
             .map_err(StoreError::from)
             .and_then(|transaction| work(&transaction));
-        let mut idle = self.idle.lock();
-        if idle.len() < IDLE_READERS {
-            idle.push(connection);
-        }
+        self.idle.lock().push(connection);
         outcome
     }
 }
@@ -139,10 +137,7 @@ pub(crate) fn open(
     if versions.found == 0 && moved_to.is_none() {
         moved_to = last_damaged(directory)?;
     }
-    let mut idle = Vec::with_capacity(IDLE_READERS);
-    for _ in 0..IDLE_READERS {
-        idle.push(open_reader(&path)?);
-    }
+    let reader = open_reader(&path)?;
     if (1..versions.supported).contains(&versions.found) {
         let copy = directory.join(COPY_FILE);
         let _ = fs::remove_file(&copy);
@@ -156,7 +151,7 @@ pub(crate) fn open(
     schema::migrate(&mut writer, schema::MIGRATIONS)?;
     token::adopt_listed(&writer)?;
     let recovered = moved_to.map_or(Recovered::No, |moved_to| Recovered::Rebuilt { moved_to });
-    Ok((writer, ReadPool { idle: Mutex::new(idle), path, _lock: lock }, recovered))
+    Ok((writer, ReadPool { idle: Mutex::new(vec![reader]), path, _lock: lock }, recovered))
 }
 
 /// Every error path drops the connection so the caller can move the file aside.

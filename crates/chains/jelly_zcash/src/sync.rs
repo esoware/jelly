@@ -83,10 +83,10 @@ pub(crate) async fn run(
         // A reorganization hardly ever ends below the tip it replaced, so this endpoint is most
         // likely behind.
         if !tip.fresh_age_secs(clock)?.is_some_and(|age| tip.disproves(seen_height, age)) {
-            client.expect_height(seen_height);
+            client.expect_height(seen_height).await;
             return Err(NOT_UP_TO_DATE);
         }
-        client.expect_height(tip.height);
+        client.expect_height(tip.height).await;
     }
     states.sends.release_unsent(|held| is_settled(held.payment.expiry_height, tip.height));
     let own: BTreeSet<String> = watched.iter().map(|entry| entry.address.clone()).collect();

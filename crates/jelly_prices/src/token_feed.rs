@@ -191,6 +191,7 @@ mod tests {
             FiatCurrency::Usd,
             is_enabled,
             in_use,
+            watch::channel(true).1,
             Arc::<TokenFetch>::clone(&fetch),
             clock,
         );

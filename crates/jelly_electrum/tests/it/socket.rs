@@ -12,11 +12,11 @@ use jelly_electrum::{
     test_util::{Answer, FakeElectrum, script_hash},
 };
 use jelly_net::NetError;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::common::{
-    FEE_HISTOGRAM, LISTUNSPENT, borrowed, header_hex, histogram_buckets, quoted, raw, script,
-    strings_at, tx, vector,
+    BLOCK_HEADER, FEE_HISTOGRAM, LISTUNSPENT, borrowed, header_hex, histogram_buckets, quoted, raw,
+    script, strings_at, tx, vector,
 };
 
 fn histogram() -> Answer {
@@ -124,6 +124,46 @@ mod lifecycle {
         let error = client.fee_histogram().await.expect_err("the socket keeps closing");
         assert!(matches!(error, ElectrumError::Closed { .. }), "{error}");
         assert_eq!(fake.sockets_opened(), 2, "exactly one retry");
+    }
+
+    #[tokio::test]
+    async fn a_server_hanging_up_on_the_tip_is_asked_exactly_once_more() {
+        let fake = FakeElectrum::new();
+        fake.on(Method::HeadersSubscribe, Answer::HangUp);
+        fake.always(Method::HeadersSubscribe, Answer::Result(raw(BLOCK_HEADER, "/tip")));
+        let client = fake.client().await.expect("the fake negotiates");
+        client.tip().await.expect("a tip from the second socket");
+        assert_eq!(fake.sockets_opened(), 2);
+
+        fake.always(Method::HeadersSubscribe, Answer::HangUp);
+        fake.forget_calls();
+        let error = client.tip().await.expect_err("the socket keeps closing");
+        assert!(matches!(error, ElectrumError::Closed { .. }), "{error}");
+        assert_eq!(fake.calls_to(Method::HeadersSubscribe).len(), 2);
+        assert_eq!(fake.sockets_opened(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_tip_is_waited_for_and_longer_on_a_second_socket() {
+        for (is_first_lost, answered_after_seconds, sockets) in [(false, 4, 1), (true, 12, 2)] {
+            let fake = FakeElectrum::new();
+            if is_first_lost {
+                fake.on(Method::HeadersSubscribe, Answer::Silence);
+            }
+            fake.on(Method::HeadersSubscribe, Answer::Deferred(raw(BLOCK_HEADER, "/tip")));
+            fake.always(Method::FeeHistogram, histogram());
+            let client = fake.client().await.expect("the fake negotiates");
+
+            // The fake sends the deferred answer after its next one.
+            let release = async {
+                sleep(Duration::from_secs(answered_after_seconds)).await;
+                client.fee_histogram().await
+            };
+            let (tip, released) = tokio::join!(client.tip(), release);
+            tip.expect("the server is only slow");
+            released.expect("a histogram");
+            assert_eq!(fake.sockets_opened(), sockets);
+        }
     }
 
     #[tokio::test]

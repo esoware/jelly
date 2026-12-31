@@ -32,6 +32,7 @@ use jelly_utxo::{
         decode_payload, signed_by, test_key, tx_paying, tx_spending, units,
     },
 };
+use parking_lot::Mutex;
 use serde_json::Value;
 
 pub(crate) const RECIPIENT_VOUT: u32 = 0;
@@ -196,17 +197,21 @@ pub(crate) fn coinbase_paying(
 
 #[derive(Debug)]
 pub(crate) struct FakeFeeApi {
-    answer: Option<RecommendedFees>,
+    answer: Mutex<Option<RecommendedFees>>,
     calls: AtomicU64,
 }
 
 impl FakeFeeApi {
     pub(crate) const fn answering(answer: RecommendedFees) -> Self {
-        Self { answer: Some(answer), calls: AtomicU64::new(0) }
+        Self { answer: Mutex::new(Some(answer)), calls: AtomicU64::new(0) }
     }
 
     pub(crate) const fn silent() -> Self {
-        Self { answer: None, calls: AtomicU64::new(0) }
+        Self { answer: Mutex::new(None), calls: AtomicU64::new(0) }
+    }
+
+    pub(crate) fn set_answer(&self, answer: Option<RecommendedFees>) {
+        *self.answer.lock() = answer;
     }
 
     pub(crate) fn calls(&self) -> u64 {
@@ -218,7 +223,7 @@ impl FakeFeeApi {
 impl FeeApi for FakeFeeApi {
     async fn recommended(&self) -> Result<RecommendedFees, UtxoError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.answer.ok_or_else(|| {
+        self.answer.lock().ok_or_else(|| {
             UtxoError::Net(NetError::Status {
                 endpoint: EndpointLabel::new("https", "fees.invalid", None),
                 status: 503,

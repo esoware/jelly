@@ -768,18 +768,18 @@ impl AdapterBuilder for FakeBuilder {
 }
 
 /// The pump rebroadcasts only after the batch is written, so this also waits for the write.
-pub(crate) async fn next_detected(events: &mut broadcast::Receiver<WalletEvent>) -> String {
+pub(crate) async fn next_detected(events: &mut broadcast::Receiver<Arc<WalletEvent>>) -> String {
     loop {
-        if let WalletEvent::TxDetected(record) = events.recv().await.expect("an event") {
+        if let WalletEvent::TxDetected(record) = &*events.recv().await.expect("an event") {
             return record.txid.value().to_owned();
         }
     }
 }
 
-pub(crate) async fn next_announced(events: &mut broadcast::Receiver<WalletEvent>) -> String {
+pub(crate) async fn next_announced(events: &mut broadcast::Receiver<Arc<WalletEvent>>) -> String {
     loop {
         if let WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) =
-            events.recv().await.expect("an event")
+            &*events.recv().await.expect("an event")
         {
             return record.txid.value().to_owned();
         }
@@ -787,18 +787,18 @@ pub(crate) async fn next_announced(events: &mut broadcast::Receiver<WalletEvent>
 }
 
 /// Callers wait for what they expect first.
-pub(crate) fn drain(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<WalletEvent> {
+pub(crate) fn drain(events: &mut broadcast::Receiver<Arc<WalletEvent>>) -> Vec<WalletEvent> {
     let mut drained = Vec::new();
     loop {
         match events.try_recv() {
-            Ok(event) => drained.push(event),
+            Ok(event) => drained.push(Arc::unwrap_or_clone(event)),
             Err(TryRecvError::Empty) => return drained,
             Err(error) => panic!("the event stream broke: {error}"),
         }
     }
 }
 
-pub(crate) fn detected_so_far(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<String> {
+pub(crate) fn detected_so_far(events: &mut broadcast::Receiver<Arc<WalletEvent>>) -> Vec<String> {
     drain(events)
         .into_iter()
         .filter_map(|event| {

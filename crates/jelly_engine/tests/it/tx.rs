@@ -541,6 +541,27 @@ async fn an_authorization_is_refused_after_its_adapter_is_rebuilt() {
 }
 
 #[tokio::test]
+async fn an_endpoint_edit_ends_only_a_review_on_its_own_chain() {
+    const OTHER: ChainId = ChainId::Litecoin;
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN, OTHER]);
+    harness.seed_wallet("spender").await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
+    let from = add_synced_address(&harness, CHAIN).await.id;
+    pause();
+    for (edited, is_sent) in [(OTHER, true), (CHAIN, false)] {
+        let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+        let builds = harness.builder.builds();
+        harness.engine.endpoints_changed(&[edited]);
+        // The rebuild holds off the send until the new adapters are in place.
+        harness.builder.builds_reach(builds + 1).await;
+        let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+        let is_rebuild = matches!(sent, Err(CoreError::RebuildRequired));
+        assert_eq!((sent.is_ok(), is_rebuild), (is_sent, !is_sent), "{edited:?}: {sent:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
     let (harness, from) = ready().await;
     let own = harness.engine.add_address(CHAIN, None, None).await.unwrap();

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
@@ -80,6 +81,8 @@ pub(crate) struct States {
     /// Whether the last pass to reach each address read all of it.
     read: Mutex<BTreeMap<i64, bool>>,
     asked: Mutex<BTreeSet<(i64, Token)>>,
+    /// The last pass got further into a history and left some of it to the next.
+    pub(crate) is_behind: AtomicBool,
 }
 
 impl States {
@@ -93,6 +96,7 @@ impl States {
             turns: Mutex::default(),
             read: Mutex::default(),
             asked: Mutex::default(),
+            is_behind: AtomicBool::new(false),
         }
     }
 

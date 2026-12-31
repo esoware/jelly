@@ -44,6 +44,18 @@ impl Seen {
         account.is_timely(clock) && !self.is_newer_than(tip, lt, account.sync_utime)
     }
 
+    /// A block without `account`'s last transaction is older than the first one seen with it, so
+    /// that one stays, unless a slow clock cut its time.
+    fn followed_by(self, tip: u64, account: &Account, clock: &dyn Clock) -> Self {
+        let lt = account.last_transaction_id.lt;
+        let utime = account.seen_utime(clock);
+        if lt == self.lt && utime == account.sync_utime {
+            self
+        } else {
+            self.advanced_to(tip, lt, utime)
+        }
+    }
+
     fn advanced_to(self, tip: u64, lt: u64, utime: u32) -> Self {
         if utime > self.utime {
             Self { tip, lt, utime }
@@ -62,7 +74,7 @@ pub(crate) struct Walk {
     next: Option<Position>,
     /// The time of the row above `next`.
     next_utime: Option<u32>,
-    /// When a node last named `head_lt` as the newest.
+    /// When a node last named `head_lt` as the newest, or 0 if no send was waiting for that.
     #[serde(default)]
     head_utime: u32,
     /// Oldest first.
@@ -229,8 +241,15 @@ impl JettonCursor {
         Seen { tip: self.balance_tip, lt: self.balance_lt, utime: self.balance_utime }
     }
 
-    pub(crate) fn mark_seen(&mut self, tip: u64, utime: u32) {
-        let Seen { tip, utime, .. } = self.seen().advanced_to(tip, self.balance_lt, utime);
+    /// `before` is what [`Self::seen`] was before the balance was read, which moves `balance_lt`.
+    pub(crate) fn mark_seen(
+        &mut self,
+        before: Seen,
+        tip: u64,
+        account: &Account,
+        clock: &dyn Clock,
+    ) {
+        let Seen { tip, utime, .. } = before.followed_by(tip, account, clock);
         self.balance_tip = tip;
         self.balance_utime = utime;
     }
@@ -316,8 +335,8 @@ impl Cursor {
         self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
     }
 
-    pub(crate) fn mark_seen(&mut self, tip: u64, lt: u64, utime: u32) {
-        self.seen = self.seen.advanced_to(tip, lt, utime);
+    pub(crate) fn mark_seen(&mut self, tip: u64, account: &Account, clock: &dyn Clock) {
+        self.seen = self.seen.followed_by(tip, account, clock);
     }
 
     /// Starts over when a walk began at a head that a node made up, since the logical time of an

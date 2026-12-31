@@ -92,15 +92,10 @@ impl Network {
     }
 
     /// Lets the caller persist the setting before any traffic uses it.
-    pub async fn prepare_proxy(
-        &self,
-        proxy: Option<ProxySetting>,
-    ) -> Result<PreparedProxy, NetError> {
-        let current = self.egress();
-        // A client keeps the system proxy it was built with.
-        if current.proxy == proxy && proxy != Some(ProxySetting::System) {
-            return Ok(PreparedProxy { http: current.http.clone(), proxy });
-        }
+    ///
+    /// Always a new client. An old one keeps the system proxy it was built with, and connections
+    /// that can have died while the computer slept.
+    pub async fn prepare_proxy(proxy: Option<ProxySetting>) -> Result<PreparedProxy, NetError> {
         // On macOS reading the system proxy runs a program.
         spawn_blocking(move || Ok(PreparedProxy { http: HttpClient::new(proxy.as_ref())?, proxy }))
             .await
@@ -118,8 +113,7 @@ impl Network {
 
     pub async fn with_proxy(&self, proxy: Option<ProxySetting>) -> Result<Self, NetError> {
         let current = self.egress();
-        let prepared = Arc::new(self.prepare_proxy(proxy).await?);
-        // The system proxy may have changed since the shared client was built.
+        let prepared = Arc::new(Self::prepare_proxy(proxy).await?);
         if prepared.proxy == current.proxy {
             let mut shared = self.egress.write();
             if Arc::ptr_eq(&shared, &current) {
@@ -260,7 +254,7 @@ mod tests {
             if is_rebuild {
                 network.with_proxy(proxy.clone()).await.expect("a route");
             } else {
-                let prepared = network.prepare_proxy(proxy.clone()).await;
+                let prepared = Network::prepare_proxy(proxy.clone()).await;
                 network.apply_proxy(prepared.expect("a route"));
             }
 

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jelly_core::{
-    AssetId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token, TokenId,
-    wire_enum,
+    AssetId, ChainId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token,
+    TokenId, wire_enum,
 };
 use jelly_vault::replace_file;
 use serde::{Deserialize, Serialize, Serializer};
@@ -242,13 +242,13 @@ impl WalletEngine {
 
     pub async fn set_etherscan_api_key(&self, key: Option<SecretText>) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.etherscan_api_key = key).await?;
-        self.endpoints_changed();
+        self.endpoints_changed(&ChainId::ALL);
         Ok(())
     }
 
     pub async fn set_trongrid_api_key(&self, key: Option<SecretText>) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.trongrid_api_key = key).await?;
-        self.endpoints_changed();
+        self.endpoints_changed(&ChainId::ALL);
         Ok(())
     }
 
@@ -266,7 +266,7 @@ impl WalletEngine {
 
     pub async fn set_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.proxy = proxy).await?;
-        self.endpoints_changed();
+        self.endpoints_changed(&ChainId::ALL);
         Ok(())
     }
 
@@ -293,7 +293,7 @@ fn auto_lock_duration(minutes: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, CustomToken};
+    use jelly_core::CustomToken;
 
     use super::*;
 

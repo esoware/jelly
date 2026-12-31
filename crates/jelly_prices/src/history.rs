@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use jelly_core::{AssetId, Clock, FiatCurrency};
 use serde::Serialize;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
@@ -27,6 +27,8 @@ const CLOSE_MARGIN: Duration = Duration::from_mins(1);
 /// A timer stands still while Linux or macOS is suspended, so the wait for another day rereads the
 /// clock this often.
 const CLOCK_CHECK_INTERVAL: Duration = Duration::from_mins(1);
+/// More at once share a slow link so thinly that every one of them times out.
+const REQUESTS_AT_ONCE: usize = 8;
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -126,21 +128,34 @@ impl PriceHistoryLoader {
     async fn load_all(&self) {
         let mut missing = self.requests.clone();
         let mut schedule = Schedule::default();
+        let mut is_stuck = false;
         loop {
-            let retry_after = self.load(&mut missing).await;
+            let asked_count = if is_stuck { 1 } else { missing.len() };
+            let mut asked: Vec<_> = missing.drain(..asked_count).collect();
+            let retry_after = self.load(&mut asked).await;
+            let has_progressed = asked.len() < asked_count;
+            // At the end, so a series Kraken no longer lists isn't the only one asked for.
+            missing.append(&mut asked);
             if missing.is_empty() {
                 return;
             }
-            sleep(schedule.backoff(retry_after)).await;
+            let has_recovered = is_stuck && has_progressed;
+            is_stuck = !has_progressed;
+            if !has_recovered {
+                sleep(schedule.backoff(retry_after)).await;
+            }
         }
     }
 
     async fn load(&self, missing: &mut Vec<CandleRequest>) -> Option<Duration> {
+        let turns = Arc::new(Semaphore::new(REQUESTS_AT_ONCE));
         let mut in_flight = JoinSet::new();
         for &request in &*missing {
+            let turns = Arc::clone(&turns);
             let fetch = Arc::clone(&self.fetch);
             let clock = Arc::clone(&self.clock);
             in_flight.spawn(async move {
+                let _turn = turns.acquire().await.expect("the semaphore is never closed");
                 let body = fetch.fetch_candles(&request).await?;
                 let now_unix_secs = clock.now_secs()?;
                 let result = kraken::result(&body)?;
@@ -233,11 +248,11 @@ fn daily_closes(candles: &[Candle], now_unix_secs: i64) -> Vec<DailyPrice> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use jelly_core::{ChainId, Coin, TokenId, duration_millis, test_util::FakeClock};
-    use tokio::sync::Barrier;
+    use parking_lot::Mutex;
     use tokio::task::yield_now;
     use tokio::time::timeout;
 
@@ -324,7 +339,12 @@ mod tests {
     #[derive(Debug, Default)]
     struct HistoryFetch {
         call_count: AtomicUsize,
-        barrier: Option<Barrier>,
+        asked: Mutex<Vec<Market>>,
+        in_flight: AtomicUsize,
+        most_in_flight: AtomicUsize,
+        /// How long an answer takes alone on the link, which those in flight share.
+        transfer_time: Duration,
+        is_down: AtomicBool,
         btc_refusals: AtomicUsize,
         retry_after: Option<Duration>,
         last_committed_unix_secs: Option<i64>,
@@ -338,8 +358,17 @@ mod tests {
 
         async fn fetch_candles(&self, request: &CandleRequest) -> Result<String, PriceError> {
             self.call_count.fetch_add(1, Ordering::SeqCst);
-            if let Some(barrier) = &self.barrier {
-                barrier.wait().await;
+            self.asked.lock().push(request.market());
+            if self.is_down.load(Ordering::SeqCst) {
+                return Err(PriceError::Refused);
+            }
+            let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+            let transfer = sleep(self.transfer_time * u32::try_from(in_flight).unwrap());
+            let has_arrived = timeout(Duration::from_secs(10), transfer).await.is_ok();
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if !has_arrived {
+                return Err(PriceError::Refused);
             }
             if let Some(wait) = self.retry_after {
                 return Err(rate_limited(wait));
@@ -382,15 +411,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_load_requests_every_market_in_parallel_and_publishes_once() {
+    async fn a_load_requests_every_market_a_few_at_a_time_and_publishes_once() {
         let count = market_count();
         let fetch = Arc::new(HistoryFetch {
-            barrier: Some(Barrier::new(count)),
+            transfer_time: Duration::from_millis(10),
             ..HistoryFetch::default()
         });
         let (mut changes, loader) = loader_on(&fetch);
         timeout(Duration::from_secs(2), loader.load_all()).await.unwrap();
+        assert_eq!(fetch.most_in_flight.load(Ordering::SeqCst), REQUESTS_AT_ONCE);
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), count);
+        assert_eq!(fetch.asked.lock().iter().collect::<BTreeSet<_>>().len(), count);
         assert!(changes.has_changed().unwrap());
         let history = changes.borrow_and_update().clone();
         assert_eq!(history.prices.len(), Ticker::all().count());
@@ -406,6 +437,22 @@ mod tests {
         let encoded = serde_json::to_value(&stablecoin.prices[0]).unwrap();
         assert_eq!(encoded["price"], "2000000000000");
         assert_eq!(encoded["dayUnixSecs"], YESTERDAY_UNIX_SECS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_series_loads_in_one_round_over_a_slow_link() {
+        let fetch = Arc::new(HistoryFetch {
+            transfer_time: Duration::from_secs(1),
+            ..HistoryFetch::default()
+        });
+        let (changes, loader) = loader_on(&fetch);
+        loader.load_all().await;
+        assert!(is_complete(&changes.borrow()));
+        assert_eq!(
+            fetch.call_count.load(Ordering::SeqCst),
+            market_count(),
+            "a request timed out and was sent again"
+        );
     }
 
     #[tokio::test]
@@ -496,6 +543,62 @@ mod tests {
             asked_by_minute.chunk_by(|left, right| left == right).map(<[usize]>::len).collect();
         assert!(quiet_minutes.iter().all(|&minutes| minutes <= 2), "{quiet_minutes:?}");
         assert!(quiet_minutes.contains(&2), "{quiet_minutes:?}");
+        drop(switch);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    /// The markets that a load asks for after a first pass that completed none.
+    async fn probed_markets(fetch: &HistoryFetch) -> Vec<Market> {
+        sleep(Duration::from_secs(1)).await;
+        let mut asked_count = fetch.call_count.load(Ordering::SeqCst);
+        assert_eq!(asked_count, market_count(), "the first pass asks for every series");
+        for _ in 0..30 {
+            // Shorter than the shortest backoff, so at most one pass fits.
+            sleep(Duration::from_secs(29)).await;
+            let asked_so_far = fetch.call_count.load(Ordering::SeqCst);
+            assert!(asked_so_far <= asked_count + 1, "a pass asked for more than one series");
+            asked_count = asked_so_far;
+        }
+        fetch.asked.lock()[market_count()..].to_vec()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_is_probed_with_one_series_at_a_time_until_an_answer_brings_the_rest() {
+        let fetch =
+            Arc::new(HistoryFetch { is_down: AtomicBool::new(true), ..HistoryFetch::default() });
+        let (mut changes, loader) = loader_on(&fetch);
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
+
+        let probed = probed_markets(&fetch).await;
+        assert!(probed.len() >= 7, "the backoff never exceeds two minutes: {probed:?}");
+        let distinct: BTreeSet<_> = probed.iter().collect();
+        assert_eq!(distinct.len(), probed.len(), "a market was probed again: {probed:?}");
+
+        fetch.is_down.store(false, Ordering::SeqCst);
+        let asked = fetch.call_count.load(Ordering::SeqCst);
+        let has_any = |history: &PriceHistory| *history != PriceHistory::default();
+        timeout(Duration::from_secs(121), changes.wait_for(has_any)).await.unwrap().unwrap();
+        timeout(Duration::from_secs(1), changes.wait_for(is_complete)).await.unwrap().unwrap();
+        assert_eq!(fetch.call_count.load(Ordering::SeqCst), asked + market_count());
+        drop(switch);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_day_kraken_has_not_closed_is_probed_with_one_series_at_a_time() {
+        let fetch = Arc::new(HistoryFetch {
+            last_committed_unix_secs: Some(YESTERDAY_UNIX_SECS),
+            ..HistoryFetch::default()
+        });
+        let clock = Arc::new(FakeClock::default());
+        clock.advance(Duration::from_hours(25));
+        let (changes, loader) = loader_at(&fetch, &clock);
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
+
+        assert!(!probed_markets(&fetch).await.is_empty());
+        assert!(is_complete(&changes.borrow()), "the days that Kraken has closed are shown");
         drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     }
@@ -650,16 +753,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn switching_off_cancels_an_inflight_load_without_publishing_it() {
-        let count = market_count();
         let fetch = Arc::new(HistoryFetch {
-            barrier: Some(Barrier::new(count + 1)),
+            transfer_time: Duration::from_secs(1),
             ..HistoryFetch::default()
         });
         let (changes, loader) = loader_on(&fetch);
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
         timeout(Duration::from_secs(2), async {
-            while fetch.call_count.load(Ordering::SeqCst) < count {
+            while fetch.call_count.load(Ordering::SeqCst) < REQUESTS_AT_ONCE {
                 yield_now().await;
             }
         })
@@ -670,5 +772,10 @@ mod tests {
         drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
         assert_eq!(*changes.borrow(), PriceHistory::default());
+        assert_eq!(
+            fetch.call_count.load(Ordering::SeqCst),
+            REQUESTS_AT_ONCE,
+            "a request that waited its turn was still sent"
+        );
     }
 }

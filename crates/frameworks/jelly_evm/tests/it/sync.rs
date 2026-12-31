@@ -798,7 +798,7 @@ async fn an_address_watched_before_its_first_use_has_no_older_history_to_wait_fo
 async fn bug_an_address_found_unused_twice_has_no_older_blocks_to_walk() {
     for (logs, at_balances, floor) in [
         (Answer::ok("[]"), TIP, Value::from(0)),
-        (Answer::ok("[]"), TIP - 5_000, Value::from(TIP - 8_999)),
+        (Answer::ok("[]"), TIP - 9_000, Value::from(TIP - 16_999)),
         (Answer::refused("limit exceeded"), TIP, Value::Null),
     ] {
         let harness = Harness::ethereum();
@@ -812,6 +812,25 @@ async fn bug_an_address_found_unused_twice_has_no_older_blocks_to_walk() {
         harness.sync().await.unwrap();
         assert_eq!(harness.stored_cursor().await["backfillFrom"], floor);
     }
+}
+
+#[tokio::test]
+async fn a_pass_over_a_long_history_reads_eight_older_windows_in_one_request_each() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(ETH));
+    assert!(!harness.sync().await.unwrap().is_history_complete);
+
+    let expected: Vec<(u64, u64)> =
+        (0..9).map(|index| TIP - index * 1_000).map(|to| (to - 999, to)).collect();
+    assert_eq!(windows(&harness), expected, "the newest blocks and then the eight below them");
+    assert_eq!(harness.node.calls_to(Method::GetLogs).len(), 18, "two filters a window");
+    assert_eq!(harness.node.batch_count(), 10, "the balances and one request a window");
+    assert_eq!(
+        harness.stored_cursor().await["backfillFrom"],
+        TIP - 8_999,
+        "a window counts only with the height of the node that read it"
+    );
 }
 
 #[tokio::test]

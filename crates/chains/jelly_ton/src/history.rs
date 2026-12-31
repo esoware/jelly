@@ -53,6 +53,10 @@ impl Returns {
         self.unread_lt = u64::MAX;
     }
 
+    pub(crate) fn has_send_of(&self, token: Token) -> bool {
+        self.sends.iter().any(|sent| sent.asset == AssetId::Token(token))
+    }
+
     /// Only the jetton wallet's own history shows a refusal by the recipient's wallet, and it can
     /// be read long after the send.
     pub(crate) fn drop_jetton_sends(&mut self, is_final: impl Fn(Token, u64, u32) -> bool) {

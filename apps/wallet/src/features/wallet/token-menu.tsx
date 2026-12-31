@@ -131,8 +131,26 @@ interface HitItemProps {
 }
 
 function HitItem({ chain, hit, onOpen }: HitItemProps) {
-    const logo = useQuery(tokenQueries.logo(chain, hit.contract, hit.hasLogo))
+    const [isSeen, setIsSeen] = useState(false)
+    const logo = useQuery({
+        ...tokenQueries.logo(chain, hit.contract, hit.hasLogo),
+        enabled: isSeen,
+    })
     const symbol = hit.symbol ?? ""
+
+    function watchVisibility(node: HTMLSpanElement): () => void {
+        const observer = new IntersectionObserver((entries) => {
+            if (entries.some((entry) => entry.isIntersecting)) {
+                setIsSeen(true)
+                observer.disconnect()
+            }
+        })
+        observer.observe(node)
+        return () => {
+            observer.disconnect()
+        }
+    }
+
     return (
         <MenuItem
             shouldStayOpen
@@ -141,12 +159,14 @@ function HitItem({ chain, hit, onOpen }: HitItemProps) {
                 onOpen(hit)
             }}
         >
-            <TokenAvatar
-                symbol={symbol}
-                contract={hit.contract}
-                logo={logo.data ?? null}
-                className="size-7"
-            />
+            <span ref={watchVisibility} className="flex shrink-0">
+                <TokenAvatar
+                    symbol={symbol}
+                    contract={hit.contract}
+                    logo={logo.data ?? null}
+                    className="size-7"
+                />
+            </span>
             <TokenName name={hit.name ?? "Unnamed token"} symbol={symbol} contract={hit.contract} />
             <Icon name="add" />
         </MenuItem>

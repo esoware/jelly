@@ -267,8 +267,8 @@ pub(crate) async fn run(
     cancel: CancellationToken,
 ) {
     let capacity = config.event_capacity.get();
-    let mut buffer: Vec<Inbound> = Vec::with_capacity(capacity);
     loop {
+        let mut buffer: Vec<Inbound> = Vec::new();
         let received = tokio::select! {
             biased;
             () = cancel.cancelled() => receiver.len(),
@@ -308,8 +308,7 @@ pub(crate) async fn run(
         };
         let losses = inner.events.losses();
         let mut flush = Flush::default();
-        #[expect(clippy::iter_with_drain, reason = "the buffer is reused across flush windows")]
-        for item in buffer.drain(..) {
+        for item in buffer {
             if item.is_stale(losses) {
                 tracing::debug!(
                     target: TARGET,

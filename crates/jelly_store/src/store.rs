@@ -8,7 +8,7 @@ use jelly_core::{
     ScanStream, Token, WalletColor,
 };
 use rusqlite::Connection;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::spawn_blocking;
 
 use crate::address::{AddressRow, NewAddress};
@@ -27,6 +27,7 @@ pub struct Store {
     /// dispatched write.
     writer: Arc<Mutex<Connection>>,
     readers: Arc<ReadPool>,
+    read_slots: Arc<Semaphore>,
     clock: Arc<dyn Clock>,
 }
 
@@ -145,8 +146,9 @@ forward! { transact =>
         |writer| writer.set_endpoint_pinned(chain, &url, is_pinned);
     fn delete_endpoint(chain: ChainId, url: String) -> () =
         |writer| writer.delete_endpoint(chain, &url);
-    fn delete_endpoint_health(chain: ChainId, url: String) -> () =
-        |writer| writer.delete_endpoint_health(chain, &url);
+    fn delete_endpoint_health(endpoints: Vec<(ChainId, String)>) -> () = |writer| {
+        endpoints.iter().try_for_each(|(chain, url)| writer.delete_endpoint_health(*chain, url))
+    };
 
     fn put_pin(row: PinRow) -> () = |writer| writer.put_pin(&row);
 }
@@ -159,8 +161,12 @@ impl Store {
         let directory = directory.to_path_buf();
         blocking(move || {
             let (writer, readers, recovered) = db::open(&directory, &*clock)?;
-            let store =
-                Self { writer: Arc::new(Mutex::new(writer)), readers: Arc::new(readers), clock };
+            let store = Self {
+                writer: Arc::new(Mutex::new(writer)),
+                readers: Arc::new(readers),
+                read_slots: Arc::new(Semaphore::new(db::READERS)),
+                clock,
+            };
             Ok((store, recovered))
         })
         .await
@@ -200,14 +206,15 @@ impl Store {
     }
 
     /// Waits for the writer, so a replacement adapter sees reservations whose callers were
-    /// canceled after dispatching them.
+    /// canceled after dispatching them. Reads there too, since a wait for a read slot would hold up
+    /// every write.
     pub async fn load_reservations(
         &self,
         scopes: Vec<CursorScope>,
         slots: Vec<ReservationSlot>,
     ) -> Result<Vec<HeldReservation>, StoreError> {
-        let _writer = self.writer.lock().await;
-        self.read(move |reader| reader.load_reservations(&scopes, &slots)).await
+        let writer = Arc::clone(&self.writer).lock_owned().await;
+        blocking(move || Reader { connection: &writer }.load_reservations(&scopes, &slots)).await
     }
 
     async fn read<T, F>(&self, work: F) -> Result<T, StoreError>
@@ -215,8 +222,17 @@ impl Store {
         F: FnOnce(&Reader<'_>) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
     {
+        let slot = Arc::clone(&self.read_slots)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
         let readers = Arc::clone(&self.readers);
-        blocking(move || readers.read(|connection| work(&Reader { connection }))).await
+        blocking(move || {
+            // Dropping the caller doesn't stop the read.
+            let _slot = slot;
+            readers.read(|connection| work(&Reader { connection }))
+        })
+        .await
     }
 }
 
@@ -231,6 +247,8 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
     use std::time::Duration;
 
     use jelly_core::{
@@ -240,9 +258,12 @@ mod tests {
     };
     use rusqlite::ffi;
     use tempfile::TempDir;
+    use tokio::task::JoinSet;
+    use tokio::time::timeout;
 
     use super::Store;
     use crate::address::NewAddress;
+    use crate::db::READERS;
     use crate::error::StoreError;
     use crate::history::TxFilter;
     use crate::tx::TxWrite;
@@ -321,6 +342,48 @@ mod tests {
             .await;
         assert!(matches!(outcome, Err(StoreError::Internal { .. })), "{outcome:?}");
         assert!(store.list_wallets().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_reads_queues_for_the_readers() {
+        let (_scratch, store) = opened(&Arc::new(FakeClock::default())).await;
+        let store = Arc::new(store);
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let mut reads = JoinSet::new();
+        for _ in 0..10 * READERS {
+            let store = Arc::clone(&store);
+            let running = Arc::clone(&running);
+            let peak = Arc::clone(&peak);
+            reads.spawn(async move {
+                let read = store.read(move |_| {
+                    let running_now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(running_now, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(5));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                });
+                read.await.unwrap();
+            });
+        }
+        reads.join_all().await;
+        let peak = peak.load(Ordering::SeqCst);
+        assert!((1..=READERS).contains(&peak), "{peak} reads ran at once");
+    }
+
+    #[tokio::test]
+    async fn reservations_load_while_every_read_slot_is_taken() {
+        let (_scratch, store) = opened(&Arc::new(FakeClock::default())).await;
+        let wallet = store.insert_wallet(new_wallet("sending")).await.unwrap();
+        let address = store.insert_address(new_address(wallet.id)).await.unwrap();
+        let (scope, slot) = (CursorScope::Address(address.id), ReservationSlot::EvmNonces);
+        store.reserve(scope, slot, CursorBytes::copied(b"signed")).await.unwrap();
+
+        assert_eq!(store.read_slots.forget_permits(READERS), READERS);
+        let load = store.load_reservations(vec![scope], vec![slot]);
+        let held = timeout(Duration::from_secs(10), load).await.expect("no read slot is needed");
+        assert_eq!(held.unwrap().len(), 1);
     }
 
     async fn limit_pages(store: &Store, pages: i64) {

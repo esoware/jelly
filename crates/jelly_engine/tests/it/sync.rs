@@ -1,5 +1,6 @@
 use std::fs;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ async fn watching(harness: &Harness) -> (i64, i64) {
 
 /// The pass announces confirmations only if the pump wrote the row before it looked, so
 /// whatever it announced is dropped.
-async fn record_first_row(harness: &Harness) -> broadcast::Receiver<WalletEvent> {
+async fn record_first_row(harness: &Harness) -> broadcast::Receiver<Arc<WalletEvent>> {
     let mut events = harness.engine.subscribe();
     run_pass(harness, CHAIN).await;
     next_detected(&mut events).await;
@@ -301,11 +302,27 @@ async fn a_chain_with_no_addresses_is_already_synced() {
     assert_eq!(harness.builder.state(CHAIN).sync_count(), 0, "the adapter was not asked");
 }
 
+#[tokio::test]
+async fn a_chain_without_an_address_waits_until_one_is_added() {
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN]);
+    harness.seed_wallet("empty").await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    pause();
+    sleep(Duration::from_hours(1)).await;
+    assert_eq!(test_util::sync_passes(&harness.engine, CHAIN), passes);
+
+    harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let state = harness.builder.state(CHAIN);
+    timeout(Duration::from_secs(1), state.watch_sets_reach(1)).await.expect("no timer is due");
+}
+
 /// The pump publishes an in-flight report only after writing it to the board.
-async fn through_partway(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<WalletEvent> {
+async fn through_partway(events: &mut broadcast::Receiver<Arc<WalletEvent>>) -> Vec<WalletEvent> {
     let mut received = Vec::new();
     loop {
-        let event = events.recv().await.expect("an event");
+        let event = Arc::unwrap_or_clone(events.recv().await.expect("an event"));
         let is_partway = matches!(
             event,
             WalletEvent::SyncProgress(progress) if !progress.is_history_complete
@@ -443,6 +460,26 @@ async fn bug_a_chain_still_reading_its_history_is_loading_again_once_the_wallet_
         loading.borrow().contains_key(&CHAIN),
         "no pass has read all of the history yet, so the chain must count as loading"
     );
+}
+
+#[tokio::test]
+async fn a_replaced_loop_leaves_what_its_successor_stored_about_the_history() {
+    let harness = harness().await;
+    let (wallet_id, _) = watching(&harness).await;
+    // Its new tip still waits for its write when the loop ends.
+    run_pass(&harness, CHAIN).await;
+    let state = harness.builder.state(CHAIN);
+    state.is_behind.store(true, Ordering::SeqCst);
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    harness.engine.read_history_again(CHAIN).await.unwrap();
+    test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
+
+    harness.engine.lock_wallet().await;
+    state.should_hang_sync.store(true, Ordering::SeqCst);
+    let handed = state.watch_set_count();
+    harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
+    state.watch_sets_reach(handed + 1).await;
+    assert!(harness.engine.loading_chains().borrow().contains_key(&CHAIN));
 }
 
 #[tokio::test]

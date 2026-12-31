@@ -12,8 +12,11 @@ use jelly_electrum::{
     },
 };
 use jelly_net::{Endpoint, HealthClass, NetError, NetRuntime, Outcome, PacerPolicy, Pool};
+use tokio::time::timeout;
 
-use crate::common::{FEE_HISTOGRAM, histogram_buckets, old_server_version, quoted, raw, tx};
+use crate::common::{
+    BLOCK_HEADER, FEE_HISTOGRAM, histogram_buckets, old_server_version, quoted, raw, tx,
+};
 
 fn runtime() -> (Arc<NetRuntime>, Arc<FakeClock>) {
     let clock = Arc::new(FakeClock::default());
@@ -274,6 +277,34 @@ mod walking {
             let sent = broadcast_on(&pool).await;
             assert_eq!(sent.as_ref().ok(), Some(&txid), "{sent:?}");
             assert_eq!(fake.calls_to(Method::Broadcast).len(), 1, "it goes out once");
+            assert_eq!(fake.sockets_opened(), sockets);
+        }
+    }
+
+    /// The server that answers the tip gets every address of the wallet next.
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_read_on_a_socket_that_died_quietly_stays_with_its_server() {
+        for (is_redial_answered, answers, sockets, limit_seconds) in
+            [(true, 0, 2, 6), (false, 1, 3, 16)]
+        {
+            let fake = FakeElectrum::new();
+            fake.always(Method::HeadersSubscribe, Answer::Result(raw(BLOCK_HEADER, "/tip")));
+            let pool = pool_of_two(&fake);
+            pool.call("watch", classify, async |client: Arc<ElectrumClient>| Ok(client))
+                .await
+                .expect("the first endpoint connects");
+            fake.on(Method::HeadersSubscribe, Answer::Silence);
+            if !is_redial_answered {
+                fake.on(Method::ServerVersion, Answer::Silence);
+            }
+
+            let read = pool.call("tip", classify, async |client: Arc<ElectrumClient>| {
+                client.tip().await?;
+                Ok(client.label().clone())
+            });
+            let answered = timeout(Duration::from_secs(limit_seconds), read).await;
+            let server = answered.expect("no longer wait than it takes").expect("a tip");
+            assert_eq!(server, *pool.endpoints()[answers].label());
             assert_eq!(fake.sockets_opened(), sockets);
         }
     }

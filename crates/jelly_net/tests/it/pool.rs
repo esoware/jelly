@@ -19,8 +19,8 @@ use tokio::sync::{Barrier, Notify};
 use tokio::time::{sleep, timeout};
 
 use crate::common::{
-    ENDPOINT_A, ENDPOINT_B, ENDPOINT_C, FakeConnection, Harness, ONE_ANSWER, ONE_FAILURE,
-    TWO_FAILURES, UNTRIED, endpoint, harness, harness_with, rotate,
+    ENDPOINT_A, ENDPOINT_B, ENDPOINT_C, FakeConnection, FakeConnector, Harness, ONE_ANSWER,
+    ONE_FAILURE, TWO_FAILURES, UNTRIED, endpoint, harness, harness_with, rotate,
 };
 
 const fn fail(_: &NetError) -> Outcome {
@@ -172,6 +172,8 @@ async fn the_walk_deadline_stops_the_rotation_early() {
     };
     assert_eq!(attempts.len(), 3);
     assert_eq!(harness.connector.connects.lock().len(), 3);
+    let first = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
+    assert_eq!(first.score_permille, ONE_FAILURE, "the one never asked may be up");
 }
 
 #[tokio::test(start_paused = true)]
@@ -294,6 +296,29 @@ async fn the_identity_check_runs_once_per_endpoint() {
 
     assert_eq!(harness.connector.connects.lock().len(), 2);
     assert_eq!(*harness.connector.identity_checks.lock(), vec![ENDPOINT_A.to_owned()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shipped_endpoint_proves_its_network_once_and_any_other_in_every_pool() {
+    for (origin, transport, checks) in [
+        (EndpointOrigin::Default, Transport::HttpJsonrpc, 1),
+        (EndpointOrigin::User, Transport::HttpJsonrpc, 2),
+        (EndpointOrigin::Pinned, Transport::HttpJsonrpc, 2),
+        (EndpointOrigin::Default, Transport::ElectrumSsl, 2),
+    ] {
+        let harness = harness(&[]);
+        let parsed = Endpoint::parse(ChainId::Bitcoin, transport, "https://a.example:50002");
+        let endpoint = parsed.expect("a canonical url").with_origin(origin);
+        for _ in 0..2u8 {
+            let connector = Arc::<FakeConnector>::clone(&harness.connector);
+            let endpoints = vec![endpoint.clone()];
+            let pool = harness.runtime.pool(ChainId::Bitcoin, transport, connector, endpoints);
+            pool.call("head", rotate, echo).await.expect("a answers");
+        }
+        assert_eq!(harness.connector.connects.lock().len(), 2, "each pool dials for itself");
+        let checked = harness.connector.identity_checks.lock().len();
+        assert_eq!(checked, checks, "{origin:?} over {transport}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -460,6 +485,7 @@ async fn a_cooldown_longer_than_the_walk_is_not_waited_for() {
     let harness = harness_with(&[ENDPOINT_A], policy);
     harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
     let _ = harness.pool.call("head", rotate, echo).await;
+    let before = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
 
     let error = timeout(Duration::from_millis(1), harness.pool.call("head", rotate, echo))
         .await
@@ -469,8 +495,7 @@ async fn a_cooldown_longer_than_the_walk_is_not_waited_for() {
     assert!(matches!(error, NetError::NoneReady { .. }), "{error}");
     assert_eq!(harness.connector.connects.lock().len(), 1, "nothing was sent");
     assert!(error.is_unsent(), "{error}");
-    let refused = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
-    assert_eq!(refused.score_permille, ONE_FAILURE);
+    assert_eq!(harness.health().entry(harness.pool.chain(), ENDPOINT_A), before);
 }
 
 #[tokio::test(start_paused = true)]
@@ -613,15 +638,19 @@ impl Connect<FakeConnection> for SlowConfirmationThenMismatch {
 
 #[tokio::test(start_paused = true)]
 async fn a_late_confirmation_never_readmits_an_endpoint_disqualified_for_another_network() {
-    let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
+    let clock = Arc::new(FakeClock::default());
+    let runtime =
+        NetRuntime::with_pacing(Arc::<FakeClock>::clone(&clock), PacerPolicy::UNTHROTTLED);
     let connector = Arc::new(SlowConfirmationThenMismatch::default());
-    let pool: Arc<Pool<FakeConnection>> = Arc::new(runtime.pool(
-        ChainId::Ethereum,
-        Transport::HttpJsonrpc,
-        Arc::<SlowConfirmationThenMismatch>::clone(&connector),
-        vec![endpoint(ENDPOINT_A).expect("a canonical url")],
-    ));
+    let build = || -> Arc<Pool<FakeConnection>> {
+        Arc::new(runtime.pool(
+            ChainId::Ethereum,
+            Transport::HttpJsonrpc,
+            Arc::<SlowConfirmationThenMismatch>::clone(&connector),
+            vec![endpoint(ENDPOINT_A).expect("a canonical url")],
+        ))
+    };
+    let pool = build();
 
     let slow = tokio::spawn({
         let pool = Arc::clone(&pool);
@@ -644,6 +673,11 @@ async fn a_late_confirmation_never_readmits_an_endpoint_disqualified_for_another
         "an endpoint disqualified for serving another network should never be asked \
          again this session, but the next walk was answered by it: {after:?}"
     );
+
+    clock.advance(Duration::from_secs(1));
+    let rebuilt = build().call("head", rotate, echo).await;
+    assert!(rebuilt.is_err(), "the late confirmation left a proof behind: {rebuilt:?}");
+    assert_eq!(connector.checks.load(Ordering::SeqCst), 3, "a new pool asks for the network again");
 }
 
 #[test]
@@ -1026,6 +1060,58 @@ async fn bug_being_offline_does_not_cost_a_pin_its_place() {
     harness.connector.refused_urls.lock().clear();
     harness.connector.clock.advance(Duration::from_mins(1));
     assert_eq!(pool.call("head", rotate, echo).await.expect("both are back"), ENDPOINT_A);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_being_offline_does_not_cost_a_proven_endpoint_its_place() {
+    for is_other_known_to_fail in [true, false] {
+        let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
+        let [other, proven] = harness.pool.endpoints() else { panic!("a pool of two") };
+        for _ in 0..5u8 {
+            harness.health().record_success(proven, Duration::from_millis(800));
+            if is_other_known_to_fail {
+                harness.health().record_failure(other, &refused());
+            }
+        }
+        let entries = || {
+            [ENDPOINT_A, ENDPOINT_B].map(|url| harness.health().entry(harness.pool.chain(), url))
+        };
+        let before = entries();
+
+        let both = [ENDPOINT_A.to_owned(), ENDPOINT_B.to_owned()];
+        harness.connector.refused_urls.lock().extend(both);
+        for _ in 0..4u8 {
+            harness.pool.call("head", rotate, echo).await.expect_err("the machine is offline");
+            harness.connector.clock.advance(Duration::from_secs(30));
+        }
+        assert_eq!(entries(), before);
+
+        harness.connector.refused_urls.lock().clear();
+        harness.connector.connects.lock().clear();
+        let answered = harness.pool.call("head", rotate, echo).await.expect("both are back");
+        assert_eq!(answered, ENDPOINT_B);
+        assert_eq!(*harness.connector.connects.lock(), vec![ENDPOINT_B.to_owned()]);
+    }
+}
+
+const fn accept_an_answer(error: &NetError) -> Outcome {
+    if error.kind().is_unreachable() { Outcome::Rotate } else { Outcome::Accept }
+}
+
+const fn fail_on_an_answer(error: &NetError) -> Outcome {
+    if error.kind().is_unreachable() { Outcome::Rotate } else { Outcome::Fail }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_endpoint_no_walk_reached_is_blamed_once_another_one_answers() {
+    for classify in [accept_an_answer as fn(&NetError) -> Outcome, fail_on_an_answer, rotate] {
+        let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
+        harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
+        let answered = harness.pool.call("head", classify, async |_| Err::<(), _>(refused())).await;
+        answered.expect_err("the second endpoint answers with an error");
+        let unreached = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
+        assert_eq!(unreached.score_permille, ONE_FAILURE);
+    }
 }
 
 #[tokio::test(start_paused = true)]

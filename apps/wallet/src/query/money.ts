@@ -52,10 +52,10 @@ export function useHoldings(): readonly Holdings[] {
     return holdingsFor(chains.data, totals.data)
 }
 
-export function useHasUnreadBalances(only?: ChainId): boolean {
+export function useHasUnreadBalances(isNeeded: boolean, only?: ChainId): boolean {
     const enabledChains = useSuspenseQuery(chainQueries.enabled()).data
     const chains = only === undefined ? enabledChains : [only]
-    const balances = useQuery(moneyQueries.balances()).data ?? []
+    const balances = useQuery({ ...moneyQueries.balances(), enabled: isNeeded }).data ?? []
     const isScanning = useQuery({
         ...chainQueries.loading(),
         select: (loadingChains) =>
@@ -64,9 +64,14 @@ export function useHasUnreadBalances(only?: ChainId): boolean {
             ),
     }).data
     const addresses = useQueries({
-        queries: chains.map((chain) => addressQueries.list(chain)),
+        queries: chains.map((chain) =>
+            Object.assign(addressQueries.list(chain), { enabled: isNeeded }),
+        ),
         combine: (lists) => lists.flatMap((list) => list.data ?? []),
     })
+    if (!isNeeded) {
+        return false
+    }
     const readIds = new Set(balances.map((balance) => balance.addressId))
     return isScanning === true || addresses.some((row) => !readIds.has(row.id))
 }

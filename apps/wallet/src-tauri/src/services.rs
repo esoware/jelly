@@ -19,7 +19,7 @@ use jelly_prices::Prices;
 use jelly_tokens::TokenIndex;
 use jelly_vault::MasterKeyStore;
 use parking_lot::Mutex;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -115,9 +115,10 @@ impl Services {
             for EndpointHealthRecord { chain, url, health } in listed {
                 network.health().restore(chain, url, health);
             }
-            // The URL of a removed endpoint can hold an API key.
-            for EndpointHealthRecord { chain, url, .. } in removed {
-                engine.delete_endpoint_health(chain, url).await.map_err(unreadable_database)?;
+            if !removed.is_empty() {
+                // The URL of a removed endpoint can hold an API key.
+                let urls = removed.into_iter().map(|record| (record.chain, record.url)).collect();
+                engine.delete_endpoint_health(urls).await.map_err(unreadable_database)?;
             }
             Ok::<_, StartupError>(network)
         }
@@ -134,16 +135,18 @@ impl Services {
             }
         };
 
+        let (unlock_sender, unlocked) = watch::channel(false);
         let (prices, price_loops) = Prices::new(
             fiat_currency,
             is_price_feed_enabled,
             engine.shown_tokens(),
+            unlocked,
             Arc::<Network>::clone(&network),
             clock,
         );
         let token_index = TokenIndex::new(Arc::<Network>::clone(&network), jelly_chains::chains());
 
-        let lock_state = engine.lock_state();
+        let mut lock_state = engine.lock_state();
         let services = Arc::new(Self {
             engine: Mutex::new(Some(engine)),
             network,
@@ -164,6 +167,14 @@ impl Services {
                 }
             });
         }
+        services.spawn(async move {
+            loop {
+                unlock_sender.send_replace(lock_state.borrow_and_update().is_unlocked());
+                if lock_state.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
         Ok(services)
     }
 
@@ -203,7 +214,7 @@ impl Services {
     /// The price feed follows the route even while locked.
     pub async fn set_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), IpcError> {
         let _writing = self.proxy_write.lock().await;
-        let prepared = self.network.prepare_proxy(proxy.clone()).await.map_err(|error| {
+        let prepared = Network::prepare_proxy(proxy.clone()).await.map_err(|error| {
             tracing::warn!(target: TARGET, %error, "the outbound route was refused");
             IpcError::invalid_input("That proxy address cannot be used.")
         })?;
@@ -212,11 +223,11 @@ impl Services {
         Ok(())
     }
 
-    pub async fn endpoints_changed(&self) -> Result<(), IpcError> {
+    pub async fn endpoints_changed(&self, chain: ChainId) -> Result<(), IpcError> {
         let engine = self.engine()?;
         let _reloading = self.endpoint_reload.lock().await;
         load_endpoint_overrides(&engine, self.network.registry()).await?;
-        engine.endpoints_changed();
+        engine.endpoints_changed(&[chain]);
         Ok(())
     }
 
@@ -237,7 +248,7 @@ impl Services {
             self.network.registry().resolve(chain, url, plaintext).map_err(url_failure)?;
         let canonical_url = endpoint.url().to_owned();
         self.engine()?.add_endpoint(chain, canonical_url).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn delete_endpoint_override(
@@ -249,10 +260,10 @@ impl Services {
         let engine = self.engine()?;
         let shipped = self.network.registry().defaults(chain).map_err(unreadable_registry)?;
         if shipped.endpoints.iter().all(|endpoint| endpoint.url != canonical_url) {
-            engine.delete_endpoint_health(chain, canonical_url.clone()).await?;
+            engine.delete_endpoint_health(vec![(chain, canonical_url.clone())]).await?;
         }
         engine.delete_endpoint(chain, canonical_url).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn set_endpoint_enabled(
@@ -263,7 +274,7 @@ impl Services {
     ) -> Result<(), IpcError> {
         let canonical_url = self.find_listed(chain, url)?.url().to_owned();
         self.engine()?.set_endpoint_enabled(chain, canonical_url, is_enabled).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn set_endpoint_pinned(
@@ -274,7 +285,7 @@ impl Services {
     ) -> Result<(), IpcError> {
         let canonical_url = self.find_listed(chain, url)?.url().to_owned();
         self.engine()?.set_endpoint_pinned(chain, canonical_url, is_pinned).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn probe_endpoint(
@@ -302,7 +313,7 @@ impl Services {
             .ok_or_else(|| IpcError::invalid_input("That is not a key of this endpoint."))?;
         let (host, port) = endpoint.host_port();
         self.engine()?.pin_store().put(chain, host, port, pin);
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     /// Refuses an unlisted URL, so a script in the page can't probe any host, or add one
@@ -361,7 +372,7 @@ async fn load_endpoint_overrides(
     for (chain, url, validation) in registry.load_overrides(engine.list_endpoints().await?) {
         let transport = jelly_chains::chains().spec(chain).transport_for(&url);
         let deleted = async {
-            engine.delete_endpoint_health(chain, url.clone()).await?;
+            engine.delete_endpoint_health(vec![(chain, url.clone())]).await?;
             engine.delete_endpoint(chain, url).await
         };
         match deleted.await {
@@ -454,9 +465,8 @@ mod tests {
         let services = started(directory.path()).await;
         let shipped = services.network.registry().defaults(ChainId::Ethereum).unwrap();
         let shipped = shipped.endpoints[0].url.clone();
-        let removed = "https://rpc.example.test/v2?api_key=PRIVATEKEY".to_owned();
-        let record = |url: &str| EndpointHealthRecord {
-            chain: ChainId::Ethereum,
+        let record = |chain: ChainId, url: &str| EndpointHealthRecord {
+            chain,
             url: url.to_owned(),
             health: EndpointHealth {
                 score_permille: 900,
@@ -464,14 +474,18 @@ mod tests {
                 last_seen_unix_secs: 1_785_000_000,
             },
         };
-        let records = vec![record(&shipped), record(&removed)];
+        let records = vec![
+            record(ChainId::Ethereum, &shipped),
+            record(ChainId::Ethereum, "https://rpc.example.test/v2?api_key=PRIVATEKEY"),
+            record(ChainId::Bitcoin, "ssl://node.example.test:50002"),
+        ];
         services.engine().unwrap().put_endpoint_health(records).await.unwrap();
         services.shutdown().await;
 
         let reopened = started(directory.path()).await;
         let stored = reopened.engine().unwrap().list_endpoint_health().await.unwrap();
         reopened.shutdown().await;
-        assert_eq!(stored, [record(&shipped)]);
+        assert_eq!(stored, [record(ChainId::Ethereum, &shipped)]);
     }
 
     #[tokio::test]

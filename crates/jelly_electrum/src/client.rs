@@ -98,8 +98,16 @@ impl ElectrumClient {
         }
     }
 
+    /// A network that went away closes no socket. A pass asks this first, and a server answers it
+    /// from memory, so a late answer most likely means a dead socket.
     pub async fn tip(&self) -> Result<Tip, ElectrumError> {
-        self.read(async |connection| connection.tip().await).await
+        let connection = self.connection().await?;
+        match timeout(PING_TIMEOUT, connection.tip()).await {
+            Err(_) | Ok(Err(ElectrumError::Closed { .. })) => {}
+            Ok(answered) => return answered,
+        }
+        self.discard(&connection).await;
+        self.connection().await?.tip().await
     }
 
     pub async fn block_headers(

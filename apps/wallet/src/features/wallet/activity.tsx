@@ -78,7 +78,7 @@ const SEARCH_GC_MS = 60_000
 
 function isSettled(row: TxEntry): boolean {
     return (
-        hasNotRun(row) ||
+        (hasNotRun(row) && !row.isUnseen) ||
         isBalanceChange(row) ||
         txProgress(assetChain(row.asset), row.confirmations) === "confirmed"
     )

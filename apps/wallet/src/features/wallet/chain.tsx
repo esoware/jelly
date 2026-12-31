@@ -67,7 +67,7 @@ function BalancePanel({
     const position = positionOf(holdings, asset)
     const amount = holdings.isUnread ? null : position.amount
     const text = formatAmount(amount, assetDecimals(asset))
-    const hasUnread = useHasUnreadBalances(chain)
+    const hasUnread = useHasUnreadBalances(true, chain)
 
     return (
         <HeroPanel style={accentStyle(assetColors(asset).color)} className="transition-colors">

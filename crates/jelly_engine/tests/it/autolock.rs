@@ -121,7 +121,7 @@ async fn refreshing_after_a_background_event_does_not_hold_the_session_open() {
             Amount::from_base_units(units),
         )))
         .await;
-        while !matches!(events.recv().await.unwrap(), WalletEvent::BalanceChanged(_)) {}
+        while !matches!(*events.recv().await.unwrap(), WalletEvent::BalanceChanged(_)) {}
         let _ = harness.engine.list_balances().await;
     }
 

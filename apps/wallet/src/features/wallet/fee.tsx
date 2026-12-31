@@ -1,4 +1,4 @@
-import { hashKey, keepPreviousData, useQuery } from "@tanstack/react-query"
+import { hashKey, useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import type { ReactNode } from "react"
 
@@ -59,7 +59,16 @@ export function useFeeQuote(
     const isSettled = useSettled(hash, QUOTE_DELAY_MS) === hash
     const result = useQuery({
         ...options,
-        placeholderData: keepPreviousData,
+        placeholderData: (previous, previousQuery) => {
+            if (previous === undefined || previousQuery === undefined || fee?.kind !== "level") {
+                return previous
+            }
+            const isSameLevel = hashKey([previousQuery.queryKey.at(-1)]) === hashKey([fee])
+            const picked = previous.levels.find((row) => row.level === fee.level)
+            return isSameLevel || picked === undefined
+                ? previous
+                : { ...previous, fee: picked.fee, custom: null }
+        },
         enabled: isEnabled && isSettled,
     })
     const isQuotable = fee !== null && canQuote(target)

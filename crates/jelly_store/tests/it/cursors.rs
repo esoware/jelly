@@ -1,5 +1,10 @@
-use jelly_core::{ChainId, CursorBytes, CursorScope, ReservationSlot, ScanAdvance, ScanStream};
+use std::time::Duration;
+
+use jelly_core::{
+    ChainId, Clock as _, CursorBytes, CursorScope, ReservationSlot, ScanAdvance, ScanStream,
+};
 use jelly_store::{Store, StoreError, Writer};
+use rusqlite::Connection;
 
 use crate::common::{self, scan};
 
@@ -34,6 +39,31 @@ async fn a_cursor_round_trips_and_is_replaced_in_place() {
 
     advance(&harness.store, address.id, stream, b"second").await.unwrap();
     assert_eq!(scan(&harness.store, address.id, stream).await, Some(b"second".to_vec()));
+}
+
+#[tokio::test]
+async fn a_cursor_that_is_stored_already_is_not_written_again() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "unchanged").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ton, "UQunchanged").await;
+    let created_at = harness.clock.now_secs().unwrap();
+    let (quiet, busy) = (ScanStream::TonTransactions, ScanStream::TronTransfers);
+    for busy_bytes in [b"first".as_slice(), b"second"] {
+        advance(&harness.store, address.id, quiet, b"same").await.unwrap();
+        advance(&harness.store, address.id, busy, busy_bytes).await.unwrap();
+        harness.clock.advance(Duration::from_secs(60));
+    }
+
+    let closed = harness.close().await;
+    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
+    let stored = |stream: ScanStream| -> (Vec<u8>, i64) {
+        let sql = "SELECT cursor, updated_at FROM scan_cursors WHERE namespace = ?1";
+        connection
+            .query_row(sql, [stream.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("the cursor is stored")
+    };
+    assert_eq!(stored(quiet), (b"same".to_vec(), created_at));
+    assert_eq!(stored(busy), (b"second".to_vec(), created_at + 60));
 }
 
 #[tokio::test]

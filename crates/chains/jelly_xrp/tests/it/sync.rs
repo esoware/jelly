@@ -142,6 +142,92 @@ async fn bug_an_account_nothing_changed_is_asked_for_no_history() {
 }
 
 #[tokio::test]
+async fn an_address_without_an_account_is_asked_for_its_history_once_in_256_ledgers() {
+    let node = Node::new();
+    node.state.lock().sender.is_funded = false;
+    let adapter = node.adapter().await;
+    for (ledger, call_count) in
+        [(90_000_000, 1), (90_000_001, 1), (90_000_255, 1), (90_000_256, 2), (90_000_511, 2)]
+    {
+        node.state.lock().ledger = ledger;
+        let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert!(progress.is_history_complete);
+        assert_eq!(node.calls_to(Method::AccountTx).len(), call_count, "{ledger}");
+    }
+    assert_eq!(node.cursors.advance_count(), 2, "a pass that reads no history stores nothing");
+    assert_eq!(node.calls_to(Method::AccountTx)[1]["ledger_index_min"], 90_000_001);
+}
+
+#[tokio::test]
+async fn the_payment_that_creates_an_account_shows_in_the_next_pass() {
+    let node = Node::new();
+    node.state.lock().sender.is_funded = false;
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    for ledger in [90_000_000, 90_000_001] {
+        node.state.lock().ledger = ledger;
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    }
+    assert!(sink.records().is_empty());
+    let mut created = transaction(&"CD".repeat(32), "tesSUCCESS", 0, 10_000_000);
+    created["ledger_index"] = 90_000_002.into();
+    {
+        let mut state = node.state.lock();
+        state.ledger = 90_000_002;
+        state.sender.is_funded = true;
+        state.sender.previous_ledger = Some(90_000_002);
+        state.pages.push_back(json!({"account":OWNER,"validated":true,
+            "ledger_index_min":90_000_001,"ledger_index_max":90_000_002,
+            "transactions":[created]}));
+    }
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    assert_eq!(sink.records().len(), 1);
+    let history = node.calls_to(Method::AccountTx);
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1]["ledger_index_min"], 90_000_001, "the first unread ledger");
+}
+
+#[tokio::test]
+async fn an_account_gone_since_the_last_pass_has_its_history_read_at_once() {
+    let node = Node::new();
+    node.state.lock().sender.previous_ledger = Some(80_000_000);
+    let adapter = node.adapter().await;
+    for (ledger, is_funded, call_count) in [
+        (90_000_000, true, 1),
+        (90_000_001, false, 2),
+        (90_000_002, false, 2),
+        (90_000_003, true, 2),
+        (90_000_004, false, 3),
+    ] {
+        node.state.lock().ledger = ledger;
+        node.state.lock().sender.is_funded = is_funded;
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert_eq!(node.calls_to(Method::AccountTx).len(), call_count, "{ledger}");
+    }
+}
+
+#[tokio::test]
+async fn an_address_without_an_account_is_read_again_after_a_restart_or_a_lost_cursor() {
+    let node = Node::new();
+    node.state.lock().sender.is_funded = false;
+    node.adapter().await.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    node.state.lock().ledger = 90_000_001;
+    let adapter = node.adapter().await;
+    for _ in 0..2 {
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    }
+    let lost = CursorBytes::copied(b"not json");
+    let scope = CursorScope::Address(1);
+    node.cursors.advance(scope, ScanStream::XrpTransactions, lost).await.unwrap();
+    for _ in 0..2 {
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    }
+    let history = node.calls_to(Method::AccountTx);
+    let first_ledgers: Vec<&Value> = history.iter().map(|call| &call["ledger_index_min"]).collect();
+    assert_eq!(first_ledgers, [32_570, 90_000_001, 32_570]);
+}
+
+#[tokio::test]
 async fn bug_balances_show_and_a_payment_leaves_while_a_history_is_read() {
     let node = Node::new();
     let adapter = node.adapter().await;

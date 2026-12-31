@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use jelly_core::{Clock, CustomToken, FiatCurrency};
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use crate::book::{PriceBook, PriceSnapshot, Published};
 use crate::error::PriceError;
@@ -16,6 +16,9 @@ use crate::switch::{wait_until_disabled, wait_until_enabled};
 use crate::ticker::Ticker;
 
 const TARGET: &str = "jelly::prices::feed";
+
+/// The page calls a price outdated after 15 minutes, and the usual delay comes on top of this.
+const LOCKED_POLL_INTERVAL: Duration = Duration::from_mins(10);
 
 #[derive(Debug, Clone)]
 pub(crate) struct PriceFeed {
@@ -112,7 +115,11 @@ pub(crate) struct PricePoller {
 }
 
 impl PricePoller {
-    pub(crate) async fn run(mut self, mut enabled: watch::Receiver<bool>) {
+    pub(crate) async fn run(
+        mut self,
+        mut enabled: watch::Receiver<bool>,
+        mut unlocked: watch::Receiver<bool>,
+    ) {
         loop {
             if !*enabled.borrow_and_update() {
                 self.feed.clear();
@@ -127,6 +134,8 @@ impl PricePoller {
                     let report = self.poll_once().await;
                     let delay = self.schedule.next_delay(report);
                     sleep(delay).await;
+                    let unlock = unlocked.wait_for(|&is_unlocked| is_unlocked);
+                    let _ = timeout(LOCKED_POLL_INTERVAL, unlock).await;
                 } => true,
             };
             if !is_running {
@@ -528,7 +537,7 @@ mod tests {
         let (switch, enabled) = watch::channel(false);
         let fetch = Arc::clone(&harness.fetch);
         let mut watcher = harness.feed.subscribe();
-        let task = tokio::spawn(harness.poller.run(enabled));
+        let task = tokio::spawn(harness.poller.run(enabled, watch::channel(true).1));
 
         yield_now().await;
         assert_eq!(fetch.count(), 0, "a suspended feed sent a request");
@@ -594,7 +603,7 @@ mod tests {
         let clock = Arc::clone(&harness.clock);
         let feed = harness.feed.clone();
         let mut watcher = feed.subscribe();
-        let task = tokio::spawn(harness.poller.run(enabled));
+        let task = tokio::spawn(harness.poller.run(enabled, watch::channel(true).1));
 
         watcher.changed().await.expect("the feed publishes its first pass");
         assert!(feed.snapshot().get(BTC).is_some(), "bitcoin is priced");
@@ -638,7 +647,7 @@ mod tests {
         let fetch = Arc::clone(&harness.fetch);
         let feed = harness.feed.clone();
         let mut watcher = feed.subscribe();
-        tokio::spawn(harness.poller.run(enabled));
+        tokio::spawn(harness.poller.run(enabled, watch::channel(true).1));
 
         watcher.changed().await.expect("the feed publishes its first pass");
         is_stalling.store(true, Ordering::SeqCst);
@@ -650,6 +659,71 @@ mod tests {
         switch.send_replace(false);
         settle().await;
         assert!(feed.snapshot().is_empty(), "a switched-off feed served a price");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_locked_wallet_asks_every_eleven_minutes_and_an_unlock_asks_at_once() {
+        let harness = answering_everything();
+        let fetch = Arc::clone(&harness.fetch);
+        let (switch, enabled) = watch::channel(true);
+        let (lock, unlocked) = watch::channel(true);
+        let task = tokio::spawn(harness.poller.run(enabled, unlocked));
+        settle().await;
+        assert_eq!(fetch.count(), 1);
+
+        lock.send_replace(false);
+        sleep(Duration::from_hours(1)).await;
+        assert_eq!(fetch.count(), 6, "an hour fits five waits of 660 to 675 seconds");
+
+        lock.send_replace(true);
+        settle().await;
+        assert_eq!(fetch.count(), 7, "an unlock asks at once");
+        sleep(Duration::from_secs(76)).await;
+        assert_eq!(fetch.count(), 8, "an open wallet is back to a request a minute");
+
+        drop(switch);
+        task.await.expect("the task ends when the switch is dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_brief_lock_neither_delays_the_next_request_nor_brings_it_forward() {
+        let harness = answering_everything();
+        let fetch = Arc::clone(&harness.fetch);
+        let (switch, enabled) = watch::channel(true);
+        let (lock, unlocked) = watch::channel(true);
+        let task = tokio::spawn(harness.poller.run(enabled, unlocked));
+        settle().await;
+
+        lock.send_replace(false);
+        sleep(Duration::from_secs(30)).await;
+        lock.send_replace(true);
+        sleep(Duration::from_secs(29)).await;
+        assert_eq!(fetch.count(), 1, "the unlock asked early");
+        sleep(Duration::from_secs(17)).await;
+        assert_eq!(fetch.count(), 2, "the lock delayed the next request");
+
+        drop(switch);
+        task.await.expect("the task ends when the switch is dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_off_while_locked_withdraws_the_prices_at_once() {
+        let harness = answering_everything();
+        let fetch = Arc::clone(&harness.fetch);
+        let feed = harness.feed.clone();
+        let (switch, enabled) = watch::channel(true);
+        let (_lock, unlocked) = watch::channel(false);
+        let task = tokio::spawn(harness.poller.run(enabled, unlocked));
+        sleep(Duration::from_mins(5)).await;
+        assert_eq!(fetch.count(), 1, "the poller is waiting for an unlock");
+        assert!(!feed.snapshot().is_empty(), "a lock keeps the prices");
+
+        switch.send_replace(false);
+        settle().await;
+        assert!(feed.snapshot().is_empty(), "a switched-off feed served a price");
+
+        drop(switch);
+        task.await.expect("the task ends when the switch is dropped");
     }
 
     /// Kraken lists the euro, pound, and Australian dollar in dollars, so a dollar buys

@@ -190,9 +190,20 @@ impl Connection {
         hashes: &[ElectrumScriptHash],
     ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
         let mut known = self.histories.lock().await;
-        for (hash, status) in hashes.iter().zip(self.statuses(hashes).await?) {
-            if known.get(hash).is_some_and(|read| !status.is_ok_and(|now| now == read.status)) {
-                known.remove(hash);
+        // Asking also subscribes an address before its history is read. Only a watch that registers
+        // afresh has the caller read again, so nothing else covers an address added later.
+        let can_skip_statuses = known.is_empty()
+            && self
+                .registration
+                .lock()
+                .await
+                .as_ref()
+                .is_none_or(|registered| registered.hashes == hashes);
+        if !can_skip_statuses {
+            for (hash, status) in hashes.iter().zip(self.statuses(hashes).await?) {
+                if known.get(hash).is_some_and(|read| !status.is_ok_and(|now| now == read.status)) {
+                    known.remove(hash);
+                }
             }
         }
         let changed: Vec<ElectrumScriptHash> =

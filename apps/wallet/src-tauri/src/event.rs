@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use jelly_core::{AssetId, ChainId, TxId, WalletEvent};
 use jelly_engine::LockState;
@@ -112,7 +113,7 @@ async fn watch_pump<T, E>(
     }
 }
 
-async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<WalletEvent>) {
+async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<Arc<WalletEvent>>) {
     while let Some(batch) = EventBatch::next(&mut events).await {
         batch.emit(&handle);
     }
@@ -131,11 +132,11 @@ struct EventBatch {
 impl EventBatch {
     /// `None` once the engine is gone. Falling behind loses refresh hints instead of blocking sync,
     /// and the store stays authoritative.
-    async fn next(events: &mut broadcast::Receiver<WalletEvent>) -> Option<Self> {
+    async fn next(events: &mut broadcast::Receiver<Arc<WalletEvent>>) -> Option<Self> {
         let mut batch = Self::default();
         loop {
             match events.recv().await {
-                Ok(event) => batch.absorb(event),
+                Ok(event) => batch.absorb(&event),
                 Err(RecvError::Lagged(dropped)) => {
                     tracing::warn!(target: TARGET, dropped, "the interface fell behind the events");
                     // It rereads balances for this one too.
@@ -149,13 +150,13 @@ impl EventBatch {
         }
     }
 
-    fn absorb(&mut self, event: WalletEvent) {
+    fn absorb(&mut self, event: &WalletEvent) {
         match event {
             WalletEvent::BalanceChanged(update) => {
                 self.balances.insert(update.asset.chain());
             }
             WalletEvent::TxDetected(record) => self.detected.push(DetectedTx {
-                txid: record.txid,
+                txid: record.txid.clone(),
                 asset: record.asset,
                 timestamp_unix_secs: record.timestamp,
                 confirmations: record.confirmations,
@@ -221,7 +222,7 @@ mod tests {
             balance(AssetId::Native(ChainId::Bitcoin)),
             balance(ETH),
         ] {
-            sender.send(event).unwrap();
+            sender.send(Arc::new(event)).unwrap();
         }
         let batch = EventBatch::next(&mut events).await.unwrap();
         assert!(events.is_empty());
@@ -239,7 +240,7 @@ mod tests {
     async fn events_lost_to_a_full_channel_reread_every_chain() {
         let (sender, mut events) = broadcast::channel(2);
         for value in ["lost", "lost too", "third", "fourth"] {
-            sender.send(WalletEvent::TxDetected(record(value))).unwrap();
+            sender.send(Arc::new(WalletEvent::TxDetected(record(value)))).unwrap();
         }
         let batch = EventBatch::next(&mut events).await.unwrap();
         let detected: Vec<&TxId> = batch.detected.iter().map(|tx| &tx.txid).collect();

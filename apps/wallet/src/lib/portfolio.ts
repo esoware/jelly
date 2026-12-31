@@ -58,7 +58,7 @@ export function positionOf(holdings: Holdings, asset: AssetId): AssetTotal {
     return held ?? { asset, amount: "0", held: [] }
 }
 
-type AddressBalances = ReadonlyMap<number, readonly BalanceRecord[]>
+export type AddressBalances = ReadonlyMap<number, readonly BalanceRecord[]>
 
 export function groupBalances(balances: readonly BalanceRecord[]): AddressBalances {
     return Map.groupBy(balances, (row) => row.addressId)

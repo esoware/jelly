@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
+use std::iter;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,15 +9,18 @@ use async_trait::async_trait;
 use jelly_core::EndpointLabel;
 use jelly_net::{Connect, Endpoint, HttpClient, HttpRequest, Identity, NetError};
 use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
-use monero_epee::{Epee, EpeeEntry, HEADER, VERSION};
+use monero_epee::{Epee, EpeeEntry, HEADER, Type, VERSION};
 use monero_interface::{
-    EvaluateUnlocked, InterfaceError, ProvidesDecoys, ProvidesScannableBlocks, ScannableBlock,
-    TransactionsError,
+    EvaluateUnlocked, InterfaceError, ProvidesDecoys, ProvidesScannableBlocks,
+    ProvidesUnvalidatedScannableBlocks, ProvidesUnvalidatedTransactions,
+    PrunedTransactionWithPrunableHash, ScannableBlock, TransactionsError,
+    UnvalidatedScannableBlock,
 };
 use monero_wallet::block::Block;
 use monero_wallet::ed25519::Point;
 use monero_wallet::io::VarInt;
-use monero_wallet::transaction::Transaction;
+use monero_wallet::primitives::keccak256;
+use monero_wallet::transaction::{Pruned, Transaction};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -53,7 +57,23 @@ const MAX_ASKED_TRANSACTIONS: usize = 100;
 /// Two million outputs fit in three bytes, and no block holds as many.
 const COUNT_BYTES: usize = 3;
 
+/// The most monerod queues.
+const MAX_ANSWER_BYTES: usize = 100 * 1024 * 1024;
+
 const UNUSABLE: &str = "the daemon's answer cannot be used";
+
+/// What a node is asked for to read its blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BlockReading {
+    #[default]
+    Pruned,
+    /// For a node that leaves the prunable hashes out of pruned blocks. Whole blocks take about a
+    /// third more bytes than the hashes do, but one request instead of one per hundred
+    /// transactions.
+    Whole,
+    /// For such a node that also pruned its own blocks, and so can't send whole ones.
+    PrunedAndHashes,
+}
 
 #[derive(Debug, Clone)]
 struct JellyTransport {
@@ -63,6 +83,7 @@ struct JellyTransport {
     /// `monero-daemon-rpc` reports failures as an `InterfaceError`, which can't carry a
     /// [`NetError`], so the transport stashes the real one here.
     last_failure: Arc<Mutex<Option<NetError>>>,
+    block_reading: Arc<Mutex<BlockReading>>,
 }
 
 impl JellyTransport {
@@ -133,7 +154,6 @@ impl JellyTransport {
         params: &Value,
         budget_bytes: usize,
     ) -> Result<Vec<u8>, NetError> {
-        const MAX_ANSWER_BYTES: usize = 100 * 1024 * 1024;
         let limit = (budget_bytes * 8 + 65_535).min(MAX_ANSWER_BYTES);
         self.send(route, params.to_string().as_bytes(), Some(limit)).await
     }
@@ -170,11 +190,20 @@ impl JellyTransport {
             let asked = json!({ "txs_hashes": hashes, "prune": true }).to_string();
             let held = self.send("get_transactions", asked.as_bytes(), limit).await?;
             let held: PrunableHashesAnswer = serde_json::from_slice(&held).unwrap_or_default();
+            let mut has_left_out = false;
             for (&at, transaction) in places.iter().zip(&held.txs) {
                 if let Some(hash) = hash_in(&transaction.prunable_hash)
                     && let Some(place) = answer.get_mut(at..at + 32)
                 {
+                    has_left_out |= *place == [0u8; 32] && hash != [0; 32];
                     place.copy_from_slice(&hash);
+                }
+            }
+            // Every node sends zeros for a version 1 transaction, which has no such hash.
+            if has_left_out {
+                let mut reading = self.block_reading.lock();
+                if *reading == BlockReading::Pruned {
+                    *reading = BlockReading::Whole;
                 }
             }
         }
@@ -217,6 +246,7 @@ impl DaemonEndpoint {
             endpoint: endpoint.clone(),
             timeout,
             last_failure: Arc::default(),
+            block_reading: Arc::default(),
         };
         let daemon = MoneroDaemon::new(transport.clone())
             .await
@@ -247,8 +277,38 @@ impl DaemonEndpoint {
         range: RangeInclusive<usize>,
     ) -> Result<Vec<ScannableBlock>, NetError> {
         let end = *range.end() as u64;
-        let answer = ProvidesScannableBlocks::contiguous_scannable_blocks(&self.daemon, range);
+        let answer = ProvidesScannableBlocks::contiguous_scannable_blocks(self, range);
         self.checked_at(end, answer.await).await
+    }
+
+    async fn whole_blocks(
+        &self,
+        range: RangeInclusive<usize>,
+    ) -> Result<Vec<UnvalidatedScannableBlock>, NetError> {
+        let mut start = *range.start();
+        let mut blocks = Vec::new();
+        while start <= *range.end() {
+            let missing = range.end() - start + 1;
+            let request = [
+                HEADER.as_slice(),
+                &[VERSION, 3 << 2],
+                b"\x05prune\x0b\0",
+                b"\x0cstart_height\x05",
+                &(start as u64).to_le_bytes(),
+                b"\x0fmax_block_count\x05",
+                &(missing as u64).to_le_bytes(),
+            ]
+            .concat();
+            let answer =
+                self.transport.send("get_blocks.bin", &request, Some(MAX_ANSWER_BYTES)).await?;
+            let read = whole_blocks_in(&answer)
+                .ok_or_else(|| NetError::protocol(self.label(), UNUSABLE))?;
+            start += read.len();
+            blocks.extend(read);
+        }
+        // monerod before 0.18.4.3 ignores `max_block_count`.
+        blocks.truncate(range.count());
+        Ok(blocks)
     }
 
     pub(crate) async fn block_hashes(
@@ -494,6 +554,144 @@ impl DaemonEndpoint {
     }
 }
 
+impl ProvidesUnvalidatedTransactions for DaemonEndpoint {
+    async fn transactions(
+        &self,
+        hashes: &[[u8; 32]],
+    ) -> Result<Vec<Transaction>, TransactionsError> {
+        ProvidesUnvalidatedTransactions::transactions(&self.daemon, hashes).await
+    }
+
+    async fn pruned_transactions(
+        &self,
+        hashes: &[[u8; 32]],
+    ) -> Result<Vec<PrunedTransactionWithPrunableHash>, TransactionsError> {
+        ProvidesUnvalidatedTransactions::pruned_transactions(&self.daemon, hashes).await
+    }
+}
+
+/// [`ProvidesScannableBlocks`] checks what comes out of here: how many blocks there are, their
+/// heights and links, and the id of every transaction.
+impl ProvidesUnvalidatedScannableBlocks for DaemonEndpoint {
+    async fn contiguous_scannable_blocks(
+        &self,
+        range: RangeInclusive<usize>,
+    ) -> Result<Vec<UnvalidatedScannableBlock>, InterfaceError> {
+        let reading = *self.transport.block_reading.lock();
+        // monerod ignores a `start_height` of zero.
+        if reading == BlockReading::Whole && *range.start() > 0 {
+            let answer = self.whole_blocks(range.clone()).await;
+            // How monerod answers for a block it pruned.
+            if !matches!(answer, Err(NetError::Status { status: 500, .. })) {
+                return answer.map_err(|error| self.transport.stash(error));
+            }
+            *self.transport.block_reading.lock() = BlockReading::PrunedAndHashes;
+        }
+        ProvidesUnvalidatedScannableBlocks::contiguous_scannable_blocks(&self.daemon, range).await
+    }
+
+    async fn scannable_block(
+        &self,
+        hash: [u8; 32],
+    ) -> Result<UnvalidatedScannableBlock, InterfaceError> {
+        ProvidesUnvalidatedScannableBlocks::scannable_block(&self.daemon, hash).await
+    }
+}
+
+/// Reads what monerod answers without `prune`, whole transactions and no hashes.
+fn whole_blocks_in(answer: &[u8]) -> Option<Vec<UnvalidatedScannableBlock>> {
+    let mut epee = Epee::new(answer).ok()?;
+    let mut root = epee.entry().and_then(EpeeEntry::fields).ok()?;
+    let (mut blocks, mut indexes, mut is_ok) = (Vec::new(), Vec::new(), false);
+    while let Some(field) = root.next() {
+        let (name, value) = field.ok()?;
+        match name.consume() {
+            b"blocks" => {
+                let mut entries = value.iterate().ok()?;
+                while let Some(entry) = entries.next() {
+                    blocks.push(whole_block_in(entry.ok()?)?);
+                }
+            }
+            b"output_indices" => collect_indexes(value, &mut indexes)?,
+            b"status" => is_ok = value.to_str().ok()?.consume() == b"OK",
+            _ => {}
+        }
+    }
+    let mut indexes = indexes.as_slice();
+    for scannable in &mut blocks {
+        let miner = scannable.block.miner_transaction();
+        let miner = iter::once((miner.version(), miner.prefix().outputs.len()));
+        let others = scannable.transactions.iter().map(|transaction| {
+            let transaction: &Transaction<Pruned> = transaction.as_ref();
+            (transaction.version(), transaction.prefix().outputs.len())
+        });
+        let mut first_ringct = None;
+        for (version, outputs) in miner.chain(others) {
+            let (own, rest) = indexes.split_at_checked(outputs)?;
+            if version == 2 {
+                first_ringct = first_ringct.or_else(|| own.first().copied());
+            }
+            indexes = rest;
+        }
+        scannable.output_index_for_first_ringct_output = first_ringct;
+    }
+    // monerod answers a start past its tip without any blocks.
+    (is_ok && indexes.is_empty() && !blocks.is_empty()).then_some(blocks)
+}
+
+/// Without the output index, which the answer holds apart from the blocks.
+fn whole_block_in<'a>(entry: EpeeEntry<'a, '_, &'a [u8]>) -> Option<UnvalidatedScannableBlock> {
+    let (mut block, mut transactions) = (None, Vec::new());
+    let mut fields = entry.fields().ok()?;
+    while let Some(field) = fields.next() {
+        let (name, value) = field.ok()?;
+        match name.consume() {
+            b"block" => {
+                let mut blob = value.to_str().ok()?.consume();
+                let read = Block::read(&mut blob).ok()?;
+                block = blob.is_empty().then_some(read);
+            }
+            b"txs" => {
+                let mut entries = value.iterate().ok()?;
+                while let Some(entry) = entries.next() {
+                    let mut blob = entry.ok()?.to_str().ok()?.consume();
+                    let transaction = Transaction::<Pruned>::read(&mut blob).ok()?;
+                    // The prunable part of a version 2 transaction is all that follows the rest.
+                    let hash = (transaction.version() == 2).then(|| keccak256(blob));
+                    transactions.push(PrunedTransactionWithPrunableHash::new(transaction, hash)?);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(UnvalidatedScannableBlock {
+        block: block?,
+        transactions,
+        output_index_for_first_ringct_output: None,
+    })
+}
+
+/// monerod nests them by block and by transaction.
+fn collect_indexes<'a>(entry: EpeeEntry<'a, '_, &'a [u8]>, indexes: &mut Vec<u64>) -> Option<()> {
+    let is_nested = entry.kind() == Type::Object;
+    let mut items = entry.iterate().ok()?;
+    while let Some(item) = items.next() {
+        let item = item.ok()?;
+        if !is_nested {
+            indexes.push(item.to_u64().ok()?);
+            continue;
+        }
+        let mut fields = item.fields().ok()?;
+        while let Some(field) = fields.next() {
+            let (name, value) = field.ok()?;
+            if name.consume() == b"indices" {
+                collect_indexes(value, indexes)?;
+            }
+        }
+    }
+    Some(())
+}
+
 /// The outputs on the chain through each block, from the first block with a `RingCT` output to
 /// `height`.
 fn output_counts(answer: &[u8], height: u64) -> Option<Vec<u64>> {
@@ -561,7 +759,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use jelly_core::Transport;
-    use jelly_net::test_util::LoopbackHttp;
+    use jelly_net::test_util::{LoopbackHttp, ServedRequest};
+    use monero_wallet::ed25519::CompressedPoint;
+    use monero_wallet::transaction::{Input, Output, Timelock, TransactionPrefix};
     use serde::Deserialize;
 
     use super::*;
@@ -759,6 +959,292 @@ mod tests {
             let refused = daemon.scannable_blocks(first..=first + 98).await.map(drop);
             assert!(matches!(refused, Err(NetError::Protocol { .. })), "{case}: {refused:?}");
         }
+    }
+
+    /// What a mainnet node answered on 2026-12-31 without `prune`, for the blocks that
+    /// `mainnet_binary_answers.json` holds pruned.
+    const WHOLE_BLOCKS: &[u8] = include_bytes!("../tests/fixtures/mainnet_whole_blocks.bin");
+    const FIRST_WHOLE_BLOCK: usize = 3_837_116;
+
+    const OPENED: &str = "/json_rpc";
+    const PRUNED: &str = "/get_blocks.bin";
+    const WHOLE: &str = "/get_blocks.bin whole";
+    const TRANSACTIONS: &str = "/get_transactions";
+
+    fn asks_for_whole_blocks(request: &ServedRequest) -> bool {
+        request.path() == PRUNED && request.body.contains("\x05prune\x0b\0")
+    }
+
+    fn calls(server: &LoopbackHttp) -> Vec<String> {
+        let call = |request: &ServedRequest| {
+            let call = if asks_for_whole_blocks(request) { WHOLE } else { request.path() };
+            call.to_owned()
+        };
+        server.requests().iter().map(call).collect()
+    }
+
+    /// The last two blocks of a node that leaves out their prunable hashes. `whole` answers for the
+    /// whole ones.
+    async fn leaving_out_hashes(
+        whole: impl Fn(&ServedRequest) -> (&'static str, Vec<u8>) + Send + 'static,
+    ) -> LoopbackHttp {
+        let recorded: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/mainnet_binary_answers.json"))
+                .expect("the fixture parses");
+        let mut pruned = hex::decode(recorded["blocks"].as_str().expect("text")).expect("hex");
+        let mut hashes = Vec::new();
+        for at in ends_of(&pruned, b"\x0dprunable_hash\x0a\x80") {
+            hashes.push(hex::encode(&pruned[at..at + 32]));
+            pruned[at..at + 32].fill(0);
+        }
+        LoopbackHttp::start(move |request| {
+            if asks_for_whole_blocks(request) {
+                return whole(request);
+            }
+            let body = match request.path() {
+                PRUNED => pruned.clone(),
+                TRANSACTIONS => {
+                    let held = asked_in(&request.body).into_iter().zip(&hashes);
+                    let held: Vec<Value> = held
+                        .map(|(txid, hash)| json!({"tx_hash": txid, "prunable_hash": hash}))
+                        .collect();
+                    json!({"status": "OK", "txs": held}).to_string().into_bytes()
+                }
+                _ => {
+                    let height = FIRST_WHOLE_BLOCK + 2;
+                    let info = json!({"status": "OK", "height": height, "synchronized": true});
+                    json!({"jsonrpc": "2.0", "id": 0, "result": info}).to_string().into_bytes()
+                }
+            };
+            ("200 OK", body)
+        })
+        .await
+        .expect("a loopback server")
+    }
+
+    async fn open_for_whole_blocks(server: &LoopbackHttp) -> DaemonEndpoint {
+        let daemon = open(server).await;
+        *daemon.transport.block_reading.lock() = BlockReading::Whole;
+        daemon
+    }
+
+    fn recorded_blocks() -> Vec<Block> {
+        // The length before each block takes two bytes.
+        let blobs = ends_of(WHOLE_BLOCKS, b"\x05block\x0a").into_iter().map(|at| at + 2);
+        blobs.map(|at| Block::read(&mut &WHOLE_BLOCKS[at..]).expect("a block")).collect()
+    }
+
+    fn epee_text(bytes: &[u8]) -> Vec<u8> {
+        let length = u32::try_from((bytes.len() << 2) | 2).expect("a short text");
+        [length.to_le_bytes().as_slice(), bytes].concat()
+    }
+
+    /// monerod's answer with one block, the field that holds its transactions, and the indexes of
+    /// each transaction's outputs, the miner's first.
+    fn answer_with(block: &Block, transactions: &[u8], indexes: &[Vec<u64>]) -> Vec<u8> {
+        let count = |items: usize| u8::try_from(items << 2).expect("a short array");
+        let mut answer = [
+            HEADER.as_slice(),
+            &[VERSION, 3 << 2],
+            b"\x06blocks\x8c\x04",
+            &[count(1 + usize::from(!transactions.is_empty()))],
+            b"\x05block\x0a",
+            &epee_text(&block.serialize()),
+            transactions,
+            b"\x0eoutput_indices\x8c\x04\x04\x07indices\x8c",
+            &[count(indexes.len())],
+        ]
+        .concat();
+        for own in indexes {
+            answer.extend(b"\x04\x07indices\x85");
+            answer.push(count(own.len()));
+            answer.extend(own.iter().flat_map(|index| index.to_le_bytes()));
+        }
+        answer.extend(b"\x06status\x0a\x08OK");
+        answer
+    }
+
+    fn one_whole_transaction(blob: &[u8]) -> Vec<u8> {
+        [b"\x03txs\x8a\x04".as_slice(), &epee_text(blob)].concat()
+    }
+
+    #[tokio::test]
+    async fn a_node_that_leaves_out_the_prunable_hashes_is_asked_for_whole_blocks_from_then_on() {
+        let server = leaving_out_hashes(|_| ("200 OK", WHOLE_BLOCKS.to_vec())).await;
+        let daemon = open(&server).await;
+        let range = FIRST_WHOLE_BLOCK..=FIRST_WHOLE_BLOCK + 1;
+        let pruned = daemon.scannable_blocks(range.clone()).await.expect("blocks");
+        assert_eq!(calls(&server), [OPENED, PRUNED, TRANSACTIONS]);
+        let whole = daemon.scannable_blocks(range).await.expect("blocks");
+        assert_eq!(calls(&server), [OPENED, PRUNED, TRANSACTIONS, WHOLE]);
+        assert!(pruned == whole, "both read the same blocks");
+
+        // An old node sends as many blocks as fit, however few were asked for.
+        let fewer = daemon.scannable_blocks(FIRST_WHOLE_BLOCK..=FIRST_WHOLE_BLOCK).await;
+        assert!(fewer.expect("a block") == whole[..1], "the rest is ignored");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_pruned_the_blocks_is_asked_for_whole_ones_only_once() {
+        let server = leaving_out_hashes(|_| ("500 Internal Server Error", Vec::new())).await;
+        let daemon = open(&server).await;
+        let mut read = Vec::new();
+        for _ in 0..3 {
+            let range = FIRST_WHOLE_BLOCK..=FIRST_WHOLE_BLOCK + 1;
+            read.push(daemon.scannable_blocks(range).await.expect("blocks"));
+        }
+        assert!(read[0] == read[1] && read[1] == read[2], "each reads the same blocks");
+        let calls = calls(&server);
+        assert_eq!(calls[..3], [OPENED, PRUNED, TRANSACTIONS]);
+        assert_eq!(calls[3..6], [WHOLE, PRUNED, TRANSACTIONS]);
+        assert_eq!(calls[6..], [PRUNED, TRANSACTIONS]);
+    }
+
+    #[tokio::test]
+    async fn whole_blocks_other_than_the_ones_asked_for_are_refused() {
+        // The proofs of the first block's last transaction end right before the second block.
+        let second_block = ends_of(WHOLE_BLOCKS, b"\x04\x05block\x0a")[0] - 8;
+        let mut other_proof = WHOLE_BLOCKS.to_vec();
+        other_proof[second_block - 1] ^= 1;
+        let mut failed = WHOLE_BLOCKS.to_vec();
+        let status = ends_of(&failed, b"\x06status\x0a\x08")[0];
+        failed[status..status + 2].copy_from_slice(b"KO");
+        let no_blocks = [HEADER.as_slice(), &[VERSION, 1 << 2], b"\x06status\x0a\x08OK"].concat();
+        for (case, answer, first) in [
+            ("another proof", other_proof, FIRST_WHOLE_BLOCK),
+            ("cut in a block", WHOLE_BLOCKS[..second_block + 40].to_vec(), FIRST_WHOLE_BLOCK),
+            (
+                "cut in the output indexes",
+                WHOLE_BLOCKS[..WHOLE_BLOCKS.len() - 100].to_vec(),
+                FIRST_WHOLE_BLOCK,
+            ),
+            ("a failure", failed, FIRST_WHOLE_BLOCK),
+            ("no blocks", no_blocks.clone(), FIRST_WHOLE_BLOCK),
+            ("blocks of other heights", WHOLE_BLOCKS.to_vec(), FIRST_WHOLE_BLOCK - 1),
+        ] {
+            let server = leaving_out_hashes(move |_| ("200 OK", answer.clone())).await;
+            let daemon = open_for_whole_blocks(&server).await;
+            let refused = daemon.scannable_blocks(first..=first + 1).await.map(drop);
+            assert!(matches!(refused, Err(NetError::Protocol { .. })), "{case}: {refused:?}");
+        }
+
+        let server = leaving_out_hashes(move |_| ("200 OK", no_blocks.clone())).await;
+        let daemon = open_for_whole_blocks(&server).await;
+        let past_the_tip = FIRST_WHOLE_BLOCK + 2..=FIRST_WHOLE_BLOCK + 3;
+        let refused = daemon.scannable_blocks(past_the_tip).await.map(drop);
+        assert!(matches!(refused, Err(NetError::PassedOver { .. })), "it is behind: {refused:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_too_few_whole_blocks_is_completed_by_a_second_request() {
+        let mut blocks = recorded_blocks();
+        blocks[0].transactions.clear();
+        blocks[1].header.previous = blocks[0].hash();
+        let answers = [(&blocks[0], 7), (&blocks[1], 8)]
+            .map(|(block, index)| answer_with(block, &[], &[vec![index]]));
+        let server = leaving_out_hashes(move |request| {
+            let is_for_the_last = request.body.contains("max_block_count\x05\x01\0");
+            ("200 OK", answers[usize::from(is_for_the_last)].clone())
+        })
+        .await;
+        let daemon = open_for_whole_blocks(&server).await;
+        let range = FIRST_WHOLE_BLOCK..=FIRST_WHOLE_BLOCK + 1;
+        let read = daemon.scannable_blocks(range).await.expect("blocks");
+        let first_outputs: Vec<_> =
+            read.iter().map(|block| block.output_index_for_first_ringct_output).collect();
+        assert_eq!(first_outputs, [Some(7), Some(8)]);
+        assert!(read.into_iter().map(|block| block.block).eq(blocks), "both are read in order");
+        assert_eq!(calls(&server), [OPENED, WHOLE, WHOLE]);
+    }
+
+    #[tokio::test]
+    async fn a_whole_transaction_may_hold_what_looks_like_a_left_out_hash() {
+        let extra = [b"\x0dprunable_hash\x0a\x80".as_slice(), &[0; 32]].concat();
+        // The count of transactions takes one byte, and the length of the first takes two.
+        let first_blob = ends_of(WHOLE_BLOCKS, b"\x03txs\x8a")[0] + 3;
+        let mut transaction: Transaction =
+            Transaction::read(&mut &WHOLE_BLOCKS[first_blob..]).expect("a transaction");
+        transaction.prefix_mut().extra.clone_from(&extra);
+        let mut block = recorded_blocks().swap_remove(0);
+        block.transactions = vec![transaction.hash()];
+        let transactions = one_whole_transaction(&transaction.serialize());
+        let answer = answer_with(&block, &transactions, &[vec![40], vec![41, 42]]);
+
+        let server = leaving_out_hashes(move |_| ("200 OK", answer.clone())).await;
+        let daemon = open_for_whole_blocks(&server).await;
+        let read = daemon.scannable_blocks(FIRST_WHOLE_BLOCK..=FIRST_WHOLE_BLOCK).await;
+        let read = read.expect("a block").swap_remove(0);
+        assert_eq!(read.output_index_for_first_ringct_output, Some(40));
+        assert_eq!(read.transactions[0].prefix().extra, extra);
+        assert_eq!(calls(&server), [OPENED, WHOLE]);
+    }
+
+    #[tokio::test]
+    async fn a_version_1_transaction_has_no_hash_to_leave_out_and_is_asked_for_in_full() {
+        let input = Input::ToKey {
+            amount: Some(5),
+            key_offsets: vec![1],
+            key_image: CompressedPoint::IDENTITY,
+        };
+        let output = Output { amount: Some(4), key: CompressedPoint::IDENTITY, view_tag: None };
+        let prefix = TransactionPrefix {
+            additional_timelock: Timelock::None,
+            inputs: vec![input],
+            outputs: vec![output],
+            extra: Vec::new(),
+        };
+        let pruned = Transaction::<Pruned>::V1 { prefix, signatures: () }.serialize();
+        // The signature for a ring of one is two scalars.
+        let whole = [pruned.as_slice(), &[0; 64]].concat();
+        let transaction: Transaction =
+            Transaction::read(&mut whole.as_slice()).expect("a transaction");
+        let mut block = recorded_blocks().swap_remove(0);
+        block.transactions = vec![transaction.hash()];
+
+        let pruned_transaction = [
+            b"\x03txs\x8c\x04\x08\x04blob\x0a".as_slice(),
+            &epee_text(&pruned),
+            b"\x0dprunable_hash\x0a\x80",
+            &[0; 32],
+        ]
+        .concat();
+        let indexes = [vec![40], vec![3]];
+        let pruned_answer = answer_with(&block, &pruned_transaction, &indexes);
+        let whole_answer = answer_with(&block, &one_whole_transaction(&whole), &indexes);
+        let held = json!({
+            "tx_hash": hex::encode(transaction.hash()),
+            "as_hex": hex::encode(&whole),
+            "pruned_as_hex": hex::encode(&pruned),
+            "prunable_hash": "00".repeat(32),
+        });
+        let held = json!({"status": "OK", "txs": [held]}).to_string();
+        let server = LoopbackHttp::start(move |request| {
+            let body = match request.path() {
+                PRUNED if asks_for_whole_blocks(request) => whole_answer.clone(),
+                PRUNED => pruned_answer.clone(),
+                TRANSACTIONS => held.clone().into_bytes(),
+                _ => NO_BATCHES.into(),
+            };
+            ("200 OK", body)
+        })
+        .await
+        .expect("a loopback server");
+
+        let daemon = open(&server).await;
+        let mut read = Vec::new();
+        for _ in 0..2 {
+            let blocks = daemon.scannable_blocks(FIRST_WHOLE_BLOCK..=FIRST_WHOLE_BLOCK).await;
+            read.push(blocks.expect("a block"));
+        }
+        assert_eq!(calls(&server)[1..4], [PRUNED, TRANSACTIONS, TRANSACTIONS]);
+        assert_eq!(calls(&server)[4..], [PRUNED, TRANSACTIONS, TRANSACTIONS]);
+
+        *daemon.transport.block_reading.lock() = BlockReading::Whole;
+        let blocks = daemon.scannable_blocks(FIRST_WHOLE_BLOCK..=FIRST_WHOLE_BLOCK).await;
+        read.push(blocks.expect("a block"));
+        assert_eq!(calls(&server)[7..], [WHOLE, TRANSACTIONS]);
+        assert_eq!(read[0][0].output_index_for_first_ringct_output, Some(40));
+        assert!(read[0] == read[1] && read[1] == read[2], "each reads the same block");
     }
 
     /// monerod's answer, with the fields in the order it writes them.

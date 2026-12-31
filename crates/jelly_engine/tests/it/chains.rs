@@ -12,7 +12,7 @@ use jelly_keypair::test_util::TEST_PHRASE;
 use serde_json::Value;
 use tokio::time::{pause, sleep, timeout};
 
-use crate::common::{Harness, add_synced_address, harness, run_pass};
+use crate::common::{Harness, PASSWORD, add_synced_address, harness, run_pass, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
@@ -327,7 +327,7 @@ async fn endpoint_edits_are_debounced_into_one_rebuild() {
     pause();
 
     for _ in 0..5 {
-        harness.engine.endpoints_changed();
+        harness.engine.endpoints_changed(&[CHAIN]);
     }
     harness.builder.builds_reach(builds + 1).await;
     // Any extra rebuild would have run by now.
@@ -336,10 +336,74 @@ async fn endpoint_edits_are_debounced_into_one_rebuild() {
 }
 
 #[tokio::test]
+async fn endpoint_edits_rebuild_their_own_chains_and_leave_the_others_running() {
+    const EDITED: [ChainId; 2] = [CHAIN, ChainId::Litecoin];
+    const OTHER: ChainId = ChainId::Solana;
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN, ChainId::Litecoin, OTHER]);
+    harness.seed_wallet("chains").await;
+    for chain in [CHAIN, ChainId::Litecoin, OTHER] {
+        test_util::wait_for_pass(&harness.engine, chain, 0).await;
+    }
+    let passes = |chain| test_util::sync_passes(&harness.engine, chain);
+    let before = EDITED.map(|chain| (chain, passes(chain), harness.builder.weak(chain)));
+    let (other, other_passes) = (harness.builder.weak(OTHER), passes(OTHER));
+    let builds = harness.builder.builds();
+    pause();
+
+    for chain in EDITED {
+        harness.engine.endpoints_changed(&[chain]);
+    }
+    for (chain, passes, replaced) in before {
+        test_util::wait_for_pass(&harness.engine, chain, passes).await;
+        assert!(replaced.upgrade().is_none(), "{chain} kept the adapter from before its edit");
+    }
+    assert_eq!(harness.builder.builds(), builds + 1);
+    let request = harness.builder.last_request();
+    assert!(EDITED.iter().all(|chain| request.chains.contains(chain)), "{:?}", request.chains);
+    assert!(!request.chains.contains(&OTHER), "{:?}", request.chains);
+    assert!(other.upgrade().is_some(), "an adapter nothing changed for was replaced");
+    assert_eq!(passes(OTHER), other_passes, "its loop started over");
+}
+
+#[tokio::test]
+async fn a_saved_proxy_rebuilds_every_chain() {
+    let chains = [CHAIN, ChainId::Solana];
+    let harness = harness().await;
+    harness.builder.install(&chains);
+    harness.seed_wallet("chains").await;
+    let builds = harness.builder.builds();
+    pause();
+    harness.engine.set_proxy(Some(ProxySetting::System)).await.unwrap();
+    harness.builder.builds_reach(builds + 1).await;
+    let request = harness.builder.last_request();
+    assert!(chains.iter().all(|chain| request.chains.contains(chain)), "{:?}", request.chains);
+}
+
+#[tokio::test]
+async fn an_endpoint_edit_while_locked_builds_nothing_before_the_next_unlock() {
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN]);
+    let wallet_id = harness.seed_wallet("chains").await.wallet.id;
+    harness.engine.lock_wallet().await;
+    let builds = harness.builder.builds();
+    pause();
+
+    harness.engine.endpoints_changed(&[CHAIN]);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(harness.builder.builds(), builds);
+    harness.engine.unlock_wallet(wallet_id, secret(PASSWORD), None).await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(harness.builder.builds(), builds + 1);
+}
+
+#[tokio::test]
 async fn bug_a_poll_interval_saved_during_a_rebuild_takes_effect() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
     harness.seed_wallet("chains").await;
+    // A chain without an address is not polled.
+    add_synced_address(&harness, CHAIN).await;
 
     harness.builder.hold_next_build();
     let engine = harness.engine.clone();

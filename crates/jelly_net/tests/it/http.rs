@@ -9,7 +9,7 @@ use jelly_core::{ChainId, FailureKind, ProxySetting, Transport, test_util::FakeC
 use jelly_net::{
     HttpClient, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError, Outcome,
     RetryAfter, UrlRejection,
-    test_util::{LoopbackHttp, http_pool, read_head},
+    test_util::{LoopbackHttp, direct_network, http_pool, read_head},
 };
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt as _;
@@ -129,6 +129,40 @@ async fn a_connection_the_server_gave_up_on_is_replaced() {
     assert_eq!(connections.load(Ordering::SeqCst), 1, "the connection was reused");
     ask(Duration::from_secs(5)).await.expect("a new connection answers");
     assert_eq!(connections.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_rebuild_starts_on_new_connections() {
+    let connections = Arc::new(AtomicU32::new(0));
+    let (address, server) = loopback_server({
+        let connections = Arc::clone(&connections);
+        move |mut stream| {
+            connections.fetch_add(1, Ordering::SeqCst);
+            async move {
+                while read_head(&mut stream).await.is_ok() {
+                    let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                    if stream.write_all(answer).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("a loopback server");
+    let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
+    let network = direct_network(&[]);
+    let ask = async || {
+        let http = network.http();
+        http.send(&endpoint, "", HttpRequest::get()).await.expect("the server answers");
+        connections.load(Ordering::SeqCst)
+    };
+
+    assert_eq!(ask().await, 1);
+    assert_eq!(ask().await, 1, "the connection was reused");
+    network.with_proxy(None).await.expect("a route");
+    assert_eq!(ask().await, 2, "a connection from before a sleep can be dead");
     server.abort();
 }
 

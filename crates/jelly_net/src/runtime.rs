@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use jelly_core::{ChainId, Clock, Transport};
+use parking_lot::Mutex;
 
 use crate::connect::Connect;
 use crate::endpoint::Endpoint;
@@ -13,6 +15,8 @@ pub struct NetRuntime {
     clock: Arc<dyn Clock>,
     health: HealthTracker,
     pacer: Pacer,
+    /// Outlives the pools, which every unlock builds anew.
+    proven: Mutex<HashSet<(ChainId, String)>>,
 }
 
 impl NetRuntime {
@@ -28,7 +32,7 @@ impl NetRuntime {
     fn build(clock: Arc<dyn Clock>, pacing: PacerPolicy) -> Arc<Self> {
         let health = HealthTracker::new(Arc::clone(&clock));
         let pacer = Pacer::new(pacing, Arc::clone(&clock));
-        Arc::new(Self { clock, health, pacer })
+        Arc::new(Self { clock, health, pacer, proven: Mutex::default() })
     }
 
     pub(crate) const fn clock(&self) -> &Arc<dyn Clock> {
@@ -41,6 +45,18 @@ impl NetRuntime {
 
     pub(crate) const fn pacer(&self) -> &Pacer {
         &self.pacer
+    }
+
+    pub(crate) fn is_proven(&self, chain: ChainId, url: &str) -> bool {
+        self.proven.lock().contains(&(chain, url.to_owned()))
+    }
+
+    pub(crate) fn record_proof(&self, chain: ChainId, url: &str) {
+        self.proven.lock().insert((chain, url.to_owned()));
+    }
+
+    pub(crate) fn forget_proof(&self, chain: ChainId, url: &str) {
+        self.proven.lock().remove(&(chain, url.to_owned()));
     }
 
     pub fn pool<C: Send + Sync + 'static>(

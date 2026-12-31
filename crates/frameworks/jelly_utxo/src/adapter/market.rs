@@ -1,6 +1,7 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use jelly_core::{Clock, FeeLevel, FeeRate, FeeSelection};
+use jelly_core::{Backoff, Clock, FeeLevel, FeeRate, FeeSelection};
 use jelly_electrum::{EstimationMode, MempoolInfo};
 use tokio::join;
 use tokio::sync::Mutex;
@@ -20,6 +21,12 @@ const RETRY_MILLIS: u64 = 5_000;
 
 /// How long the last good reading stands in when no fee source answers. A block's time on Bitcoin.
 const OUTAGE_MILLIS: u64 = 600_000;
+
+/// A quote waits out the fee service's timeout, so one that is down is left alone for a while.
+const FIRST_PAUSE: Duration = Duration::from_secs(60);
+
+/// Below [`OUTAGE_MILLIS`], so the last good reading outlasts any pause.
+const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 
 /// Times the chain's own minimum. A server or fee service can state any rate, and on Bitcoin this is
 /// where Electrum stops, at 1500 sat/vB.
@@ -144,8 +151,11 @@ async fn bid(
     auction: &Auction,
     client: &UtxoClient,
     fee_api: Option<&dyn FeeApi>,
+    backoff: &mut Backoff,
+    clock: &dyn Clock,
 ) -> FeeContext {
     let chain = params.chain.as_str();
+    let fee_api = fee_api.filter(|_| backoff.is_due(clock));
     let recommendation = async {
         let answer = fee_api?.recommended().await;
         answer
@@ -155,6 +165,12 @@ async fn bid(
             .ok()
     };
     let (observed, recommended) = join!(stated_floors(params, client), recommendation);
+    if recommended.is_some() {
+        *backoff = Backoff::default();
+    } else if fee_api.is_some() && observed.is_some() {
+        // With no answer from the server either, this computer may be offline.
+        backoff.back_off(FIRST_PAUSE, LONGEST_PAUSE, clock);
+    }
 
     let mut floor = observed.and_then(MempoolInfo::relay_floor);
     // An old server doesn't say what a full mempool charges, so the fee service's node does.
@@ -214,13 +230,21 @@ async fn bid(
         }
     }
 
+    // Nobody named a price, so the next quote asks the fee service too.
+    *backoff = Backoff::default();
     FeeContext { is_market_read: false, ..settle([relay_floor; 3], None) }
 }
 
 #[derive(Debug)]
 pub(super) struct FeeCache {
     fee_api: Option<Arc<dyn FeeApi>>,
-    held: Mutex<Option<Reading>>,
+    held: Mutex<Held>,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    reading: Option<Reading>,
+    fee_api_backoff: Backoff,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,7 +256,7 @@ struct Reading {
 
 impl FeeCache {
     pub(super) fn new(fee_api: Option<Arc<dyn FeeApi>>) -> Self {
-        Self { fee_api, held: Mutex::new(None) }
+        Self { fee_api, held: Mutex::default() }
     }
 
     /// Holds the lock across the fetch so a burst of quotes makes one round trip.
@@ -243,14 +267,15 @@ impl FeeCache {
         clock: &dyn Clock,
     ) -> FeeContext {
         let mut held = self.held.lock().await;
-        if let Some(reading) = *held
+        if let Some(reading) = held.reading
             && clock.elapsed_millis() < reading.expires_millis
         {
             return reading.context;
         }
         let fresh = match params.fee_market {
             FeeMarket::Auction(auction) => {
-                bid(params, &auction, client, self.fee_api.as_deref()).await
+                let fee_api = self.fee_api.as_deref();
+                bid(params, &auction, client, fee_api, &mut held.fee_api_backoff, clock).await
             }
             FeeMarket::Flat => flat(params, client).await,
         };
@@ -258,13 +283,13 @@ impl FeeCache {
         let lasts_millis = if fresh.is_market_read { FEE_CACHE_TTL_MILLIS } else { RETRY_MILLIS };
         let expires_millis = now_millis + lasts_millis;
         let kept_until_millis = now_millis + OUTAGE_MILLIS;
-        let reading = match *held {
+        let reading = match held.reading {
             Some(last) if !fresh.is_market_read && now_millis < last.kept_until_millis => {
                 Reading { expires_millis, ..last }
             }
             _ => Reading { expires_millis, kept_until_millis, context: fresh },
         };
-        *held = Some(reading);
+        held.reading = Some(reading);
         reading.context
     }
 }

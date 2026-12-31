@@ -253,7 +253,7 @@ async fn a_build_with_its_own_proxy_leaves_process_egress_alone() {
     assert_eq!(harness.network.proxy(), None, "the build did not change the shared route");
 
     let older = harness.request(&ChainId::ALL);
-    let prepared = harness.network.prepare_proxy(Some(ProxySetting::System)).await.unwrap();
+    let prepared = Network::prepare_proxy(Some(ProxySetting::System)).await.unwrap();
     harness.network.apply_proxy(prepared);
     assert_eq!(harness.factory.build(&older).await.built(), ChainId::ALL.to_vec());
     assert_eq!(

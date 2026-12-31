@@ -319,7 +319,7 @@ export function PortfolioView() {
     const holdings = useHoldings()
     const prices = usePrices()
     const allocation = allocate(holdings, prices)
-    const hasUnread = useHasUnreadBalances()
+    const hasUnread = useHasUnreadBalances(allocation.assets.length === 0)
     const { isPriceFeedEnabled } = useSuspenseQuery(settingQueries.all()).data
     const { mutate: saveShownAsset } = useSetShownAsset()
     const [activeKey, setActiveKey] = useState<string | null>(null)

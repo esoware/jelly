@@ -1,13 +1,17 @@
+use std::pin::pin;
+use std::time::Duration;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{ChainId, CoreError, CustomToken, Token, TokenLogo};
 use jelly_engine::{IndexLabels, LogoRecord, TokenInspection, WalletTokens};
-use jelly_tokens::{FoundToken, Listing, LogoError};
+use jelly_tokens::{FoundToken, Listing, LogoError, SearchError};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::State;
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
+use tokio::time::timeout;
 
 use crate::command::{with_engine, with_services};
 use crate::error::IpcError;
@@ -18,6 +22,9 @@ const TARGET: &str = "jelly::app::token";
 
 /// Each one can allocate 256 MiB, and the blocking pool alone would run hundreds at once.
 static DRAWINGS: Semaphore = Semaphore::const_new(8);
+
+/// From when the chain gave both labels, so the index can only add that it has a logo.
+const LOGO_WAIT: Duration = Duration::from_secs(1);
 
 /// A suggestion, which `inspect_token` checks on the chain.
 #[derive(Debug, Serialize, Type)]
@@ -209,19 +216,109 @@ async fn search(
     // The chain knows every contract, so the index only adds to it here.
     let engine = services.engine()?;
     let inspection = engine.inspect_token(chain, &contract, IndexLabels::default());
-    let (found, inspection) = tokio::join!(found, inspection);
-    let inspection = inspection?;
-    let TokenInspection { name, symbol, .. } = inspection.clone();
+    Ok(vec![pasted_hit(contract.clone(), found, inspection).await?])
+}
+
+/// A contract the chain refuses doesn't wait for the index.
+async fn pasted_hit(
+    contract: String,
+    found: impl Future<Output = Result<Vec<FoundToken>, SearchError>>,
+    inspection: impl Future<Output = Result<TokenInspection, CoreError>>,
+) -> Result<TokenHit, CoreError> {
     // Reading it again with the index's labels could only change a missing one.
-    let is_final = name.is_some() && symbol.is_some();
-    let listed = found.unwrap_or_default().into_iter().find(|token| token.contract == contract);
+    let is_final = |read: &TokenInspection| read.name.is_some() && read.symbol.is_some();
+    let mut found = pin!(found);
+    let mut inspection = pin!(inspection);
+    let (found, inspection) = tokio::select! {
+        biased;
+        read = &mut inspection => {
+            let read = read?;
+            let found = if is_final(&read) {
+                timeout(LOGO_WAIT, found).await.map_or_default(Result::unwrap_or_default)
+            } else {
+                found.await.unwrap_or_default()
+            };
+            (found, read)
+        }
+        answer = &mut found => (answer.unwrap_or_default(), inspection.await?),
+    };
+    let listed = found.into_iter().find(|token| token.contract == contract);
     let has_logo = listed.as_ref().is_some_and(|token| token.has_logo);
     let (index_name, index_symbol) = listed.map(|token| (token.name, token.symbol)).unzip();
-    Ok(vec![TokenHit {
+    Ok(TokenHit {
         contract,
-        name: name.or(index_name),
-        symbol: symbol.or(index_symbol),
+        name: inspection.name.clone().or(index_name),
+        symbol: inspection.symbol.clone().or(index_symbol),
         has_logo,
-        inspection: is_final.then_some(inspection),
-    }])
+        inspection: is_final(&inspection).then_some(inspection),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+
+    use tokio::time::sleep;
+
+    use super::*;
+
+    const CONTRACT: &str = "0x6982508145454Ce325dDbE47a25d4ec3d2311933";
+
+    fn inspected(name: Option<&str>) -> TokenInspection {
+        TokenInspection {
+            token: CustomToken::new(ChainId::Ethereum, CONTRACT, 18).unwrap(),
+            name: name.map(str::to_owned),
+            symbol: Some(String::from("PEPE")),
+            resembles: None,
+        }
+    }
+
+    fn listed() -> FoundToken {
+        FoundToken {
+            contract: CONTRACT.to_owned(),
+            name: String::from("Pepe"),
+            symbol: String::from("PEPE"),
+            has_logo: true,
+        }
+    }
+
+    async fn after<T>(wait: Duration, answer: T) -> T {
+        sleep(wait).await;
+        answer
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_contract_the_chain_refuses_does_not_wait_for_the_index() {
+        let refused = ready(Err(CoreError::invalid_input("There is no token here.")));
+        let hit = pasted_hit(CONTRACT.to_owned(), pending(), refused);
+        let hit = timeout(Duration::ZERO, hit).await.expect("the chain has answered");
+        assert!(matches!(hit, Err(CoreError::InvalidInput { .. })), "{hit:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_index_that_hangs_costs_a_read_contract_only_its_logo() {
+        let read = ready(Ok(inspected(Some("Pepe"))));
+        let hit = pasted_hit(CONTRACT.to_owned(), pending(), read);
+        let hit = timeout(LOGO_WAIT * 2, hit).await.expect("the index is given up").unwrap();
+        assert!(!hit.has_logo);
+        assert_eq!(hit.inspection, Some(inspected(Some("Pepe"))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_index_has_a_moment_to_add_a_logo_and_longer_to_add_a_label() {
+        for (index_wait, chain_wait, name, has_logo) in [
+            (LOGO_WAIT / 2, Duration::ZERO, Some("Pepe"), true),
+            (LOGO_WAIT * 2, Duration::ZERO, Some("Pepe"), false),
+            (LOGO_WAIT * 9, Duration::ZERO, None, true),
+            (Duration::ZERO, LOGO_WAIT * 5, Some("Pepe"), true),
+        ] {
+            let found = after(index_wait, Ok(vec![listed()]));
+            let read = after(chain_wait, Ok(inspected(name)));
+            let hit = pasted_hit(CONTRACT.to_owned(), found, read).await.unwrap();
+            let case = format!("{index_wait:?}, {chain_wait:?}, {name:?}");
+            assert_eq!(hit.name.as_deref(), Some("Pepe"), "{case}");
+            assert_eq!(hit.has_logo, has_logo, "{case}");
+            assert_eq!(hit.inspection, name.map(|_| inspected(name)), "{case}");
+        }
+    }
 }

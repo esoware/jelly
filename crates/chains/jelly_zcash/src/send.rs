@@ -64,12 +64,12 @@ pub(crate) async fn resolve(
         return Err(ZcashError::Invalid(CHOOSE_SOURCE));
     }
     let to = ENTRY.validate_address(&request.to)?.into_value();
-    let tip = client.signing_tip(clock).await?;
+    let tip = client.recent_signing_tip(clock).await?;
     let target_height = tip.height.checked_add(1).ok_or(ZcashError::Protocol)?;
     let mut listed = Vec::new();
     let mut unconfirmed_zat = 0;
     for source in &sources {
-        let held = client.coins(&source.address, states).await?;
+        let held = client.coins(&source.address, states, clock).await?;
         listed.extend(held.listed);
         unconfirmed_zat = add(unconfirmed_zat, held.unconfirmed_zat)?;
     }

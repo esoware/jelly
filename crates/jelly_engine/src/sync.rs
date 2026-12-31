@@ -72,6 +72,8 @@ impl ChainLoop {
                 continue;
             };
             let has_synced = matches!(outcome, Ok(true));
+            // Adding an address kicks the loop.
+            let has_no_address = matches!(outcome, Ok(false));
             let wait = match outcome {
                 Ok(_) => {
                     failures = 0;
@@ -110,13 +112,16 @@ impl ChainLoop {
                 () = self.slot.kicked() => {}
                 // An adapter with history left to read answers at once until its next sync.
                 () = self.adapter.wait_activity(), if has_synced => {}
-                () = sleep(wait) => {}
+                () = sleep(wait), if !has_no_address => {}
             }
         }
         let Some(inner) = weak.upgrade() else {
             return;
         };
         if inner.session.current().is_some_and(|session| !session.cancel.is_cancelled()) {
+            // A loop that replaced this one may have stored its own flag by now.
+            carried.progress.is_history_complete = None;
+            carried.written.is_history_complete = None;
             self.write_progress(&inner, &mut carried).await;
         } else if carried.progress != carried.written {
             inner.chains.last_progress.lock().push((self.chain, carried.progress));

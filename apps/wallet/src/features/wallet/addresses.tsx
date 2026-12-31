@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
-import { useState } from "react"
+import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual"
+import { useCallback, useState } from "react"
 
 import {
     CustomPathDialog,
@@ -25,6 +26,7 @@ import {
 import { describeFailure } from "@/lib/failure.ts"
 import { NONE, trimmedOrNull } from "@/lib/format.ts"
 import { addressBalance, groupBalances } from "@/lib/portfolio.ts"
+import type { AddressBalances } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -223,6 +225,73 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
                 )}
             </div>
         </Row>
+    )
+}
+
+const ROW_HEIGHT_PX = 36
+const LABELED_ROW_HEIGHT_PX = 52
+const OVERSCAN = 8
+
+interface AddressRowsProps {
+    rows: readonly AddressRecord[]
+    balances: AddressBalances
+    asset: AssetId
+    scrollElement: HTMLElement | null
+    onRename: (row: AddressRecord, draft: string) => void
+    onOpen: (dialog: AddressDialog) => void
+}
+
+function AddressRows({ rows, balances, asset, scrollElement, onRename, onOpen }: AddressRowsProps) {
+    const [lastFocusedId, setLastFocusedId] = useState<number | null>(null)
+    const focusedIndex = rows.findIndex((row) => row.id === lastFocusedId)
+    const itemKey = useCallback((index: number) => rows[index]?.id ?? index, [rows])
+    // oxlint-disable-next-line react/incompatible-library -- The compiler skips this component, so itemKey is memoized by hand.
+    const virtualizer = useVirtualizer({
+        count: rows.length,
+        getScrollElement: () => scrollElement,
+        estimateSize: (index) =>
+            (rows[index]?.label ?? null) === null ? ROW_HEIGHT_PX : LABELED_ROW_HEIGHT_PX,
+        getItemKey: itemKey,
+        overscan: OVERSCAN,
+        rangeExtractor: (range) => {
+            const tabStops = [0, focusedIndex - 1, focusedIndex, focusedIndex + 1, range.count - 1]
+            const indexes = new Set([
+                ...defaultRangeExtractor(range),
+                ...tabStops.filter((index) => index >= 0 && index < range.count),
+            ])
+            return [...indexes].toSorted((a, b) => a - b)
+        },
+    })
+
+    return (
+        <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+            {virtualizer.getVirtualItems().map((item) => {
+                const row = rows[item.index]
+                if (row === undefined) {
+                    return null
+                }
+                return (
+                    <div
+                        key={item.key}
+                        data-index={item.index}
+                        ref={virtualizer.measureElement}
+                        className="absolute top-0 left-0 w-full"
+                        style={{ transform: `translateY(${String(item.start)}px)` }}
+                        onFocus={() => {
+                            setLastFocusedId(row.id)
+                        }}
+                    >
+                        <AddressRow
+                            row={row}
+                            balance={addressBalance(balances, row.id, asset)}
+                            isKeyShared={keyHolders(rows, row).length > 1}
+                            onRename={onRename}
+                            onOpen={onOpen}
+                        />
+                    </div>
+                )
+            })}
+        </div>
     )
 }
 
@@ -570,6 +639,7 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
     })
     const dialog = useDialogPayload<AddressDialog>()
     const { show: showDialog } = dialog
+    const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
     const rows = addresses.data ?? []
     const addressBalances = groupBalances(balances.data ?? [])
 
@@ -589,7 +659,7 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
                 actions={<AddAddressMenu chain={chain} onOpen={showDialog} />}
             />
 
-            <PanelBody>
+            <PanelBody ref={setScrollArea}>
                 <ListStatus
                     state={addresses}
                     isEmpty={rows.length === 0}
@@ -603,16 +673,14 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
                     skeletonRowCount={SKELETON_ROWS}
                     isCompact
                 >
-                    {rows.map((row) => (
-                        <AddressRow
-                            key={row.id}
-                            row={row}
-                            balance={addressBalance(addressBalances, row.id, asset)}
-                            isKeyShared={keyHolders(rows, row).length > 1}
-                            onRename={handleRename}
-                            onOpen={showDialog}
-                        />
-                    ))}
+                    <AddressRows
+                        rows={rows}
+                        balances={addressBalances}
+                        asset={asset}
+                        scrollElement={scrollArea}
+                        onRename={handleRename}
+                        onOpen={showDialog}
+                    />
                 </ListStatus>
             </PanelBody>
 

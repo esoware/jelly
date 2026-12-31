@@ -21,7 +21,7 @@ const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 const REFERENCE_FEE_DROPS: u64 = 10;
 const LEDGER_WAIT: Duration = Duration::from_secs(1);
-const DELETION_SEQUENCE_GAP: u32 = 256;
+pub(crate) const DELETION_SEQUENCE_GAP: u32 = 256;
 // Up-to-date servers behind one address can be this far apart.
 const MAX_LEDGER_LAG: u64 = 2;
 // AccountDelete's 1000-object limit, in pages of at most 400 that count filtered-out objects.

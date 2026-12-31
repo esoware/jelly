@@ -160,7 +160,7 @@ export function ConfirmationMark({ chain, confirmations }: ConfirmationMarkProps
             render={<span className="flex shrink-0 self-center" />}
         >
             {progress === "pending" ? (
-                <span className="size-icon-sm animate-pulse rounded-full border-2 border-warn motion-reduce:animate-none" />
+                <span className="size-icon-sm animate-pulse rounded-full border-2 border-warn motion-reduce:animate-none window-inactive:animate-none" />
             ) : (
                 <Donut
                     slices={progressSlices(confirmations, settled)}

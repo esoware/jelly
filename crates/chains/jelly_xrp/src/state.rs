@@ -77,6 +77,8 @@ pub(crate) struct States {
     balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
     /// How far this run read histories whose start no server keeps.
     pub(crate) recent: Mutex<BTreeMap<i64, Cursor>>,
+    /// The ledger that held no such account, once the history was read through it.
+    pub(crate) absent: Mutex<BTreeMap<i64, u32>>,
     /// The last pass got further into a history and left some of it to the next.
     pub(crate) is_behind: AtomicBool,
 }
@@ -89,6 +91,7 @@ impl States {
             passes: AtomicUsize::new(0),
             balance_ledgers: Mutex::default(),
             recent: Mutex::default(),
+            absent: Mutex::default(),
             is_behind: AtomicBool::new(false),
         }
     }

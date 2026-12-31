@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem::{replace, take};
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-util"))]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
@@ -118,7 +117,9 @@ pub(crate) struct Chains {
     /// Chains waiting for a rebuild. The next one takes them all, so requests don't queue behind
     /// each other.
     outdated: Mutex<BTreeSet<ChainId>>,
-    is_debounce_pending: AtomicBool,
+    /// Waiting out a debounce, which is pending while any is here. From `outdated`, another
+    /// rebuild would take them early.
+    edited: Mutex<BTreeSet<ChainId>>,
     /// Those of the open wallet that aren't hidden, on the chains it uses.
     shown_tokens: watch::Sender<BTreeSet<CustomToken>>,
     /// Held from reading what's shown to publishing it, so the newest read is published last.
@@ -393,9 +394,14 @@ impl WalletEngine {
         self.show_tokens(&session).await
     }
 
-    pub fn endpoints_changed(&self) {
-        if self.inner.chains.is_debounce_pending.swap(true, Ordering::SeqCst) {
-            return;
+    pub fn endpoints_changed(&self, chains: &[ChainId]) {
+        {
+            let mut edited = self.inner.chains.edited.lock();
+            let is_debounce_pending = !edited.is_empty();
+            edited.extend(chains);
+            if is_debounce_pending {
+                return;
+            }
         }
         let weak = Arc::downgrade(&self.inner);
         let cancel = self.inner.cancel.clone();
@@ -408,12 +414,12 @@ impl WalletEngine {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            inner.chains.is_debounce_pending.store(false, Ordering::SeqCst);
+            let edited: Vec<ChainId> = take(&mut *inner.chains.edited.lock()).into_iter().collect();
             let engine = Self { inner };
             if engine.inner.session.current().is_none() {
                 return;
             }
-            if let Err(error) = engine.rebuild_adapters().await {
+            if let Err(error) = engine.rebuild_chains(&edited).await {
                 tracing::warn!(
                     target: TARGET,
                     %error,

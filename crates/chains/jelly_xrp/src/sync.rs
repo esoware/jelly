@@ -5,7 +5,7 @@ use jelly_core::{
     SendStage, TxDirection, TxOutcome, TxRecord, WalletEvent,
 };
 
-use crate::client::{AccountRoot, Ledger, TxLookup, XrpClient};
+use crate::client::{AccountRoot, DELETION_SEQUENCE_GAP, Ledger, TxLookup, XrpClient};
 use crate::config::{CHAIN, XRP};
 use crate::cursor::Cursor;
 use crate::error::XrpError;
@@ -100,7 +100,15 @@ impl Pass<'_> {
             cursor = Cursor::default();
         }
         let followed_up = self.follow_up(entry, account.as_ref()).await;
-        let last_change = account.and_then(|account| account.previous_txn_lgr_seq);
+        let is_absent = account.is_none();
+        let last_change = if let Some(account) = account {
+            states.absent.lock().remove(&entry.address_id);
+            account.previous_txn_lgr_seq
+        } else {
+            // A new account's sequence is its ledger's, so it can't be deleted for 256 ledgers.
+            let absent_at = states.absent.lock().get(&entry.address_id).copied();
+            absent_at.filter(|seq| ledger.seq.saturating_sub(*seq) < DELETION_SEQUENCE_GAP)
+        };
         if last_change.is_some_and(|last_change| cursor.has_read_through(last_change)) {
             return followed_up.map(|()| true);
         }
@@ -150,6 +158,9 @@ impl Pass<'_> {
         // Or passes would spin on a server that keeps no older ledgers or repeats its markers.
         if has_start && !is_read && *cursor.range(ledger.seq).start() > start {
             states.is_behind.store(true, Ordering::Release);
+        }
+        if is_absent && is_read {
+            states.absent.lock().insert(entry.address_id, ledger.seq);
         }
         Ok(is_read)
     }
