@@ -119,7 +119,7 @@ function LabelField({ row, onRename }: LabelFieldProps) {
                 setDraft(row.label ?? "")
             }}
         >
-            {row.label ?? <MiddleTruncate value={row.address} className="font-mono text-caption" />}
+            {row.label ?? <span className="text-fg-faint">Unnamed</span>}
         </button>
     )
 }
@@ -212,12 +212,10 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
                         <AddressMenu row={row} isKeyShared={isKeyShared} onOpen={onOpen} />
                     </RowActions>
                 </span>
-                {row.label === null ? null : (
-                    <MiddleTruncate
-                        value={row.address}
-                        className="font-mono text-caption text-fg-muted"
-                    />
-                )}
+                <MiddleTruncate
+                    value={row.address}
+                    className="font-mono text-caption text-fg-muted"
+                />
             </div>
             <div className="shrink-0 text-caption text-fg-muted">
                 {balance === undefined ? null : (
@@ -228,8 +226,7 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
     )
 }
 
-const ROW_HEIGHT_PX = 36
-const LABELED_ROW_HEIGHT_PX = 52
+const ROW_HEIGHT_PX = 52
 const OVERSCAN = 8
 
 interface AddressRowsProps {
@@ -249,8 +246,7 @@ function AddressRows({ rows, balances, asset, scrollElement, onRename, onOpen }:
     const virtualizer = useVirtualizer({
         count: rows.length,
         getScrollElement: () => scrollElement,
-        estimateSize: (index) =>
-            (rows[index]?.label ?? null) === null ? ROW_HEIGHT_PX : LABELED_ROW_HEIGHT_PX,
+        estimateSize: () => ROW_HEIGHT_PX,
         getItemKey: itemKey,
         overscan: OVERSCAN,
         rangeExtractor: (range) => {
