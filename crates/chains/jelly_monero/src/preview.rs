@@ -86,13 +86,6 @@ fn warnings(plan: &Plan, built: &Built) -> Vec<TxWarning> {
             "This payment uses the selected coins exactly and leaves no change.",
         ));
     }
-    let mut spent = plan.candidates.iter().take(built.input_count);
-    if spent.any(|coin| coin.subaddress() != plan.subaddress) {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Caution,
-            "The chosen address does not cover this alone, so it also spends coins of other addresses in this account. That can show others that all of them are yours.",
-        ));
-    }
     if plan.target_piconero.is_none() && !plan.left_out.is_zero() {
         warnings.push(TxWarning::new(
             TxWarningKind::Note,

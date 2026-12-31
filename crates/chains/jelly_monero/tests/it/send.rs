@@ -358,10 +358,14 @@ async fn bug_a_send_from_a_subaddress_spends_the_coins_of_that_subaddress() {
     assert_eq!(quote.max_amount, Amount::from_base_units(5_000).checked_sub(quote.fee));
 
     let covered = harness.adapter.build_tx(&from_subaddress(1_000)).await.unwrap().preview;
-    assert_eq!(covered.warnings, [], "the coin of 5,000 pays, not a larger one elsewhere");
+    let change = Amount::from_base_units(4_000).checked_sub(covered.fee).unwrap();
+    assert_eq!(
+        row(&covered.details, "Change"),
+        Some(ChainId::Monero.format_amount(change).as_str()),
+        "the coin of 5,000 pays, not a larger one elsewhere"
+    );
     let combined = harness.adapter.build_tx(&from_subaddress(6_000)).await.unwrap().preview;
     assert_eq!(row(&combined.details, "Inputs"), Some("2"));
-    assert!(combined.warnings[0].message.contains("other addresses"), "{:?}", combined.warnings);
 }
 
 #[tokio::test]

@@ -106,16 +106,7 @@ export function SourceFields({
 
     return (
         <div className="flex gap-3">
-            <Field
-                label="From"
-                error={fromError}
-                hint={
-                    sources.length > 1
-                        ? "Spending from several addresses together shows publicly that they are yours."
-                        : undefined
-                }
-                className="min-w-0 flex-1"
-            >
+            <Field label="From" error={fromError} className="min-w-0 flex-1">
                 {chainMeta(chain).canPoolSources ? (
                     <MultiSelect
                         values={sourceIds}
