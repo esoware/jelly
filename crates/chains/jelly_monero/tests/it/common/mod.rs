@@ -284,6 +284,7 @@ pub(crate) struct FakeNode {
     should_time_out: Mutex<Option<BlocksPredicate>>,
     before_broadcast: Mutex<Option<BroadcastHook>>,
     before_fees: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    before_distribution: Mutex<Option<DistributionHook>>,
 }
 
 type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -291,6 +292,8 @@ type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
 type BlocksHook = Box<dyn Fn(&RangeInclusive<u64>) -> Pause + Send + Sync>;
 
 type BlocksPredicate = Box<dyn Fn(&RangeInclusive<u64>) -> bool + Send + Sync>;
+
+type DistributionHook = Box<dyn Fn() -> Pause + Send + Sync>;
 
 type BroadcastHook = Box<dyn Fn(Option<&str>) -> Pause + Send + Sync>;
 
@@ -338,6 +341,7 @@ impl FakeNode {
             should_time_out: Mutex::new(None),
             before_broadcast: Mutex::new(None),
             before_fees: Mutex::new(None),
+            before_distribution: Mutex::new(None),
         }
     }
 
@@ -364,6 +368,10 @@ impl FakeNode {
 
     pub(crate) fn hook_fees(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.before_fees.lock() = Some(Box::new(hook));
+    }
+
+    pub(crate) fn hook_distributions(&self, hook: impl Fn() -> Pause + Send + Sync + 'static) {
+        *self.before_distribution.lock() = Some(Box::new(hook));
     }
 
     pub(crate) fn serve(&self, blocks: Vec<ScannableBlock>) {
@@ -574,6 +582,10 @@ impl MoneroNode for FakeNode {
 
     async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
         self.distribution_calls.fetch_add(1, Ordering::SeqCst);
+        let before = self.before_distribution.lock().as_ref().map(|hook| hook());
+        if let Some(before) = before {
+            before.await;
+        }
         let cumulative = (0..=height).map(&*self.outputs_through.lock()).collect();
         Ok(Distribution::new(cumulative, height, ENDPOINT))
     }
@@ -790,6 +802,16 @@ pub(crate) async fn reopen(
     restore_height: u64,
     config: MoneroConfig,
 ) -> MoneroAdapter {
+    reopen_generated(harness, account, restore_height, None, config).await
+}
+
+pub(crate) async fn reopen_generated(
+    harness: &Harness,
+    account: MoneroAccount,
+    restore_height: u64,
+    generated_at_unix_secs: Option<i64>,
+    config: MoneroConfig,
+) -> MoneroAdapter {
     let adapter = MoneroAdapter::new(
         Arc::<FakeNode>::clone(&harness.node),
         account.clone(),
@@ -797,6 +819,7 @@ pub(crate) async fn reopen(
         Arc::<MemoryCursorStore>::clone(&harness.cursors),
         Arc::<FakeClock>::clone(&harness.clock),
         restore_height,
+        generated_at_unix_secs,
     )
     .await
     .expect("the adapter builds");
@@ -831,7 +854,7 @@ pub(crate) async fn fixture_adapter(
     let recorded = recorded();
     let account = account(&recorded);
     let height = recorded_height(&recorded);
-    let adapter = MoneroAdapter::new(node, account.clone(), config, cursors, clock, height)
+    let adapter = MoneroAdapter::new(node, account.clone(), config, cursors, clock, height, None)
         .await
         .expect("the adapter builds");
     adapter

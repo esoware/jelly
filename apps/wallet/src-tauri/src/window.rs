@@ -128,6 +128,7 @@ fn sync_on_return(window: &WebviewWindow) {
             return;
         }
         let Some(services) = handle.state::<AppState>().services_now() else { return };
+        services.prices().network_returned();
         let Ok(engine) = services.engine() else { return };
         // Window events arrive outside the runtime.
         let runtime = async_runtime::handle();

@@ -11,6 +11,7 @@ use jelly_core::{
 };
 use jelly_keypair::Ed25519Key;
 use jelly_store::{AddressRow, ChainStatePatch, MinedTx};
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -44,14 +45,16 @@ pub(crate) struct ChainLoop {
     pub(crate) adapter: Arc<dyn ChainAdapter>,
     pub(crate) slot: Arc<ChainSlot>,
     pub(crate) supervision: CancellationToken,
+    pub(crate) network_returned: watch::Receiver<()>,
     pub(crate) poll: Duration,
 }
 
 impl ChainLoop {
-    pub(crate) async fn run(self, weak: Weak<Inner>) {
+    pub(crate) async fn run(mut self, weak: Weak<Inner>) {
         let mut failures: u32 = 0;
         let mut carried = Carried::default();
         while let Some(inner) = weak.upgrade() {
+            self.network_returned.mark_unchanged();
             let interrupted = self.slot.interrupt.notified();
             let pass = async {
                 let _turn = self.slot.turn.lock().await;
@@ -110,6 +113,7 @@ impl ChainLoop {
                 biased;
                 () = self.supervision.cancelled() => break,
                 () = self.slot.kicked() => {}
+                Ok(()) = self.network_returned.changed(), if failures > 0 => {}
                 // An adapter with history left to read answers at once until its next sync.
                 () = self.adapter.wait_activity(), if has_synced => {}
                 () = sleep(wait), if !has_no_address => {}

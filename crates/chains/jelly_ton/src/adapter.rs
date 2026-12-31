@@ -32,6 +32,9 @@ pub struct TonAdapter {
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
     gate: Mutex<()>,
+    /// Lets overlapping quotes reuse each other's reads. A build never takes it, since a quote can
+    /// hang.
+    quoting: Mutex<()>,
 }
 
 impl TonAdapter {
@@ -47,6 +50,7 @@ impl TonAdapter {
             clock,
             watch: RwLock::new(Arc::from([])),
             gate: Mutex::new(()),
+            quoting: Mutex::new(()),
         }
     }
 
@@ -103,6 +107,7 @@ impl ChainAdapter for TonAdapter {
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
+        let _quoting = self.quoting.lock().await;
         let (_, payment) = self.resolve(request).await?;
         Ok(FeeQuote {
             fee: Amount::from(payment.cost_nanogram()),
@@ -135,6 +140,7 @@ impl ChainAdapter for TonAdapter {
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let attempt = async |payment: Payment| {
+            self.states.forget_sources();
             if let Err(error) = payment.ensure_unexpired(self.clock.as_ref()) {
                 return Err(Undelivered { error: error.into(), is_absent: true });
             }

@@ -161,6 +161,10 @@ pub(crate) struct FakeState {
     pub(crate) should_hang_sync: AtomicBool,
     pub(crate) should_hang_reads: AtomicBool,
     pub(crate) should_hang_broadcast: AtomicBool,
+    pub(crate) should_fail_quote: AtomicBool,
+    pub(crate) should_hang_read_ahead: AtomicBool,
+    pub(crate) read_aheads: AtomicUsize,
+    pub(crate) read_ahead_started: Notify,
     /// Where the adapter finds that the payment expired.
     pub(crate) expires_at: Mutex<Option<Step>>,
     /// Like the chains that follow a send, stores the bytes before they go out.
@@ -412,12 +416,23 @@ impl ChainAdapter for FakeAdapter {
 
     async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
         self.state.read_from_node().await;
+        if self.state.should_fail_quote.load(Ordering::SeqCst) {
+            return Err(ChainError::rpc("the fake quote was refused"));
+        }
         Ok(FeeQuote {
             fee: Amount::from_base_units(1_000),
             custom: None,
             max_amount: None,
             levels: Vec::new(),
         })
+    }
+
+    async fn read_ahead(&self, _request: &TxRequest) {
+        self.state.read_aheads.fetch_add(1, Ordering::SeqCst);
+        self.state.read_ahead_started.notify_one();
+        if self.state.should_hang_read_ahead.load(Ordering::SeqCst) {
+            pending::<()>().await;
+        }
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {

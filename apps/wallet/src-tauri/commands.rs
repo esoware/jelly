@@ -75,6 +75,7 @@ jelly_commands! {
     ],
     chain: [
         sync_now,
+        network_returned,
         list_enabled_chains,
         list_loading_chains,
         list_stale_chains,

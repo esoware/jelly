@@ -100,6 +100,10 @@ impl CandleRequest {
         self.interval
     }
 
+    pub(crate) const fn pair_name(&self) -> &'static str {
+        self.pair.canonical
+    }
+
     pub(crate) fn url(&self) -> String {
         format!(
             "https://{}/0/public/OHLC?pair={}&interval={}",

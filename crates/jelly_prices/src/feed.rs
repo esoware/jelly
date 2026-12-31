@@ -27,16 +27,18 @@ pub(crate) struct PriceFeed {
 
 impl PriceFeed {
     pub(crate) fn new(
-        currency: FiatCurrency,
+        book: PriceBook,
         fetch: Arc<dyn Fetch>,
         clock: Arc<dyn Clock>,
+        network_returned: watch::Receiver<()>,
     ) -> (Self, PricePoller) {
-        let feed = Self { book: watch::Sender::new(PriceBook::new(currency)) };
+        let feed = Self { book: watch::Sender::new(book) };
         let poller = PricePoller {
             feed: feed.clone(),
             request: QuoteRequest::for_tickers(Ticker::all().collect()),
             fetch,
             clock,
+            network_returned,
             schedule: Schedule::default(),
         };
         (feed, poller)
@@ -111,6 +113,7 @@ pub(crate) struct PricePoller {
     request: QuoteRequest,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
+    network_returned: watch::Receiver<()>,
     schedule: Schedule,
 }
 
@@ -131,9 +134,13 @@ impl PricePoller {
                 biased;
                 is_running = wait_until_disabled(&mut enabled) => is_running,
                 () = async {
+                    self.network_returned.mark_unchanged();
                     let report = self.poll_once().await;
                     let delay = self.schedule.next_delay(report);
-                    sleep(delay).await;
+                    tokio::select! {
+                        Ok(()) = self.network_returned.changed(), if report.is_failure() => {}
+                        () = sleep(delay) => {}
+                    }
                     let unlock = unlocked.wait_for(|&is_unlocked| is_unlocked);
                     let _ = timeout(LOCKED_POLL_INTERVAL, unlock).await;
                 } => true,
@@ -554,9 +561,10 @@ mod tests {
     async fn a_pass_that_cannot_read_the_clock_fails_without_a_request() {
         let fetch = ScriptedFetch::new(everything_at("100.0"));
         let (feed, mut poller) = PriceFeed::new(
-            FiatCurrency::Usd,
+            PriceBook::new(FiatCurrency::Usd),
             Arc::<ScriptedFetch>::clone(&fetch),
             Arc::new(FailingClock),
+            watch::channel(()).1,
         );
 
         let report = poller.poll_once().await;
@@ -701,6 +709,29 @@ mod tests {
         assert_eq!(fetch.count(), 1, "the unlock asked early");
         sleep(Duration::from_secs(17)).await;
         assert_eq!(fetch.count(), 2, "the lock delayed the next request");
+
+        drop(switch);
+        task.await.expect("the task ends when the switch is dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_pass_that_failed_runs_again_once_the_network_returns() {
+        let harness = answering_everything();
+        let fetch = Arc::clone(&harness.fetch);
+        let network_returned = harness.network_returned;
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(harness.poller.run(enabled, watch::channel(true).1));
+        settle().await;
+        network_returned.send_replace(());
+        settle().await;
+        assert_eq!(fetch.count(), 1, "a feed with fresh prices asked again");
+
+        fetch.mute();
+        sleep(Duration::from_secs(76)).await;
+        assert_eq!(fetch.count(), 2, "a failed pass waits");
+        network_returned.send_replace(());
+        settle().await;
+        assert_eq!(fetch.count(), 3);
 
         drop(switch);
         task.await.expect("the task ends when the switch is dropped");
@@ -864,17 +895,20 @@ mod tests {
         poller: PricePoller,
         fetch: Arc<ScriptedFetch>,
         clock: Arc<FakeClock>,
+        network_returned: watch::Sender<()>,
         started_unix_secs: i64,
     }
 
     fn harness(fetch: Arc<ScriptedFetch>) -> Harness {
         let clock = Arc::new(FakeClock::default());
         let started_unix_secs = clock.now_secs().expect("a sane fake clock");
+        let network_returned = watch::Sender::new(());
         let (feed, poller) = PriceFeed::new(
-            FiatCurrency::Usd,
+            PriceBook::new(FiatCurrency::Usd),
             Arc::<ScriptedFetch>::clone(&fetch),
             Arc::<FakeClock>::clone(&clock),
+            network_returned.subscribe(),
         );
-        Harness { feed, poller, fetch, clock, started_unix_secs }
+        Harness { feed, poller, fetch, clock, network_returned, started_unix_secs }
     }
 }

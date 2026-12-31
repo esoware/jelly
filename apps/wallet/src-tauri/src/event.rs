@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use jelly_core::{AssetId, ChainId, TxId, WalletEvent};
 use jelly_engine::LockState;
-use jelly_prices::{PriceHistory, PriceSnapshot};
+use jelly_prices::PriceSnapshot;
 use serde::Serialize;
 use specta::Type;
 use tauri::AppHandle;
@@ -59,7 +59,7 @@ pub(crate) struct StartupChanged(StartupStatus);
 pub(crate) struct PricesChanged(PriceSnapshot);
 
 #[derive(Debug, Serialize, Type, Event)]
-pub(crate) struct PriceHistoryChanged(PriceHistory);
+pub(crate) struct PriceHistoryChanged;
 
 /// The page lacks `core:event:allow-emit`, so it can't forge these.
 fn emit<E>(handle: &AppHandle, event: &E)
@@ -88,8 +88,8 @@ pub(crate) fn spawn_pumps(handle: &AppHandle, services: &Services) {
     services.spawn(watch_pump(handle.clone(), services.prices().subscribe(), |book| {
         PricesChanged(book.snapshot())
     }));
-    services.spawn(watch_pump(handle.clone(), services.prices().subscribe_history(), |history| {
-        PriceHistoryChanged(history.clone())
+    services.spawn(watch_pump(handle.clone(), services.prices().subscribe_history(), |_| {
+        PriceHistoryChanged
     }));
 }
 

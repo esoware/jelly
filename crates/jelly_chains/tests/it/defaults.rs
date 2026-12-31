@@ -1,10 +1,16 @@
 use std::collections::{BTreeSet, HashSet};
+use std::future::pending;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use jelly_chains::chains;
-use jelly_core::{ChainId, Transport};
-use jelly_net::Endpoint;
+use jelly_core::{ChainId, ProxySetting, Transport};
+use jelly_net::{Connect, Endpoint, Identity, NetError, Outcome};
+use tokio::time::timeout;
 
-use crate::common::registry;
+use crate::common::{direct_network, registry};
 
 #[test]
 fn every_chain_ships_ascii_defaults() {
@@ -66,5 +72,43 @@ fn every_chain_ships_defaults_on_exactly_its_declared_transports() {
                 || matches!(chain, ChainId::Ethereum | ChainId::Solana);
             assert_eq!(present.contains(transport), is_expected, "{chain:?}: {transport}");
         }
+    }
+}
+
+#[derive(Debug)]
+struct NeverConnects {
+    dials: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Connect<()> for NeverConnects {
+    async fn connect(&self, _endpoint: &Endpoint) -> Result<Arc<()>, NetError> {
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        pending().await
+    }
+
+    async fn identify(&self, _endpoint: &Endpoint, _connection: &()) -> Result<Identity, NetError> {
+        Ok(Identity::Unchecked)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_electrum_and_monero_reads_dial_the_next_server_early_and_later_through_a_proxy() {
+    let direct = direct_network();
+    let socks = ProxySetting::Socks5h { url: "127.0.0.1:9050".to_owned() };
+    let proxied = direct.with_proxy(Some(socks)).await.expect("a route");
+    for (chain, expected) in
+        [(ChainId::Bitcoin, [3, 2]), (ChainId::Monero, [3, 2]), (ChainId::Ethereum, [1, 1])]
+    {
+        let mut counts = Vec::new();
+        for network in [direct.as_ref(), &proxied] {
+            let dials = Arc::new(AtomicUsize::new(0));
+            let connector = NeverConnects { dials: Arc::clone(&dials) };
+            let pool = network.primary_pool(chains().spec(chain), connector).expect("endpoints");
+            let asked = pool.call("head", |_| Outcome::Rotate, async |_connection| Ok(()));
+            timeout(Duration::from_secs(5), asked).await.expect_err("no server answers");
+            counts.push(dials.load(Ordering::SeqCst));
+        }
+        assert_eq!(counts, expected, "{chain:?}");
     }
 }

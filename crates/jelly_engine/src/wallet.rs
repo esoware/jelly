@@ -357,14 +357,10 @@ impl WalletEngine {
         require_new_password(&password)?;
         let new =
             NewWallet { name: wallet_name(name)?, color, passphrase_policy: passphrase.policy() };
-        // Nobody was paid on a new seed before now.
-        let birthday_unix_secs = match source {
-            SeedSource::Generate(_) => self.inner.clock.now_secs().ok(),
-            SeedSource::Phrase(_) => None,
-        };
+        let is_generated = matches!(source, SeedSource::Generate(_));
         let (phrase, seed) = seed::derive_seed(source, passphrase, self.inner.table).await?;
         let password = VaultPassword::new(password);
-        let wallet = self.create_wallet(&new, password, seed, birthday_unix_secs).await?;
+        let wallet = self.create_wallet(&new, password, seed, is_generated).await?;
         Ok(CreatedWallet { wallet, phrase })
     }
 
@@ -373,7 +369,7 @@ impl WalletEngine {
         new: &NewWallet,
         password: VaultPassword,
         seed: NewSeed,
-        birthday_unix_secs: Option<i64>,
+        is_generated: bool,
     ) -> Result<WalletRecord, CoreError> {
         let _transition = self.begin_transition().await?;
         self.lock_inner(LockReason::Requested).await;
@@ -389,7 +385,7 @@ impl WalletEngine {
             }
         };
 
-        let record = match self.first_record(row, birthday_unix_secs).await {
+        let record = match self.first_record(row, is_generated).await {
             Ok(record) => record,
             Err(error) => {
                 drop(vault);
@@ -405,17 +401,20 @@ impl WalletEngine {
         Ok(record)
     }
 
-    /// Has the chains that are scanned from a height start at the birthday.
+    /// Has the chains that are scanned from a height start a generated phrase at its creation,
+    /// since nobody was paid on it before.
     async fn first_record(
         &self,
         row: WalletRow,
-        birthday_unix_secs: Option<i64>,
+        is_generated: bool,
     ) -> Result<WalletRecord, CoreError> {
-        for entry in self.inner.table.entries() {
-            if let Some(heights) = birthday_unix_secs.and_then(|at| entry.height_range_at(at)) {
-                let restore_height = Patch::Set(*heights.start());
-                let patch = ChainStatePatch { restore_height, ..ChainStatePatch::default() };
-                self.inner.store.set_chain_state(row.id, entry.spec().chain, patch).await?;
+        if is_generated {
+            for entry in self.inner.table.entries() {
+                if let Some(heights) = entry.height_range_at(row.created_at_unix_secs) {
+                    let restore_height = Patch::Set(*heights.start());
+                    let patch = ChainStatePatch { restore_height, ..ChainStatePatch::default() };
+                    self.inner.store.set_chain_state(row.id, entry.spec().chain, patch).await?;
+                }
             }
         }
         self.wallet_record(row).await

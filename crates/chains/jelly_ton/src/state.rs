@@ -16,6 +16,7 @@ use crate::error::TonError;
 use crate::history::JettonWallet;
 use crate::jetton::LISTED;
 use crate::payload::Payment;
+use crate::recent::{Head, Holding, Recent};
 
 const TARGET: &str = "jelly::ton::state";
 const SENDS_VERSION: u8 = 1;
@@ -76,6 +77,7 @@ pub(crate) struct States {
     known: Mutex<BTreeMap<i64, (Seen, Vec<JettonWallet>)>>,
     /// The added jettons whose decimals a payment has compared.
     pub(crate) checked: Mutex<BTreeSet<Token>>,
+    pub(crate) recent: Mutex<Recent>,
     /// How often each history was read, so those a pass left out go first in the next.
     pub(crate) turns: Mutex<BTreeMap<i64, usize>>,
     /// Whether the last pass to reach each address read all of it.
@@ -93,6 +95,7 @@ impl States {
             custom,
             known: Mutex::default(),
             checked: Mutex::default(),
+            recent: Mutex::default(),
             turns: Mutex::default(),
             read: Mutex::default(),
             asked: Mutex::default(),
@@ -121,6 +124,25 @@ impl States {
 
     pub(crate) fn ask_again(&self, address_id: i64, token: Token) {
         self.asked.lock().remove(&(address_id, token));
+    }
+
+    /// A payment on its way changes what its source holds, so nothing is kept of it meanwhile.
+    pub(crate) fn keep_head(&self, address_id: i64, head: Head) {
+        if !self.sends.has_any_at(address_id) {
+            self.recent.lock().heads.insert(address_id, head);
+        }
+    }
+
+    pub(crate) fn keep_holding(&self, address_id: i64, token: Token, holding: Holding) {
+        if !self.sends.has_any_at(address_id) {
+            self.recent.lock().holdings.insert((address_id, token), holding);
+        }
+    }
+
+    pub(crate) fn forget_sources(&self) {
+        let mut recent = self.recent.lock();
+        recent.heads.clear();
+        recent.holdings.clear();
     }
 
     pub(crate) fn tokens(&self) -> impl Iterator<Item = Token> {

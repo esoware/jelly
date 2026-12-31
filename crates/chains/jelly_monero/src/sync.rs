@@ -21,7 +21,8 @@ use tokio::time::timeout;
 use crate::account::MoneroAccount;
 use crate::balance::MoneroBalance;
 use crate::config::MoneroConfig;
-use crate::cursor::Blobs;
+use crate::cursor::{Blobs, RestoredScan};
+use crate::entry::start_height;
 use crate::error::MoneroError;
 use crate::node::{MoneroNode, NodeChoice, height_index};
 use crate::params::{ASSET, CHAIN, MAX_HARDFORK_VERSION};
@@ -64,16 +65,20 @@ pub(crate) struct Carried {
     max_request_blocks: u64,
     /// The transactions read from the pool.
     pooled: HashSet<[u8; 32]>,
+    /// Until a pass has chosen where the scan starts. The chain is higher later, and what the first
+    /// scan found could lie below.
+    generated_at_unix_secs: Option<i64>,
 }
 
 impl Carried {
-    pub(crate) fn new(config: &MoneroConfig) -> Self {
+    pub(crate) fn new(config: &MoneroConfig, generated_at_unix_secs: Option<i64>) -> Self {
         Self {
             announced: BTreeMap::new(),
             scanner: None,
             request_blocks: config.batch_blocks,
             max_request_blocks: config.max_batch_blocks,
             pooled: HashSet::new(),
+            generated_at_unix_secs,
         }
     }
 
@@ -178,8 +183,15 @@ pub(crate) async fn run(
         let state = pass.state.lock();
         (state.restore_height(), state.lookahead(), state.generation())
     };
-    let committed =
-        pass.blobs.restore_scan(pass.account.public_spend(), restore_height, lookahead).await?;
+    let RestoredScan { state: committed, is_new } = pass
+        .blobs
+        .restore_scan(
+            pass.account.public_spend(),
+            restore_height,
+            carried.generated_at_unix_secs,
+            lookahead,
+        )
+        .await?;
     {
         let mut state = pass.state.lock();
         if state.generation() == generation {
@@ -193,9 +205,16 @@ pub(crate) async fn run(
         }
     }
     let tip = pass.node.tip_height().await?;
+    let generated_at = carried.generated_at_unix_secs.take().filter(|_| is_new);
+    let start = generated_at
+        .zip(pass.clock.now_secs().ok())
+        .and_then(|(generated_at, now)| start_height(generated_at, now, tip));
     let late_payments = {
         let mut state = pass.state.lock();
         state.set_tip_height(tip);
+        if let Some(start) = start {
+            state.start_at(start);
+        }
         let known_tip = state.tip_height();
         late_payment_records(pass.watched, &mut state, known_tip)
     };

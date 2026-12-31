@@ -65,6 +65,20 @@ impl Payment {
         }
     }
 
+    /// What an estimate depends on. The margin on top of one covers the few bytes by which the
+    /// messages of two amounts differ.
+    pub(crate) fn fee_basis(&self) -> Self {
+        let mut basis = Self { fee_nanogram: 0, before_lt: 0, valid_until: 0, ..self.clone() };
+        match &mut basis.transfer {
+            Transfer::Native { amount_nanogram, .. } => *amount_nanogram = 0,
+            Transfer::Jetton { amount, query_id, .. } => {
+                *amount = Amount::ZERO;
+                *query_id = 0;
+            }
+        }
+        basis
+    }
+
     pub(crate) fn comment(&self) -> Option<&str> {
         match self.transfer {
             Transfer::Native { ref comment, .. } | Transfer::Jetton { ref comment, .. } => {

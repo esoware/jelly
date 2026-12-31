@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::pending;
 use std::io;
 use std::net::SocketAddr;
@@ -15,6 +16,7 @@ use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::sleep;
 
 pub(crate) const ENDPOINT_A: &str = "https://a.example";
 pub(crate) const ENDPOINT_B: &str = "https://b.example";
@@ -78,6 +80,7 @@ pub(crate) struct FakeConnector {
     pub(crate) advance_on_connect: Mutex<Duration>,
     pub(crate) silent_identity_urls: Mutex<Vec<String>>,
     pub(crate) silent_connect_urls: Mutex<Vec<String>>,
+    pub(crate) connect_delays: Mutex<HashMap<String, Duration>>,
 }
 
 #[async_trait]
@@ -88,6 +91,10 @@ impl Connect<FakeConnection> for FakeConnector {
         self.clock.advance(*self.advance_on_connect.lock());
         if self.silent_connect_urls.lock().contains(&url) {
             pending::<()>().await;
+        }
+        let delay = self.connect_delays.lock().get(&url).copied();
+        if let Some(delay) = delay {
+            sleep(delay).await;
         }
         if self.refused_urls.lock().contains(&url) {
             return Err(NetError::endpoint(

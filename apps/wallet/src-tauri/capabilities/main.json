@@ -71,6 +71,7 @@
         "allow-list-price-history",
         "allow-get-price-chart",
         "allow-sync-now",
+        "allow-network-returned",
         "allow-list-enabled-chains",
         "allow-list-loading-chains",
         "allow-list-stale-chains",

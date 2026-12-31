@@ -1,13 +1,22 @@
+use std::future::pending;
+use std::mem::take;
 use std::slice::from_ref;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, KeyKind, ScriptKind,
-    SendAmount, Token, TokenId, TxDetail, TxRequest, TxWarningKind,
-    test_util::{assert_refused, key_material_of},
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, Deadline, KeyKind,
+    ScriptKind, SendAmount, SignedTx, Token, TokenId, TxDetail, TxRequest, TxWarningKind,
+    test_util::{FakeEventSink, MemoryCursorStore, assert_refused, key_material_of},
 };
-use jelly_ton::Method;
+use jelly_net::PublicLink;
+use jelly_ton::{Method, TonAdapter, TonError, TonNode};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::task::yield_now;
 use tonlib_core::cell::{Cell, CellBuilder};
 use tonlib_core::tlb_types::block::message::{CommonMsgInfo, Message};
 use tonlib_core::tlb_types::block::msg_address::MsgAddress;
@@ -20,8 +29,8 @@ use tonlib_core::wallet::versioned::v4::WalletExtMsgBodyV4;
 use tonlib_core::wallet::versioned::v5::WalletExtMsgBodyV5;
 
 use super::common::{
-    Node, RECIPIENT, SECRET, USDT_WALLET, ZERO_HASH, encoded, jetton_request, key, request,
-    v5_message, watched_as,
+    Node, RECIPIENT, SECRET, State, USDT_WALLET, ZERO_HASH, encoded, jetton_request, key, request,
+    v5_message, watched, watched_as,
 };
 
 const MISMATCH: &str = "The TON payment does not match the approved preview or signing key.";
@@ -428,6 +437,7 @@ async fn a_jetton_send_needs_the_tokens_and_the_gram_for_its_gas() {
         "{error:?}"
     );
     node.state.lock().balance_nanogram = 5_400_000;
+    node.clock.advance(Duration::from_secs(15));
     let error = adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 1_000)).await.unwrap_err();
     let ChainError::InsufficientFunds { asset, needed, available } = error else {
         panic!("expected a shortfall of Gram, got {error:?}");
@@ -613,5 +623,254 @@ async fn an_ordinary_payment_only_asks_about_a_missing_comment() {
             assert_eq!(kinds, expected, "{:?}", tx.preview.warnings);
             adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
         }
+    }
+}
+
+/// What the node was asked since the last time.
+fn asked(node: &Node) -> Vec<Method> {
+    take(&mut node.state.lock().calls).into_iter().map(|(method, _)| method).collect()
+}
+
+/// With no history for a pass to read.
+fn deploy_new_usdt(node: &Node, balance: u128) {
+    deploy_usdt(node, balance);
+    node.state.lock().jetton(TokenId::UsdtJetton).position = json!({"lt":"0","hash":ZERO_HASH});
+}
+
+#[tokio::test]
+async fn a_quote_reads_what_the_last_pass_did_not_and_its_edits_and_review_read_nothing() {
+    let node = Node::new();
+    deploy_new_usdt(&node, 2_500_000);
+    let adapter = node.adapter().await;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    let gram = TxRequest {
+        to: TonAddress::from_base64_url(RECIPIENT).unwrap().to_base64_url_flags(true, false),
+        ..request()
+    };
+    let usdt = jetton_request(TokenId::UsdtJetton, 10);
+    for (request, calls) in [
+        (usdt, &[Method::GetAddressInformation, Method::EstimateFee][..]),
+        (gram, &[Method::EstimateFee]),
+    ] {
+        asked(&node);
+        let quote = adapter.quote_fee(&request).await.unwrap();
+        assert_eq!(asked(&node), calls);
+        let value = Amount::from_base_units(1_250_000);
+        let edited = TxRequest { amount: SendAmount::Exact { value }, ..request };
+        assert_eq!(adapter.quote_fee(&edited).await.unwrap().fee, quote.fee);
+        let tx = adapter.build_tx(&edited).await.unwrap();
+        assert_eq!((tx.preview.amount, tx.preview.fee), (value, quote.fee));
+        assert!(asked(&node).is_empty());
+        adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn what_the_source_holds_is_kept_for_15_seconds_and_the_rest_for_a_minute() {
+    let node = Node::new();
+    deploy_usdt(&node, 2_500_000);
+    let adapter = node.adapter().await;
+    let mut max = jetton_request(TokenId::UsdtJetton, 0);
+    max.amount = SendAmount::Max;
+    let account = Method::GetAddressInformation;
+    let max_units =
+        async || adapter.quote_fee(&max).await.unwrap().max_amount.map(Amount::base_units);
+    assert_eq!(max_units().await, Some(2_500_000));
+    assert_eq!(asked(&node), [account, account, Method::RunGet, account, Method::EstimateFee]);
+
+    node.clock.advance(Duration::from_millis(14_999));
+    assert_eq!(max_units().await, Some(2_500_000));
+    assert!(asked(&node).is_empty());
+    node.clock.advance(Duration::from_millis(1));
+    assert_eq!(max_units().await, Some(2_500_000));
+    assert_eq!(asked(&node), [account, account], "the jetton wallet has no new transaction");
+
+    {
+        let mut state = node.state.lock();
+        let jetton = state.jetton(TokenId::UsdtJetton);
+        jetton.balance = 1_000;
+        jetton.position = json!({"lt":"8","hash":ZERO_HASH});
+    }
+    node.clock.advance(Duration::from_secs(15));
+    assert_eq!(max_units().await, Some(1_000));
+    assert_eq!(asked(&node), [account, account, Method::RunGet]);
+
+    node.clock.advance(Duration::from_secs(30));
+    assert_eq!(max_units().await, Some(1_000));
+    assert_eq!(asked(&node), [account, account, account, Method::EstimateFee]);
+}
+
+#[tokio::test]
+async fn what_a_pass_read_is_as_old_as_the_block_it_read_it_at() {
+    let node = Node::new();
+    deploy_new_usdt(&node, 1_000);
+    let adapter = node.adapter().await;
+    node.state.lock().call_secs = 5;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    node.state.lock().call_secs = 0;
+    asked(&node);
+    adapter.quote_fee(&jetton_request(TokenId::UsdtJetton, 10)).await.unwrap();
+    let account = Method::GetAddressInformation;
+    assert_eq!(asked(&node), [account, account, account, Method::EstimateFee]);
+}
+
+#[tokio::test]
+async fn the_payment_after_one_that_landed_takes_the_next_sequence_number() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let seqno_of = |signed: &SignedTx| {
+        let message = Message::from_boc(signed.raw.as_bytes()).unwrap();
+        WalletExtMsgBodyV5::from_cell(&message.body.value).unwrap().msg_seqno
+    };
+    adapter.quote_fee(&request()).await.unwrap();
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    assert_eq!(seqno_of(&signed), 1);
+    adapter.broadcast(&signed).await.unwrap();
+    let row: Value = serde_json::from_str(include_str!("../fixtures/settlement.json")).unwrap();
+    {
+        let mut state = node.state.lock();
+        state.position = row["transaction_id"].clone();
+        state.seqno = 2;
+        state.pages.push_back(json!([row]));
+    }
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    let next = adapter.build_tx(&request()).await.unwrap();
+    assert_eq!(seqno_of(&adapter.sign_tx(&next, &[key()]).unwrap()), 2);
+}
+
+#[tokio::test]
+async fn a_broadcast_forgets_what_its_source_held() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    node.state.lock().is_unreachable = true;
+    adapter.broadcast(&signed).await.unwrap_err();
+    asked(&node);
+    adapter.quote_fee(&request()).await.unwrap();
+    assert_eq!(asked(&node), [Method::GetAddressInformation]);
+}
+
+#[tokio::test]
+async fn the_pass_that_ends_a_payment_keeps_nothing_of_its_source() {
+    let node = Node::new();
+    deploy_new_usdt(&node, 1_000);
+    let adapter = node.adapter().await;
+    let send = jetton_request(TokenId::UsdtJetton, 10);
+    let tx = adapter.build_tx(&send).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    node.clock.advance(Duration::from_secs(301));
+    let account = Method::GetAddressInformation;
+    for calls in [&[account, account, Method::RunGet, account, Method::EstimateFee][..], &[]] {
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        asked(&node);
+        adapter.quote_fee(&send).await.unwrap();
+        assert_eq!(asked(&node), calls);
+    }
+}
+
+#[tokio::test]
+async fn no_refusal_rests_on_what_was_read_before() {
+    type Change = fn(&mut State);
+    let cases: [(TxRequest, Change, Change); 3] = [
+        (
+            request(),
+            |state| state.recipient_status = String::from("uninitialized"),
+            |state| state.recipient_status = String::from("active"),
+        ),
+        (
+            request(),
+            |state| state.balance_nanogram = 5,
+            |state| state.balance_nanogram = 5_000_000_000,
+        ),
+        (
+            jetton_request(TokenId::UsdtJetton, 10),
+            |state| state.jetton(TokenId::UsdtJetton).balance = 1,
+            |state| state.jetton(TokenId::UsdtJetton).balance = 1_000,
+        ),
+    ];
+    for (request, refuse, allow) in cases {
+        let node = Node::new();
+        deploy_usdt(&node, 1_000);
+        refuse(&mut node.state.lock());
+        let adapter = node.adapter().await;
+        for _ in 0..2 {
+            adapter.quote_fee(&request).await.unwrap_err();
+        }
+        allow(&mut node.state.lock());
+        adapter.quote_fee(&request).await.unwrap();
+        adapter.build_tx(&request).await.unwrap();
+    }
+}
+
+/// Lets another task go first at every read, and answers none while it hangs.
+#[derive(Debug)]
+struct SlowNode {
+    node: Arc<Node>,
+    is_hanging: AtomicBool,
+    was_asked: Notify,
+}
+
+#[async_trait]
+impl TonNode for SlowNode {
+    async fn call(&self, method: Method, params: Value) -> Result<Value, TonError> {
+        if self.is_hanging.load(Ordering::SeqCst) {
+            self.was_asked.notify_one();
+            pending::<()>().await;
+        }
+        yield_now().await;
+        self.node.call(method, params).await
+    }
+
+    async fn broadcast(&self, boc: &str) -> Result<(), TonError> {
+        self.node.broadcast(boc).await
+    }
+
+    async fn metadata(&self, link: &PublicLink) -> Result<Vec<u8>, TonError> {
+        self.node.metadata(link).await
+    }
+}
+
+async fn adapter_over_a_slow(node: &Arc<Node>, is_hanging: bool) -> (Arc<SlowNode>, TonAdapter) {
+    let slow = Arc::new(SlowNode {
+        node: Arc::clone(node),
+        is_hanging: AtomicBool::new(is_hanging),
+        was_asked: Notify::new(),
+    });
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let clock = Arc::clone(&node.clock);
+    let adapter = TonAdapter::new(Arc::<SlowNode>::clone(&slow), cursors, clock, Vec::new());
+    adapter.set_watch_set(&[watched()]).await.expect("the watched wallet is admitted");
+    (slow, adapter)
+}
+
+#[tokio::test]
+async fn overlapping_quotes_share_what_they_read() {
+    let node = Node::new();
+    let (_, adapter) = adapter_over_a_slow(&node, false).await;
+    let value = Amount::from_base_units(20);
+    let edited = TxRequest { amount: SendAmount::Exact { value }, ..request() };
+    let request = request();
+    let (first, second) = tokio::join!(adapter.quote_fee(&request), adapter.quote_fee(&edited));
+    assert_eq!(first.unwrap().fee, second.unwrap().fee);
+    let account = Method::GetAddressInformation;
+    assert_eq!(asked(&node), [account, account, Method::EstimateFee]);
+}
+
+#[tokio::test]
+async fn a_build_finishes_while_a_quote_hangs_on_a_read() {
+    let node = Node::new();
+    let (slow, adapter) = adapter_over_a_slow(&node, true).await;
+    let request = request();
+    let building = async {
+        slow.was_asked.notified().await;
+        slow.is_hanging.store(false, Ordering::SeqCst);
+        adapter.build_tx(&request).await.unwrap();
+    };
+    tokio::select! {
+        quoted = adapter.quote_fee(&request) => panic!("the node answers no quote: {quoted:?}"),
+        () = building => {}
     }
 }

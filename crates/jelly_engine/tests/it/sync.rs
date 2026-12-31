@@ -548,6 +548,54 @@ async fn a_chain_that_keeps_failing_is_reported_until_it_recovers() {
     assert!(!is_stale());
 }
 
+/// No timer brings a pass forward for a day.
+async fn poll_daily(harness: &Harness, chain: ChainId) {
+    let passes = test_util::sync_passes(&harness.engine, chain);
+    harness.engine.set_poll_interval(chain, Some(86_400)).await.expect("the interval is stored");
+    test_util::wait_for_pass(&harness.engine, chain, passes).await;
+}
+
+#[tokio::test]
+async fn only_a_chain_that_failed_tries_again_once_the_network_returns() {
+    const OTHER: ChainId = ChainId::Litecoin;
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN, OTHER]);
+    harness.seed_wallet("syncing").await;
+    for chain in [CHAIN, OTHER] {
+        test_util::wait_for_pass(&harness.engine, chain, 0).await;
+        add_synced_address(&harness, chain).await;
+        poll_daily(&harness, chain).await;
+    }
+    harness.builder.state(CHAIN).should_fail_sync.store(true, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+    let passes = |chain| test_util::sync_passes(&harness.engine, chain);
+    let (failed, synced) = (passes(CHAIN), passes(OTHER));
+
+    harness.engine.network_returned();
+    pause();
+    sleep(Duration::from_hours(1)).await;
+    assert_eq!(passes(CHAIN), failed + 1);
+    assert_eq!(passes(OTHER), synced, "a chain that is up to date was asked again");
+}
+
+#[tokio::test]
+async fn a_network_that_returns_during_a_failing_pass_brings_one_more() {
+    let harness = harness().await;
+    watching(&harness).await;
+    poll_daily(&harness, CHAIN).await;
+    let state = harness.builder.state(CHAIN);
+    // The pass fails once its budget runs out.
+    state.should_hang_sync.store(true, Ordering::SeqCst);
+    let handed = state.watch_set_count();
+    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+    state.watch_sets_reach(handed + 1).await;
+
+    harness.engine.network_returned();
+    pause();
+    sleep(Duration::from_hours(1)).await;
+    assert_eq!(state.watch_set_count(), handed + 2);
+}
+
 #[tokio::test]
 async fn bug_a_chain_that_keeps_losing_rows_is_reported_until_they_are_stored() {
     let config = EngineConfig {

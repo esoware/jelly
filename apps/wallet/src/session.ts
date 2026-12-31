@@ -4,7 +4,7 @@ import type { RegisteredRouter } from "@tanstack/react-router"
 
 import { events } from "@/ipc/bindings.gen.ts"
 import type { ChainId, DetectedTx, LockState, StartupStatus } from "@/ipc/bindings.gen.ts"
-import { hasCode, ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
+import { attempt, hasCode, ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
 import { installCustomTokens } from "@/lib/chain.ts"
 import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { isHiddenAsset } from "@/lib/token.ts"
@@ -13,18 +13,12 @@ import { addressKeys, addressQueries } from "@/query/address.ts"
 import { appQueries } from "@/query/app.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactQueries } from "@/query/contact.ts"
-import { loadPrices, moneyKeys, moneyQueries } from "@/query/money.ts"
+import { loadPriceHistory, loadPrices, moneyKeys, moneyQueries } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { tokenQueries } from "@/query/token.ts"
 import { txKeys, txPageQuery, txQueries } from "@/query/tx.ts"
 import { ensureLockState, walletKeys, walletQueries } from "@/query/wallet.ts"
-import {
-    currentPrices,
-    recordStartupStatus,
-    resetQuotes,
-    setPriceHistory,
-    setPrices,
-} from "@/store.ts"
+import { currentPrices, recordStartupStatus, resetQuotes, setPrices } from "@/store.ts"
 import { REDUCED_MOTION_ATTRIBUTE } from "@/ui/motion.ts"
 import { notify } from "@/ui/toast.tsx"
 
@@ -54,6 +48,8 @@ async function prefetchSession(client: QueryClient): Promise<void> {
 }
 
 const INVALIDATE_DEBOUNCE_MS = 250
+const NETWORK_RETURN_COOLDOWN_MS = 10_000
+const NETWORK_RETRY_DELAYS_MS = [1000, 5000]
 const KEPT_ON_LOCK_HASHES = new Set([
     hashKey(walletQueries.lockState().queryKey),
     hashKey(walletQueries.all().queryKey),
@@ -194,6 +190,30 @@ async function resumeSession(client: QueryClient): Promise<void> {
     }
 }
 
+function retryFailures(client: QueryClient): void {
+    attempt("Network return", () => ipc.networkReturned())
+    void client.refetchQueries({
+        type: "active",
+        predicate: ({ state }) => state.status === "error",
+    })
+}
+
+function watchNetworkReturn(client: QueryClient): void {
+    let returnedAtMs = Number.NEGATIVE_INFINITY
+    window.addEventListener("online", () => {
+        const nowMs = performance.now()
+        if (nowMs - returnedAtMs < NETWORK_RETURN_COOLDOWN_MS) {
+            return
+        }
+        returnedAtMs = nowMs
+        for (const delayMs of NETWORK_RETRY_DELAYS_MS) {
+            setTimeout(() => {
+                retryFailures(client)
+            }, delayMs)
+        }
+    })
+}
+
 export function startSession(client: QueryClient, router: RegisteredRouter): void {
     const scheduledHashes = new Set<string>()
 
@@ -260,7 +280,9 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
     subscribe(events.startupChanged, recordStartupStatus)
 
     subscribe(events.pricesChanged, setPrices)
-    subscribe(events.priceHistoryChanged, setPriceHistory)
+    subscribe(events.priceHistoryChanged, () => {
+        void loadPriceHistory()
+    })
 
     subscribe(events.lockChanged, (state) => {
         applyLockState(client, router, state)
@@ -292,4 +314,5 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
     ])
     void loadStartupStatus(client)
     void resumeSession(client)
+    watchNetworkReturn(client)
 }

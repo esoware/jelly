@@ -105,6 +105,9 @@ impl fmt::Debug for MoneroAdapter {
 impl MoneroAdapter {
     /// A `restore_height` above the wallet's birthday misses funds silently. Pass zero
     /// when unsure.
+    ///
+    /// `generated_at_unix_secs` lets the first scan start later, closer to that time. Pass it only
+    /// for a phrase Jelly generated then, while `restore_height` is still the one it started with.
     pub async fn new(
         node: Arc<dyn MoneroNode>,
         account: MoneroAccount,
@@ -112,11 +115,13 @@ impl MoneroAdapter {
         cursors: Arc<dyn CursorStore>,
         clock: Arc<dyn Clock>,
         restore_height: u64,
+        generated_at_unix_secs: Option<i64>,
     ) -> Result<Self, ChainError> {
         let blobs = Blobs::new(cursors);
+        let (public_spend, lookahead) = (account.public_spend(), config.lookahead());
         let state =
-            blobs.restore(account.public_spend(), restore_height, config.lookahead()).await?;
-        let carried = AsyncMutex::new(Carried::new(&config));
+            blobs.restore(public_spend, restore_height, generated_at_unix_secs, lookahead).await?;
+        let carried = AsyncMutex::new(Carried::new(&config, generated_at_unix_secs));
         Ok(Self {
             node,
             account: Arc::new(account),
@@ -298,6 +303,11 @@ impl ChainAdapter for MoneroAdapter {
         deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
+        // A build that is downloading one holds the lock, and a pass doesn't wait for it.
+        if let Ok(mut guard) = self.distribution.try_lock() {
+            let now_millis = self.clock.elapsed_millis();
+            guard.take_if(|cached| !cached.is_fresh(now_millis, DISTRIBUTION_TTL));
+        }
         let mut carried = self.carried.lock().await;
         let watched = Arc::clone(&self.watched.read());
         let pass = Pass {
@@ -341,6 +351,33 @@ impl ChainAdapter for MoneroAdapter {
             coins.into_iter().map(OwnedOutput::amount).collect()
         };
         Ok(fee::quote(&self.config, &ladder, rate, &amounts_piconero, parsed.target_piconero))
+    }
+
+    async fn read_ahead(&self, request: &TxRequest) {
+        let Ok(parsed) = send::Request::parse(request, &self.watched.read()) else { return };
+        let major = parsed.subaddress.major;
+        let is_payable = {
+            let guard = self.state.lock();
+            let now = timelock_now_secs(self.clock.as_ref());
+            let spendable = guard.spendable_outputs(major, guard.tip_height(), now);
+            match parsed.target_piconero {
+                Some(target) => {
+                    let held: u128 = spendable.iter().map(|coin| u128::from(coin.amount())).sum();
+                    held >= u128::from(target)
+                }
+                None => spendable.iter().any(|coin| coin.subaddress() == parsed.subaddress),
+            }
+        };
+        if !is_payable || self.distribution.try_lock().is_err() {
+            return;
+        }
+        if let Err(error) = self.distribution(major).await {
+            tracing::debug!(
+                target: TARGET,
+                %error,
+                "the monero output distribution could not be read ahead"
+            );
+        }
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
@@ -461,7 +498,7 @@ impl Subaddresses for MoneroAdapter {
 mod tests {
     use jelly_core::{
         RawTx, SystemClock,
-        test_util::{FakeEventSink, MemoryCursorStore},
+        test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
     };
     use jelly_net::test_util::LoopbackHttp;
     use monero_wallet::transaction::{Input, Timelock, Transaction, TransactionPrefix};
@@ -518,9 +555,35 @@ mod tests {
         let (_, node) = pooled(daemons);
         let node = Arc::new(node);
         let cursors = Arc::new(MemoryCursorStore::new());
-        MoneroAdapter::new(node, account(), MoneroConfig::default(), cursors, clock, HEIGHT)
+        MoneroAdapter::new(node, account(), MoneroConfig::default(), cursors, clock, HEIGHT, None)
             .await
             .expect("the adapter builds")
+    }
+
+    #[tokio::test]
+    async fn a_pass_drops_a_distribution_that_no_build_can_use_anymore() {
+        let clock = Arc::new(FakeClock::default());
+        let (_, node) = pooled(&[]);
+        let adapter = MoneroAdapter::new(
+            Arc::new(node),
+            account(),
+            MoneroConfig::default(),
+            Arc::new(MemoryCursorStore::new()),
+            Arc::<FakeClock>::clone(&clock),
+            HEIGHT,
+            None,
+        )
+        .await
+        .expect("the adapter builds");
+        let value = Arc::new(Distribution::new(vec![1], HEIGHT, "https://node.invalid"));
+        let at_millis = clock.elapsed_millis();
+        *adapter.distribution.lock().await = Some(Cached { value, at_millis });
+        for (waited_secs, is_kept) in [(599, true), (1, false)] {
+            clock.advance(Duration::from_secs(waited_secs));
+            let synced = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+            synced.expect_err("there is no node");
+            assert_eq!(adapter.distribution.lock().await.is_some(), is_kept, "{waited_secs}");
+        }
     }
 
     #[tokio::test]

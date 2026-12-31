@@ -18,12 +18,18 @@ pub(crate) struct TokenPoller {
     feed: PriceFeed,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
+    network_returned: watch::Receiver<()>,
     schedule: Schedule,
 }
 
 impl TokenPoller {
-    pub(crate) fn new(feed: PriceFeed, fetch: Arc<dyn Fetch>, clock: Arc<dyn Clock>) -> Self {
-        Self { feed, fetch, clock, schedule: Schedule::default() }
+    pub(crate) fn new(
+        feed: PriceFeed,
+        fetch: Arc<dyn Fetch>,
+        clock: Arc<dyn Clock>,
+        network_returned: watch::Receiver<()>,
+    ) -> Self {
+        Self { feed, fetch, clock, network_returned, schedule: Schedule::default() }
     }
 
     pub(crate) async fn run(
@@ -49,8 +55,13 @@ impl TokenPoller {
                 is_running = wait_until_disabled(&mut enabled) => is_running,
                 changed = tokens.changed() => changed.is_ok(),
                 () = async {
+                    self.network_returned.mark_unchanged();
                     let report = self.poll_once(&requests).await;
-                    sleep(self.schedule.next_delay(report)).await;
+                    let delay = self.schedule.next_delay(report);
+                    tokio::select! {
+                        Ok(()) = self.network_returned.changed(), if report.is_failure() => {}
+                        () = sleep(delay) => {}
+                    }
                 }, if !requests.is_empty() => true,
             };
             if !is_running {
@@ -190,6 +201,7 @@ mod tests {
         let (prices, loops) = Prices::new(
             FiatCurrency::Usd,
             is_enabled,
+            None,
             in_use,
             watch::channel(true).1,
             Arc::<TokenFetch>::clone(&fetch),
@@ -315,6 +327,19 @@ mod tests {
         advance(resting_for).await;
         settle().await;
         assert_eq!((fetch.asked(), prices.snapshot().len()), (3, 2), "the wait expired");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_returning_network_does_not_shorten_the_wait_a_provider_asked_for() {
+        let (prices, tokens, fetch) = started(true);
+        *fetch.retry_after.lock() = Some(Duration::from_mins(10));
+        tokens.send_replace([token(1)].into());
+        settle().await;
+        assert_eq!(fetch.asked(), 1);
+
+        prices.network_returned();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(fetch.asked(), 1, "the wait was not honored");
     }
 
     #[tokio::test(start_paused = true)]

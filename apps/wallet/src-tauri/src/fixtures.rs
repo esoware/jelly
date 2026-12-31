@@ -9,7 +9,11 @@ use jelly_vault::test_util::MemoryKeyStore;
 use crate::services::{Services, ShellDeps};
 
 pub(crate) async fn started(data_dir: &Path) -> Arc<Services> {
-    fs::write(data_dir.join("settings.json"), br#"{"isPriceFeedEnabled":false}"#).unwrap();
+    started_with(data_dir, r#"{"isPriceFeedEnabled":false}"#).await
+}
+
+pub(crate) async fn started_with(data_dir: &Path, settings: &str) -> Arc<Services> {
+    fs::write(data_dir.join("settings.json"), settings).unwrap();
     let deps = ShellDeps {
         data_dir: data_dir.to_path_buf(),
         clock: Arc::new(SystemClock),

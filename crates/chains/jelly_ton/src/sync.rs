@@ -10,6 +10,7 @@ use crate::config::CHAIN;
 use crate::cursor::{Cursor, Stream};
 use crate::error::TonError;
 use crate::history::{JettonWallet, Reader, Reading, Returns};
+use crate::recent::{Head, Holding, ReadAt};
 use crate::state::States;
 use crate::watched::Watched;
 
@@ -24,6 +25,9 @@ struct Pass<'a> {
     deadline: Deadline,
     events: &'a dyn EventSink,
     number: usize,
+    read_at: ReadAt,
+    /// A payment from the address was on its way when the pass got to it.
+    has_send: bool,
 }
 
 pub(crate) async fn run(
@@ -52,15 +56,17 @@ pub(crate) async fn run(
         }
         let cursor = states.cursor(entry.address_id, stored.remove(&entry.address_id));
         // Every address of a pass is read at one block.
-        let read = if let Some(height) = tip {
-            client.account(&entry.address, height).await.map(|account| (height, account))
+        let read = if let Some((height, read_at)) = tip {
+            let account = client.account(&entry.address, height).await;
+            account.map(|account| Head { tip: height, account, read_at })
         } else {
             let seen = cursor.seen();
             let is_usable = |tip: u64, account: &Account| seen.can_follow(tip, account, clock);
-            client.head(&entry.address, is_usable).await
+            let newest = client.head(&entry.address, is_usable).await;
+            newest.map(|(tip, account)| Head { tip, account, read_at: ReadAt::now(clock) })
         };
-        let (height, account) = match read {
-            Ok(read) => read,
+        let head = match read {
+            Ok(head) => head,
             Err(error) => {
                 let is_down = !is_answer(&error);
                 failure.get_or_insert(error);
@@ -73,25 +79,31 @@ pub(crate) async fn run(
                 continue;
             }
         };
-        tip = Some(height);
-        if cursor.is_ahead_of(height, &account) {
+        tip = Some((head.tip, head.read_at));
+        if cursor.is_ahead_of(head.tip, &head.account) {
+            let height = head.tip;
             tracing::debug!(target: TARGET, height, "a node answered from an older block");
             continue;
         }
+        // The event makes an open form quote again, and that quote takes this.
+        states.keep_head(entry.address_id, head.clone());
         events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
             entry.address_id,
             AssetId::Native(CHAIN),
-            Amount::from(account.balance_nanogram),
+            Amount::from(head.account.balance_nanogram),
         )));
-        accounts.push((entry, cursor, height, account));
+        accounts.push((entry, cursor, head));
     }
-    for (place, (entry, cursor, height, account)) in accounts.into_iter().enumerate() {
+    for (place, (entry, cursor, head)) in accounts.into_iter().enumerate() {
         if deadline.is_expired(clock) {
             break;
         }
         let number = states.next_turn(entry.address_id);
-        let pass = Pass { client, states, entry, clock, deadline, events, number };
-        match pass.sync_address(cursor, height, &account).await {
+        let read_at = head.read_at;
+        let has_send = states.sends.has_any_at(entry.address_id);
+        let pass =
+            Pass { client, states, entry, clock, deadline, events, number, read_at, has_send };
+        match pass.sync_address(cursor, head.tip, &head.account).await {
             Ok(is_read) => {
                 states.mark_read(entry.address_id, is_read);
                 // Paced requests can end every pass at the same address, so it begins the next one.
@@ -109,7 +121,7 @@ pub(crate) async fn run(
         return Err(error);
     }
     let tip = match tip {
-        Some(tip) => tip,
+        Some((tip, _)) => tip,
         None => client.tip().await?,
     };
     let is_complete = watched.iter().all(|entry| states.is_read(entry.address_id));
@@ -416,6 +428,18 @@ impl Pass<'_> {
         let jetton = &mut cursor.jettons[index];
         jetton.mark_seen(seen, tip, &account, self.clock);
         let is_recognized = jetton.is_recognized();
+        // The tokens of a payment leave this wallet some blocks after the payment leaves the owner.
+        if !self.has_send {
+            let is_active = account.state == AccountState::Active;
+            let holding = Holding {
+                wallet,
+                code: account.code.clone(),
+                lt: head.lt,
+                balance: if is_active { jetton.balance() } else { Amount::ZERO },
+                read_at: self.read_at,
+            };
+            self.states.keep_holding(self.entry.address_id, token, holding);
+        }
         self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
             self.entry.address_id,
             AssetId::Token(token),

@@ -130,6 +130,22 @@ async fn refreshing_after_a_background_event_does_not_hold_the_session_open() {
 }
 
 #[tokio::test]
+async fn a_returning_network_does_not_hold_the_session_open() {
+    let harness = harness().await;
+    harness.seed_wallet("offline").await;
+    harness.engine.set_auto_lock_minutes(1).await.unwrap();
+    for _ in 0..2 {
+        harness.clock.advance(Duration::from_secs(31));
+        harness.engine.network_returned();
+    }
+    test_util::poll_auto_lock(&harness.engine).await;
+    assert_eq!(harness.engine.lock_state_now(), IDLE);
+
+    harness.engine.network_returned();
+    assert_eq!(harness.engine.lock_state_now(), IDLE);
+}
+
+#[tokio::test]
 async fn the_lock_state_channel_reports_every_transition() {
     let harness = harness().await;
     let mut states = harness.engine.lock_state();

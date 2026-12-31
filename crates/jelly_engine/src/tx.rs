@@ -35,7 +35,12 @@ impl WalletEngine {
         let session = self.require_session().await?;
         let (request, _sources) = self.resolve_request(&session, request).await?;
         let adapter = self.adapter(request.asset.chain())?;
-        session.until_locked(adapter.quote_fee(&request)).await
+        let quote = session.until_locked(adapter.quote_fee(&request)).await?;
+        let cancel = session.cancel.clone();
+        session.tasks.spawn(async move {
+            cancel.run_until_cancelled(adapter.read_ahead(&request)).await;
+        });
+        Ok(quote)
     }
 
     pub async fn prepare_tx(&self, request: TxRequest) -> Result<PreparedTx, CoreError> {

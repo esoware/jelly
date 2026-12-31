@@ -126,6 +126,7 @@ pub(crate) struct Chains {
     pub(crate) showing: AsyncMutex<()>,
     /// Held from reading the poll intervals until their loops start, so the newest read wins.
     pacing: AsyncMutex<()>,
+    network_returned: watch::Sender<()>,
     /// Left unwritten by the loops that a lock ended.
     pub(crate) last_progress: Mutex<Vec<(ChainId, ChainStatePatch)>>,
     pub(crate) status: StatusBoard,
@@ -337,6 +338,11 @@ impl WalletEngine {
         Ok(chains)
     }
 
+    /// Wakes only the loops that wait out a failure.
+    pub fn network_returned(&self) {
+        self.inner.chains.network_returned.send_replace(());
+    }
+
     pub(crate) async fn rebuild_adapters(&self) -> Result<(), CoreError> {
         self.rebuild_chains(&ChainId::ALL).await
     }
@@ -447,6 +453,7 @@ impl WalletEngine {
         outdated: &BTreeSet<ChainId>,
     ) -> Result<BuildPlan, CoreError> {
         let wallet_id = session.wallet_id();
+        let wallet = self.inner.store.get_wallet(wallet_id).await?;
         let states = self.inner.store.list_chain_states(wallet_id).await?;
         let tokens = self.inner.store.list_bare_tokens(wallet_id).await?;
         let (proxy, api_keys) =
@@ -462,6 +469,7 @@ impl WalletEngine {
                 api_keys,
                 proxy,
                 restore_heights: restore_heights(&states),
+                wallet_created_at_unix_secs: wallet.created_at_unix_secs,
                 account_keys: session.account_keys(),
                 tokens,
             },
@@ -495,6 +503,7 @@ impl WalletEngine {
                 adapter: Arc::clone(adapter),
                 slot: self.inner.chains.slot(chain),
                 supervision: running,
+                network_returned: self.inner.chains.network_returned.subscribe(),
                 poll: Duration::from_secs(u64::from(interval_secs)),
             };
             session.tasks.spawn(chain_loop.run(Arc::downgrade(&self.inner)));

@@ -9,6 +9,7 @@ use jelly_core::{
 };
 use jelly_engine::{PassphraseInput, PendingChange, TxQuery, test_util};
 use jelly_keypair::test_util::TEST_PHRASE;
+use tokio::task::yield_now;
 use tokio::time::{pause, sleep, timeout};
 
 use crate::common::{
@@ -698,6 +699,35 @@ async fn bug_locking_does_not_wait_for_a_fee_quote_in_flight() {
         "a quote reserves nothing, so the wallet must lock at once, but it is still {:?}",
         harness.engine.lock_state_now()
     );
+}
+
+#[tokio::test]
+async fn neither_a_quote_nor_a_lock_waits_for_what_is_read_ahead() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_read_ahead.store(true, Ordering::SeqCst);
+    let quoted = timeout(Duration::from_secs(10), harness.engine.quote_fees(request(from))).await;
+    quoted.expect("the quote is there first").unwrap();
+    state.read_ahead_started.notified().await;
+
+    pause();
+    let locked = timeout(Duration::from_secs(5), harness.engine.lock_wallet()).await;
+    assert!(locked.is_ok(), "the wallet is still {:?}", harness.engine.lock_state_now());
+}
+
+#[tokio::test]
+async fn only_a_request_with_a_quote_is_read_ahead() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_fail_quote.store(true, Ordering::SeqCst);
+    harness.engine.quote_fees(request(from)).await.unwrap_err();
+    yield_now().await;
+    assert_eq!(state.read_aheads.load(Ordering::SeqCst), 0);
+
+    state.should_fail_quote.store(false, Ordering::SeqCst);
+    harness.engine.quote_fees(request(from)).await.unwrap();
+    state.read_ahead_started.notified().await;
+    assert_eq!(state.read_aheads.load(Ordering::SeqCst), 1);
 }
 
 /// The fake's build waits for the pass that is running, as on TON, XRP, and Zcash.

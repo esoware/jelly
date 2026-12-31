@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use crate::error::PriceError;
 use crate::fetch::Fetch;
 use crate::kraken::{self, RatePair};
 use crate::price::Price;
+use crate::saved::{SavedClose, SavedCloses};
 use crate::schedule::Schedule;
 use crate::switch::{wait_until_disabled, wait_until_enabled};
 use crate::ticker::Ticker;
@@ -60,27 +62,106 @@ pub struct PriceHistory {
     rates: Vec<RateHistory>,
 }
 
+impl PriceHistory {
+    pub(crate) fn restored(saved: &SavedCloses, now_unix_secs: i64) -> Self {
+        let days = finished_days(now_unix_secs);
+        let mut history = Self::default();
+        for request in daily_requests() {
+            let closes = saved.get(request.pair_name()).into_iter().flatten();
+            let prices: Vec<_> = closes
+                .filter(|close| days.contains(&close.0))
+                .map(|&SavedClose(day_unix_secs, price)| DailyPrice { day_unix_secs, price })
+                .collect();
+            if !prices.is_empty() {
+                history.replace(request.market(), prices);
+            }
+        }
+        history
+    }
+
+    pub(crate) fn saved_closes(&self) -> SavedCloses {
+        let mut saved = SavedCloses::new();
+        for request in daily_requests() {
+            let days = self.closes(request.market());
+            if !days.is_empty() {
+                let closes = days.iter().map(|day| SavedClose(day.day_unix_secs, day.price));
+                saved.insert(request.pair_name().to_owned(), closes.collect());
+            }
+        }
+        saved
+    }
+
+    fn closes(&self, market: Market) -> &[DailyPrice] {
+        let held = match market {
+            Market::Asset(ticker) => self
+                .prices
+                .iter()
+                .find(|held| held.assets.iter().copied().eq(ticker.assets()))
+                .map(|held| held.prices.as_slice()),
+            Market::Rate(currency) => self
+                .rates
+                .iter()
+                .find(|held| held.currency == currency)
+                .map(|held| held.prices.as_slice()),
+        };
+        held.unwrap_or_default()
+    }
+
+    /// Whether that changed anything.
+    fn replace(&mut self, market: Market, prices: Vec<DailyPrice>) -> bool {
+        match market {
+            Market::Asset(ticker) => {
+                let series = AssetHistory { assets: ticker.assets().collect(), prices };
+                if self.prices.contains(&series) {
+                    return false;
+                }
+                self.prices.retain(|held| held.assets != series.assets);
+                self.prices.push(series);
+            }
+            Market::Rate(currency) => {
+                let series = RateHistory { currency, prices };
+                if self.rates.contains(&series) {
+                    return false;
+                }
+                self.rates.retain(|held| held.currency != currency);
+                self.rates.push(series);
+            }
+        }
+        true
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PriceHistoryLoader {
     history: watch::Sender<PriceHistory>,
     requests: Vec<CandleRequest>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
+    network_returned: watch::Receiver<()>,
 }
 
 impl PriceHistoryLoader {
     pub(crate) fn new(
+        history: PriceHistory,
         fetch: Arc<dyn Fetch>,
         clock: Arc<dyn Clock>,
+        network_returned: watch::Receiver<()>,
     ) -> (watch::Receiver<PriceHistory>, Self) {
-        let (history, changes) = watch::channel(PriceHistory::default());
-        (changes, Self { history, requests: daily_requests(), fetch, clock })
+        let (history, changes) = watch::channel(history);
+        (changes, Self { history, requests: daily_requests(), fetch, clock, network_returned })
     }
 
     pub(crate) async fn run(self, mut enabled: watch::Receiver<bool>) {
         loop {
-            if !wait_until_enabled(&mut enabled).await {
-                return;
+            if !*enabled.borrow_and_update() {
+                self.history.send_if_modified(|history| {
+                    let is_held = !history.prices.is_empty() || !history.rates.is_empty();
+                    *history = PriceHistory::default();
+                    is_held
+                });
+                if !wait_until_enabled(&mut enabled).await {
+                    return;
+                }
             }
             let is_running = tokio::select! {
                 never = self.load_daily() => never,
@@ -89,11 +170,6 @@ impl PriceHistoryLoader {
             if !is_running {
                 return;
             }
-            self.history.send_if_modified(|history| {
-                let is_held = !history.prices.is_empty() || !history.rates.is_empty();
-                *history = PriceHistory::default();
-                is_held
-            });
         }
     }
 
@@ -127,9 +203,19 @@ impl PriceHistoryLoader {
 
     async fn load_all(&self) {
         let mut missing = self.requests.clone();
+        if let Ok(now_unix_secs) = self.clock.now_secs() {
+            let yesterday_unix_secs = finished_days(now_unix_secs).end - DAY_SECS;
+            let history = self.history.borrow();
+            missing.retain(|request| {
+                let mut days = history.closes(request.market()).iter();
+                days.all(|day| day.day_unix_secs != yesterday_unix_secs)
+            });
+        }
         let mut schedule = Schedule::default();
+        let mut network_returned = self.network_returned.clone();
         let mut is_stuck = false;
         loop {
+            network_returned.mark_unchanged();
             let asked_count = if is_stuck { 1 } else { missing.len() };
             let mut asked: Vec<_> = missing.drain(..asked_count).collect();
             let retry_after = self.load(&mut asked).await;
@@ -142,7 +228,10 @@ impl PriceHistoryLoader {
             let has_recovered = is_stuck && has_progressed;
             is_stuck = !has_progressed;
             if !has_recovered {
-                sleep(schedule.backoff(retry_after)).await;
+                tokio::select! {
+                    Ok(()) = network_returned.changed() => {}
+                    () = sleep(schedule.backoff(retry_after)) => {}
+                }
             }
         }
     }
@@ -196,25 +285,7 @@ impl PriceHistoryLoader {
         self.history.send_if_modified(|history| {
             let mut has_changed = false;
             for LoadedSeries { market, prices, .. } in loaded {
-                match market {
-                    Market::Asset(ticker) => {
-                        let series = AssetHistory { assets: ticker.assets().collect(), prices };
-                        if history.prices.contains(&series) {
-                            continue;
-                        }
-                        history.prices.retain(|held| held.assets != series.assets);
-                        history.prices.push(series);
-                    }
-                    Market::Rate(currency) => {
-                        let series = RateHistory { currency, prices };
-                        if history.rates.contains(&series) {
-                            continue;
-                        }
-                        history.rates.retain(|held| held.currency != currency);
-                        history.rates.push(series);
-                    }
-                }
-                has_changed = true;
+                has_changed |= history.replace(market, prices);
             }
             has_changed
         });
@@ -235,12 +306,17 @@ fn daily_requests() -> Vec<CandleRequest> {
     assets.chain(rates).collect()
 }
 
-fn daily_closes(candles: &[Candle], now_unix_secs: i64) -> Vec<DailyPrice> {
+/// When each of them opened.
+const fn finished_days(now_unix_secs: i64) -> Range<i64> {
     let today_unix_secs = now_unix_secs / DAY_SECS * DAY_SECS;
-    let oldest_unix_secs = today_unix_secs - HISTORY_SECS;
+    today_unix_secs - HISTORY_SECS..today_unix_secs
+}
+
+fn daily_closes(candles: &[Candle], now_unix_secs: i64) -> Vec<DailyPrice> {
+    let days = finished_days(now_unix_secs);
     candles
         .iter()
-        .filter(|candle| (oldest_unix_secs..today_unix_secs).contains(&candle.open_unix_secs))
+        .filter(|candle| days.contains(&candle.open_unix_secs))
         .map(|candle| DailyPrice { day_unix_secs: candle.open_unix_secs, price: candle.close })
         .collect()
 }
@@ -402,7 +478,20 @@ mod tests {
         fetch: &Arc<HistoryFetch>,
         clock: &Arc<FakeClock>,
     ) -> (watch::Receiver<PriceHistory>, PriceHistoryLoader) {
-        PriceHistoryLoader::new(Arc::<HistoryFetch>::clone(fetch), Arc::<FakeClock>::clone(clock))
+        loader_from(PriceHistory::default(), fetch, clock)
+    }
+
+    fn loader_from(
+        history: PriceHistory,
+        fetch: &Arc<HistoryFetch>,
+        clock: &Arc<FakeClock>,
+    ) -> (watch::Receiver<PriceHistory>, PriceHistoryLoader) {
+        PriceHistoryLoader::new(
+            history,
+            Arc::<HistoryFetch>::clone(fetch),
+            Arc::<FakeClock>::clone(clock),
+            watch::channel(()).1,
+        )
     }
 
     fn is_complete(history: &PriceHistory) -> bool {
@@ -703,6 +792,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn saved_days_that_are_unfinished_in_the_future_or_out_of_the_window_are_dropped() {
+        let price = Price::quote("2").unwrap();
+        let oldest_unix_secs = TODAY_UNIX_SECS - HISTORY_SECS;
+        let days = [
+            oldest_unix_secs - DAY_SECS,
+            oldest_unix_secs,
+            YESTERDAY_UNIX_SECS,
+            TODAY_UNIX_SECS,
+            TODAY_UNIX_SECS + DAY_SECS,
+        ];
+        let saved = SavedCloses::from([
+            ("XXBTZUSD".to_owned(), days.map(|day| SavedClose(day, price)).to_vec()),
+            ("XETHZUSD".to_owned(), vec![SavedClose(TODAY_UNIX_SECS, price)]),
+            ("UNLISTEDUSD".to_owned(), vec![SavedClose(YESTERDAY_UNIX_SECS, price)]),
+        ]);
+        let kept = PriceHistory::restored(&saved, TODAY_UNIX_SECS + 3600).saved_closes();
+        let finished = [oldest_unix_secs, YESTERDAY_UNIX_SECS].map(|day| SavedClose(day, price));
+        assert_eq!(kept, SavedCloses::from([("XXBTZUSD".to_owned(), finished.to_vec())]));
+    }
+
+    async fn closes_loaded_at(clock: &Arc<FakeClock>) -> SavedCloses {
+        let (changes, loader) = loader_at(&Arc::new(HistoryFetch::default()), clock);
+        loader.load_all().await;
+        let saved = changes.borrow().saved_closes();
+        assert_eq!(saved.len(), market_count());
+        saved
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_saved_series_without_yesterday_is_asked_for() {
+        let clock = Arc::new(FakeClock::default());
+        let complete = closes_loaded_at(&clock).await;
+        let mut saved = complete.clone();
+        saved.remove("ZEURZUSD").unwrap();
+        saved.get_mut("XXBTZUSD").unwrap()[0].0 -= DAY_SECS;
+
+        let fetch = Arc::new(HistoryFetch::default());
+        let history = PriceHistory::restored(&saved, TODAY_UNIX_SECS);
+        let (changes, loader) = loader_from(history, &fetch, &clock);
+        assert_eq!(changes.borrow().saved_closes(), saved, "readable before any request");
+        assert_eq!(fetch.call_count.load(Ordering::SeqCst), 0);
+
+        let lacking =
+            BTreeSet::from([Market::Asset(Ticker::of(Coin::Btc)), Market::Rate(FiatCurrency::Eur)]);
+        for _ in 0..2 {
+            loader.load_all().await;
+            assert_eq!(fetch.call_count.load(Ordering::SeqCst), lacking.len());
+        }
+        assert_eq!(fetch.asked.lock().iter().copied().collect::<BTreeSet<_>>(), lacking);
+        assert_eq!(changes.borrow().saved_closes(), complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_saved_series_is_asked_for_and_replaced_once_its_day_has_passed() {
+        let bitcoin = AssetId::Native(ChainId::Bitcoin);
+        let clock = Arc::new(FakeClock::default());
+        let mut saved = closes_loaded_at(&clock).await;
+        for close in saved.values_mut().flatten() {
+            close.1 = Price::quote("9").unwrap();
+        }
+        let fetch = Arc::new(HistoryFetch::default());
+        let history = PriceHistory::restored(&saved, TODAY_UNIX_SECS);
+        let (mut changes, loader) = loader_from(history, &fetch, &clock);
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
+        sleep(Duration::from_hours(1)).await;
+        assert_eq!(fetch.call_count.load(Ordering::SeqCst), 0, "the day has not passed yet");
+
+        clock.advance(Duration::from_hours(24));
+        let has_reloaded = timeout(
+            Duration::from_hours(2),
+            changes.wait_for(|history| has_day(history, bitcoin, TODAY_UNIX_SECS)),
+        )
+        .await
+        .is_ok();
+        assert!(has_reloaded, "the finished day was not loaded");
+        assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count());
+        let fresh = closes_loaded_at(&clock).await;
+        assert_eq!(changes.borrow().saved_closes(), fresh, "a saved price outlived the load");
+        drop(switch);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_loader_that_starts_switched_off_withdraws_a_saved_history() {
+        let clock = Arc::new(FakeClock::default());
+        let history = PriceHistory::restored(&closes_loaded_at(&clock).await, TODAY_UNIX_SECS);
+        let fetch = Arc::new(HistoryFetch::default());
+        let (changes, loader) = loader_from(history, &fetch, &clock);
+        let (switch, enabled) = watch::channel(false);
+        let task = tokio::spawn(loader.run(enabled));
+        yield_now().await;
+        assert_eq!(*changes.borrow(), PriceHistory::default());
+        drop(switch);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert_eq!(fetch.call_count.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn switching_off_withdraws_the_history_and_switching_on_loads_it_again() {
         let fetch = Arc::new(HistoryFetch::default());
@@ -731,8 +919,12 @@ mod tests {
         let clock = Arc::new(FakeClock::default());
         let resting =
             RestingFetch::new(Arc::<HistoryFetch>::clone(&fetch), Arc::<FakeClock>::clone(&clock));
-        let (_changes, loader) =
-            PriceHistoryLoader::new(Arc::new(resting), Arc::<FakeClock>::clone(&clock));
+        let (_changes, loader) = PriceHistoryLoader::new(
+            PriceHistory::default(),
+            Arc::new(resting),
+            Arc::<FakeClock>::clone(&clock),
+            watch::channel(()).1,
+        );
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
         sleep(Duration::from_mins(1)).await;

@@ -26,6 +26,11 @@ const TARGET: &str = "jelly::net::network";
 /// Keyless Routescan allows two requests a second, and a free Etherscan key three.
 const HISTORY_INTERVAL: Duration = Duration::from_millis(500);
 
+/// An Electrum server 350 ms away takes 1.9 s to connect and answer a first call.
+const NEXT_DIAL_DELAY: Duration = Duration::from_secs(2);
+
+const PROXIED_NEXT_DIAL_DELAY: Duration = Duration::from_secs(4);
+
 pub struct PreparedProxy {
     http: HttpClient,
     proxy: Option<ProxySetting>,
@@ -166,10 +171,18 @@ impl Network {
                 self.runtime.pacer().set_min_interval(&entry.url, Some(interval));
             }
         }
-        if matches!(transport, Transport::ElectrumSsl | Transport::MoneroRpc) {
+        let is_volunteer_run = matches!(transport, Transport::ElectrumSsl | Transport::MoneroRpc);
+        if is_volunteer_run {
             shuffle_shipped(&mut endpoints);
         }
-        Ok(Arc::new(self.runtime.pool(spec.chain, transport, Arc::new(connector), endpoints)))
+        let mut pool = self.runtime.pool(spec.chain, transport, Arc::new(connector), endpoints);
+        // Many of these are down, or on a port that a public network blocks.
+        if is_volunteer_run {
+            let is_proxied = self.egress.read().proxy.is_some();
+            let delay = if is_proxied { PROXIED_NEXT_DIAL_DELAY } else { NEXT_DIAL_DELAY };
+            pool.set_next_dial_delay(delay);
+        }
+        Ok(Arc::new(pool))
     }
 
     pub fn rest_pool(

@@ -89,7 +89,7 @@ jelly_core::wire_enum! {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Account {
     #[serde(rename = "balance", deserialize_with = "nanogram")]
     pub(crate) balance_nanogram: u64,

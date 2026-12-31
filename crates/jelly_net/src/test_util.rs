@@ -3,6 +3,7 @@ use std::future::pending;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -36,6 +37,10 @@ const URL: &str = "wss://ws.invalid";
 pub fn direct_network(chains: ChainEntries) -> Arc<Network> {
     Network::start(Arc::new(FakeClock::default()), Arc::new(MemoryPinStore::new()), None, chains)
         .expect("a network with no proxy starts")
+}
+
+pub const fn overlap_dials<C: Send + Sync + 'static>(pool: &mut Pool<C>, delay: Duration) {
+    pool.set_next_dial_delay(delay);
 }
 
 pub fn http_pool(

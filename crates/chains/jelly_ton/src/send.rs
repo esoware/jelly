@@ -1,6 +1,7 @@
 use jelly_core::{
     Amount, AssetId, Clock, ClockError, FeeSelection, SendAmount, Token, TxRequest, random_bytes,
 };
+use tonlib_core::types::TonAddress;
 
 use crate::address::{TonDestination, non_bounceable};
 use crate::client::{Account, AccountState, Sequence, TonClient, UNREASONABLE_FEE};
@@ -9,6 +10,9 @@ use crate::error::TonError;
 use crate::history::JettonWallet;
 use crate::jetton::{attached_nanogram, master};
 use crate::payload::{Payment, Transfer};
+use crate::recent::{
+    Estimate, Head, Holding, KEPT_MILLIS, NamedWallet, ReadAt, Recipient, SOURCE_KEPT_MILLIS,
+};
 use crate::state::States;
 use crate::watched::Watched;
 
@@ -28,6 +32,43 @@ pub(crate) struct Inputs<'a> {
     pub(crate) watched: &'a [Watched],
 }
 
+struct Readings<'a> {
+    inputs: &'a Inputs<'a>,
+    can_reuse: bool,
+    has_reused: bool,
+}
+
+impl Readings<'_> {
+    fn reuse<T>(&mut self, kept: Option<T>) -> Option<T> {
+        let kept = kept.filter(|_| self.can_reuse);
+        self.has_reused |= kept.is_some();
+        kept
+    }
+
+    async fn recipient(
+        &mut self,
+        sender: &Sender<'_>,
+        address: &TonAddress,
+    ) -> Result<Recipient, TonError> {
+        let Inputs { client, states, clock, .. } = *self.inputs;
+        let kept = states.recent.lock().recipient.clone();
+        let kept = kept
+            .filter(|kept| kept.address == *address && kept.read_at.is_within(KEPT_MILLIS, clock));
+        if let Some(kept) = self.reuse(kept) {
+            return Ok(kept);
+        }
+        let account = client.account(address, sender.tip).await?;
+        let recipient = Recipient {
+            address: address.clone(),
+            is_active: account.state == AccountState::Active,
+            code: account.code,
+            read_at: sender.read_at,
+        };
+        states.recent.lock().recipient = Some(recipient.clone());
+        Ok(recipient)
+    }
+}
+
 struct Sender<'a> {
     source: &'a Watched,
     balance_nanogram: u64,
@@ -36,6 +77,7 @@ struct Sender<'a> {
     is_deploy: bool,
     valid_until: u32,
     tip: u64,
+    read_at: ReadAt,
     known_wallets: Vec<JettonWallet>,
     comment: Option<&'a str>,
 }
@@ -43,11 +85,12 @@ struct Sender<'a> {
 impl Sender<'_> {
     async fn payment(
         &self,
-        client: &TonClient,
+        readings: &mut Readings<'_>,
         to: String,
         is_max: bool,
         transfer: Transfer,
     ) -> Result<Payment, TonError> {
+        let Inputs { client, states, clock, .. } = *readings.inputs;
         let mut payment = Payment {
             from: non_bounceable(&self.source.address),
             to,
@@ -61,7 +104,18 @@ impl Sender<'_> {
             is_max,
             transfer,
         };
-        let estimate_nanogram = client.estimate_fee_nanogram(&payment).await?;
+        let basis = payment.fee_basis();
+        let kept = states.recent.lock().estimate.clone();
+        let kept =
+            kept.filter(|kept| kept.basis == basis && kept.read_at.is_within(KEPT_MILLIS, clock));
+        let estimate_nanogram = if let Some(kept) = readings.reuse(kept) {
+            kept.fee_nanogram
+        } else {
+            let fee_nanogram = client.estimate_fee_nanogram(&payment).await?;
+            let estimate = Estimate { basis, fee_nanogram, read_at: ReadAt::now(clock) };
+            states.recent.lock().estimate = Some(estimate);
+            fee_nanogram
+        };
         payment.fee_nanogram =
             estimate_nanogram.checked_mul(12).ok_or(TonError::Protocol)? / 10 + 1_000;
         if payment.fee_nanogram > MAX_FEE_NANOGRAM {
@@ -71,11 +125,24 @@ impl Sender<'_> {
     }
 }
 
+/// No refusal rests on a kept reading, so a new one has to say the same.
 pub(crate) async fn resolve(
     inputs: &Inputs<'_>,
     request: &TxRequest,
 ) -> Result<(i64, Payment), TonError> {
-    let Inputs { client, states, clock, watched } = *inputs;
+    let mut readings = Readings { inputs, can_reuse: true, has_reused: false };
+    let tried = attempt(&mut readings, request).await;
+    if !readings.has_reused || matches!(tried, Ok(_) | Err(TonError::Net(_))) {
+        return tried;
+    }
+    attempt(&mut Readings { inputs, can_reuse: false, has_reused: false }, request).await
+}
+
+async fn attempt(
+    readings: &mut Readings<'_>,
+    request: &TxRequest,
+) -> Result<(i64, Payment), TonError> {
+    let Inputs { client, states, clock, watched } = *readings.inputs;
     states.sends.ensure_readable()?;
     if !matches!(request.fee, FeeSelection::Level { .. }) {
         return Err(TonError::Invalid("TON takes no custom fee."));
@@ -114,7 +181,20 @@ pub(crate) async fn resolve(
     let (seen, known_wallets) = states.known(source_id).await?;
     // A state from before the last send would hand out its sequence number again.
     let is_usable = |tip: u64, account: &Account| seen.can_follow(tip, account, clock);
-    let (tip, account) = client.head(&source.address, is_usable).await?;
+    let kept = states.recent.lock().heads.get(&source_id).cloned();
+    let kept = kept.filter(|head| {
+        head.read_at.is_within(SOURCE_KEPT_MILLIS, clock) && is_usable(head.tip, &head.account)
+    });
+    let Head { tip, account, read_at } = if let Some(head) = readings.reuse(kept) {
+        head
+    } else {
+        let (tip, account) = client.head(&source.address, is_usable).await?;
+        let head = Head { tip, account, read_at: ReadAt::now(clock) };
+        if is_usable(tip, &head.account) {
+            states.keep_head(source_id, head.clone());
+        }
+        head
+    };
     let now_unix_secs = clock.now_secs()?;
     if !account.is_timely(clock) {
         return Err(TonError::Invalid(
@@ -143,18 +223,21 @@ pub(crate) async fn resolve(
         is_deploy,
         valid_until,
         tip,
+        read_at,
         known_wallets,
         comment,
     };
     let payment = match jetton {
-        None => native_payment(client, &sender, request.amount, destination).await?,
-        Some(token) => jetton_payment(inputs, &sender, request.amount, destination, token).await?,
+        None => native_payment(readings, &sender, request.amount, destination).await?,
+        Some(token) => {
+            jetton_payment(readings, &sender, request.amount, destination, token).await?
+        }
     };
     Ok((source_id, payment))
 }
 
 async fn native_payment(
-    client: &TonClient,
+    readings: &mut Readings<'_>,
     sender: &Sender<'_>,
     amount: SendAmount,
     destination: TonDestination,
@@ -179,7 +262,7 @@ async fn native_payment(
     let is_bounceable = if bounce_flag == Some(false) {
         false
     } else {
-        let is_active = client.account(&recipient, sender.tip).await?.state == AccountState::Active;
+        let is_active = readings.recipient(sender, &recipient).await?.is_active;
         if bounce_flag == Some(true) && !is_active {
             return Err(TonError::Invalid(
                 "This recipient is not active. Ask for its non-bounceable address before sending.",
@@ -190,7 +273,7 @@ async fn native_payment(
     let is_max = amount == SendAmount::Max;
     let mut payment = sender
         .payment(
-            client,
+            readings,
             recipient.to_base64_url_flags(!is_bounceable, false),
             is_max,
             Transfer::Native {
@@ -219,13 +302,13 @@ async fn native_payment(
 }
 
 async fn jetton_payment(
-    inputs: &Inputs<'_>,
+    readings: &mut Readings<'_>,
     sender: &Sender<'_>,
     amount: SendAmount,
     destination: TonDestination,
     token: Token,
 ) -> Result<Payment, TonError> {
-    let Inputs { client, states, .. } = *inputs;
+    let Inputs { client, states, clock, .. } = *readings.inputs;
     if matches!(token, Token::Custom(_)) && !states.checked.lock().contains(&token) {
         if client.on_chain_decimals(token).await?.is_some_and(|answer| answer != token.decimals()) {
             return Err(TonError::Invalid(
@@ -236,29 +319,54 @@ async fn jetton_payment(
         states.checked.lock().insert(token);
     }
     let owner = &sender.source.address;
-    let wallet = client.jetton_wallet_address(token, owner, sender.tip).await?;
+    let key = (sender.source.address_id, token);
+    let kept = states.recent.lock().wallets.get(&key).cloned();
+    let kept = kept.filter(|kept| kept.read_at.is_within(SOURCE_KEPT_MILLIS, clock));
+    let wallet = if let Some(kept) = readings.reuse(kept) {
+        kept.address
+    } else {
+        let address = client.jetton_wallet_address(token, owner, sender.tip).await?;
+        let named = NamedWallet { address: address.clone(), read_at: sender.read_at };
+        states.recent.lock().wallets.insert(key, named);
+        address
+    };
     // A payment would spend that token instead.
     if sender.known_wallets.iter().any(|other| other.token != token && other.address == wallet) {
         return Err(TonError::MethodFailed);
     }
-    let account = client.account(&wallet, sender.tip).await?;
-    let balance = if account.state == AccountState::Active {
-        client.jetton_balance(&wallet, owner, token, sender.tip).await?
-    } else {
-        Amount::ZERO
+    let kept = states.recent.lock().holdings.get(&key).cloned();
+    let holding = match readings.reuse(kept.filter(|kept| kept.wallet == wallet)) {
+        Some(kept) if kept.read_at.is_within(SOURCE_KEPT_MILLIS, clock) => kept,
+        kept => {
+            let account = client.account(&wallet, sender.tip).await?;
+            let lt = account.last_transaction_id.lt;
+            let balance = if account.state == AccountState::Active {
+                // A balance changes only in a transaction.
+                match kept.filter(|kept| kept.lt == lt) {
+                    Some(kept) => kept.balance,
+                    None => client.jetton_balance(&wallet, owner, token, sender.tip).await?,
+                }
+            } else {
+                Amount::ZERO
+            };
+            let read_at = sender.read_at;
+            let holding = Holding { wallet, code: account.code, lt, balance, read_at };
+            states.keep_holding(sender.source.address_id, token, holding.clone());
+            holding
+        }
     };
     let value = match amount {
         SendAmount::Exact { value } => value,
-        SendAmount::Max => balance,
+        SendAmount::Max => holding.balance,
     };
-    if value.is_zero() || value > balance {
+    if value.is_zero() || value > holding.balance {
         return Err(TonError::Funds {
             asset: AssetId::Token(token),
             needed: value.max(Amount::from_base_units(1)),
-            available: balance,
+            available: holding.balance,
         });
     }
-    if client.account(&destination.address, sender.tip).await?.code == account.code {
+    if readings.recipient(sender, &destination.address).await?.code == holding.code {
         return Err(TOKEN_CONTRACT);
     }
     let query_id = u64::from_be_bytes(
@@ -267,12 +375,12 @@ async fn jetton_payment(
     );
     let payment = sender
         .payment(
-            client,
+            readings,
             destination.spelling(),
             amount == SendAmount::Max,
             Transfer::Jetton {
                 token,
-                wallet: wallet.to_hex(),
+                wallet: holding.wallet.to_hex(),
                 amount: value,
                 query_id,
                 attached_nanogram: attached_nanogram(token),

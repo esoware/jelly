@@ -1,7 +1,7 @@
 use std::fmt;
 
 use jelly_core::{Amount, wire_enum};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,6 +32,14 @@ impl Price {
             return Err(QuoteRejection::OutOfRange);
         }
         Ok(price)
+    }
+
+    /// Not a `Deserialize` impl, which would let the frontend send a price.
+    pub(crate) fn from_saved<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let amount = Amount::deserialize(deserializer)?;
+        Self::nonzero(amount.base_units())
+            .filter(|price| *price <= Self::CEILING)
+            .ok_or_else(|| D::Error::custom("the saved price is out of range"))
     }
 
     pub(crate) fn convert(self, rate: Self) -> Option<Self> {

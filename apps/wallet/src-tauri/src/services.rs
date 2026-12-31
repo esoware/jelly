@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::{fmt, fs, io};
 
 use jelly_chains::AdapterFactory;
 use jelly_core::{
@@ -17,7 +17,7 @@ use jelly_net::{
 };
 use jelly_prices::Prices;
 use jelly_tokens::TokenIndex;
-use jelly_vault::MasterKeyStore;
+use jelly_vault::{MasterKeyStore, replace_file};
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::spawn_blocking;
@@ -27,6 +27,8 @@ use tokio_util::task::TaskTracker;
 use crate::error::IpcError;
 
 const TARGET: &str = "jelly::app::services";
+
+const PRICES_FILE: &str = "prices.json";
 
 #[derive(Debug)]
 pub struct ShellDeps {
@@ -44,6 +46,7 @@ pub struct Services {
     /// after a newer one.
     endpoint_reload: AsyncMutex<()>,
     prices: Prices,
+    prices_path: PathBuf,
     token_index: TokenIndex,
     rebuilt: Option<DatabaseRebuilt>,
     tasks: TaskTracker,
@@ -64,6 +67,7 @@ impl Services {
     /// can the factory take the network.
     pub async fn start(config: EngineConfig, deps: ShellDeps) -> Result<Arc<Self>, StartFailure> {
         let ShellDeps { data_dir, clock, keystore } = deps;
+        let prices_path = data_dir.join(PRICES_FILE);
         let adapters = Arc::new(AdapterFactory::new());
         let checked = Arc::clone(&keystore);
         // A platform credential store can block.
@@ -135,10 +139,17 @@ impl Services {
             }
         };
 
+        let saved_prices = if is_price_feed_enabled {
+            let path = prices_path.clone();
+            spawn_blocking(move || fs::read(path).ok()).await.ok().flatten()
+        } else {
+            None
+        };
         let (unlock_sender, unlocked) = watch::channel(false);
         let (prices, price_loops) = Prices::new(
             fiat_currency,
             is_price_feed_enabled,
+            saved_prices.as_deref(),
             engine.shown_tokens(),
             unlocked,
             Arc::<Network>::clone(&network),
@@ -153,6 +164,7 @@ impl Services {
             proxy_write: AsyncMutex::new(()),
             endpoint_reload: AsyncMutex::new(()),
             prices,
+            prices_path,
             token_index,
             rebuilt,
             tasks: TaskTracker::new(),
@@ -197,6 +209,13 @@ impl Services {
 
     pub(crate) const fn token_index(&self) -> &TokenIndex {
         &self.token_index
+    }
+
+    pub(crate) fn network_returned(&self) {
+        if let Some(engine) = self.engine.lock().as_ref() {
+            engine.network_returned();
+        }
+        self.prices.network_returned();
     }
 
     pub(crate) async fn set_price_feed_enabled(&self, is_enabled: bool) -> Result<(), IpcError> {
@@ -346,6 +365,15 @@ impl Services {
         if let Err(error) = engine.shutdown().await {
             tracing::warn!(target: TARGET, %error, "shutdown didn't complete");
         }
+
+        // Last, since Windows can end the process a few seconds into a sign-out.
+        if let Some(bytes) = self.prices.saved() {
+            let path = self.prices_path.clone();
+            let written = spawn_blocking(move || replace_file(&path, &bytes)).await;
+            if let Err(error) = written.map_err(io::Error::from).flatten() {
+                tracing::warn!(target: TARGET, %error, "the prices weren't saved");
+            }
+        }
     }
 }
 
@@ -415,14 +443,14 @@ fn unreadable_registry(error: NetError) -> IpcError {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::time::Duration;
 
-    use jelly_core::EndpointHealth;
+    use jelly_core::{EndpointHealth, SystemClock};
     use jelly_net::UrlRejection;
+    use serde_json::json;
 
     use super::*;
-    use crate::fixtures::started;
+    use crate::fixtures::{started, started_with};
 
     #[test]
     fn a_rejected_url_is_invalid_input_and_a_broken_list_is_internal() {
@@ -510,5 +538,44 @@ mod tests {
             "the user deleted this endpoint, so its URL and the key in it should be gone, yet the \
              wallet database still holds {stored:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn saved_prices_are_served_before_an_unlock_and_written_back_at_shutdown() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(PRICES_FILE);
+        let now_unix_secs = SystemClock.now_secs().unwrap();
+        let yesterday_unix_secs = (now_unix_secs / 86_400 - 1) * 86_400;
+        let saved = json!({
+            "version": 1,
+            "quotes": {
+                "btc": { "value": "100000000000000", "as_of_unix_secs": now_unix_secs - 60 },
+            },
+            "rates": {},
+            "closes": { "XXBTZUSD": [[yesterday_unix_secs, "90000000000000"]] },
+        });
+        fs::write(&path, saved.to_string()).unwrap();
+
+        let services = started_with(directory.path(), r#"{"isPriceFeedEnabled":true}"#).await;
+        let snapshot = serde_json::to_value(services.prices().snapshot()).unwrap();
+        assert_eq!(snapshot["prices"][0]["price"], "100000000000000");
+        assert_eq!(snapshot["prices"][0]["asOfUnixSecs"], now_unix_secs - 60);
+        let history = serde_json::to_value(services.prices().history()).unwrap();
+        assert_eq!(history["prices"][0]["prices"][0]["price"], "90000000000000");
+
+        fs::remove_file(&path).unwrap();
+        services.shutdown().await;
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, saved);
+    }
+
+    #[tokio::test]
+    async fn a_price_feed_that_is_off_or_holds_nothing_writes_no_file() {
+        for settings in [r#"{"isPriceFeedEnabled":false}"#, r#"{"isPriceFeedEnabled":true}"#] {
+            let directory = tempfile::tempdir().unwrap();
+            let services = started_with(directory.path(), settings).await;
+            services.shutdown().await;
+            assert!(!directory.path().join(PRICES_FILE).exists(), "{settings}");
+        }
     }
 }

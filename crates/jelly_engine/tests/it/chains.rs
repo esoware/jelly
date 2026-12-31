@@ -226,6 +226,18 @@ async fn a_new_wallet_starts_monero_near_the_tip_and_an_imported_one_does_not() 
 }
 
 #[tokio::test]
+async fn a_new_wallet_is_built_with_its_creation_time_and_the_height_from_it() {
+    let harness = harness().await;
+    let created = harness.seed_wallet("new").await;
+    let request = harness.builder.last_request();
+    let created_at_unix_secs = request.wallet_created_at_unix_secs;
+    assert_eq!(created_at_unix_secs, created.wallet.created_at_unix_secs);
+    let monero = jelly_chains::chains().entry(ChainId::Monero);
+    let range = monero.height_range_at(created_at_unix_secs).unwrap();
+    assert_eq!(request.restore_heights.get(&ChainId::Monero), Some(range.start()));
+}
+
+#[tokio::test]
 async fn bug_a_restore_height_no_block_has_reached_is_refused() {
     let harness = harness().await;
     harness.builder.install(&[ChainId::Monero]);

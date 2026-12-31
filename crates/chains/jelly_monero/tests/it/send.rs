@@ -12,6 +12,8 @@ use jelly_monero::{
 };
 use monero_address::{MoneroAddress, Network, SubaddressIndex};
 use monero_interface::{FeeRate, ScannableBlock};
+use tokio::join;
+use tokio::task::yield_now;
 
 use crate::common::{
     ChainBuilder, FakeNode, Harness, PRIMARY_ID, account, base_chain, config, fixture_adapter,
@@ -147,6 +149,7 @@ async fn one_output_distribution_serves_every_build_inside_its_window() {
     let harness = Harness::new().await;
     let before = harness.node.distribution_calls();
     harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    harness.sync().await;
     harness.adapter.build_tx(&harness.request(Some(1_100))).await.unwrap();
     assert_eq!(
         harness.node.distribution_calls() - before,
@@ -155,8 +158,45 @@ async fn one_output_distribution_serves_every_build_inside_its_window() {
     );
 
     harness.clock.advance(Duration::from_secs(601));
+    harness.sync().await;
     harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     assert_eq!(harness.node.distribution_calls() - before, 2);
+}
+
+#[tokio::test]
+async fn a_distribution_read_ahead_serves_the_builds_inside_its_window() {
+    let harness = Harness::new().await;
+    let (payment, sweep) = (harness.request(Some(1_000)), harness.request(None));
+    for request in [&payment, &sweep, &payment] {
+        harness.adapter.read_ahead(request).await;
+    }
+    harness.adapter.build_tx(&payment).await.unwrap();
+    assert_eq!(harness.node.distribution_calls(), 1);
+}
+
+#[tokio::test]
+async fn nothing_is_read_ahead_for_a_payment_the_wallet_cannot_make() {
+    let harness = Harness::new().await;
+    harness.adapter.read_ahead(&harness.request(Some(20_001))).await;
+    assert_eq!(harness.node.distribution_calls(), 0, "it holds two outputs of 10_000 each");
+
+    harness.send(None).await;
+    harness.clock.advance(Duration::from_secs(601));
+    for amount in [Some(1), None] {
+        harness.adapter.read_ahead(&harness.request(amount)).await;
+    }
+    assert_eq!(harness.node.distribution_calls(), 1, "every coin is in flight");
+}
+
+#[tokio::test]
+async fn a_build_joins_the_download_of_a_read_ahead() {
+    let harness = Harness::new().await;
+    harness.node.hook_distributions(|| Box::pin(yield_now()));
+    let request = harness.request(Some(1_000));
+    let ((), built) =
+        join!(harness.adapter.read_ahead(&request), harness.adapter.build_tx(&request));
+    built.unwrap();
+    assert_eq!(harness.node.distribution_calls(), 1);
 }
 
 #[tokio::test]

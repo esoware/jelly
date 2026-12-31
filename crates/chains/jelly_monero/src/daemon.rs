@@ -714,13 +714,13 @@ fn output_counts(answer: &[u8], height: u64) -> Option<Vec<u64>> {
             }
         }
         let mut compressed: &[u8] = compressed?;
-        let mut cumulative = Vec::with_capacity(compressed.len());
+        let blocks = usize::try_from(height.checked_sub(start_height?)?.checked_add(1)?).ok()?;
+        let mut cumulative = Vec::with_capacity(blocks.min(compressed.len()));
         while !compressed.is_empty() {
             total = total.checked_add(<u64 as VarInt>::read(&mut compressed).ok()?)?;
             cumulative.push(total);
         }
-        let blocks = height.checked_sub(start_height?)?.checked_add(1)?;
-        return (cumulative.len() as u64 == blocks).then_some(cumulative);
+        return (cumulative.len() == blocks).then_some(cumulative);
     }
     None
 }

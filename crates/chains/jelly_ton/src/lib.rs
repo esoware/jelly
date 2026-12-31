@@ -20,6 +20,7 @@ mod method;
 mod node;
 mod payload;
 mod preview;
+mod recent;
 mod seed;
 mod send;
 mod sign;

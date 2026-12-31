@@ -117,6 +117,8 @@ export const commands = {
 	 * it woke.
 	 */
 	syncNow: (chain: ChainId | null, options?: InvokeOptions) => __TAURI_INVOKE<ChainId[]>("sync_now", { chain }, options),
+	/** Wakes only the sync and price loops that wait out a failure. */
+	networkReturned: (options?: InvokeOptions) => __TAURI_INVOKE<null>("network_returned", undefined, options),
 	listEnabledChains: (options?: InvokeOptions) => __TAURI_INVOKE<ChainId[]>("list_enabled_chains", undefined, options),
 	/**
 	 * The chains whose history isn't all read yet, with the blocks a scan has left where they are
@@ -621,7 +623,7 @@ export type PriceHistory = {
 	rates: RateHistory[],
 };
 
-export type PriceHistoryChanged = PriceHistory;
+export type PriceHistoryChanged = null;
 
 export type PriceRecord = {
 	asset: AssetId,

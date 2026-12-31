@@ -472,6 +472,16 @@ impl ScanState {
         }
     }
 
+    /// Skips blocks only while none was read, since they may spend an output already found.
+    pub(crate) fn start_at(&mut self, height: u64) {
+        let is_unread = self.next_height == self.restore_height
+            && self.outputs.is_empty()
+            && self.recent_blocks.is_empty();
+        if is_unread && height > self.restore_height {
+            self.set_restore_height(height);
+        }
+    }
+
     pub(crate) fn fork_in(&self, links: &[BlockLink]) -> Option<u64> {
         for link in links {
             if let Some(known) = self.hash_at(link.height) {
@@ -1104,8 +1114,9 @@ mod tests {
             let blobs = Blobs::new(Arc::new(MemoryCursorStore::new()));
             let state = Mutex::new(state);
             blobs.write_scan(&state).await.expect("it is stored");
-            let restored =
-                blobs.restore_scan(PUBLIC_SPEND, 100, Lookahead::new(4, 4)).await.expect("a scan");
+            let lookahead = Lookahead::new(4, 4);
+            let restored = blobs.restore_scan(PUBLIC_SPEND, 100, None, lookahead).await;
+            let restored = restored.expect("a scan").state;
             assert_eq!(restored.outputs().len(), 2);
             for state in [&state.into_inner(), &restored] {
                 let balance = state.account_balance(0, 1_000, 0);

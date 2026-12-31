@@ -515,6 +515,7 @@ pub fn build_request(chains: &[ChainId]) -> BuildRequest {
         proxy: None,
         api_keys: BTreeMap::new(),
         restore_heights: BTreeMap::new(),
+        wallet_created_at_unix_secs: 0,
         account_keys: BTreeMap::new(),
         tokens: Vec::new(),
     }

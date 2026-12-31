@@ -121,11 +121,24 @@ export function usePriceChartPrefetch(
     }
 }
 
+let historyLoadCount = 0
+
+export async function loadPriceHistory(): Promise<void> {
+    historyLoadCount += 1
+    const load = historyLoadCount
+    try {
+        const history = await ipc.listPriceHistory()
+        if (load === historyLoadCount) {
+            setPriceHistory(history)
+        }
+    } catch {}
+}
+
 export async function loadPrices(): Promise<void> {
     try {
         await Promise.all([
             ipc.listPrices().then(setPrices),
-            hasPriceHistory() ? null : ipc.listPriceHistory().then(setPriceHistory),
+            hasPriceHistory() ? null : loadPriceHistory(),
         ])
     } catch {}
 }
