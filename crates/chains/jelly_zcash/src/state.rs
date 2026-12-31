@@ -35,8 +35,8 @@ struct Sends {
 impl BookedPayment for Payment {
     const SLOT: ReservationSlot = ReservationSlot::ZcashSends;
 
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let pending = sent.iter().map(|(payment, signed)| StoredSend {
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let pending = sent.iter().map(|&(payment, signed)| StoredSend {
             payment: payment.clone(),
             txid: signed.txid.value().to_owned(),
             raw_hex: hex::encode(signed.raw.as_bytes()),

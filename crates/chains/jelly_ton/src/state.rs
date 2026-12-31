@@ -40,8 +40,8 @@ impl BookedPayment for Payment {
     const SLOT: ReservationSlot = ReservationSlot::TonSends;
 
     /// An address has one payment on its way at a time.
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let pending = sent.first().map(|(payment, signed)| StoredSend {
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let pending = sent.first().map(|&(payment, signed)| StoredSend {
             payment: payment.clone(),
             hash: signed.txid.value().to_owned(),
             boc: STANDARD.encode(signed.raw.as_bytes()),

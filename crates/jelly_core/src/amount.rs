@@ -139,14 +139,13 @@ impl FeeRate {
 
 fn decimal_text(units: u128, scale: usize) -> String {
     let width = scale + 1;
-    let digits = format!("{units:0>width$}");
-    let (integer_part, fraction_part) = digits.split_at(digits.len() - scale);
-    let fraction_part = fraction_part.trim_end_matches('0');
-    if fraction_part.is_empty() {
-        integer_part.to_owned()
-    } else {
-        format!("{integer_part}.{fraction_part}")
+    let mut text = format!("{units:0>width$}");
+    let point = text.len() - scale;
+    text.truncate(point.max(text.trim_end_matches('0').len()));
+    if text.len() > point {
+        text.insert(point, '.');
     }
+    text
 }
 
 fn scaled_units(text: &str, scale: usize) -> Result<u128, DecimalError> {
@@ -171,9 +170,10 @@ fn scaled_units(text: &str, scale: usize) -> Result<u128, DecimalError> {
     if fraction_part.len() > scale {
         return Err(DecimalError::TooPrecise { max: scale, got: fraction_part.len() });
     }
-    let mut digits = String::with_capacity(integer_part.len() + scale);
-    digits.push_str(integer_part);
-    digits.push_str(fraction_part);
-    digits.extend(repeat_n('0', scale - fraction_part.len()));
-    digits.parse::<u128>().map_err(|_| DecimalError::Overflow)
+    let padding = repeat_n(b'0', scale - fraction_part.len());
+    let digits = integer_part.bytes().chain(fraction_part.bytes()).chain(padding);
+    digits
+        .map(|digit| u128::from(digit - b'0'))
+        .try_fold(0u128, |units, digit| units.checked_mul(10)?.checked_add(digit))
+        .ok_or(DecimalError::Overflow)
 }

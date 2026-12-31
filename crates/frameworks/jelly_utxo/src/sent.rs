@@ -62,8 +62,8 @@ impl SentTx {
 impl BookedPayment for SentTx {
     const SLOT: ReservationSlot = ReservationSlot::UtxoSends;
 
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let stored = sent.iter().flat_map(|(payment, _)| {
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let stored = sent.iter().flat_map(|&(payment, _)| {
             let Self { chain, tx, prevouts } = payment;
             serialize(&(chain.as_str().to_owned(), tx, prevouts))
         });
@@ -102,7 +102,8 @@ mod tests {
             (payment.clone(), payment.signed())
         };
         let both = [sent(0x52), sent(0x51)];
-        let stored = SentTx::encode(&both).with_bytes(<[u8]>::to_vec);
+        let borrowed = both.each_ref().map(|(payment, signed)| (payment, signed));
+        let stored = SentTx::encode(&borrowed).with_bytes(<[u8]>::to_vec);
         assert_eq!(SentTx::decode(7, &stored).unwrap(), both);
         SentTx::decode(7, &stored[..stored.len() - 1]).unwrap_err();
 

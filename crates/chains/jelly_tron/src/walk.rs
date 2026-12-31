@@ -348,9 +348,7 @@ impl AddressWalk<'_> {
                 self.explained.add(stream, &record);
             }
             // The follow-up says so once a second endpoint does.
-            if record.outcome == TxOutcome::Failed
-                && self.inputs.states.sends.find(&record.txid).is_some()
-            {
+            if record.outcome == TxOutcome::Failed && self.inputs.states.sends.has(&record.txid) {
                 continue;
             }
             self.events.emit(WalletEvent::TxDetected(record)).await;

@@ -553,7 +553,7 @@ async fn emit_records<'a>(
             // The follow-up says so once a second endpoint does.
             Ok(Served::Transaction(transaction))
                 if transaction.meta.as_ref().is_some_and(|metadata| metadata.err.is_some())
-                    && inputs.states.sends.find(&TxId::new(CHAIN, signature)).is_some() => {}
+                    && inputs.states.sends.has(&TxId::new(CHAIN, signature)) => {}
             Ok(Served::Transaction(transaction)) => {
                 let moved = emit(inputs, watched, signature, &transaction, tip, events).await;
                 emitted.moved.extend(moved);

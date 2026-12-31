@@ -16,7 +16,7 @@ pub trait BookedPayment: Clone + PartialEq + fmt::Debug + Send + Sync + 'static 
     const SLOT: ReservationSlot;
 
     /// All that is sent from one address, oldest first.
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes;
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes;
 
     /// An error says what is wrong with the payload.
     fn decode(address_id: i64, payload: &[u8]) -> Result<Vec<(Self, SignedTx)>, String>;
@@ -157,6 +157,14 @@ impl<P: BookedPayment> SendBook<P> {
         self.held(|entry| entry.is(txid)).pop()
     }
 
+    pub fn has(&self, txid: &TxId) -> bool {
+        self.entries.lock().iter().any(|entry| entry.is(txid))
+    }
+
+    pub fn has_any_at(&self, address_id: i64) -> bool {
+        self.entries.lock().iter().any(|entry| entry.is_at(address_id))
+    }
+
     /// For a chain that takes one payment of an address at a time. False if one is sent. An unsent
     /// one gives way.
     pub fn hold_alone(&self, address_id: i64, payment: P) -> bool {
@@ -285,8 +293,13 @@ impl<P: BookedPayment> SendBook<P> {
     ) -> Result<bool, CoreError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
-        let sent = self.entries.lock().iter().find(|e| e.held.is_sent() && e.is(txid)).cloned();
-        let Some(Entry { address_ids, .. }) = sent else { return Ok(false) };
+        let address_ids = self
+            .entries
+            .lock()
+            .iter()
+            .find(|entry| entry.held.is_sent() && entry.is(txid))
+            .map(|entry| entry.address_ids.clone());
+        let Some(address_ids) = address_ids else { return Ok(false) };
         self.store(&address_ids, change).await?;
         Ok(true)
     }
@@ -301,9 +314,8 @@ impl<P: BookedPayment> SendBook<P> {
         change(&mut changed);
         let row = |&address_id: &i64| {
             let sent = changed.iter().filter(|e| e.is_at(address_id) && e.held.is_sent());
-            let sent: Vec<(P, SignedTx)> = sent
-                .filter_map(|e| Some((e.held.payment.clone(), e.held.signed()?.clone())))
-                .collect();
+            let sent: Vec<(&P, &SignedTx)> =
+                sent.filter_map(|e| Some((&e.held.payment, e.held.signed()?))).collect();
             let scope = CursorScope::Address(address_id);
             HeldReservation { scope, slot: P::SLOT, payload: P::encode(&sent) }
         };

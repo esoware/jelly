@@ -86,7 +86,7 @@ pub(crate) async fn resolve(
         .iter()
         .find(|entry| entry.address_id == source_id)
         .ok_or(TonError::Invalid(CHOOSE_SOURCE))?;
-    if !states.sends.at(source_id).is_empty() {
+    if states.sends.has_any_at(source_id) {
         return Err(TonError::Busy);
     }
     let destination = TonDestination::parse(&request.to)

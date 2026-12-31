@@ -140,8 +140,8 @@ struct SendsWire {
 impl BookedPayment for Tracked {
     const SLOT: ReservationSlot = ReservationSlot::SolanaSends;
 
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let pending = sent.iter().map(|(payment, _)| payment.clone()).collect();
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let pending = sent.iter().map(|&(payment, _)| payment.clone()).collect();
         let wire = SendsWire { version: SENDS_VERSION, pending };
         CursorBytes::new(serde_json::to_vec(&wire).expect("sends in flight are plain json"))
     }

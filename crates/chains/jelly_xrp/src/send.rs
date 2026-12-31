@@ -83,7 +83,7 @@ pub(crate) async fn resolve(
         return Err(XrpError::Invalid("Choose a different XRP recipient address."));
     }
     // Before the ledger is read, so a payment that ends meanwhile can't hand out its sequence again.
-    if !states.sends.at(source_id).is_empty() {
+    if states.sends.has_any_at(source_id) {
         return Err(XrpError::Busy);
     }
     let ledger = client.newest_ledger(clock).await?;

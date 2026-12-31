@@ -60,8 +60,8 @@ struct SendsWire<P> {
 impl BookedPayment for Tracked {
     const SLOT: ReservationSlot = ReservationSlot::TronSends;
 
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let pending = sent.iter().map(|(payment, _)| payment).collect();
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let pending = sent.iter().map(|&(payment, _)| payment).collect();
         let bytes = serde_json::to_vec(&SendsWire { version: SENDS_VERSION, pending })
             .expect("the sends in flight always serialize");
         CursorBytes::new(bytes)

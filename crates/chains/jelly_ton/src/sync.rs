@@ -37,7 +37,7 @@ pub(crate) async fn run(
     let mut order: Vec<&Watched> = watched.iter().collect();
     order.sort_by_cached_key(|entry| {
         let turn = states.turns.lock().get(&entry.address_id).copied().unwrap_or(0);
-        (states.sends.at(entry.address_id).is_empty(), turn)
+        (!states.sends.has_any_at(entry.address_id), turn)
     });
     let mut stored = states.stored_cursors(watched.iter().map(|entry| entry.address_id)).await?;
     let mut tip = None;
@@ -64,7 +64,7 @@ pub(crate) async fn run(
                 failure.get_or_insert(error);
                 // Another address can only take as long again, so the next pass begins with those. One
                 // with a payment on its way goes first in every pass, so it ends none.
-                if is_down && states.sends.at(entry.address_id).is_empty() {
+                if is_down && !states.sends.has_any_at(entry.address_id) {
                     states.next_turn(entry.address_id);
                     break;
                 }

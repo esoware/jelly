@@ -12,7 +12,7 @@ struct Payment(String);
 impl BookedPayment for Payment {
     const SLOT: ReservationSlot = ReservationSlot::TronSends;
 
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
         let names: Vec<&str> = sent.iter().map(|(payment, _)| payment.0.as_str()).collect();
         CursorBytes::new(names.join(",").into_bytes())
     }
