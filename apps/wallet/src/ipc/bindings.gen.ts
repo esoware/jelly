@@ -196,8 +196,8 @@ export const events = {
 	staleChainsChanged: makeEvent<StaleChainsChanged, StaleChainsChanged>("stale-chains-changed"),
 	startupChanged: makeEvent<StartupChanged, StartupChanged>("startup-changed"),
 	txConfirmed: makeEvent<TxConfirmed, TxConfirmed>("tx-confirmed"),
-	txDetected: makeEvent<TxDetected, TxDetected>("tx-detected"),
 	txUpdated: makeEvent<TxUpdated, TxUpdated>("tx-updated"),
+	txsDetected: makeEvent<TxsDetected, TxsDetected>("txs-detected"),
 };
 
 /** Built-in Tauri events */
@@ -427,6 +427,13 @@ export type DatabaseRebuilt = {
 
 /**  Unvalidated text such as `m/84'/0'/0'/0/0`. Parse with `jelly_keypair::parse_path` before use. */
 export type DerivationPath = string;
+
+export type DetectedTx = {
+	txid: TxId,
+	asset: AssetId,
+	timestampUnixSecs: number | null,
+	confirmations: number,
+};
 
 export type EndpointAttempt = {
 	endpoint: string,
@@ -754,14 +761,6 @@ export type TxDetail = {
 	value: string,
 };
 
-/**  The history already holds every row of its sync batch. */
-export type TxDetected = {
-	txid: TxId,
-	asset: AssetId,
-	timestampUnixSecs: number | null,
-	confirmations: number,
-};
-
 export type TxDetection = "full" | "balance_delta";
 
 export type TxDirection = "incoming" | "outgoing" | "self";
@@ -915,6 +914,9 @@ export type TxWarningKind =
 "lost_funds" | 
 /**  There is no comment or tag, which an exchange may need to credit the payment. */
 "missing_memo" | "dust_output" | "high_fee" | "dropped_change" | "ambiguous_address" | "account_activation" | "account_deletion" | "rent_exemption" | "replacement" | "child_pays" | "estimated" | "repeated_payment";
+
+/**  The history already holds every row of its sync batch. */
+export type TxsDetected = DetectedTx[];
 
 export type WalletColor = string;
 

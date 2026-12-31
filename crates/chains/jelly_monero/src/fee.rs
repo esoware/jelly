@@ -238,24 +238,22 @@ pub(crate) fn quote(
     target_piconero: Option<u64>,
 ) -> FeeQuote {
     let input_count = |rate: FeeRate| {
-        inputs_for(amounts_piconero.iter().copied(), target_piconero, rate)
-            .clamp(1, config.max_inputs)
+        inputs_for(amounts_piconero.iter().copied(), target_piconero, rate).min(config.max_inputs)
     };
-    let fee_at = |rate: FeeRate| estimate_fee(rate, input_count(rate));
-    let fee = fee_at(rate);
+    let inputs = input_count(rate);
+    let fee = estimate_fee(rate, inputs);
     let max_amount = if target_piconero.is_none() {
         let held_piconero =
-            amounts_piconero.iter().take(input_count(rate)).map(|&amount| u128::from(amount)).sum();
+            amounts_piconero.iter().take(inputs).map(|&amount| u128::from(amount)).sum();
         Amount::from_base_units(held_piconero).checked_sub(fee)
     } else {
         None
     };
     let levels = FeeLevel::ALL
         .into_iter()
-        .map(|level| LevelFee {
-            level,
-            fee: fee_at(ladder.rate(ladder.priority(level))),
-            target_blocks: None,
+        .map(|level| {
+            let rate = ladder.rate(ladder.priority(level));
+            LevelFee { level, fee: estimate_fee(rate, input_count(rate)), target_blocks: None }
         })
         .collect();
     let custom = FeeSelection::Rate { rate: rate.per_weight().to_string() };

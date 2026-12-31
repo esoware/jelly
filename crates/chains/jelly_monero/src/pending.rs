@@ -2,6 +2,7 @@ use std::fmt;
 
 use jelly_core::{Amount, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent};
 use jelly_net::NetError;
+use monero_wallet::transaction::{Pruned, Transaction};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::broadcast::BroadcastReply;
@@ -30,6 +31,8 @@ pub(crate) struct InFlight {
     pub key_images: Vec<[u8; 32]>,
     pub raw: Vec<u8>,
     pub sent_at_height: u64,
+    /// From the preview. A Monero transaction hides its amounts, so a send that never
+    /// lands is reported with this.
     pub amount_piconero: u64,
     pub recipient: String,
     pub subaddress: Subaddress,
@@ -75,8 +78,8 @@ impl InFlight {
 
     /// The payment and its fee.
     pub(crate) fn cost_piconero(&self) -> u64 {
-        let fee =
-            parse_signed(&self.raw).map_or(0, |transaction| pruned_fee_of(&transaction.into()));
+        let fee = Transaction::<Pruned>::read(&mut self.raw.as_slice())
+            .map_or(0, |transaction| pruned_fee_of(&transaction));
         self.amount_piconero.saturating_add(fee)
     }
 

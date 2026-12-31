@@ -1,7 +1,10 @@
 use jelly_core::{KeyError, ScriptKind};
 use tonlib_core::types::TonAddress;
 use tonlib_core::wallet::{
-    mnemonic::KeyPair, ton_wallet::TonWallet, wallet_version::WalletVersion,
+    mnemonic::KeyPair,
+    ton_wallet::TonWallet,
+    versioned::{DEFAULT_WALLET_ID, DEFAULT_WALLET_ID_V5R1},
+    wallet_version::WalletVersion,
 };
 
 use crate::address::non_bounceable;
@@ -40,6 +43,13 @@ impl Version {
         }
     }
 
+    pub(crate) const fn wallet_id(self) -> i32 {
+        match self {
+            Self::V5r1 => DEFAULT_WALLET_ID_V5R1,
+            Self::V4r2 | Self::V3r2 => DEFAULT_WALLET_ID,
+        }
+    }
+
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::V5r1 => "V5R1",
@@ -52,9 +62,11 @@ impl Version {
 /// Holds no secret key, so it must never sign. Signing goes through
 /// [`jelly_keypair::Ed25519Key::sign`].
 pub(crate) fn ton_wallet(pubkey: &[u8; 32], version: Version) -> TonWallet {
-    TonWallet::new(
+    TonWallet::new_with_params(
         version.wallet_version(),
         KeyPair { public_key: pubkey.to_vec(), secret_key: Vec::new() },
+        0,
+        version.wallet_id(),
     )
     .expect("a 32-byte key builds the state init of every version")
 }

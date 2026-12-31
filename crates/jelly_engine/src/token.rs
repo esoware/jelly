@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::iter;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -217,15 +217,21 @@ fn token_label(name: &str, symbol: &str, logo: Option<TokenLogo>) -> Result<Toke
     Ok(TokenLabel { name, symbol, logo })
 }
 
+static SHIPPED_SKELETONS: LazyLock<Vec<(String, Coin)>> = LazyLock::new(|| {
+    let labels = Coin::ALL
+        .into_iter()
+        .flat_map(|coin| [coin.symbol(), coin.display_name()].map(|label| (skeleton(label), coin)));
+    labels.collect()
+});
+
 /// A leading `$` can be drawn for an `S` or only mark a ticker, so each is read both ways.
 fn twin(label: &str) -> Option<Coin> {
     let label = skeleton(label);
     iter::successors(Some(label.as_str()), |label| label.strip_prefix('$'))
         .map(|label| label.replace('$', "s"))
         .find_map(|label| {
-            Coin::ALL.into_iter().find(|coin| {
-                skeleton(coin.symbol()) == label || skeleton(coin.display_name()) == label
-            })
+            let shipped = SHIPPED_SKELETONS.iter().find(|(shipped, _)| *shipped == label);
+            shipped.map(|&(_, coin)| coin)
         })
 }
 

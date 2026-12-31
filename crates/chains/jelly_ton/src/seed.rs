@@ -79,15 +79,13 @@ pub(crate) fn decode_ton_seed(
             entropy
         }
     };
-    let mut expanded = Zeroizing::new([0; 64]);
+    let mut seed = Zeroizing::new([0; 32]);
     pbkdf2::pbkdf2_hmac::<Sha512>(
         entropy.as_slice(),
         DEFAULT_SEED_SALT,
         DEFAULT_SEED_ROUNDS,
-        expanded.as_mut_slice(),
+        seed.as_mut_slice(),
     );
-    let mut seed = Zeroizing::new([0; 32]);
-    seed.copy_from_slice(&expanded[..32]);
     Ok(seed)
 }
 

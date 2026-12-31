@@ -41,17 +41,26 @@ pub(crate) async fn verify_rows(
     session: &Arc<Session>,
     rows: Vec<AddressRow>,
 ) -> Result<Vec<AddressRow>, CoreError> {
-    if rows.is_empty() {
+    let unproven: Vec<AddressRow> = {
+        let proven_rows = session.proven_rows.read();
+        rows.iter().filter(|row| proven_rows.get(&row.id) != Some(row)).cloned().collect()
+    };
+    if unproven.is_empty() {
         return Ok(rows);
     }
     session
         .derive(move |session| {
-            for row in &rows {
-                verify_row(session, row)?;
+            for row in unproven {
+                verify_row(session, &row)?;
+                // The vault can lose a standalone key while the wallet is open.
+                if !matches!(row.source, KeySource::Imported { .. }) {
+                    session.proven_rows.write().insert(row.id, row);
+                }
             }
-            Ok::<_, CoreError>(rows)
+            Ok::<_, CoreError>(())
         })
-        .await
+        .await?;
+    Ok(rows)
 }
 
 pub(crate) fn resolve_key(session: &Session, row: &AddressRow) -> Result<KeyMaterial, CoreError> {
@@ -74,4 +83,51 @@ pub(crate) fn resolve_key(session: &Session, row: &AddressRow) -> Result<KeyMate
 fn imported_key(session: &Session, vault_entry: &str) -> Result<KeyMaterial, CoreError> {
     let entry = EntryId::parse(vault_entry)?;
     session.vault_read(|vault| vault.key_material(entry))
+}
+
+#[cfg(test)]
+mod tests {
+    use jelly_core::{ChainId, DerivationPath};
+
+    use super::*;
+    use crate::fixtures::{harness, seed_wallet};
+
+    #[tokio::test]
+    async fn a_proven_row_that_reads_differently_is_checked_again() {
+        let harness = harness().await;
+        let engine = &harness.engine;
+        let wallet = seed_wallet(engine, "proven").await;
+        engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
+        let session = engine.inner.session.current().unwrap();
+        let rows = engine.inner.store.list_addresses(wallet.id, None).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(verify_rows(&session, rows.clone()).await.unwrap(), rows);
+        }
+
+        let address = String::from("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+        let source = KeySource::Derived { path: DerivationPath::new("m/84'/0'/0'/0/1") };
+        for tampered in [
+            AddressRow { address, ..rows[0].clone() },
+            AddressRow { source, ..rows[0].clone() },
+            AddressRow { chain: ChainId::Litecoin, ..rows[0].clone() },
+        ] {
+            let refused = verify_rows(&session, vec![tampered]).await;
+            assert!(matches!(refused, Err(CoreError::AddressMismatch { .. })), "{refused:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_standalone_key_that_left_the_vault_fails_the_next_listing() {
+        let harness = harness().await;
+        let engine = &harness.engine;
+        seed_wallet(engine, "keys").await;
+        let added = engine.create_imported_address(ChainId::Ethereum, None, None).await.unwrap();
+        engine.list_addresses(None).await.unwrap();
+
+        let KeySource::Imported { vault_entry } = added.source else { panic!("{added:?}") };
+        let entry = EntryId::parse(&vault_entry).unwrap();
+        let session = engine.inner.session.current().unwrap();
+        session.vault_write(move |vault| vault.remove(entry)).await.unwrap();
+        engine.list_addresses(None).await.unwrap_err();
+    }
 }

@@ -1,4 +1,5 @@
 import { Tooltip as BaseTooltip } from "@base-ui/react/tooltip"
+import { useRender } from "@base-ui/react/use-render"
 import type { ComponentProps, ReactElement, ReactNode } from "react"
 
 import { frost } from "@/ui/frost.ts"
@@ -47,10 +48,14 @@ interface TooltipTextProps {
 
 export function TooltipText({ content, side, render, children }: TooltipTextProps) {
     const isEmpty = content === null || content === undefined
+    const bareTrigger = useRender({ render, props: { children }, enabled: isEmpty })
+    if (isEmpty) {
+        return bareTrigger
+    }
     return (
-        <BaseTooltip.Root disabled={isEmpty}>
+        <BaseTooltip.Root>
             <BaseTooltip.Trigger render={render}>{children}</BaseTooltip.Trigger>
-            {isEmpty ? null : <TooltipPopup side={side}>{content}</TooltipPopup>}
+            <TooltipPopup side={side}>{content}</TooltipPopup>
         </BaseTooltip.Root>
     )
 }

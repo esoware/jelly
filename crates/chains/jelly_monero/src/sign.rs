@@ -2,26 +2,12 @@ use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, UnsignedTx};
 use monero_wallet::send::SendError;
 use monero_wallet::transaction::{Input, PotentiallyPruned, Transaction};
 use rand_core_06::OsRng;
-use zeroize::Zeroizing;
 
 use crate::account::MoneroAccount;
 use crate::error::MoneroError;
 use crate::params::{CHAIN, check_chain};
 use crate::payload::UnsignedPayload;
-use crate::subaddress::Subaddress;
-
-pub(crate) struct Signed {
-    pub tx: SignedTx,
-    pub txid: [u8; 32],
-    pub endpoint: String,
-    pub key_images: Vec<[u8; 32]>,
-    pub build_height: u64,
-    /// From the preview. A Monero transaction hides its amounts, so a send that never
-    /// lands is reported with this.
-    pub amount_piconero: u64,
-    pub recipient: String,
-    pub subaddress: Subaddress,
-}
+use crate::pending::InFlight;
 
 pub(crate) fn sign(
     account: &MoneroAccount,
@@ -29,7 +15,7 @@ pub(crate) fn sign(
     key: &KeyMaterial,
     tip: u64,
     max_age_blocks: u64,
-) -> Result<Signed, MoneroError> {
+) -> Result<(SignedTx, InFlight), MoneroError> {
     check_chain(tx.chain())?;
     if key.kind() != KeyKind::MoneroSpend {
         return Err(MoneroError::WrongKeyKind { got: key.kind() });
@@ -45,15 +31,11 @@ pub(crate) fn sign(
         return Err(MoneroError::PayloadStale { age, maximum: max_age_blocks });
     }
 
-    let spend = key.with_bytes(|bytes| {
-        if bytes.len() != 32 {
-            return Err(MoneroError::WrongKeyLength { got: bytes.len() });
-        }
-        let mut spend = Zeroizing::new([0u8; 32]);
-        spend.copy_from_slice(bytes);
-        Ok(spend)
+    let scalar = key.with_bytes(|bytes| {
+        let spend = <&[u8; 32]>::try_from(bytes)
+            .map_err(|_| MoneroError::WrongKeyLength { got: bytes.len() })?;
+        account.signing_key(spend)
     })?;
-    let scalar = account.signing_key(&spend)?;
 
     let signed = signable.clone().sign(&mut OsRng, &scalar).map_err(|error| {
         // The key already matched this account, so a wrong-key failure here means
@@ -66,21 +48,21 @@ pub(crate) fn sign(
     })?;
 
     let txid = signed.hash();
-    let amount_piconero = u64::try_from(tx.preview.amount.base_units())
-        .expect("the preview's amount is the u64 the build sent");
-    Ok(Signed {
-        tx: SignedTx {
-            raw: RawTx::from_bytes(signed.serialize()),
-            txid: TxId::new(CHAIN, hex::encode(txid)),
-        },
+    let raw = signed.serialize();
+    let send = InFlight {
         txid,
-        endpoint: endpoint.clone(),
         key_images: key_images_of(&signed),
-        build_height,
-        amount_piconero,
+        raw: raw.clone(),
+        // The broadcast raises it to the height it goes out at.
+        sent_at_height: build_height,
+        amount_piconero: u64::try_from(tx.preview.amount.base_units())
+            .expect("the preview's amount is the u64 the build sent"),
         recipient: tx.preview.to.clone(),
         subaddress,
-    })
+        endpoint: endpoint.clone(),
+    };
+    let txid = TxId::new(CHAIN, hex::encode(txid));
+    Ok((SignedTx { raw: RawTx::from_bytes(raw), txid }, send))
 }
 
 pub(crate) fn key_images_of<P: PotentiallyPruned>(transaction: &Transaction<P>) -> Vec<[u8; 32]> {

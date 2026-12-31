@@ -10,14 +10,14 @@ use solana_pubkey::Pubkey;
 use tokio::time::timeout;
 
 use crate::broadcast::Attempt;
-use crate::client::{Holdings, READ_COMMITMENT, SolanaClient, Source, Tip};
+use crate::client::{Holdings, READ_COMMITMENT, SolanaClient, Source, Tip, TokenHolding};
 use crate::config::{CHAIN, NATIVE, SolanaConfig};
 use crate::cursor::{PageRequest, TIP_LAG_SLOTS, Walk};
 use crate::error::SolanaError;
 use crate::pending::{self, BLOCKHASH_BLOCKS, Tracked, Verdict};
 use crate::rpc::{SignatureRow, TransactionRow};
 use crate::state::{States, TokenAccountSeen};
-use crate::token::SolanaToken;
+use crate::token::{SolanaToken, TokenAccount};
 use crate::watched::Watched;
 use crate::{broadcast, record};
 
@@ -68,9 +68,9 @@ pub(crate) async fn run(
     inputs.states.set_block_height(tip.block_height);
 
     let start = inputs.states.balances_asked.load(Ordering::Relaxed) % watched.len().max(1);
-    let mut rotated = watched.to_vec();
-    rotated.rotate_left(start);
-    let watched = rotated.as_slice();
+    let (asked, unasked) = watched.split_at(start);
+    let watched: Vec<&Watched> = unasked.iter().chain(asked).collect();
+    let watched = watched.as_slice();
     let mut holdings = Vec::with_capacity(watched.len());
     // Its failure waits, since an endpoint that has had enough balance reads still answers others.
     let read = emit_balances(inputs, watched, tip, &mut holdings, events).await;
@@ -91,7 +91,7 @@ pub(crate) async fn run(
     Ok(progress(inputs, watched, tip))
 }
 
-fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSyncProgress {
+fn progress(inputs: &PassInputs<'_>, watched: &[&Watched], tip: Tip) -> ChainSyncProgress {
     let is_synced =
         watched.iter().all(|entry| inputs.states.is_complete(entry.address_id, inputs.tokens));
     ChainSyncProgress::at_tip(CHAIN, tip.slot, is_synced)
@@ -100,7 +100,7 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSync
 /// Reports each batch as it arrives, so one refused later doesn't cost the balances before it.
 async fn emit_balances(
     inputs: &PassInputs<'_>,
-    watched: &[Watched],
+    watched: &[&Watched],
     tip: Tip,
     holdings_by_owner: &mut Vec<Holdings>,
     events: &dyn EventSink,
@@ -119,12 +119,18 @@ async fn emit_balances(
             )));
             let others = inputs.states.other_accounts(entry.address_id, inputs.tokens);
             let others = inputs.client.accounts(&others, Some(least_slot)).await?;
+            // An account can change hands.
+            let others: Vec<TokenAccount> = others
+                .iter()
+                .flatten()
+                .filter_map(TokenAccount::read)
+                .filter(|held| held.owner == entry.owner)
+                .collect();
             for holding in &holdings.tokens {
                 let elsewhere: u128 = others
                     .iter()
-                    .flatten()
-                    .map(|account| holding.token.balance_elsewhere(&entry.owner, account))
-                    .map(u128::from)
+                    .filter(|held| held.is_of(holding.token))
+                    .map(|held| u128::from(held.amount))
                     .sum();
                 let balance = u128::from(holding.balance.unwrap_or(0)) + elsewhere;
                 let asset = holding.token.asset();
@@ -262,15 +268,7 @@ async fn settle(
 /// Skips preflight, because a node that has seen the transaction would refuse one that's
 /// doing fine.
 async fn resend(inputs: &PassInputs<'_>, entry: &Tracked) {
-    let Some(raw) = entry.raw_bytes() else {
-        tracing::warn!(
-            target: TARGET,
-            signature = %entry.signature,
-            "a tracked send's bytes are unreadable and cannot be resent"
-        );
-        return;
-    };
-    match broadcast::deliver(inputs.client, &raw, &entry.signature, Attempt::Rebroadcast).await {
+    match broadcast::deliver(inputs.client, entry, Attempt::Rebroadcast).await {
         Ok(_) => tracing::debug!(
             target: TARGET,
             signature = %entry.signature,
@@ -299,24 +297,20 @@ struct Target<'a> {
 /// still walked once read through, because a transfer into it named only the account.
 fn targets<'a>(
     inputs: &PassInputs<'_>,
-    watched: &'a [Watched],
+    watched: &[&'a Watched],
     holdings: &[Holdings],
 ) -> Vec<Target<'a>> {
     let mut targets = Vec::new();
-    for (entry, holdings) in watched.iter().zip(holdings) {
-        for (token, account) in entry.accounts(inputs.tokens) {
-            let is_held = token.is_none_or(|token| {
-                holdings
-                    .tokens
-                    .iter()
-                    .any(|holding| holding.token == token && holding.balance.is_some())
-            });
-            let has_unread = token.is_some_and(|token| {
-                inputs.states.token_account(entry.address_id, token.asset()).is_some()
-                    || inputs.states.is_token_unread(entry.address_id, token)
-            });
-            if is_held || has_unread {
-                targets.push(Target { entry, token, account: account.to_string(), is_held });
+    for (&entry, holdings) in watched.iter().zip(holdings) {
+        targets.push(Target { entry, token: None, account: entry.address.clone(), is_held: true });
+        for &TokenHolding { token, balance } in &holdings.tokens {
+            let is_held = balance.is_some();
+            if is_held
+                || inputs.states.token_account(entry.address_id, token.asset()).is_some()
+                || inputs.states.is_token_unread(entry.address_id, token)
+            {
+                let account = token.account_of(&entry.owner).to_string();
+                targets.push(Target { entry, token: Some(token), account, is_held });
             }
         }
     }
@@ -326,7 +320,7 @@ fn targets<'a>(
 /// Answers whether every account was read through, by this pass or by the last one that got to it.
 async fn walk(
     inputs: &PassInputs<'_>,
-    watched: &[Watched],
+    watched: &[&Watched],
     holdings: &[Holdings],
     tip: Tip,
     deadline: Deadline,
@@ -354,7 +348,7 @@ async fn walk(
         return Err(error);
     }
 
-    let read_before = inputs.states.read_through();
+    let read_before = inputs.states.take_read_through();
     let mut read_through = BTreeSet::new();
     for (target, walk) in targets.iter().zip(walks) {
         let rows = walk.rows();
@@ -386,9 +380,7 @@ async fn walk(
                 inputs.states.set_token_account(address_id, asset, after);
             }
         }
-        if inputs.states.scan(address_id, target.token) != cursor {
-            inputs.states.set_scan(address_id, target.token, cursor);
-        }
+        inputs.states.set_scan(address_id, target.token, cursor);
     }
     let mut is_read_through = read_through.len() == targets.len();
     inputs.states.set_read_through(read_through);
@@ -535,7 +527,7 @@ enum Served {
 /// second one looks like an outage and stops the pass.
 async fn emit_records<'a>(
     inputs: &PassInputs<'_>,
-    watched: &[Watched],
+    watched: &[&Watched],
     walks: &[Walk],
     rows: &'a [SignatureRow],
     tip: Tip,
@@ -632,7 +624,7 @@ async fn read_transaction(
 
 async fn emit(
     inputs: &PassInputs<'_>,
-    watched: &[Watched],
+    watched: &[&Watched],
     signature: &str,
     transaction: &TransactionRow,
     tip: Tip,
@@ -642,7 +634,7 @@ async fn emit(
     for entry in watched {
         // No public endpoint lists the token accounts of an owner.
         for opened in record::opened_token_accounts(transaction, &entry.address) {
-            let token = inputs.tokens.iter().find(|token| token.mint().to_string() == opened.mint);
+            let token = inputs.tokens.iter().find(|token| token.contract() == opened.mint);
             if let Some(token) = token
                 && token.account_of(&entry.owner).to_string() != opened.account
             {

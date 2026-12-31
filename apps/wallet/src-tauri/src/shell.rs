@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use jelly_core::SystemClock;
+use jelly_engine::EngineConfig;
 use jelly_vault::KeyringStore;
 use tauri::{App, AppHandle, Manager as _, RunEvent, Theme, async_runtime};
 
 use crate::error::AppError;
-use crate::services::{Services, ShellConfig, ShellDeps};
+use crate::services::{Services, ShellDeps};
 use crate::state::AppState;
 use crate::{event, log, surface, window};
 
@@ -85,7 +86,7 @@ fn start_services(app: &App) -> Result<(), AppError> {
     let handle = app.handle().clone();
 
     app.state::<AppState>().spawn_startup(async move {
-        let outcome = Services::start(ShellConfig::default(), deps).await;
+        let outcome = Services::start(EngineConfig::default(), deps).await;
         if let Ok(services) = &outcome
             && let Ok(engine) = services.engine()
         {

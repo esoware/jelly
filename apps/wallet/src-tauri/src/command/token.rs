@@ -77,7 +77,7 @@ pub(crate) async fn get_token_logo(
     contract: String,
 ) -> Result<Option<LogoRecord>, IpcError> {
     with_services(&state, async move |services| {
-        Ok(services.token_index().logo(chain, &contract).await.map(LogoRecord::from))
+        Ok(services.token_index().logo(chain, contract).await.map(LogoRecord::from))
     })
     .await
 }
@@ -106,7 +106,7 @@ pub(crate) async fn get_token_listing(
 ) -> Result<TokenListing, IpcError> {
     with_services(&state, async move |services| {
         let Listing { is_on_coingecko, logo } =
-            services.token_index().listing(chain, &contract).await;
+            services.token_index().listing(chain, contract).await;
         Ok(TokenListing { is_on_coingecko, logo: logo.map(LogoRecord::from) })
     })
     .await

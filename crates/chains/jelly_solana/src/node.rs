@@ -71,17 +71,18 @@ impl RpcCall {
 
 #[derive(Debug, Clone)]
 pub struct Answered {
-    endpoint: EndpointLabel,
-    results: Vec<(EndpointLabel, Box<RawValue>)>,
+    endpoint: Arc<EndpointLabel>,
+    results: Vec<(Arc<EndpointLabel>, Box<RawValue>)>,
 }
 
 impl Answered {
     pub fn new(endpoint: EndpointLabel, results: Vec<Box<RawValue>>) -> Self {
-        let results = results.into_iter().map(|result| (endpoint.clone(), result)).collect();
+        let endpoint = Arc::new(endpoint);
+        let results = results.into_iter().map(|result| (Arc::clone(&endpoint), result)).collect();
         Self { endpoint, results }
     }
 
-    pub(crate) const fn endpoint(&self) -> &EndpointLabel {
+    pub(crate) const fn endpoint(&self) -> &Arc<EndpointLabel> {
         &self.endpoint
     }
 
@@ -92,8 +93,8 @@ impl Answered {
     pub(crate) fn decode_at<T: DeserializeOwned>(&self, index: usize) -> Result<T, NetError> {
         let missing =
             || NetError::protocol(&self.endpoint, "a batch answered with too few results");
-        let (endpoint, raw) = self.results.get(index).ok_or_else(missing)?;
-        serde_json::from_str(raw.get()).map_err(|source| unparsed(endpoint, &source, MISSHAPEN))
+        let (endpoint, result) = self.results.get(index).ok_or_else(missing)?;
+        decode(endpoint, result)
     }
 
     /// False only after a batch fell back to single calls, since each fails over on its own.
@@ -199,13 +200,10 @@ impl PooledNode {
         let request = self.document(call)?;
         let standing = |endpoint: &Endpoint| self.standing(call, endpoint);
         self.pool
-            .call_ranked(method.as_str(), error::classify, standing, move |endpoint| {
-                let request = request.clone();
-                async move {
-                    let answer = endpoint.rpc(&request, None).await;
-                    let result = usable(endpoint.label(), call, answer)?;
-                    Ok(Answered::new(endpoint.label().clone(), vec![result]))
-                }
+            .call_ranked(method.as_str(), error::classify, standing, async |endpoint| {
+                let answer = endpoint.rpc(&request, None).await;
+                let result = usable(endpoint.label(), call, answer)?;
+                Ok(Answered::new(endpoint.label().clone(), vec![result]))
             })
             .await
     }
@@ -243,9 +241,8 @@ impl SolanaNode for PooledNode {
         let (singles, clock) = (&self.singles, self.clock.as_ref());
         let standing = |endpoint: &Endpoint| self.standing(first, endpoint);
         self.pool
-            .call_ranked(first.method().as_str(), error::classify, standing, move |endpoint| {
-                let items = items.clone();
-                async move { answer_on(&endpoint, calls, &items, singles, clock).await }
+            .call_ranked(first.method().as_str(), error::classify, standing, async |endpoint| {
+                answer_on(&endpoint, calls, &items, singles, clock).await
             })
             .await
     }
@@ -266,22 +263,16 @@ impl SolanaNode for PooledNode {
             Some(Ledger::Pruned { .. }) | None => Standing::Fallback,
         };
         self.pool
-            .call_ranked(first.method().as_str(), error::classify, standing, move |endpoint| {
-                let (first_block, items) = (first_block.clone(), items.clone());
-                async move {
-                    let label = endpoint.label().clone();
-                    let first_slot: u64 = endpoint.rpc(&first_block, None).await?;
-                    if first_slot > 0 {
-                        let recheck_at = clock.deadline_in(PRUNED_RECHECK);
-                        ledgers.lock().insert(label.clone(), Ledger::Pruned { recheck_at });
-                        return Err(NetError::passed_over(
-                            &label,
-                            "it does not keep the whole ledger",
-                        ));
-                    }
-                    ledgers.lock().insert(label, Ledger::Whole);
-                    answer_on(&endpoint, calls, &items, singles, clock).await
+            .call_ranked(first.method().as_str(), error::classify, standing, async |endpoint| {
+                let label = endpoint.label();
+                let first_slot: u64 = endpoint.rpc(&first_block, None).await?;
+                if first_slot > 0 {
+                    let recheck_at = clock.deadline_in(PRUNED_RECHECK);
+                    ledgers.lock().insert(label.clone(), Ledger::Pruned { recheck_at });
+                    return Err(NetError::passed_over(label, "it does not keep the whole ledger"));
                 }
+                ledgers.lock().insert(label.clone(), Ledger::Whole);
+                answer_on(&endpoint, calls, &items, singles, clock).await
             })
             .await
     }
@@ -302,37 +293,34 @@ impl SolanaNode for PooledNode {
                 Standing::Preferred
             }
         };
-        let has_refused = &AtomicBool::new(false);
+        let has_refused = AtomicBool::new(false);
         let mut sent = self
             .pool
             .broadcast_once_ranked(
                 Method::SendTransaction.as_str(),
                 error::classify,
                 standing,
-                |endpoint: Arc<HttpEndpoint>| {
-                    let request = request.clone();
-                    async move {
-                        let label = endpoint.label();
-                        let body = endpoint
-                            .send("", HttpRequest::post_json(request.as_str()))
-                            .await?
-                            .into_body()?;
-                        match BroadcastReply::read(label, &body) {
-                            // Agave checks its health before it forwards anything.
-                            Err(NetError::Rpc { code: NODE_UNHEALTHY, .. }) => {
-                                Err(NetError::passed_over(label, "it is behind"))
-                            }
-                            Ok(BroadcastReply::Refused(rejection))
-                                if rejection.retry != RetryPolicy::AlreadyLanded
-                                    && self.has_another(label)
-                                    && !has_refused.swap(true, Ordering::Relaxed) =>
-                            {
-                                Err(NetError::set_aside(label, "it refused the transaction"))
-                            }
-                            reply => {
-                                self.last_takers.lock().insert(bytes.to_owned(), label.clone());
-                                reply
-                            }
+                async |endpoint: Arc<HttpEndpoint>| {
+                    let label = endpoint.label();
+                    let body = endpoint
+                        .send("", HttpRequest::post_json(request.as_str()))
+                        .await?
+                        .into_body()?;
+                    match BroadcastReply::read(label, &body) {
+                        // Agave checks its health before it forwards anything.
+                        Err(NetError::Rpc { code: NODE_UNHEALTHY, .. }) => {
+                            Err(NetError::passed_over(label, "it is behind"))
+                        }
+                        Ok(BroadcastReply::Refused(rejection))
+                            if rejection.retry != RetryPolicy::AlreadyLanded
+                                && self.has_another(label)
+                                && !has_refused.swap(true, Ordering::Relaxed) =>
+                        {
+                            Err(NetError::set_aside(label, "it refused the transaction"))
+                        }
+                        reply => {
+                            self.last_takers.lock().insert(bytes.to_owned(), label.clone());
+                            reply
                         }
                     }
                 },
@@ -357,8 +345,7 @@ fn usable(
     call: &RpcCall,
     answer: Result<Box<RawValue>, NetError>,
 ) -> Result<Box<RawValue>, NetError> {
-    let method = call.method();
-    let result = match (method, answer) {
+    let result = match (call.method(), answer) {
         (Method::GetFirstAvailableBlock, Err(NetError::Rpc { .. }))
         | (Method::GetSignaturesForAddress, Err(NetError::Rpc { code: ANCHOR_NOT_FOUND, .. })) => {
             return Ok(RawValue::NULL.to_owned());
@@ -368,34 +355,44 @@ fn usable(
         }
         (_, answer) => answer?,
     };
-    check_shape(method, &result).map_err(|source| unparsed(endpoint, &source, MISSHAPEN))?;
-    let is_dead = method == Method::GetLatestBlockhash
-        && serde_json::from_str::<Contextual<BlockhashInfo>>(result.get())
-            .is_ok_and(|read| read.value.last_valid_block_height < call.least_expiry_height);
-    if is_dead {
-        return Err(NetError::passed_over(endpoint, "its newest blockhash has already expired"));
-    }
+    check(endpoint, call, &result)?;
     Ok(result)
 }
 
-fn check_shape(method: Method, result: &RawValue) -> serde_json::Result<()> {
-    fn reads<T: DeserializeOwned>(result: &RawValue) -> serde_json::Result<()> {
-        serde_json::from_str::<T>(result.get()).map(drop)
+fn check(endpoint: &EndpointLabel, call: &RpcCall, result: &RawValue) -> Result<(), NetError> {
+    fn reads<T: DeserializeOwned>(
+        endpoint: &EndpointLabel,
+        result: &RawValue,
+    ) -> Result<(), NetError> {
+        decode::<T>(endpoint, result).map(drop)
     }
-    match method {
-        Method::GetGenesisHash | Method::SendTransaction => reads::<String>(result),
-        Method::GetFirstAvailableBlock => reads::<Option<u64>>(result),
-        Method::GetEpochInfo => reads::<EpochInfo>(result),
-        Method::GetMinimumBalanceForRentExemption => reads::<u64>(result),
-        Method::GetBalance => reads::<Contextual<u64>>(result),
-        Method::GetAccountInfo => reads::<Contextual<Option<RawAccount>>>(result),
-        Method::GetLatestBlockhash => reads::<Contextual<BlockhashInfo>>(result),
-        Method::GetRecentPrioritizationFees => reads::<Vec<PrioritizationFee>>(result),
-        Method::GetSignaturesForAddress => reads::<Vec<SignatureRow>>(result),
-        Method::GetSignatureStatuses => reads::<Contextual<Vec<Option<SignatureStatus>>>>(result),
-        Method::GetTransaction => reads::<Option<TransactionRow>>(result),
-        Method::SimulateTransaction => reads::<Contextual<Simulation>>(result),
+    match call.method() {
+        Method::GetGenesisHash | Method::SendTransaction => reads::<String>(endpoint, result),
+        Method::GetFirstAvailableBlock => reads::<Option<u64>>(endpoint, result),
+        Method::GetEpochInfo => reads::<EpochInfo>(endpoint, result),
+        Method::GetMinimumBalanceForRentExemption => reads::<u64>(endpoint, result),
+        Method::GetBalance => reads::<Contextual<u64>>(endpoint, result),
+        Method::GetAccountInfo => reads::<Contextual<Option<RawAccount>>>(endpoint, result),
+        Method::GetLatestBlockhash => {
+            let read: Contextual<BlockhashInfo> = decode(endpoint, result)?;
+            if read.value.last_valid_block_height < call.least_expiry_height {
+                let detail = "its newest blockhash has already expired";
+                return Err(NetError::passed_over(endpoint, detail));
+            }
+            Ok(())
+        }
+        Method::GetRecentPrioritizationFees => reads::<Vec<PrioritizationFee>>(endpoint, result),
+        Method::GetSignaturesForAddress => reads::<Vec<SignatureRow>>(endpoint, result),
+        Method::GetSignatureStatuses => {
+            reads::<Contextual<Vec<Option<SignatureStatus>>>>(endpoint, result)
+        }
+        Method::GetTransaction => reads::<Option<TransactionRow>>(endpoint, result),
+        Method::SimulateTransaction => reads::<Contextual<Simulation>>(endpoint, result),
     }
+}
+
+fn decode<T: DeserializeOwned>(endpoint: &EndpointLabel, result: &RawValue) -> Result<T, NetError> {
+    serde_json::from_str(result.get()).map_err(|source| unparsed(endpoint, &source, MISSHAPEN))
 }
 
 /// A call's own error fails them all.

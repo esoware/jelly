@@ -96,7 +96,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
 
     const sourceAddresses = addresses.data ?? []
     const fromIds = chosenFromIds ?? sourceAddresses.slice(0, 1).map((row) => row.id)
-    const sources = fromIds.flatMap((id) => sourceAddresses.filter((row) => row.id === id))
+    const sources = fromIds.flatMap((id) => sourceAddresses.find((row) => row.id === id) ?? [])
 
     const balanceRows = balances.data ?? []
     function balanceFor(addressId: number, wanted: AssetId): bigint | null {
@@ -104,11 +104,13 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
         return balance === undefined ? null : spendableAmount(balance)
     }
 
-    const holder = sourceAddresses.find(
-        (row) => (balanceFor(row.id, asset) ?? ZERO_AMOUNT) > ZERO_AMOUNT,
-    )
-    if (chosenFromIds === null && holder !== undefined) {
-        setChosenFromIds([holder.id])
+    if (chosenFromIds === null) {
+        const holder = sourceAddresses.find(
+            (row) => (balanceFor(row.id, asset) ?? ZERO_AMOUNT) > ZERO_AMOUNT,
+        )
+        if (holder !== undefined) {
+            setChosenFromIds([holder.id])
+        }
     }
 
     function totalFor(wanted: AssetId): bigint | null {
@@ -253,6 +255,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                     setNonce("")
                                     setFee(withEstimatedGas(fee))
                                 }}
+                                assets={assets}
                                 asset={asset}
                                 onAssetChange={changeAsset}
                                 balanceFor={balanceFor}

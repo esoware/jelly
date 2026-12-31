@@ -16,24 +16,21 @@ const TARGET: &str = "jelly::prices::tokens";
 #[derive(Debug)]
 pub(crate) struct TokenPoller {
     feed: PriceFeed,
-    tokens: watch::Receiver<BTreeSet<CustomToken>>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
     schedule: Schedule,
 }
 
 impl TokenPoller {
-    pub(crate) fn new(
-        feed: PriceFeed,
-        tokens: watch::Receiver<BTreeSet<CustomToken>>,
-        fetch: Arc<dyn Fetch>,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
-        Self { feed, tokens, fetch, clock, schedule: Schedule::default() }
+    pub(crate) fn new(feed: PriceFeed, fetch: Arc<dyn Fetch>, clock: Arc<dyn Clock>) -> Self {
+        Self { feed, fetch, clock, schedule: Schedule::default() }
     }
 
-    pub(crate) async fn run(mut self, mut enabled: watch::Receiver<bool>) {
-        let mut tokens = self.tokens.clone();
+    pub(crate) async fn run(
+        mut self,
+        mut tokens: watch::Receiver<BTreeSet<CustomToken>>,
+        mut enabled: watch::Receiver<bool>,
+    ) {
         loop {
             if !*enabled.borrow_and_update() {
                 self.feed.keep_tokens(&BTreeSet::new());
@@ -41,9 +38,11 @@ impl TokenPoller {
                     return;
                 }
             }
-            let in_use = tokens.borrow_and_update().clone();
-            self.feed.keep_tokens(&in_use);
-            let requests = TokenQuoteRequest::for_tokens(&in_use);
+            let requests = {
+                let in_use = tokens.borrow_and_update();
+                self.feed.keep_tokens(&in_use);
+                TokenQuoteRequest::for_tokens(&in_use)
+            };
             // Cuts a pass short, since its next request could name a token no longer in use.
             let is_running = tokio::select! {
                 biased;

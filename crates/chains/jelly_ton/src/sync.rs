@@ -35,10 +35,11 @@ pub(crate) async fn run(
     states.sends.ensure_readable()?;
     let half = clock.deadline_in(deadline.remaining(clock) / 2);
     let mut order: Vec<&Watched> = watched.iter().collect();
-    order.sort_by_key(|entry| {
+    order.sort_by_cached_key(|entry| {
         let turn = states.turns.lock().get(&entry.address_id).copied().unwrap_or(0);
         (states.sends.at(entry.address_id).is_empty(), turn)
     });
+    let mut stored = states.stored_cursors(watched.iter().map(|entry| entry.address_id)).await?;
     let mut tip = None;
     let mut failure = None;
     // Every balance comes before any history, which can take many passes.
@@ -47,7 +48,7 @@ pub(crate) async fn run(
         if half.is_expired(clock) {
             break;
         }
-        let cursor = states.cursor(entry.address_id).await?;
+        let cursor = states.cursor(entry.address_id, stored.remove(&entry.address_id));
         // Every address of a pass is read at one block.
         let read = if let Some(height) = tip {
             client.account(&entry.address, height).await.map(|account| (height, account))
@@ -155,7 +156,7 @@ impl Pass<'_> {
         let is_resolved = self.find_jettons(&mut cursor, tip).await?;
         // Before any row goes out, so a pass cut short still says which tokens it read with.
         self.states.advance(entry.address_id, &cursor).await?;
-        let jetton_wallets = cursor.jetton_wallets()?;
+        let jetton_wallets = cursor.jetton_wallets();
         let reader = Reader {
             address_id: entry.address_id,
             owner: &entry.address,
@@ -253,7 +254,7 @@ impl Pass<'_> {
             }
         };
         self.states.ask_again(self.entry.address_id, token);
-        cursor.learn(token, &wallet, answered);
+        cursor.learn(token, wallet, answered);
         Ok(())
     }
 
@@ -279,9 +280,9 @@ impl Pass<'_> {
             let gap_utime = walk.gap_utime();
             let mut reading = reader.claim(&mut cursor.returns, unread_lt)?;
             if is_whole {
-                reading.records.extend(reader.settle(&mut cursor.returns)?);
+                reading.records.extend(reader.settle(&mut cursor.returns));
             } else if let Some(utime) = gap_utime {
-                reading.records.extend(reader.expire(utime, &mut cursor.returns)?);
+                reading.records.extend(reader.expire(utime, &mut cursor.returns));
             }
             self.report(reading).await;
             self.states.advance(address_id, cursor).await?;
@@ -376,9 +377,9 @@ impl Pass<'_> {
         wallet_head_lt: Option<u64>,
     ) -> Result<bool, TonError> {
         let tip = reader.tip;
-        let jetton = &mut cursor.jettons[index];
+        let jetton = &cursor.jettons[index];
         let token = jetton.token;
-        let wallet = jetton.address()?;
+        let wallet = jetton.wallet.clone();
         let account = self.client.account(&wallet, tip).await?;
         let head = &account.last_transaction_id;
         if jetton.seen().is_newer_than(tip, head.lt, account.sync_utime) {
@@ -386,12 +387,17 @@ impl Pass<'_> {
         }
         cursor.drop_false_head(Stream::Jetton(index), head.lt);
         let jetton = &mut cursor.jettons[index];
-        match account.state {
-            AccountState::Active if jetton.is_confirmed_at(head.lt) => {}
+        let has_new_balance = match account.state {
+            AccountState::Active if jetton.is_confirmed_at(head.lt) => false,
+            AccountState::Uninitialized if jetton.is_empty_at(head.lt) => false,
+            AccountState::Frozen => false,
             AccountState::Active => {
                 let owner = &self.entry.address;
                 match self.client.jetton_balance(&wallet, owner, token, tip).await {
-                    Ok(balance) => cursor.confirm(index, balance, head.lt),
+                    Ok(balance) => {
+                        cursor.confirm(index, balance, head.lt);
+                        true
+                    }
                     Err(error) => {
                         // The master may have named someone else's wallet.
                         self.states.ask_again(self.entry.address_id, token);
@@ -399,9 +405,11 @@ impl Pass<'_> {
                     }
                 }
             }
-            AccountState::Uninitialized => jetton.empty(head.lt),
-            AccountState::Frozen => {}
-        }
+            AccountState::Uninitialized => {
+                jetton.empty(head.lt);
+                true
+            }
+        };
         let jetton = &mut cursor.jettons[index];
         jetton.mark_seen(tip, account.seen_utime(self.clock));
         let is_recognized = jetton.is_recognized();
@@ -410,7 +418,10 @@ impl Pass<'_> {
             AssetId::Token(token),
             jetton.balance(),
         )));
-        self.states.advance(self.entry.address_id, cursor).await?;
+        // Otherwise only the time it was seen has changed, which the end of the pass stores.
+        if has_new_balance {
+            self.states.advance(self.entry.address_id, cursor).await?;
+        }
         // Confirming a jetton can start the wallet walk over. A refused transfer belongs to the
         // nearest send before it, so the sends come first.
         let is_wallet_read = wallet_head_lt
@@ -431,7 +442,7 @@ impl Pass<'_> {
     ) -> Result<bool, TonError> {
         let jetton_wallet = match stream {
             Stream::Wallet => None,
-            Stream::Jetton(index) => Some(cursor.jettons[index].jetton_wallet()?),
+            Stream::Jetton(index) => Some(cursor.jettons[index].jetton_wallet()),
         };
         let mut failure = None;
         cursor.walk_mut(stream).begin(head, floor);
@@ -475,7 +486,7 @@ impl Pass<'_> {
         returns: &mut Returns,
     ) -> Result<(Position, u32), TonError> {
         let address = jetton_wallet.map_or(&self.entry.address, |wallet| &wallet.address);
-        let rows = self.client.transactions(address, &position).await?;
+        let rows = self.client.transactions(address, &position, stop_lt).await?;
         let mut expected = position;
         let mut last_utime = reader.sync_utime;
         for row in rows {

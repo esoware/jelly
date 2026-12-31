@@ -1,10 +1,12 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use jelly_core::{Coin, EndpointLabel, FiatCurrency};
 use serde::{
     Deserialize,
-    de::{DeserializeOwned, IgnoredAny},
+    de::{Error as _, IgnoredAny},
 };
+use serde_json::value::RawValue;
 
 use crate::error::PriceError;
 use crate::ticker::Ticker;
@@ -118,25 +120,23 @@ struct Envelope<T> {
     result: BTreeMap<String, T>,
 }
 
+/// Serde borrows a `Cow` only in a field marked `borrow`, never one inside a `Vec` or a tuple.
 #[derive(Debug, Deserialize)]
-struct Committed {
-    result: LastCommitted,
-}
-
-#[derive(Debug, Deserialize)]
-struct LastCommitted {
-    last: i64,
-}
+pub(crate) struct Decimal<'a>(#[serde(borrow)] pub(crate) Cow<'a, str>);
 
 /// Kraken's `last` is when the newest closed candle opened. Any later one is still open.
-pub(crate) fn last_closed_unix_secs(body: &str) -> Result<i64, PriceError> {
-    let Committed { result } = serde_json::from_str(body)?;
-    Ok(result.last)
+pub(crate) fn last_closed_unix_secs(
+    result: &BTreeMap<String, &RawValue>,
+) -> Result<i64, PriceError> {
+    let last = result.get("last").ok_or_else(|| serde_json::Error::missing_field("last"))?;
+    Ok(serde_json::from_str(last.get())?)
 }
 
 /// Kraken can report an error beside a usable result, so only an empty result with an
 /// error is a refusal.
-pub(crate) fn result<T: DeserializeOwned>(body: &str) -> Result<BTreeMap<String, T>, PriceError> {
+pub(crate) fn result<'a, T: Deserialize<'a>>(
+    body: &'a str,
+) -> Result<BTreeMap<String, T>, PriceError> {
     let Envelope { error, result } = serde_json::from_str::<Envelope<T>>(body)?;
     if result.is_empty() && !error.is_empty() {
         return Err(PriceError::Refused);

@@ -588,6 +588,27 @@ async fn bug_payments_past_the_window_are_found_and_named_until_they_have_a_row(
 }
 
 #[tokio::test]
+async fn a_payment_only_the_window_widened_earlier_in_its_batch_holds_is_found() {
+    const APART: u64 = 41;
+    // The window of two holds (0, 0) and (0, 1), and the payment to (0, 1) widens it.
+    let harness = Harness::new().await;
+    let other = copy(&harness).await;
+    sync(&harness, &other).await;
+    let mut chain = base_chain(harness.height);
+    for (minor, height) in [(1, harness.tip + 1), (2, harness.tip + 1 + APART)] {
+        let (_, signed) = paid(&harness, &harness.account.address(0, minor), 1_000).await;
+        chain = chain.landed(height, 1, &signed).run(height + 1, APART - 1, 1);
+    }
+    harness.node.serve(chain.finish());
+    harness.node.set_tip(harness.tip + 2 * APART);
+    let requests = harness.node.block_calls();
+    sync(&harness, &other).await;
+    assert_eq!(harness.node.block_calls(), requests + 1, "both come in one batch");
+    let subaddresses = other.subaddresses().expect("monero mints subaddresses");
+    assert_eq!(subaddresses.unlisted(), [(0, 1..=1), (0, 1..=2)]);
+}
+
+#[tokio::test]
 async fn bug_a_payment_takes_only_what_it_costs_off_the_balance() {
     let harness = Harness::new().await;
     let coin = harness.recorded.output_amount;

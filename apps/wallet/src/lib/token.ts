@@ -1,11 +1,10 @@
 import type { AssetId, ChainId, Token, TokenRecord, WalletTokens } from "@/ipc/bindings.gen.ts"
 import {
-    assetContract,
     assetKey,
     assetName,
     assetSymbol,
     nativeAsset,
-    shippedAssets,
+    shippedTokens,
     tokenKey,
 } from "@/lib/chain.ts"
 
@@ -38,12 +37,7 @@ export function tokenEntries(chain: ChainId, tokens: WalletTokens): TokenEntry[]
         }
     }
 
-    const listed = shippedAssets(chain).flatMap((asset) => {
-        const contract = assetContract(asset)
-        return asset.kind === "token" && contract !== null
-            ? [entry(asset.value, contract, null)]
-            : []
-    })
+    const listed = shippedTokens(chain).map(({ token, contract }) => entry(token, contract, null))
     const custom = tokens.custom
         .filter(({ token }) => token.chain === chain)
         .map((record) => entry(record.token, record.token.contract, record))
@@ -51,8 +45,12 @@ export function tokenEntries(chain: ChainId, tokens: WalletTokens): TokenEntry[]
 }
 
 export function visibleAssets(chain: ChainId, tokens: WalletTokens): AssetId[] {
-    const visible = tokenEntries(chain, tokens).filter((entry) => !entry.isHidden)
-    return [nativeAsset(chain), ...visible.map((entry) => entry.asset)]
+    const hiddenKeys = new Set(tokens.hidden.map((token) => tokenKey(token)))
+    const custom = tokens.custom.filter(({ token }) => token.chain === chain)
+    const visible = [...shippedTokens(chain), ...custom]
+        .filter(({ token }) => !hiddenKeys.has(tokenKey(token)))
+        .map(({ token }): AssetId => ({ kind: "token", value: token }))
+    return [nativeAsset(chain), ...visible]
 }
 
 export function isHiddenAsset(asset: AssetId, tokens: WalletTokens): boolean {

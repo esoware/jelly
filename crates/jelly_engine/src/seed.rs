@@ -46,14 +46,8 @@ impl SeedKeys {
     }
 }
 
-pub(crate) struct SeedSecrets {
-    entropy: Zeroizing<Vec<u8>>,
-    passphrase: Option<Zeroizing<String>>,
-    verifier: Zeroizing<Vec<u8>>,
-}
-
 pub(crate) struct NewSeed {
-    pub(crate) secrets: SeedSecrets,
+    pub(crate) blobs: Vec<SecretBlob>,
     pub(crate) keys: SeedKeys,
 }
 
@@ -77,19 +71,21 @@ pub(crate) async fn derive_seed(
         };
         let phrase = mnemonic.phrase();
         let entropy = mnemonic.with_entropy(|bytes| Zeroizing::new(bytes.to_vec()));
-        let passphrase_text = Zeroizing::new(
-            passphrase.value().map_or_else(String::new, |value| value.with_str(str::to_owned)),
+        let seed = passphrase.value().map_or_else(
+            || mnemonic.to_seed(""),
+            |value| value.with_str(|passphrase| mnemonic.to_seed(passphrase)),
         );
-        let seed = mnemonic.to_seed(&passphrase_text);
         drop(mnemonic);
-        let verifier = verifier_tag(&seed);
+        let mut blobs = vec![
+            SecretBlob::new(BlobContent::SeedEntropy, entropy),
+            SecretBlob::new(BlobContent::PassphraseVerifier, verifier_tag(&seed)),
+        ];
+        if let PassphraseInput::Stored { value } = &passphrase {
+            let bytes = value.with_str(|passphrase| Zeroizing::new(passphrase.as_bytes().to_vec()));
+            blobs.push(SecretBlob::new(BlobContent::SeedPassphrase, bytes));
+        }
         let keys = SeedKeys::derive(seed, table)?;
-        let stored_passphrase = match passphrase.policy() {
-            PassphrasePolicy::Stored => Some(passphrase_text),
-            PassphrasePolicy::None | PassphrasePolicy::Prompt => None,
-        };
-        let secrets = SeedSecrets { entropy, passphrase: stored_passphrase, verifier };
-        Ok::<_, CoreError>((phrase, NewSeed { secrets, keys }))
+        Ok::<_, CoreError>((phrase, NewSeed { blobs, keys }))
     })
     .await
 }
@@ -106,21 +102,12 @@ pub(crate) fn chain_of_phrase(phrase: &SecretText, table: &ChainTable) -> Option
 pub(crate) async fn provision(
     handle: Vault,
     password: VaultPassword,
-    secrets: SeedSecrets,
+    blobs: Vec<SecretBlob>,
 ) -> Result<UnlockedVault, CoreError> {
     let slot = derivation_slot().await;
     blocking(move || {
         let _slot = slot;
-        let SeedSecrets { entropy, passphrase, verifier } = secrets;
-        let passphrase = passphrase.map(|passphrase| {
-            let bytes = Zeroizing::new(passphrase.as_bytes().to_vec());
-            SecretBlob::new(BlobContent::SeedPassphrase, bytes)
-        });
-        let blobs = [
-            SecretBlob::new(BlobContent::SeedEntropy, entropy),
-            SecretBlob::new(BlobContent::PassphraseVerifier, verifier),
-        ];
-        handle.create(&password, blobs.into_iter().chain(passphrase))
+        handle.create(&password, blobs)
     })
     .await
 }

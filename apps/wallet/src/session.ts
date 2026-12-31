@@ -3,7 +3,7 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query"
 import type { RegisteredRouter } from "@tanstack/react-router"
 
 import { events } from "@/ipc/bindings.gen.ts"
-import type { ChainId, LockState, StartupStatus, TxDetected } from "@/ipc/bindings.gen.ts"
+import type { ChainId, DetectedTx, LockState, StartupStatus } from "@/ipc/bindings.gen.ts"
 import { ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
 import { allChains, installCustomTokens } from "@/lib/chain.ts"
 import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
@@ -22,7 +22,7 @@ import { ensureLockState, walletKeys, walletQueries } from "@/query/wallet.ts"
 import {
     currentPrices,
     recordStartupStatus,
-    resetPrices,
+    resetQuotes,
     setPriceHistory,
     setPrices,
 } from "@/store.ts"
@@ -66,15 +66,15 @@ const KEPT_ON_LOCK_HASHES = new Set([
 
 const NEWS_CONFIRMATIONS = 1000
 
-function isNews({ timestampUnixSecs, confirmations }: TxDetected): boolean {
+function isNews({ timestampUnixSecs, confirmations }: DetectedTx): boolean {
     return timestampUnixSecs === null
         ? confirmations < NEWS_CONFIRMATIONS
         : unixSecondsOf(Date.now()) - timestampUnixSecs < SECONDS_PER_DAY
 }
 
-async function announceIncoming(client: QueryClient, detected: TxDetected): Promise<void> {
+async function announceIncoming(client: QueryClient, detected: DetectedTx): Promise<void> {
     const lock = client.getQueryData(walletQueries.lockState().queryKey)
-    if (lock?.kind !== "unlocked" || !isNews(detected)) {
+    if (lock?.kind !== "unlocked") {
         return
     }
     const query = txPageQuery({
@@ -87,7 +87,12 @@ async function announceIncoming(client: QueryClient, detected: TxDetected): Prom
         if (isHiddenAsset(detected.asset, tokens)) {
             return
         }
-        const page = await client.query({ ...txQueries.page(query), staleTime: 0, retry: false })
+        const page = await client.query({
+            ...txQueries.page(query),
+            staleTime: 0,
+            gcTime: 0,
+            retry: false,
+        })
         const entry = page.rows.at(0)
         const description = entry === undefined ? null : describeIncomingTx(entry, currentPrices())
         if (description !== null) {
@@ -136,7 +141,7 @@ async function retireSession(
         client.removeQueries({ predicate: (query) => !KEPT_ON_LOCK_HASHES.has(query.queryHash) })
         client.getMutationCache().clear()
         installCustomTokens([])
-        resetPrices()
+        resetQuotes()
     }
 }
 
@@ -192,7 +197,11 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
             return
         }
         scheduledHashes.add(hash)
-        setTimeout(() => {
+        const timer = setInterval(() => {
+            if (client.isFetching({ queryKey: key, type: "active" }) > 0) {
+                return
+            }
+            clearInterval(timer)
             scheduledHashes.delete(hash)
             void client.invalidateQueries({ queryKey: key })
         }, INVALIDATE_DEBOUNCE_MS)
@@ -200,21 +209,32 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
 
     subscribe(events.balanceChanged, (chain) => {
         scheduleInvalidation(moneyKeys.root)
-        scheduleInvalidation(addressKeys.root)
+        scheduleInvalidation(addressQueries.list(chain).queryKey)
         scheduleInvalidation([...txKeys.quotes, chain])
     })
 
-    subscribe(events.txDetected, (detected) => {
+    subscribe(events.txsDetected, (txs) => {
         scheduleInvalidation(txKeys.root)
         scheduleInvalidation(moneyKeys.root)
-        scheduleInvalidation(addressQueries.list(detected.txid.chain).queryKey)
-        void announceIncoming(client, detected)
+        for (const chain of new Set(txs.map((tx) => tx.txid.chain))) {
+            scheduleInvalidation(addressQueries.list(chain).queryKey)
+        }
+        for (const tx of txs) {
+            if (isNews(tx)) {
+                void announceIncoming(client, tx)
+            }
+        }
     })
 
     subscribe(events.txUpdated, (chain) => {
         scheduleInvalidation(txKeys.root)
         scheduleInvalidation(moneyKeys.root)
-        scheduleInvalidation(chain === null ? txKeys.quotes : [...txKeys.quotes, chain])
+        if (chain === null) {
+            scheduleInvalidation(addressKeys.root)
+            scheduleInvalidation(txKeys.quotes)
+        } else {
+            scheduleInvalidation([...txKeys.quotes, chain])
+        }
     })
 
     subscribe(events.txConfirmed, () => {

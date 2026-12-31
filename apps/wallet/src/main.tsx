@@ -115,6 +115,8 @@ async function boot(root: Root): Promise<void> {
             ipc.listChainMetadata(),
             ipc.listCoinMetadata(),
             ipc.listAssetMetadata(),
+            setRootData("backdrop", ipc.getWindowBackdrop()),
+            setRootData("windowControls", ipc.getWindowControls()),
         ])
         installCatalog(chains, coins, assets)
     } catch (error) {
@@ -137,10 +139,6 @@ async function boot(root: Root): Promise<void> {
 
 refuseBrowserInput()
 trackKeyboardFocus()
-await Promise.all([
-    setRootData("backdrop", ipc.getWindowBackdrop()),
-    setRootData("windowControls", ipc.getWindowControls()),
-])
 
 const container = document.querySelector("#root")
 

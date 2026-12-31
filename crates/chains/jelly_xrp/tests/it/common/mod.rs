@@ -159,7 +159,7 @@ impl Node {
 
 #[async_trait]
 impl XrpNode for Node {
-    async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
+    async fn call(&self, method: Method, params: &Value) -> Result<Value, XrpError> {
         if method == Method::AccountTx {
             let _history = self.history.lock().await;
         }

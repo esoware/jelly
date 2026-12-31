@@ -66,7 +66,7 @@ pub(crate) fn of_transaction(
 
     let mut records = Vec::new();
     for token in tokens {
-        if let Some(record) = seen.token_record(*token) {
+        if let Some(record) = seen.token_record(token) {
             records.push(record);
         }
     }
@@ -99,18 +99,18 @@ pub(crate) fn opened_token_accounts<'a>(
 
 impl Seen<'_> {
     /// Carries the rent even when zero, so it replaces the figure a send's preview estimated.
-    fn token_record(&self, token: SolanaToken) -> Option<TxRecord> {
-        let mint = token.mint().to_string();
-        let delta = token_delta(self.metadata, self.address, &mint);
+    fn token_record(&self, token: &SolanaToken) -> Option<TxRecord> {
+        let mint = token.contract();
+        let delta = token_delta(self.metadata, self.address, mint);
         let (direction, amount, counterparty) = if delta == 0 {
-            let amount = self.token_self_transfer(&mint)?;
+            let amount = self.token_self_transfer(mint)?;
             (TxDirection::SelfTransfer, u128::from(amount), Some(self.address.to_owned()))
         } else {
-            let party = token_counterparty(self.metadata, self.address, &mint, delta);
+            let party = token_counterparty(self.metadata, self.address, mint, delta);
             (direction(delta), delta.unsigned_abs(), party)
         };
         let rent_lamports: u128 =
-            self.opened_accounts(&mint).map(|(_, lamports)| u128::from(lamports)).sum();
+            self.opened_accounts(mint).map(|(_, lamports)| u128::from(lamports)).sum();
         let record = self
             .record(Parts {
                 asset: token.asset(),

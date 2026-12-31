@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use jelly_core::{ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, wire_enum};
 use jelly_keypair::Seed;
+use jelly_store::AddressRow;
 use jelly_vault::{UnlockedVault, VaultError, VaultPassword};
 use parking_lot::RwLock;
 use secrecy::SecretString;
@@ -86,6 +87,9 @@ pub(crate) struct Session {
     /// blocks inline reads on their runtime worker.
     vault: Arc<RwLock<UnlockedVault>>,
     keys: SeedKeys,
+    /// Rows the seed proved, by id. The interface lists every address again after each balance
+    /// change, and the seed gives the same answer until the lock.
+    pub(crate) proven_rows: RwLock<HashMap<i64, AddressRow>>,
     last_activity: RwLock<Moment>,
     pub(crate) tasks: TaskTracker,
     pub(crate) cancel: CancellationToken,
@@ -110,6 +114,7 @@ impl Session {
             table,
             vault: Arc::new(RwLock::new(vault)),
             keys,
+            proven_rows: RwLock::default(),
             last_activity: RwLock::new(Moment::now(clock)),
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),

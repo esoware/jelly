@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::mem;
 use std::sync::Arc;
+use std::thread::{self, available_parallelism};
 use std::time::Duration;
 
 use jelly_core::{
@@ -93,6 +94,7 @@ impl Carried {
 }
 
 /// Finds only what is paid to a subaddress it registered before.
+#[derive(Clone)]
 struct WindowScanner {
     scanner: Scanner,
     window: Lookahead,
@@ -120,6 +122,46 @@ impl WindowScanner {
                 }
             }
         }
+    }
+
+    fn scan(
+        &mut self,
+        account: &MoneroAccount,
+        block: &ScannableBlock,
+    ) -> Result<Scanned, MoneroError> {
+        let height = block.block.number() as u64;
+        let timestamp_secs = block.block.header.timestamp;
+        let outputs = loop {
+            let found = match self.scanner.scan(block.clone()) {
+                Ok(found) => found.ignore_additional_timelock(),
+                Err(ScanError::UnsupportedProtocol(version)) => {
+                    return Err(MoneroError::ProtocolTooNew { version, height });
+                }
+                Err(ScanError::InvalidScannableBlock(_)) => {
+                    return Err(MoneroError::UnscannableBlock { height });
+                }
+            };
+            let mut outputs = Vec::with_capacity(found.len());
+            for output in found {
+                let key_image = account.key_image(&output);
+                outputs.push(OwnedOutput::new(output, height, timestamp_secs, key_image, None));
+            }
+            let window = outputs
+                .iter()
+                .fold(self.window, |window, paid| followed(window, paid.subaddress(), self.step));
+            if window == self.window {
+                break outputs;
+            }
+            // The block can pay subaddresses that only the wider window holds.
+            self.widen(window);
+        };
+        Ok(Scanned {
+            block: BlockRef { height, hash: block.block.hash() },
+            timestamp_secs,
+            outputs,
+            spends: spends_in(block),
+            is_pool: false,
+        })
     }
 }
 
@@ -328,15 +370,15 @@ async fn scan_forward(
         blocks.drain(..links.partition_point(|link| link.height < next));
 
         let scanned = scan(pass, carried, blocks).await?;
-        let Some(events) = apply(pass, scanned, batch_end, tip, generation) else {
+        let Some(records) = apply(pass, scanned, batch_end, tip, generation) else {
             tracing::info!(
                 target: TARGET,
                 "the monero scan was reset during a pass; it starts again on the next one"
             );
             return Ok(None);
         };
-        for event in events {
-            pass.events.emit(event).await;
+        for record in records {
+            pass.events.emit(WalletEvent::TxDetected(record)).await;
         }
 
         if frontier.saturating_sub(reported) >= PROGRESS_EVERY_BLOCKS || frontier > budget_end {
@@ -444,7 +486,10 @@ async fn scan(
     let (scanner, scanned) = spawn_blocking(move || {
         let mut scanner = scanner.unwrap_or_else(|| WindowScanner::new(&account, step));
         scanner.widen(window);
-        let scanned = scan_blocks(&mut scanner, &account, blocks);
+        // Leaves the other half to the interface and to decoding the next answer.
+        let threads = available_parallelism().map_or(1, |cores| cores.get().div_ceil(2));
+        let blocks_per_thread = blocks.len().div_ceil(threads);
+        let scanned = scan_blocks(&mut scanner, &account, &blocks, blocks_per_thread);
         (scanner, scanned)
     })
     .await
@@ -453,44 +498,46 @@ async fn scan(
     scanned
 }
 
+/// A payment widens the window for every block after it, so what other threads read behind the one
+/// that found it is scanned again.
 fn scan_blocks(
     scanner: &mut WindowScanner,
     account: &MoneroAccount,
-    blocks: Vec<ScannableBlock>,
+    blocks: &[ScannableBlock],
+    blocks_per_thread: usize,
 ) -> Result<Vec<Scanned>, MoneroError> {
     let mut scanned = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        let height = block.block.number() as u64;
-        let hash = block.block.hash();
-        let timestamp_secs = block.block.header.timestamp;
-        let spends = spends_in(&block);
-        let found = match scanner.scanner.scan(block.clone()) {
-            Ok(found) => found.ignore_additional_timelock(),
-            Err(ScanError::UnsupportedProtocol(version)) => {
-                return Err(MoneroError::ProtocolTooNew { version, height });
+    loop {
+        let left = &blocks[scanned.len()..];
+        if left.len() <= blocks_per_thread {
+            for block in left {
+                scanned.push(scanner.scan(account, block)?);
             }
-            Err(ScanError::InvalidScannableBlock(_)) => {
-                return Err(MoneroError::UnscannableBlock { height });
+            return Ok(scanned);
+        }
+        let shares: Vec<_> = thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for share in left.chunks(blocks_per_thread) {
+                let mut scanner = scanner.clone();
+                threads.push(scope.spawn(move || {
+                    let found: Result<Vec<_>, _> =
+                        share.iter().map(|block| scanner.scan(account, block)).collect();
+                    (scanner, found)
+                }));
             }
-        };
-        let mut outputs = Vec::with_capacity(found.len());
-        for output in found {
-            let key_image = account.key_image(&output);
-            outputs.push(OwnedOutput::new(output, height, timestamp_secs, key_image, None));
+            threads
+                .into_iter()
+                .map(|thread| thread.join().expect("a scan does not panic"))
+                .collect()
+        });
+        for (share_scanner, found) in shares {
+            scanned.extend(found?);
+            if share_scanner.window != scanner.window {
+                *scanner = share_scanner;
+                break;
+            }
         }
-        let window = outputs
-            .iter()
-            .fold(scanner.window, |window, paid| followed(window, paid.subaddress(), scanner.step));
-        if window != scanner.window {
-            // The block can pay subaddresses that only the wider window holds.
-            scanner.widen(window);
-            scanned.extend(scan_blocks(scanner, account, vec![block])?);
-            continue;
-        }
-        let block = BlockRef { height, hash };
-        scanned.push(Scanned { block, timestamp_secs, outputs, spends, is_pool: false });
     }
-    Ok(scanned)
 }
 
 /// `None` when the scan was reset since the walk read `generation`. Applying the batch
@@ -501,8 +548,8 @@ fn apply(
     batch_end: u64,
     tip: u64,
     generation: u64,
-) -> Option<Vec<WalletEvent>> {
-    let mut records: Vec<TxRecord> = Vec::new();
+) -> Option<Vec<TxRecord>> {
+    let mut records = Vec::new();
     let mut guard = pass.state.lock();
     if guard.generation() != generation {
         return None;
@@ -511,8 +558,7 @@ fn apply(
         records.extend(record_block(pass.watched, &mut guard, block, tip));
     }
     guard.advance_to(batch_end + 1);
-    drop(guard);
-    Some(records.into_iter().map(WalletEvent::TxDetected).collect())
+    Some(records)
 }
 
 /// Shows what the pool holds for the wallet. Reads every transaction it hasn't, since asking for
@@ -538,8 +584,12 @@ async fn read_pool(
         unread
             .retain(|(txid, _)| state.sends().sent_from(txid).is_none() && !state.has_mined(txid));
     }
-    let block = block_around(unread, height_index(tip.saturating_add(1))?);
-    let scanned = scan(pass, carried, vec![block]).await?;
+    let scanned = if unread.is_empty() {
+        Vec::new()
+    } else {
+        let block = block_around(unread, height_index(tip.saturating_add(1))?);
+        scan(pass, carried, vec![block]).await?
+    };
     let seen_at = pass.clock.now_secs().ok();
     let (records, gone) = {
         let mut state = pass.state.lock();
@@ -611,16 +661,16 @@ fn balance_changes(
     updates
 }
 
+/// Each block names the one before it, so only the last has to be hashed.
 fn links_of(blocks: &[ScannableBlock]) -> Vec<BlockLink> {
-    let mut links = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        links.push(BlockLink {
-            height: block.block.number() as u64,
-            hash: block.block.hash(),
-            previous: block.block.header.previous,
-        });
-    }
-    links
+    let named = blocks.iter().skip(1).map(|next| next.block.header.previous);
+    let hashes = named.chain(blocks.last().map(|newest| newest.block.hash()));
+    let links = blocks.iter().zip(hashes).map(|(block, hash)| BlockLink {
+        height: block.block.number() as u64,
+        hash,
+        previous: block.block.header.previous,
+    });
+    links.collect()
 }
 
 const fn progress_of(restore_height: u64, synced: u64, tip: u64) -> ChainSyncProgress {
@@ -668,7 +718,8 @@ mod tests {
             scan_blocks(
                 &mut WindowScanner::new(&account, Lookahead::new(1, 1)),
                 &account,
-                vec![block],
+                &[block],
+                1,
             )
         };
         assert!(
@@ -706,7 +757,8 @@ mod tests {
         let scanned = scan_blocks(
             &mut WindowScanner::new(&account, Lookahead::new(1, 1)),
             &account,
-            vec![block],
+            &[block],
+            1,
         )
         .expect("the block scans");
         let amounts: Vec<u64> = scanned[0].outputs.iter().map(OwnedOutput::amount).collect();

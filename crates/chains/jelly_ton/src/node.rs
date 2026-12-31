@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_net::{
-    BestAnswer, HttpClient, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, PublicLink,
+    BestAnswer, HttpClient, HttpEndpoint, HttpRequest, JsonRpcRequest, NetError, Outcome, Pool,
+    PublicLink,
 };
 use serde_json::{Value, json};
 
@@ -88,7 +89,7 @@ pub(crate) fn newest_block(info: &Value) -> Option<u64> {
     info.pointer("/last/seqno").and_then(Value::as_u64).filter(|height| *height > 0)
 }
 
-fn block_of(answer: &Value) -> Option<u64> {
+pub(crate) fn block_of(answer: &Value) -> Option<u64> {
     answer.pointer("/block_id/seqno").and_then(Value::as_u64)
 }
 
@@ -114,12 +115,11 @@ pub(crate) async fn request(
     params: &Value,
     timeout: Duration,
 ) -> Result<Value, NetError> {
-    let document =
-        json!({"jsonrpc": "2.0", "id": 1, "method": method.as_str(), "params": params}).to_string();
+    let call = JsonRpcRequest::new(1, method.as_str(), params)?;
     let body = endpoint
         .send(
             "",
-            HttpRequest::post_json(&document)
+            HttpRequest::post_json(call.as_str())
                 .with_timeout(timeout)
                 .with_max_bytes(MAX_RESPONSE_BYTES),
         )
@@ -145,11 +145,11 @@ impl TonNode for PooledNode {
 
     async fn head(&self, address: &str, is_usable: IsUsable<'_>) -> Result<(u64, Value), TonError> {
         let best = BestAnswer::default();
+        let params = json!({"address": address});
         let read = self
             .pool
             .call("TON account", classify, async |endpoint: Arc<HttpEndpoint>| {
                 let label = endpoint.label();
-                let params = json!({"address": address});
                 let account =
                     request(&endpoint, Method::GetAddressInformation, &params, REQUEST_TIMEOUT)
                         .await?;

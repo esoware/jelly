@@ -199,11 +199,9 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
         setClearedForId(changedId)
         setPassword("")
     }
-    const payeeName = partyName(preparedOf(state)?.payee ?? null)
-    let preview = preparedOf(state)?.preview ?? null
-    if (state.status === "rebuilding") {
-        preview = state.approved
-    }
+    const prepared = preparedOf(state)
+    const payeeName = partyName(prepared?.payee ?? null)
+    const preview = state.status === "rebuilding" ? state.approved : (prepared?.preview ?? null)
     const passwordError = state.status === "preview" ? state.passwordError : null
     const isSending = state.status !== "preview"
     const canConfirm = password !== "" && !isSending
@@ -229,6 +227,7 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
     if (preview === null) {
         return null
     }
+    const native = nativeAsset(preview.chain)
     const warnings = preview.warnings.toSorted(
         (a, b) => Number(isDangerous(b)) - Number(isDangerous(a)),
     )
@@ -309,22 +308,19 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
                     )}
                     <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
                         <ReviewCost label="Fee">
-                            <CryptoAmount amount={preview.fee} asset={nativeAsset(preview.chain)} />
+                            <CryptoAmount amount={preview.fee} asset={native} />
                             <FiatAmount
                                 amount={preview.fee}
-                                asset={nativeAsset(preview.chain)}
+                                asset={native}
                                 className="text-caption text-fg-faint"
                             />
                         </ReviewCost>
                         {preview.rent === null ? null : (
                             <ReviewCost label="Token account rent">
-                                <CryptoAmount
-                                    amount={preview.rent}
-                                    asset={nativeAsset(preview.chain)}
-                                />
+                                <CryptoAmount amount={preview.rent} asset={native} />
                                 <FiatAmount
                                     amount={preview.rent}
-                                    asset={nativeAsset(preview.chain)}
+                                    asset={native}
                                     className="text-caption text-fg-faint"
                                 />
                             </ReviewCost>

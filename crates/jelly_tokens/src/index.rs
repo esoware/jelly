@@ -136,30 +136,34 @@ impl TokenIndex {
     /// Closest labels first, then those the index has a logo for, which few copies have, then the
     /// index's own order.
     fn rank(&self, term: &str, chain: ChainId, candidates: Vec<Candidate>) -> Vec<FoundToken> {
+        let term = term.to_lowercase();
         let mut seen = BTreeSet::new();
         let mut ranked = Vec::new();
-        let mut links = self.links.lock();
-        if links.len() > MAX_REMEMBERED_LINKS {
-            links.clear();
-        }
         for candidate in candidates {
             // GeckoTerminal answers `missing.png` where it has none.
             let is_pictured = candidate.logo.as_ref().is_some_and(|logo| logo.contains("://"));
             let Some((found, link)) = self.admit(chain, candidate) else { continue };
-            if !seen.insert(found.contract.clone()) {
-                continue;
+            if seen.insert(found.contract.clone()) {
+                ranked.push((found, link, is_pictured));
             }
+        }
+        ranked.sort_by_cached_key(|(found, _, is_pictured)| {
+            (Reverse(closeness(&term, found)), !is_pictured)
+        });
+        ranked.truncate(MAX_RESULTS);
+
+        let mut links = self.links.lock();
+        if links.len() > MAX_REMEMBERED_LINKS {
+            links.clear();
+        }
+        let mut results = Vec::with_capacity(ranked.len());
+        for (found, link, _) in ranked {
             if let Some(link) = link {
                 links.insert((chain, found.contract.clone()), link);
             }
-            ranked.push((found, is_pictured));
+            results.push(found);
         }
-        drop(links);
-        ranked.sort_by_cached_key(|(found, is_pictured)| {
-            (Reverse(closeness(term, found)), !is_pictured)
-        });
-        ranked.truncate(MAX_RESULTS);
-        ranked.into_iter().map(|(found, _)| found).collect()
+        results
     }
 
     fn admit(
@@ -177,8 +181,8 @@ impl TokenIndex {
         Some((FoundToken { contract, name, symbol, has_logo: link.is_some() }, link))
     }
 
-    pub async fn logo(&self, chain: ChainId, contract: &str) -> Option<TokenLogo> {
-        let token = (chain, contract.to_owned());
+    pub async fn logo(&self, chain: ChainId, contract: String) -> Option<TokenLogo> {
+        let token = (chain, contract);
         let link = self.links.lock().get(&token).cloned()?;
         let logo = self.download(&link).await.ok();
         if logo.is_none() {
@@ -188,11 +192,11 @@ impl TokenIndex {
         logo
     }
 
-    pub async fn listing(&self, chain: ChainId, contract: &str) -> Listing {
-        let Some(question) = gecko::listing_question(chain, contract) else {
+    pub async fn listing(&self, chain: ChainId, contract: String) -> Listing {
+        let Some(question) = gecko::listing_question(chain, &contract) else {
             return Listing::default();
         };
-        let answer = match self.fetch.ask(&question).await {
+        let entry = match self.fetch.ask(&question).await {
             Ok(body) => gecko::read_listing(&body).ok(),
             // It has never seen the contract trade.
             Err(NetError::Status { status: 404, .. }) => {
@@ -203,13 +207,14 @@ impl TokenIndex {
                 None
             }
         };
-        let is_on_coingecko = answer.as_ref().map(|entry| entry.is_listed);
-        let is_logo_found = self.links.lock().contains_key(&(chain, contract.to_owned()));
-        let logo = match answer.and_then(|entry| index_link(&entry.logo?)) {
-            Some(link) if !is_logo_found => self.download(&link).await.ok(),
-            Some(_) | None => None,
+        let Some(gecko::Entry { is_listed, logo }) = entry else { return Listing::default() };
+        let is_logo_found = self.links.lock().contains_key(&(chain, contract));
+        let link = if is_logo_found { None } else { logo.as_deref().and_then(index_link) };
+        let logo = match link {
+            Some(link) => self.download(&link).await.ok(),
+            None => None,
         };
-        Listing { is_on_coingecko, logo }
+        Listing { is_on_coingecko: Some(is_listed), logo }
     }
 
     /// For a link the user typed, which may name any public host.
@@ -239,19 +244,19 @@ fn index_link(link: &str) -> Option<PublicLink> {
 /// Keeps a pasted seed phrase or private key from going to an index. The phrase has more words and
 /// the key a longer one.
 fn is_label(term: &str) -> bool {
-    let words: Vec<&str> = term.split_whitespace().collect();
-    (1..=5).contains(&words.len()) && words.iter().all(|word| word.len() <= 48)
+    let mut words = term.split_whitespace();
+    (1..=5).contains(&words.clone().count()) && words.all(|word| word.len() <= 48)
 }
 
+/// `term` is in lowercase.
 fn closeness(term: &str, found: &FoundToken) -> u8 {
-    let term = term.to_lowercase();
     let [symbol, name] = [&found.symbol, &found.name].map(|label| label.to_lowercase());
-    if symbol == term || found.contract.to_lowercase() == term {
+    if symbol == term || found.contract.eq_ignore_ascii_case(term) {
         3
     } else if name == term {
         2
     } else {
-        u8::from(symbol.starts_with(&term) || name.starts_with(&term))
+        u8::from(symbol.starts_with(term) || name.starts_with(term))
     }
 }
 
@@ -564,9 +569,13 @@ mod tests {
     #[tokio::test]
     async fn a_logo_is_fetched_only_from_an_index_and_only_for_a_token_it_found() {
         let (index, fetch) = answering();
-        assert_eq!(index.logo(ChainId::Ethereum, PEPE).await, None, "nothing was searched yet");
+        assert_eq!(
+            index.logo(ChainId::Ethereum, PEPE.to_owned()).await,
+            None,
+            "nothing was searched yet"
+        );
         index.search("pepe", ChainId::Ethereum).await.unwrap();
-        assert!(index.logo(ChainId::Ethereum, PEPE).await.is_some());
+        assert!(index.logo(ChainId::Ethereum, PEPE.to_owned()).await.is_some());
         assert_eq!(fetch.links.lock()[0].host(), "coin-images.coingecko.com");
 
         assert_eq!(index_link("https://issuer.example/logo.png"), None);
@@ -575,22 +584,22 @@ mod tests {
     #[tokio::test]
     async fn a_listing_is_a_yes_a_no_or_unknown() {
         let (listed, _) = answering();
-        let listing = listed.listing(ChainId::Ethereum, PEPE).await;
+        let listing = listed.listing(ChainId::Ethereum, PEPE.to_owned()).await;
         assert_eq!(listing.is_on_coingecko, Some(true));
         assert!(listing.logo.is_some(), "its logo stands in for one no search found");
 
         let (unseen, _) = index(&[], 404);
         assert_eq!(
-            unseen.listing(ChainId::Ethereum, PEPE).await,
+            unseen.listing(ChainId::Ethereum, PEPE.to_owned()).await,
             Listing { is_on_coingecko: Some(false), logo: None }
         );
         let (limited, _) = index(&[], 429);
-        assert_eq!(limited.listing(ChainId::Ethereum, PEPE).await, Listing::default());
+        assert_eq!(limited.listing(ChainId::Ethereum, PEPE.to_owned()).await, Listing::default());
         let unlisted = r#"{"data":{"attributes":{"coingecko_coin_id":null,
             "address":"0x6982508145454ce325ddbe47a25d4ec3d2311933","image_url":"missing.png"}}}"#;
         let (unlisted, _) = index(&[("api.geckoterminal.com", unlisted)], 500);
         assert_eq!(
-            unlisted.listing(ChainId::Ton, PEPE).await,
+            unlisted.listing(ChainId::Ton, PEPE.to_owned()).await,
             Listing { is_on_coingecko: Some(false), logo: None }
         );
     }
@@ -599,7 +608,7 @@ mod tests {
     async fn a_listing_downloads_a_logo_only_when_the_search_left_none_that_draws() {
         let (found, fetch) = answering();
         found.search("pepe", ChainId::Ethereum).await.unwrap();
-        assert_eq!(found.listing(ChainId::Ethereum, PEPE).await.logo, None);
+        assert_eq!(found.listing(ChainId::Ethereum, PEPE.to_owned()).await.logo, None);
         assert!(fetch.links.lock().is_empty());
 
         let fetch = Arc::new(FakeFetch {
@@ -608,8 +617,8 @@ mod tests {
         });
         let broken = TokenIndex::new(Arc::<FakeFetch>::clone(&fetch), jelly_chains::chains());
         broken.search("pepe", ChainId::Ethereum).await.unwrap();
-        assert_eq!(broken.logo(ChainId::Ethereum, PEPE).await, None);
-        broken.listing(ChainId::Ethereum, PEPE).await;
+        assert_eq!(broken.logo(ChainId::Ethereum, PEPE.to_owned()).await, None);
+        broken.listing(ChainId::Ethereum, PEPE.to_owned()).await;
         assert_eq!(fetch.links.lock().len(), 2, "the listing tried its own link");
     }
 

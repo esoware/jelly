@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,8 +9,8 @@ use jelly_core::{
     ProxySetting, SpkiPin, Transport,
 };
 use jelly_engine::{
-    DatabaseRebuilt, EngineConfig, EngineDeps, LockState, StartFailure, Started, StartupError,
-    WalletEngine,
+    AppSettings, DatabaseRebuilt, EngineConfig, EngineDeps, LockState, StartFailure, Started,
+    StartupError, WalletEngine,
 };
 use jelly_net::{
     Endpoint, EndpointRegistry, EndpointStatus, NetError, Network, PlaintextPolicy, ProbeReport,
@@ -26,11 +27,6 @@ use tokio_util::task::TaskTracker;
 use crate::error::IpcError;
 
 const TARGET: &str = "jelly::app::services";
-
-#[derive(Debug, Default)]
-pub struct ShellConfig {
-    pub engine: EngineConfig,
-}
 
 #[derive(Debug)]
 pub struct ShellDeps {
@@ -66,7 +62,7 @@ impl fmt::Debug for Services {
 impl Services {
     /// The engine takes the factory, the network takes the engine's TLS pins, and only then
     /// can the factory take the network.
-    pub async fn start(config: ShellConfig, deps: ShellDeps) -> Result<Arc<Self>, StartFailure> {
+    pub async fn start(config: EngineConfig, deps: ShellDeps) -> Result<Arc<Self>, StartFailure> {
         let ShellDeps { data_dir, clock, keystore } = deps;
         let adapters = Arc::new(AdapterFactory::new());
         let checked = Arc::clone(&keystore);
@@ -80,7 +76,7 @@ impl Services {
             .and_then(|checked| checked.map_err(StartupError::from))
             .map_err(|error| StartFailure { error, rebuilt: None })?;
         let Started { engine, rebuilt } = WalletEngine::start(
-            config.engine,
+            config,
             EngineDeps {
                 data_dir,
                 clock: Arc::clone(&clock),
@@ -97,12 +93,13 @@ impl Services {
             );
         }
 
+        let AppSettings { proxy, fiat_currency, is_price_feed_enabled, .. } =
+            engine.app_settings().await;
         let wired = async {
-            let settings = engine.app_settings().await;
             let network = Network::start(
                 Arc::clone(&clock),
                 engine.pin_store(),
-                settings.proxy.clone(),
+                proxy,
                 jelly_chains::chains().entries(),
             )
             .map_err(|source| StartupError::NetworkSettings { source: Box::new(source) })?;
@@ -113,21 +110,22 @@ impl Services {
                 .map_err(unreadable_database)?;
             let health_records =
                 engine.list_endpoint_health().await.map_err(unreadable_database)?;
-            for EndpointHealthRecord { chain, url, health } in health_records {
-                // The URL of a removed endpoint can hold an API key.
-                if matches!(network.registry().find(chain, &url), Ok(Some(_))) {
-                    network.health().restore(chain, url, health);
-                } else {
-                    engine.delete_endpoint_health(chain, url).await.map_err(unreadable_database)?;
-                }
+            let (listed, removed): (Vec<_>, Vec<_>) =
+                health_records.into_iter().partition(listed_in(network.registry()));
+            for EndpointHealthRecord { chain, url, health } in listed {
+                network.health().restore(chain, url, health);
             }
-            Ok::<_, StartupError>((settings, network))
+            // The URL of a removed endpoint can hold an API key.
+            for EndpointHealthRecord { chain, url, .. } in removed {
+                engine.delete_endpoint_health(chain, url).await.map_err(unreadable_database)?;
+            }
+            Ok::<_, StartupError>(network)
         }
         .await;
         // Shut the engine down rather than drop it. SQLite's own close never checkpoints while
         // another connection is open.
-        let (settings, network) = match wired {
-            Ok(wired) => wired,
+        let network = match wired {
+            Ok(network) => network,
             Err(error) => {
                 if let Err(shutdown) = engine.shutdown().await {
                     tracing::warn!(target: TARGET, error = %shutdown, "shutdown didn't complete");
@@ -137,8 +135,8 @@ impl Services {
         };
 
         let (prices, price_loops) = Prices::new(
-            settings.fiat_currency,
-            settings.is_price_feed_enabled,
+            fiat_currency,
+            is_price_feed_enabled,
             engine.shown_tokens(),
             Arc::<Network>::clone(&network),
             clock,
@@ -330,13 +328,27 @@ impl Services {
         };
         let mut health_records = self.network.health().touched();
         // A request can outlive its deleted endpoint, whose URL can carry a credential.
-        health_records.retain(|record| self.find_listed(record.chain, &record.url).is_ok());
+        health_records.retain(listed_in(self.network.registry()));
         if let Err(error) = engine.put_endpoint_health(health_records).await {
             tracing::warn!(target: TARGET, %error, "endpoint health wasn't written");
         }
         if let Err(error) = engine.shutdown().await {
             tracing::warn!(target: TARGET, %error, "shutdown didn't complete");
         }
+    }
+}
+
+/// Health is kept under an endpoint's canonical URL, so a listed one matches as it is.
+fn listed_in(registry: &EndpointRegistry) -> impl FnMut(&EndpointHealthRecord) -> bool {
+    let mut lists: HashMap<ChainId, Vec<EndpointStatus>> = HashMap::new();
+    move |record| {
+        lists
+            .entry(record.chain)
+            .or_insert_with(|| {
+                registry.configured(record.chain).map_err(unreadable_registry).unwrap_or_default()
+            })
+            .iter()
+            .any(|status| status.endpoint.url() == record.url)
     }
 }
 

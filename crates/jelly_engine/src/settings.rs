@@ -215,12 +215,11 @@ impl Settings {
             return Ok(());
         }
         let path = self.path.clone();
-        let written = next.clone();
-        blocking(move || {
-            write(&path, &written).map_err(|error| CoreError::storage("the settings file", error))
+        *guard = blocking(move || {
+            write(&path, &next).map_err(|error| CoreError::storage("the settings file", error))?;
+            Ok::<_, CoreError>(next)
         })
         .await?;
-        *guard = next;
         Ok(())
     }
 }

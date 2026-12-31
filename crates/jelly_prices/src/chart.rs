@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{AssetId, Clock, FiatCurrency, duration_millis};
+use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::candle::{Candle, CandleInterval, CandleRequest, Market};
 use crate::error::PriceError;
@@ -21,7 +22,7 @@ pub struct PriceChart {
     candles: Vec<Candle>,
 }
 
-type Slot = Arc<Mutex<Option<Held>>>;
+type Slot = Arc<AsyncMutex<Option<Held>>>;
 
 #[derive(Debug)]
 pub(crate) struct PriceCharts {
@@ -61,7 +62,7 @@ impl PriceCharts {
     /// Holds the slot's lock across the fetch, so concurrent callers share one request.
     async fn candles(&self, request: CandleRequest) -> Result<Arc<[Candle]>, PriceError> {
         let slot = Arc::clone(
-            self.slots.lock().await.entry((request.market(), request.interval())).or_default(),
+            self.slots.lock().entry((request.market(), request.interval())).or_default(),
         );
         let mut held = slot.lock().await;
         let now_unix_millis = self.clock.now_millis()?;
@@ -128,7 +129,7 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct CandleFetch {
-        calls: parking_lot::Mutex<Vec<(Market, CandleInterval)>>,
+        calls: Mutex<Vec<(Market, CandleInterval)>>,
         is_failing: AtomicBool,
     }
 

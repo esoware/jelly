@@ -30,7 +30,7 @@ struct CursorRouter {
     /// Weak, so the port doesn't keep a retired session alive.
     engine: Weak<Inner>,
     losses_at_creation: u64,
-    losses_at_read: Mutex<BTreeMap<(CursorScope, ScanStream), u64>>,
+    losses_at_read: Mutex<BTreeMap<CursorScope, BTreeMap<ScanStream, u64>>>,
 }
 
 impl CursorRouter {
@@ -40,13 +40,10 @@ impl CursorRouter {
 
     /// A pass reads the scan of a scope before it reports any payment of it.
     async fn ensure_stored(&self, inner: &Inner, scopes: &[CursorScope]) -> Result<(), CoreError> {
-        let losses_at_read = self
-            .losses_at_read
-            .lock()
-            .iter()
-            .filter(|((scope, _), _)| scopes.contains(scope))
-            .map(|(_, &losses)| losses)
-            .min();
+        let losses_at_read = {
+            let read = self.losses_at_read.lock();
+            scopes.iter().filter_map(|scope| read.get(scope)?.values().min().copied()).min()
+        };
         inner.events.stored_since(losses_at_read.unwrap_or_else(|| inner.events.losses())).await
     }
 }
@@ -81,9 +78,8 @@ impl CursorStore for CursorRouter {
         }
         let mut losses_at_read = self.losses_at_read.lock();
         for &scope in scopes {
-            for &stream in streams {
-                losses_at_read.insert((scope, stream), losses);
-            }
+            let read = losses_at_read.entry(scope).or_default();
+            read.extend(streams.iter().map(|&stream| (stream, losses)));
         }
         Ok(scans)
     }
@@ -126,8 +122,8 @@ impl CursorStore for CursorRouter {
         let losses_seen = self
             .losses_at_read
             .lock()
-            .get(&(scope, stream))
-            .copied()
+            .get(&scope)
+            .and_then(|read| read.get(&stream).copied())
             .unwrap_or(self.losses_at_creation);
         let advance = ScanAdvance { scope, stream, cursor };
         let queued = if is_secret_scan(stream) {

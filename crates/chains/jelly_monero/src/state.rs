@@ -491,7 +491,8 @@ impl ScanState {
     }
 
     fn hash_at(&self, height: u64) -> Option<[u8; 32]> {
-        self.recent_blocks.iter().find(|block| block.height == height).map(|block| block.hash)
+        let position = self.recent_blocks.binary_search_by_key(&height, |block| block.height);
+        position.ok().map(|position| self.recent_blocks[position].hash)
     }
 
     /// A fork with nothing remembered under it may reach any depth.
@@ -772,12 +773,13 @@ impl ScanState {
     }
 
     pub(crate) fn account_balance(&self, major: u32, tip: u64, now_secs: u64) -> MoneroBalance {
-        let positions = self
-            .by_subaddress
-            .iter()
-            .filter(|(index, _)| index.major == major)
-            .flat_map(|(_, positions)| positions.iter().copied());
-        self.balance_of(positions, &self.sends.reserved_key_images(), tip, now_secs)
+        let reserved = self.sends.reserved_key_images();
+        self.balance_of(self.positions_in(major), &reserved, tip, now_secs)
+    }
+
+    fn positions_in(&self, major: u32) -> impl Iterator<Item = usize> {
+        let account = Subaddress::new(major, 0)..=Subaddress::new(major, u32::MAX);
+        self.by_subaddress.range(account).flat_map(|(_, positions)| positions).copied()
     }
 
     fn balance_of(
@@ -838,17 +840,7 @@ impl ScanState {
         tip: u64,
         now_secs: u64,
     ) -> Vec<&OwnedOutput> {
-        let reserved = self.sends.reserved_key_images();
-        let mut chosen: Vec<&OwnedOutput> = self
-            .by_subaddress
-            .iter()
-            .filter(|(index, _)| index.major == major)
-            .flat_map(|(_, positions)| positions.iter().copied())
-            .map(|position| &self.outputs[position])
-            .filter(|output| output.spend.is_none())
-            .filter(|output| output.is_unlocked(tip, now_secs))
-            .filter(|output| !reserved.contains(&output.key_image))
-            .collect();
+        let mut chosen: Vec<&OwnedOutput> = self.spendable_in(major, tip, now_secs).collect();
         chosen.sort_unstable_by(|a, b| {
             b.amount()
                 .cmp(&a.amount())
@@ -857,12 +849,25 @@ impl ScanState {
         chosen
     }
 
+    fn spendable_in(
+        &self,
+        major: u32,
+        tip: u64,
+        now_secs: u64,
+    ) -> impl Iterator<Item = &OwnedOutput> {
+        let reserved = self.sends.reserved_key_images();
+        self.positions_in(major)
+            .map(|position| &self.outputs[position])
+            .filter(|output| output.spend.is_none())
+            .filter(move |output| output.is_unlocked(tip, now_secs))
+            .filter(move |output| !reserved.contains(&output.key_image))
+    }
+
     pub(crate) fn has_unlocked_since(&self, major: u32, height: u64, now_secs: u64) -> bool {
         let tip = self.tip_height();
         height < tip
             && self
-                .spendable_outputs(major, tip, now_secs)
-                .iter()
+                .spendable_in(major, tip, now_secs)
                 .any(|output| !output.is_unlocked(height, now_secs))
     }
 

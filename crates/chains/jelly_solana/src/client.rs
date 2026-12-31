@@ -60,7 +60,7 @@ pub(crate) struct Tip {
 /// against its own height.
 #[derive(Debug, Clone)]
 pub(crate) struct StatusReading {
-    pub(crate) endpoint: EndpointLabel,
+    pub(crate) endpoint: Arc<EndpointLabel>,
     pub(crate) status: Option<SignatureStatus>,
     pub(crate) block_height: u64,
 }
@@ -278,14 +278,13 @@ impl SolanaClient {
             Leg::Native => None,
             Leg::Token { token, .. } => Some(token.account_bytes()),
         };
-        let sizes: Vec<u64> = iter::once(0).chain(token_account_bytes).collect();
-        let fee_call =
-            RpcCall::new(Method::GetRecentPrioritizationFees, &(route.writable_accounts(),));
-        let calls: Vec<RpcCall> = sizes
-            .iter()
+        let mut calls: Vec<RpcCall> = iter::once(0)
+            .chain(token_account_bytes)
             .map(|bytes| RpcCall::new(Method::GetMinimumBalanceForRentExemption, &(bytes,)))
-            .chain(iter::once(fee_call))
             .collect();
+        let fees_index = calls.len();
+        calls
+            .push(RpcCall::new(Method::GetRecentPrioritizationFees, &(route.writable_accounts(),)));
 
         let answered = match self.node.batch(&calls).await {
             Ok(answered) => answered,
@@ -301,7 +300,7 @@ impl SolanaClient {
         };
         let rent_at = |index: usize| answered.decode_at::<u64>(index).ok();
         let fee_samples =
-            answered.decode_at::<Vec<PrioritizationFee>>(sizes.len()).unwrap_or_default();
+            answered.decode_at::<Vec<PrioritizationFee>>(fees_index).unwrap_or_default();
         OptionalReads {
             account_rent_lamports: rent_at(0),
             token_account_rent_lamports: token_account_bytes.and_then(|_| rent_at(1)),
@@ -312,7 +311,7 @@ impl SolanaClient {
     /// `None` if the run failed, and zero if the node doesn't say what it used.
     pub(crate) async fn simulate(
         &self,
-        message: &VersionedMessage,
+        message: VersionedMessage,
     ) -> Result<Option<u64>, SolanaError> {
         let encoded = BASE64.encode(unsigned_wire(message));
         let call = RpcCall::new(
@@ -428,7 +427,7 @@ impl SolanaClient {
             let ask = async |checked| {
                 let answered = self.node.call(&statuses_call(group).checking(checked)).await?;
                 let statuses = statuses_at(&answered, 0, group.len())?;
-                Ok::<_, SolanaError>((answered.endpoint().clone(), statuses))
+                Ok::<_, SolanaError>((Arc::clone(answered.endpoint()), statuses))
             };
             let (mut endpoint, mut statuses) = ask(checked).await?;
             if checked.is_none()
@@ -439,7 +438,7 @@ impl SolanaClient {
             }
             let block_height = if statuses.context.slot < tip.slot { 0 } else { tip.block_height };
             found.extend(statuses.value.into_iter().map(|status| StatusReading {
-                endpoint: endpoint.clone(),
+                endpoint: Arc::clone(&endpoint),
                 status,
                 block_height,
             }));
@@ -449,13 +448,13 @@ impl SolanaClient {
 
     pub(crate) async fn send_transaction(
         &self,
-        raw: &[u8],
+        encoded: &str,
         attempt: Attempt,
     ) -> Result<BroadcastReply, SolanaError> {
         let call = RpcCall::new(
             Method::SendTransaction,
             &(
-                BASE64.encode(raw),
+                encoded,
                 SendQuery {
                     encoding: Encoding::Base64,
                     skip_preflight: attempt == Attempt::Rebroadcast,
@@ -544,9 +543,8 @@ fn statuses_at(
     Ok(statuses)
 }
 
-fn unsigned_wire(message: &VersionedMessage) -> Vec<u8> {
-    let transaction =
-        VersionedTransaction { signatures: vec![Signature::default()], message: message.clone() };
+fn unsigned_wire(message: VersionedMessage) -> Vec<u8> {
+    let transaction = VersionedTransaction { signatures: vec![Signature::default()], message };
     wincode::serialize(&transaction).expect("a transaction serializes into a vec")
 }
 
@@ -565,7 +563,7 @@ mod tests {
         let compiled = v0::Message::try_compile(&OWNER, &[instruction], &[], Hash::default())
             .expect("it compiles");
         let message = VersionedMessage::V0(compiled);
-        let bytes = unsigned_wire(&message);
+        let bytes = unsigned_wire(message.clone());
         // One signature in a shortvec, then the message.
         assert_eq!(bytes[0], 1);
         assert_eq!(bytes[1..65], [0; 64]);

@@ -251,8 +251,7 @@ impl WalletEngine {
             now_unix_secs.and_then(|now| self.inner.table.entry(chain).height_range_at(now));
         if let Some((height, reached)) = height.zip(reached) {
             // A node that is still syncing reports an old tip.
-            let tip = self.inner.chains.status.tips().get(&chain).copied();
-            let tip = tip.filter(|tip| tip >= reached.start());
+            let tip = self.inner.chains.status.tip(chain).filter(|tip| tip >= reached.start());
             if height > tip.unwrap_or_else(|| *reached.end()) {
                 return Err(CoreError::invalid_input(tip.map_or_else(
                     || String::from("This block does not exist yet."),
@@ -478,6 +477,7 @@ impl WalletEngine {
             let default_secs = self.inner.table.spec(chain).poll_secs;
             let interval_secs = poll_secs.get(&chain).copied().unwrap_or(default_secs);
             let chain_loop = ChainLoop {
+                wallet_id: session.wallet_id(),
                 chain,
                 adapter: Arc::clone(adapter),
                 slot: self.inner.chains.slot(chain),

@@ -141,16 +141,23 @@ impl States {
         address_id: i64,
     ) -> Result<(Seen, Vec<JettonWallet>), TonError> {
         if !self.known.lock().contains_key(&address_id) {
-            self.cursor(address_id).await?;
+            let scope = CursorScope::Address(address_id);
+            let stored = self.cursors.load_scan(scope, ScanStream::TonTransactions).await?;
+            self.cursor(address_id, stored);
         }
         Ok(self.known.lock().get(&address_id).cloned().unwrap_or_default())
     }
 
-    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, TonError> {
-        let stored = self
-            .cursors
-            .load_scan(CursorScope::Address(address_id), ScanStream::TonTransactions)
-            .await?;
+    pub(crate) async fn stored_cursors(
+        &self,
+        address_ids: impl Iterator<Item = i64>,
+    ) -> Result<BTreeMap<i64, CursorBytes>, TonError> {
+        let scopes: Vec<CursorScope> = address_ids.map(CursorScope::Address).collect();
+        let rows = self.cursors.load_scans(&scopes, &[ScanStream::TonTransactions]).await?;
+        Ok(rows.into_iter().filter_map(|row| Some((row.scope.address_id()?, row.cursor))).collect())
+    }
+
+    pub(crate) fn cursor(&self, address_id: i64, stored: Option<CursorBytes>) -> Cursor {
         let mut cursor = match stored.map(|stored| stored.with_bytes(Cursor::decode)) {
             Some(Ok(cursor)) => cursor,
             Some(Err(error)) => {
@@ -160,13 +167,13 @@ impl States {
             None => Cursor::default(),
         };
         cursor.keep(&self.custom);
-        let known = (cursor.seen(), cursor.jetton_wallets()?);
+        let known = (cursor.seen(), cursor.jetton_wallets());
         self.known.lock().entry(address_id).or_insert(known);
-        Ok(cursor)
+        cursor
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), TonError> {
-        self.known.lock().insert(address_id, (cursor.seen(), cursor.jetton_wallets()?));
+        self.known.lock().insert(address_id, (cursor.seen(), cursor.jetton_wallets()));
         let scope = CursorScope::Address(address_id);
         self.cursors.advance(scope, ScanStream::TonTransactions, cursor.encode()).await?;
         Ok(())

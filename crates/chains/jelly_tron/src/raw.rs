@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use jelly_core::wire_enum;
-use prost::Message;
+use prost::{Message, length_delimiter_len};
 use sha2::{Digest as _, Sha256};
 
 use crate::address;
@@ -128,12 +128,10 @@ pub(crate) fn txid(raw_data: &[u8]) -> [u8; 32] {
 
 /// java-tron charges the serialized `Transaction` without `ret`, plus [`RESULT_ALLOWANCE_BYTES`].
 ///
-/// A placeholder signature sizes it exactly, since every signature is 65 bytes.
+/// Each of its two fields is a one-byte key, a length, and that many bytes.
 pub(crate) fn bandwidth_points(raw_data: &[u8]) -> u64 {
-    let size =
-        SignedWire { raw_data: raw_data.to_vec(), signature: vec![vec![0u8; SIGNATURE_BYTES]] }
-            .encoded_len();
-    size as u64 + RESULT_ALLOWANCE_BYTES
+    let field = |length: usize| 1 + length_delimiter_len(length) + length;
+    (field(raw_data.len()) + field(SIGNATURE_BYTES)) as u64 + RESULT_ALLOWANCE_BYTES
 }
 
 pub(crate) fn signed_bytes(raw_data: &[u8], signature: &[u8; SIGNATURE_BYTES]) -> Vec<u8> {
@@ -482,6 +480,7 @@ mod tests {
         assert!(wire.contains(&hex::encode(signature)));
         // Field headers take three bytes for `raw_data` and two for the signature.
         assert_eq!(signed.len(), raw.len() + 70);
+        assert_eq!(bandwidth_points(&raw), signed.len() as u64 + RESULT_ALLOWANCE_BYTES);
 
         let (read_back, only) = signed_parts(&signed).expect("it reads back");
         assert_eq!(hex::encode(&read_back), recorded.raw_data_hex);

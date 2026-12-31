@@ -91,8 +91,8 @@ pub(crate) async fn write_secret(
     label: &'static str,
     value: &CursorBytes,
 ) -> Result<(), CoreError> {
-    let framed = value.with_bytes(|bytes| encode(scope, label, bytes));
     let session = secret_session(inner, wallet_id)?;
+    let framed = value.with_bytes(|bytes| encode(scope, label, bytes));
     session
         .vault_write(move |vault| {
             check_frames(vault)?;

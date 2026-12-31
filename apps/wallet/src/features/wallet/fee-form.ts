@@ -1,6 +1,6 @@
-import type { ChainId, FeeLevel, FeeSelection } from "@/ipc/bindings.gen.ts"
+import type { ChainId, CustomFee, FeeLevel, FeeSelection } from "@/ipc/bindings.gen.ts"
 import { formatAmount, isZeroAmount, toBaseUnits } from "@/lib/amount.ts"
-import { assetDecimals, assetSymbol, chainMeta, nativeAsset } from "@/lib/chain.ts"
+import { assetDecimals, assetSymbol, nativeAsset } from "@/lib/chain.ts"
 import { WHOLE_NUMBER } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 
@@ -33,17 +33,13 @@ export function withEstimatedGas(fee: FeeSelection): FeeSelection {
     return fee.kind === "evm" && fee.gasLimit !== null ? { ...fee, gasLimit: null } : fee
 }
 
-export function feeForm(chain: ChainId, seed: FeeSelection | null): FeeForm | null {
+export function feeForm(chain: ChainId, customFee: CustomFee, seed: FeeSelection | null): FeeForm {
     const evm = seed?.kind === "evm" ? seed : null
     const gasLimit = evm?.gasLimit ?? ""
     const native = nativeAsset(chain)
     const symbol = assetSymbol(native)
     const decimals = assetDecimals(native)
-    const { customFee } = chainMeta(chain)
     switch (customFee) {
-        case null: {
-            return null
-        }
         case "rate": {
             return { variant: "rate", rate: seed?.kind === "rate" ? seed.rate : "" }
         }

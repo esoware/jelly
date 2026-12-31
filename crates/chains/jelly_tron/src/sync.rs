@@ -190,11 +190,10 @@ struct Judged {
 async fn judge(client: &TronClient, entry: &Tracked, head: &Head) -> Result<Judged, TronError> {
     let tip = head.block;
     let mined_millis = entry.expiration_millis;
-    // Bytes that can't be read can't be told dead either.
-    let last_height = entry.header().map_or(u64::MAX, |header| pending::last_height(&header, &tip));
     // Until the last block it can be in solidifies, a node a few blocks behind can miss it, or a
-    // fork can put it there.
-    let is_over = pending::has_expired(&tip, mined_millis) && tip.has_settled(last_height);
+    // fork can put it there. Bytes that can't be read can't be told dead either.
+    let is_over = pending::has_expired(&tip, mined_millis)
+        && entry.header().is_ok_and(|header| tip.has_settled(pending::last_height(&header, &tip)));
     let receipt = if is_over {
         client.receipt_everywhere(&entry.txid, mined_millis, head).await?
     } else {

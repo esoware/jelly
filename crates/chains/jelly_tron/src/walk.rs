@@ -90,6 +90,7 @@ struct AddressWalk<'a> {
     whole_txids: HashSet<String>,
     /// The block times of the rows this stream's walk reported placed.
     fresh: HashMap<String, i64>,
+    /// The block times of the rows a fork could still drop that this stream listed again.
     listed: HashMap<String, Option<i64>>,
     unsettled: Vec<Inclusion>,
     explained: Explained,
@@ -115,7 +116,8 @@ impl AddressWalk<'_> {
         }
 
         if cursor != before {
-            states.set_cursor(address_id, stream, cursor.clone());
+            let tip_millis = self.head.block.timestamp_millis;
+            states.set_cursor(address_id, stream, cursor.clone(), tip_millis);
             states.persist_scan(address_id).await?;
             let fresh = mem::take(&mut self.fresh);
             self.gate.reported.entry(stream).or_default().add(cursor, fresh);
@@ -230,7 +232,7 @@ impl AddressWalk<'_> {
             }
             Stream::Token => {
                 let (rows, end) = self.list::<TokenRow>(stream, order, cursor).await?;
-                for tx in TokenTx::group(&rows) {
+                for tx in TokenTx::group(rows) {
                     cursor.advance(tx.timestamp_millis(), tip_millis);
                     self.report(stream, &tx).await?;
                 }
@@ -261,10 +263,10 @@ impl AddressWalk<'_> {
             client.history::<T>(stream, &self.entry.address, order).await?;
         let reported = self.gate.reported.entry(stream).or_default();
         for row in &rows {
-            let has_moved = cursor.unsettled.iter().any(|held| {
-                held.txid == row.txid() && row.timestamp_millis() != Some(held.timestamp_millis)
-            });
-            if has_moved {
+            let Some(held) = cursor.unsettled.iter().find(|held| held.txid == row.txid()) else {
+                continue;
+            };
+            if row.timestamp_millis() != Some(held.timestamp_millis) {
                 reported.forget(row.txid());
             }
             self.listed.insert(row.txid().to_owned(), row.timestamp_millis());
@@ -285,7 +287,7 @@ impl AddressWalk<'_> {
         if self.is_reported(stream, row.txid()) {
             return Ok(());
         }
-        let records = row.records(self.entry.address_id, &self.entry.address, self.inputs.tokens);
+        let records = row.records(self.entry.address_id, &self.entry.body, self.inputs.tokens);
         if records.is_empty() {
             return Ok(());
         }
@@ -296,9 +298,9 @@ impl AddressWalk<'_> {
     /// `rows`, never just this one.
     async fn internal(&mut self, row: &InternalRow, rows: &[InternalRow]) -> Result<(), TronError> {
         let txid = row.txid();
-        if !row.pays(&self.entry.address)
-            || self.whole_txids.contains(txid)
+        if self.whole_txids.contains(txid)
             || self.is_reported(Stream::Internal, txid)
+            || !row.pays(&self.entry.body)
         {
             return Ok(());
         }
@@ -306,13 +308,12 @@ impl AddressWalk<'_> {
         let called = self.inputs.client.transaction(txid).await?;
         self.whole_txids.insert(txid.to_owned());
         // The native stream lists the address's own calls, with their fees and all they moved.
-        if called.sender().is_none_or(|sender| sender == self.entry.address) {
+        if called.sender().is_none_or(|sender| sender == self.entry.body) {
             return Ok(());
         }
         let steps = rows.iter().filter(|step| step.txid() == txid).cloned().collect();
         let paid = called.with_steps(row.timestamp_millis(), steps);
-        let record =
-            paid.trx_record(self.entry.address_id, &self.entry.address, self.inputs.tokens);
+        let record = paid.trx_record(self.entry.address_id, &self.entry.body, self.inputs.tokens);
         let Some(record) = record else { return Ok(()) };
         self.emit_placed(Stream::Internal, &paid, vec![record]).await
     }
@@ -332,9 +333,10 @@ impl AddressWalk<'_> {
         if let Some(height) = height
             && let Some(timestamp_millis) = row.timestamp_millis()
         {
-            let txid = row.txid().to_owned();
-            self.fresh.insert(txid.clone(), timestamp_millis);
+            let txid = row.txid();
+            self.fresh.insert(txid.to_owned(), timestamp_millis);
             if !tip.has_settled(height) {
+                let txid = txid.to_owned();
                 self.unsettled.push(Inclusion { txid, height, timestamp_millis });
             }
         }

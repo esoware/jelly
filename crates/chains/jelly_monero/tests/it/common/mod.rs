@@ -464,6 +464,12 @@ impl FakeNode {
         self.missing_members.lock().insert(position);
     }
 
+    /// Serves a commitment of order four there.
+    pub(crate) fn twist_member(&self, position: u64) {
+        let twisted = CompressedPoint::from([0; 32]).decompress().expect("a curve point");
+        self.real_outputs.lock().insert(position, [unowned_point(0xa1, position), twisted]);
+    }
+
     pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64 + Send + Sync + 'static) {
         *self.outputs_through.lock() = Box::new(outputs_through);
     }

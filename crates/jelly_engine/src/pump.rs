@@ -117,8 +117,8 @@ impl Flush {
                     Some(record.address_id)
                 }
                 WalletEvent::TxRetracted(ref retraction) => Some(retraction.address_id),
-                WalletEvent::BalanceChanged(ref update) => Some(update.address_id),
-                WalletEvent::TxConfirmed(_)
+                WalletEvent::BalanceChanged(_)
+                | WalletEvent::TxConfirmed(_)
                 | WalletEvent::TxDropped(_)
                 | WalletEvent::SyncProgress(_) => None,
             })
@@ -314,25 +314,25 @@ pub(crate) async fn run(
         let window = sleep(config.event_flush);
         tokio::pin!(window);
         let mut checked = 0;
-        while !buffer[checked..].iter().any(|item| matches!(item, Inbound::Settle(_))) {
+        while buffer.len() < capacity
+            && !buffer[checked..].iter().any(|item| matches!(item, Inbound::Settle(_)))
+        {
             checked = buffer.len();
-            let room = capacity.saturating_sub(checked);
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
                 () = &mut window => break,
-                received = receiver.recv_many(&mut buffer, room), if room > 0 => {
+                received = receiver.recv_many(&mut buffer, capacity - checked) => {
                     if received == 0 {
                         break;
                     }
                 }
             }
         }
-        while let Ok(item) = receiver.try_recv() {
+        while buffer.len() < capacity
+            && let Ok(item) = receiver.try_recv()
+        {
             buffer.push(item);
-            if buffer.len() >= capacity {
-                break;
-            }
         }
 
         let Some(inner) = weak.upgrade() else {

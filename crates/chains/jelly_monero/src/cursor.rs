@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 
 use crate::error::MoneroError;
-use crate::frame::{ByteCount, Reader, write_text};
+use crate::frame::{ByteCount, Reader, ends_early, write_text};
 use crate::params::{SCAN_STREAM, SENDS_SLOT};
 use crate::pending::InFlight;
 use crate::state::{BlockRef, OwnedOutput, ScanState, Sends, Spend};
@@ -213,7 +213,7 @@ fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Result<Vec<u8>, Monero
 }
 
 fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroError> {
-    let mut reader = Reader::new(blob, ends_early);
+    let mut reader = Reader::new(blob);
     if reader.take(SCAN_MAGIC.len())? != SCAN_MAGIC.as_slice() {
         return Err(MoneroError::Blob { what: "it is not monero scan state" });
     }
@@ -289,7 +289,7 @@ fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroE
 }
 
 fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroError> {
-    let mut reader = Reader::new(blob, ends_early);
+    let mut reader = Reader::new(blob);
     if reader.take(SENDS_MAGIC.len())? != SENDS_MAGIC.as_slice() {
         return Err(MoneroError::Blob { what: "it is not monero sends in flight" });
     }
@@ -390,7 +390,11 @@ pub(crate) struct SendsWriter<'a> {
 impl SendsWriter<'_> {
     /// Nothing may be broadcast until this returns `Ok`.
     pub(crate) async fn write(&self, state: &Mutex<ScanState>) -> Result<(), MoneroError> {
-        self.change(state, |_| {}).await
+        let blob = {
+            let state = state.lock();
+            encode_sends(state.public_spend(), state.sends())?
+        };
+        self.reserve(blob).await
     }
 
     /// Makes `change` on disk first, so memory never forgets what a restart brings back.
@@ -405,12 +409,16 @@ impl SendsWriter<'_> {
             change(&mut sends);
             encode_sends(state.public_spend(), &sends)?
         };
+        self.reserve(blob).await?;
+        change(state.lock().sends_mut());
+        Ok(())
+    }
+
+    async fn reserve(&self, blob: Vec<u8>) -> Result<(), MoneroError> {
         self.cursors
             .reserve(CursorScope::Wallet, SENDS_SLOT, CursorBytes::new(blob))
             .await
-            .map_err(MoneroError::Cursor)?;
-        change(state.lock().sends_mut());
-        Ok(())
+            .map_err(MoneroError::Cursor)
     }
 }
 
@@ -494,10 +502,6 @@ impl Blobs {
 
 fn persisted_count(value: usize, what: &'static str) -> Result<u32, MoneroError> {
     u32::try_from(value).map_err(|_| MoneroError::TooLargeToPersist { what })
-}
-
-const fn ends_early() -> MoneroError {
-    MoneroError::Blob { what: "it ends early" }
 }
 
 #[cfg(test)]

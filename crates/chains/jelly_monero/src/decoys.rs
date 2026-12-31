@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::iter::once;
 use std::ops::RangeBounds;
+use std::sync::Arc;
 
 use monero_interface::{
     EvaluateUnlocked, InterfaceError, ProvidesBlockchainMeta, ProvidesUnvalidatedDecoys,
@@ -12,6 +13,8 @@ use monero_wallet::ringct::clsag::Decoys;
 use monero_wallet::{DEFAULT_LOCK_WINDOW, OutputWithDecoys, WalletOutput};
 use parking_lot::Mutex;
 use rand_core_06::{OsRng, RngCore as _};
+use tokio::runtime::Handle;
+use tokio::task::spawn_blocking;
 use zeroize::Zeroizing;
 
 use crate::address::has_prime_order;
@@ -129,7 +132,7 @@ fn real_member(output: &WalletOutput) -> [Point; 2] {
 /// something about the real member.
 pub(crate) struct RingMaker<'a> {
     pub node: &'a dyn MoneroNode,
-    pub distribution: &'a Distribution,
+    pub distribution: &'a Arc<Distribution>,
     pub state: &'a Mutex<ScanState>,
     pub blobs: &'a Blobs,
 }
@@ -161,17 +164,21 @@ impl RingMaker<'_> {
             .into_iter()
             .zip(answers)
             .filter_map(|(position, member)| Some((position, member?)))
-            .filter(|(_, member)| member.iter().copied().all(has_prime_order))
             .collect();
+        // Takes two point multiplications, so only the members a ring needs are checked.
+        let usable = |position: &u64| {
+            members.get(position).filter(|member| member.iter().copied().all(has_prime_order))
+        };
         if let Some(coin) = coins.iter().find(|coin| {
-            members.get(&coin.output().index_on_blockchain()) != Some(&real_member(coin.output()))
+            usable(&coin.output().index_on_blockchain()) != Some(&real_member(coin.output()))
         }) {
             // The node that served the coin's block may have misplaced it, not this one.
             self.state.lock().doubt_index(coin.key_image(), endpoint);
             return Err(MoneroError::Decoys);
         }
         for positions in &mut offers {
-            positions.retain(|position| members.contains_key(position));
+            let ring = positions.iter().filter(|&position| usable(position).is_some());
+            *positions = ring.take(usize::from(RING_LEN)).copied().collect();
             if positions.len() < usize::from(RING_LEN) {
                 return Err(MoneroError::Decoys);
             }
@@ -205,18 +212,26 @@ impl RingMaker<'_> {
     }
 
     /// The coin's own position and `decoys` others.
+    ///
+    /// Takes about ten milliseconds, because the library copies every count and checks the points
+    /// of every decoy.
     async fn pick(&self, coin: &OwnedOutput, decoys: usize) -> Result<Vec<u64>, MoneroError> {
         let height = height_index(self.distribution.height())?;
-        let real = real_member(coin.output());
-        let picker = Picker { distribution: self.distribution, height, real };
         let ring_len = u8::try_from(decoys + 1).expect("the library counts a ring in a byte");
-        OutputWithDecoys::new(&mut OsRng, &picker, ring_len, height, coin.output().clone())
-            .await
-            .map(|picked| picked.decoys().positions())
-            .map_err(|error| {
-                tracing::debug!(target: TARGET, %error, "ring selection failed");
-                MoneroError::Decoys
-            })
+        let distribution = Arc::clone(self.distribution);
+        let output = coin.output().clone();
+        spawn_blocking(move || {
+            let picker = Picker { distribution: &distribution, height, real: real_member(&output) };
+            Handle::current()
+                .block_on(OutputWithDecoys::new(&mut OsRng, &picker, ring_len, height, output))
+                .map(|picked| picked.decoys().positions())
+        })
+        .await
+        .map_err(|_| MoneroError::Decoys)?
+        .map_err(|error| {
+            tracing::debug!(target: TARGET, %error, "ring selection failed");
+            MoneroError::Decoys
+        })
     }
 }
 
@@ -246,21 +261,19 @@ fn with_ring(
         })
         .collect();
     let signer = u8::try_from(signer).expect("a ring has sixteen members");
-    let decoys = Decoys::new(offsets, signer, ring).expect("the ring was checked for shape");
-    let mut bytes =
-        Zeroizing::new(Vec::with_capacity(OUTPUT_DATA_BYTES + decoys.serialize().len()));
+    let decoys =
+        Decoys::new(offsets, signer, ring).expect("the ring was checked for shape").serialize();
+    let mut bytes = Zeroizing::new(Vec::with_capacity(OUTPUT_DATA_BYTES + decoys.len()));
     bytes.extend_from_slice(&output.key().compress().to_bytes());
     output.key_offset().write(&mut *bytes).expect("writing to a Vec cannot fail");
     output.commitment().write(&mut *bytes).expect("writing to a Vec cannot fail");
-    decoys.write(&mut *bytes).expect("writing to a Vec cannot fail");
+    bytes.extend_from_slice(&decoys);
     OutputWithDecoys::read(&mut bytes.as_slice())
         .expect("an output and its decoys read back as they were written")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use jelly_core::test_util::MemoryCursorStore;
 
     use super::*;
@@ -271,7 +284,8 @@ mod tests {
     async fn decoys_picked(cumulative_outputs: Vec<u64>, count: usize) -> Vec<u64> {
         const AT_ONCE: usize = 150;
         let height = cumulative_outputs.len() as u64 - 1;
-        let distribution = Distribution::new(cumulative_outputs, height, "https://node.invalid");
+        let distribution =
+            Arc::new(Distribution::new(cumulative_outputs, height, "https://node.invalid"));
         let (_runtime, node) = pooled(&[]);
         let maker = RingMaker {
             node: &node,

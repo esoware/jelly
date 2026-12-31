@@ -137,15 +137,15 @@ impl PriceHistoryLoader {
 
     async fn load(&self, missing: &mut Vec<CandleRequest>) -> Option<Duration> {
         let mut in_flight = JoinSet::new();
-        for request in &*missing {
-            let request = request.clone();
+        for &request in &*missing {
             let fetch = Arc::clone(&self.fetch);
             let clock = Arc::clone(&self.clock);
             in_flight.spawn(async move {
                 let body = fetch.fetch_candles(&request).await?;
                 let now_unix_secs = clock.now_secs()?;
-                let mut candles = request.decode(&body, now_unix_secs)?;
-                let last_closed_unix_secs = kraken::last_closed_unix_secs(&body)?;
+                let result = kraken::result(&body)?;
+                let mut candles = request.candles_in(&result, now_unix_secs)?;
+                let last_closed_unix_secs = kraken::last_closed_unix_secs(&result)?;
                 candles.retain(|candle| candle.open_unix_secs <= last_closed_unix_secs);
                 Ok::<_, PriceError>(LoadedSeries {
                     market: request.market(),
@@ -177,23 +177,32 @@ impl PriceHistoryLoader {
         missing.retain(|request| {
             !loaded.iter().any(|series| series.has_every_day && series.market == request.market())
         });
-        if !loaded.is_empty() {
-            self.history.send_modify(|history| {
-                for LoadedSeries { market, prices, .. } in loaded {
-                    match market {
-                        Market::Asset(ticker) => {
-                            let assets: Vec<AssetId> = ticker.assets().collect();
-                            history.prices.retain(|series| series.assets != assets);
-                            history.prices.push(AssetHistory { assets, prices });
+        // A series without its newest day is asked for again and usually comes back unchanged.
+        self.history.send_if_modified(|history| {
+            let mut has_changed = false;
+            for LoadedSeries { market, prices, .. } in loaded {
+                match market {
+                    Market::Asset(ticker) => {
+                        let series = AssetHistory { assets: ticker.assets().collect(), prices };
+                        if history.prices.contains(&series) {
+                            continue;
                         }
-                        Market::Rate(currency) => {
-                            history.rates.retain(|series| series.currency != currency);
-                            history.rates.push(RateHistory { currency, prices });
+                        history.prices.retain(|held| held.assets != series.assets);
+                        history.prices.push(series);
+                    }
+                    Market::Rate(currency) => {
+                        let series = RateHistory { currency, prices };
+                        if history.rates.contains(&series) {
+                            continue;
                         }
+                        history.rates.retain(|held| held.currency != currency);
+                        history.rates.push(series);
                     }
                 }
-            });
-        }
+                has_changed = true;
+            }
+            has_changed
+        });
         retry_after
     }
 }
@@ -417,6 +426,16 @@ mod tests {
         );
         let still_missing: Vec<Market> = missing.iter().map(CandleRequest::market).collect();
         assert_eq!(still_missing, [Market::Asset(Ticker::of(Coin::Btc))]);
+    }
+
+    #[tokio::test]
+    async fn a_series_that_comes_back_unchanged_is_not_published_again() {
+        let (mut changes, loader) = loader_on(&Arc::new(HistoryFetch::default()));
+        for is_news in [true, false] {
+            loader.load(&mut loader.requests.clone()).await;
+            assert_eq!(changes.has_changed().unwrap(), is_news);
+            assert!(is_complete(&changes.borrow_and_update()));
+        }
     }
 
     #[tokio::test(start_paused = true)]

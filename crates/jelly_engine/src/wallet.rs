@@ -8,7 +8,7 @@ use std::sync::Arc;
 use jelly_core::{
     ChainId, CoreError, KeySource, PassphrasePolicy, PhraseLength, SecretText, WalletColor,
 };
-use jelly_store::{ChainStatePatch, NewWallet, Patch, WalletRow};
+use jelly_store::{AddressRow, ChainStatePatch, NewWallet, Patch, WalletRow};
 use jelly_vault::{BlobKind, Vault, VaultPassword};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
@@ -185,11 +185,13 @@ impl WalletEngine {
             self.inner.clock.as_ref(),
             self.inner.table,
         ));
+        let addresses = self.inner.store.list_addresses(wallet_id, None).await?;
+        let has_addresses = !addresses.is_empty();
         // Checked before the session is installed, so a wrong passphrase never opens
         // anything.
-        self.verify_passphrase(&session).await?;
+        Self::verify_passphrase(&session, addresses).await?;
         // A scan in the vault would go on past the history that a lost database held.
-        if self.inner.store.list_addresses(wallet_id, None).await?.is_empty() {
+        if !has_addresses {
             session.vault_write(forget_scan).await?;
         }
 
@@ -378,8 +380,8 @@ impl WalletEngine {
         let row = self.allocate_wallet(new).await?;
         let wallet_id = row.id;
         let handle = self.vault_handle(wallet_id);
-        let NewSeed { secrets, keys } = seed;
-        let vault = match seed::provision(handle.clone(), password, secrets).await {
+        let NewSeed { blobs, keys } = seed;
+        let vault = match seed::provision(handle.clone(), password, blobs).await {
             Ok(vault) => vault,
             Err(error) => {
                 self.roll_back(handle, wallet_id, &error).await;
@@ -433,8 +435,10 @@ impl WalletEngine {
 
     /// A wrong passphrase opens a different wallet, so the seed is checked against the
     /// first derived address, or against the verifier stored at creation if there's none.
-    async fn verify_passphrase(&self, session: &Arc<Session>) -> Result<(), CoreError> {
-        let rows = self.inner.store.list_addresses(session.wallet_id(), None).await?;
+    async fn verify_passphrase(
+        session: &Arc<Session>,
+        rows: Vec<AddressRow>,
+    ) -> Result<(), CoreError> {
         let derived = rows.iter().find(|row| matches!(row.source, KeySource::Derived { .. }));
         let is_match = if let Some(row) = derived.cloned() {
             session

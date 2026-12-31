@@ -1,3 +1,4 @@
+use std::iter::once;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -104,15 +105,14 @@ impl ChainAdapter for TonAdapter {
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let (source_id, payment) = self.resolve(request).await?;
-        let tx = UnsignedTx {
-            preview: preview::of(&payment),
-            payload: TxPayload::new(payment.clone()),
-            replaces: None,
-        };
-        if !self.states.sends.hold_alone(source_id, payment) {
+        if !self.states.sends.hold_alone(source_id, payment.clone()) {
             return Err(TonError::Busy.into());
         }
-        Ok(tx)
+        Ok(UnsignedTx {
+            preview: preview::of(&payment),
+            payload: TxPayload::new(payment),
+            replaces: None,
+        })
     }
 
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
@@ -177,12 +177,9 @@ impl ScriptProbe for TonAdapter {
         for address in addresses {
             let invalid = TonError::Invalid("The TON address is not valid.");
             let owner = TonDestination::parse(address.value()).map_err(|_| invalid)?.address;
-            let mut accounts = vec![owner.clone()];
-            for token in LISTED {
-                accounts.push(listed_wallet(token, &owner)?);
-            }
-            for account in accounts {
-                match self.client.is_used(&account).await {
+            let wallets = LISTED.into_iter().map(|token| listed_wallet(token, &owner));
+            for account in once(Ok(owner.clone())).chain(wallets) {
+                match self.client.is_used(&account?).await {
                     Ok(true) => {
                         used.push(address.clone());
                         break;

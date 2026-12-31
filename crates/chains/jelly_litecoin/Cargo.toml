@@ -15,6 +15,5 @@ jelly_net     = { workspace = true }
 jelly_utxo    = { workspace = true }
 
 [dev-dependencies]
-jelly_core    = { workspace = true, features = ["test-util"] }
 jelly_keypair = { workspace = true, features = ["test-util"] }
 jelly_utxo    = { workspace = true, features = ["test-util"] }

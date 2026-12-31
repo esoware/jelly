@@ -157,11 +157,27 @@ interface WindowState {
     isFullscreen: boolean
 }
 
+const WINDOW_STATE_INTERVAL_MS = 100
+
 export function watchWindowState(onChange: (state: WindowState) => void): () => void {
     const handle = getCurrentWindow()
     let isDisposed = false
+    let isWaiting = false
+    let isOutdated = false
 
     function push(): void {
+        if (isWaiting) {
+            isOutdated = true
+            return
+        }
+        isWaiting = true
+        isOutdated = false
+        setTimeout(() => {
+            isWaiting = false
+            if (isOutdated && !isDisposed) {
+                push()
+            }
+        }, WINDOW_STATE_INTERVAL_MS)
         attemptWindowAction("isMaximized and isFullscreen", async () => {
             const [isMaximized, isFullscreen] = await Promise.all([
                 handle.isMaximized(),

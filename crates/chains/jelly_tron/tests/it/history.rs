@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use tokio::runtime::Builder;
+use tokio::time::timeout;
 
 use crate::common::{
     Answer, FakeNode, HEAD_MILLIS, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only,
@@ -662,6 +663,27 @@ async fn an_unfinished_walk_stays_due_until_it_is_done() {
     assert_eq!(reported, 120, "each payment once");
 }
 
+#[tokio::test]
+async fn a_long_history_is_read_on_at_once_and_a_finished_or_refused_one_waits_for_the_poll() {
+    let has_more_at_once = async |indexed: &Indexed| {
+        let is_complete = indexed.pass().await.is_complete;
+        let is_ready = timeout(Duration::ZERO, indexed.adapter.wait_activity()).await.is_ok();
+        (is_complete, is_ready)
+    };
+    let long = Indexed::over(payments(120, -DAY_SECS), 1).await;
+    for expected in [(false, true), (false, true), (true, false), (true, false)] {
+        assert_eq!(has_more_at_once(&long).await, expected);
+    }
+
+    let refused = Indexed::over(payments(120, -DAY_SECS), 1).await;
+    assert_eq!(has_more_at_once(&refused).await, (false, true));
+    *refused.indexer.lost_before_millis.lock() = Some(i64::MAX);
+    assert_eq!(has_more_at_once(&refused).await, (false, false), "it would only be asked again");
+
+    let busy = Indexed::over(payments(120, 0), 1).await;
+    assert_eq!(has_more_at_once(&busy).await, (false, false), "its last hour is read every time");
+}
+
 /// Read upward alone, it would show last.
 #[tokio::test]
 async fn a_payment_that_comes_during_a_long_first_sync_shows_in_the_next_pass() {
@@ -856,6 +878,29 @@ async fn bug_a_payment_a_fork_dropped_is_no_longer_reported_as_mined() {
         "a payment neither the indexer nor any node has two hundred blocks on does not stay \
          received in block 85304900"
     );
+}
+
+#[tokio::test]
+async fn a_payment_a_fork_moved_is_reported_once_more_in_its_new_block() {
+    let mined_in = |block: &str, millis: i64| {
+        let row = transfer_row(&txid_of(2), millis, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5);
+        history_page(&[&row.replace("85304900", block)], None)
+    };
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, mined_in("85304900", 1_786_585_767_000))
+        .always(Route::NowBlock, head_after(-36));
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    pass(&harness, &sink).await;
+    assert_eq!(block_kept(&sink.drain(), &txid_of(2)), Some(85_304_900), "two blocks deep");
+
+    fake.always(Route::NativeHistory, mined_in("85304901", 1_786_585_770_000))
+        .always(Route::NowBlock, head_after(600));
+    for block in [Some(85_304_901), None] {
+        harness.clock.advance(HISTORY_SWEEP);
+        pass(&harness, &sink).await;
+        assert_eq!(block_kept(&sink.drain(), &txid_of(2)), block);
+    }
 }
 
 /// How long after its block `TronGrid` can still list a row, behind rows it listed sooner.

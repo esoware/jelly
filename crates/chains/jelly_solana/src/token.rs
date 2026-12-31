@@ -80,81 +80,96 @@ struct MintLayout {
     account_bytes: u64,
 }
 
-impl MintLayout {
-    /// `None` for an account that is no mint.
-    fn read(account: &RawAccount) -> Result<Option<Self>, SolanaError> {
-        let Some((program, data)) = TokenProgram::of(account.owner).zip(account.data.as_deref())
-        else {
-            return Ok(None);
-        };
-        let Ok(mint) = StateWithExtensions::<Mint>::unpack(data) else { return Ok(None) };
-        let account_bytes = match program {
-            TokenProgram::Classic => TOKEN_ACCOUNT_BYTES,
-            TokenProgram::Token2022 => {
-                try_calculate_account_len_from_mint_data(data, &[ExtensionType::ImmutableOwner])
-                    .map_err(|_| SolanaError::TokenConfiguration)? as u64
-            }
-        };
-        Ok(Some(Self { program, decimals: mint.base.decimals, account_bytes }))
-    }
+struct MintAccount<'a> {
+    program: TokenProgram,
+    data: &'a [u8],
+    mint: StateWithExtensions<'a, Mint>,
 }
 
-/// Refuses what would change the amount that arrives or need more than a plain transfer.
-fn check_transferable(account: &RawAccount) -> Result<(), SolanaError> {
-    let invalid = || SolanaError::TokenConfiguration;
-    if TokenProgram::of(account.owner) == Some(TokenProgram::Classic) {
-        return Ok(());
+impl<'a> MintAccount<'a> {
+    /// `None` for an account that is no mint.
+    fn read(account: &'a RawAccount) -> Option<Self> {
+        let program = TokenProgram::of(account.owner)?;
+        let data = account.data.as_deref()?;
+        let mint = StateWithExtensions::<Mint>::unpack(data).ok()?;
+        Some(Self { program, data, mint })
     }
-    let data = account.data.as_deref().ok_or_else(invalid)?;
-    let mint = StateWithExtensions::<Mint>::unpack(data).map_err(|_| invalid())?;
-    let extensions = mint.get_extension_types().map_err(|_| invalid())?;
-    if extensions.iter().any(|extension| {
-        !matches!(
-            extension,
-            ExtensionType::MintCloseAuthority
-                | ExtensionType::PermanentDelegate
-                | ExtensionType::TransferFeeConfig
-                | ExtensionType::ConfidentialTransferMint
-                | ExtensionType::ConfidentialTransferFeeConfig
-                | ExtensionType::TransferHook
-                | ExtensionType::MetadataPointer
-                | ExtensionType::TokenMetadata
-                | ExtensionType::GroupPointer
-                | ExtensionType::TokenGroup
-                | ExtensionType::GroupMemberPointer
-                | ExtensionType::TokenGroupMember
-                | ExtensionType::PermissionedBurn
-                | ExtensionType::DefaultAccountState
-                | ExtensionType::Pausable
-        )
-    }) {
-        return Err(invalid());
+
+    fn layout(&self) -> Result<MintLayout, SolanaError> {
+        let account_bytes = match self.program {
+            TokenProgram::Classic => TOKEN_ACCOUNT_BYTES,
+            TokenProgram::Token2022 => try_calculate_account_len_from_mint_data(
+                self.data,
+                &[ExtensionType::ImmutableOwner],
+            )
+            .map_err(|_| SolanaError::TokenConfiguration)?
+                as u64,
+        };
+        let decimals = self.mint.base.decimals;
+        Ok(MintLayout { program: self.program, decimals, account_bytes })
     }
-    if extensions.contains(&ExtensionType::TransferFeeConfig) {
-        let fees = mint.get_extension::<TransferFeeConfig>().map_err(|_| invalid())?;
-        // The older fee applies for two more epochs at most, and then never again.
-        let fee = fees.newer_transfer_fee;
-        if u16::from(fee.transfer_fee_basis_points) != 0 && u64::from(fee.maximum_fee) != 0 {
+
+    /// Refuses what would change the amount that arrives or need more than a plain transfer.
+    fn check_transferable(&self) -> Result<(), SolanaError> {
+        let invalid = || SolanaError::TokenConfiguration;
+        if self.program == TokenProgram::Classic {
+            return Ok(());
+        }
+        let mint = &self.mint;
+        let extensions = mint.get_extension_types().map_err(|_| invalid())?;
+        if extensions.iter().any(|extension| {
+            !matches!(
+                extension,
+                ExtensionType::MintCloseAuthority
+                    | ExtensionType::PermanentDelegate
+                    | ExtensionType::TransferFeeConfig
+                    | ExtensionType::ConfidentialTransferMint
+                    | ExtensionType::ConfidentialTransferFeeConfig
+                    | ExtensionType::TransferHook
+                    | ExtensionType::MetadataPointer
+                    | ExtensionType::TokenMetadata
+                    | ExtensionType::GroupPointer
+                    | ExtensionType::TokenGroup
+                    | ExtensionType::GroupMemberPointer
+                    | ExtensionType::TokenGroupMember
+                    | ExtensionType::PermissionedBurn
+                    | ExtensionType::DefaultAccountState
+                    | ExtensionType::Pausable
+            )
+        }) {
             return Err(invalid());
         }
-    }
-    if extensions.contains(&ExtensionType::TransferHook) {
-        let hook = mint.get_extension::<TransferHook>().map_err(|_| invalid())?;
-        if Option::<Pubkey>::from(hook.program_id).is_some() {
+        if extensions.contains(&ExtensionType::TransferFeeConfig) {
+            let fees = mint.get_extension::<TransferFeeConfig>().map_err(|_| invalid())?;
+            // The older fee applies for two more epochs at most, and then never again.
+            let fee = fees.newer_transfer_fee;
+            if u16::from(fee.transfer_fee_basis_points) != 0 && u64::from(fee.maximum_fee) != 0 {
+                return Err(invalid());
+            }
+        }
+        if extensions.contains(&ExtensionType::TransferHook) {
+            let hook = mint.get_extension::<TransferHook>().map_err(|_| invalid())?;
+            if Option::<Pubkey>::from(hook.program_id).is_some() {
+                return Err(invalid());
+            }
+        }
+        if let Ok(default) = mint.get_extension::<DefaultAccountState>()
+            && default.state != AccountState::Initialized as u8
+        {
             return Err(invalid());
         }
+        if mint.get_extension::<PausableConfig>().is_ok_and(|pausable| pausable.paused.into()) {
+            return Err(SolanaError::Invalid(
+                "The issuer has paused transfers of this token. Try again later.".into(),
+            ));
+        }
+        Ok(())
     }
-    if let Ok(default) = mint.get_extension::<DefaultAccountState>()
-        && default.state != AccountState::Initialized as u8
-    {
-        return Err(invalid());
+
+    fn own_labels(&self) -> Option<Labels> {
+        let metadata = self.mint.get_variable_len_extension::<TokenMetadata>().ok()?;
+        Some(Labels { name: metadata.name, symbol: metadata.symbol })
     }
-    if mint.get_extension::<PausableConfig>().is_ok_and(|pausable| pausable.paused.into()) {
-        return Err(SolanaError::Invalid(
-            "The issuer has paused transfers of this token. Try again later.".into(),
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn metaplex_address(mint: &Pubkey) -> Pubkey {
@@ -168,9 +183,10 @@ pub(crate) fn facts(
     mint: &RawAccount,
     metaplex: Option<&RawAccount>,
 ) -> Result<Option<TokenFacts>, SolanaError> {
-    let Some(layout) = MintLayout::read(mint)? else { return Ok(None) };
-    check_transferable(mint)?;
-    let labels = own_labels(mint).or_else(|| metaplex_labels(metaplex?));
+    let Some(mint) = MintAccount::read(mint) else { return Ok(None) };
+    let layout = mint.layout()?;
+    mint.check_transferable()?;
+    let labels = mint.own_labels().or_else(|| metaplex_labels(metaplex?));
     let name = labels.as_ref().map(|labels| labels.name.as_str());
     let symbol = labels.as_ref().map(|labels| labels.symbol.as_str());
     Ok(Some(TokenFacts::new(layout.decimals, name, symbol)))
@@ -179,12 +195,6 @@ pub(crate) fn facts(
 struct Labels {
     name: String,
     symbol: String,
-}
-
-fn own_labels(mint: &RawAccount) -> Option<Labels> {
-    let mint = StateWithExtensions::<Mint>::unpack(mint.data.as_deref()?).ok()?;
-    let metadata = mint.get_variable_len_extension::<TokenMetadata>().ok()?;
-    Some(Labels { name: metadata.name, symbol: metadata.symbol })
 }
 
 /// The leading fields of a Metaplex metadata account. Its strings are padded with zeros.
@@ -232,12 +242,16 @@ impl SolanaToken {
     /// `None` for a mint that is gone or came back at another scale, where a balance would read
     /// as a different amount.
     fn custom(token: CustomToken, mint: Pubkey, account: &RawAccount) -> Option<Self> {
-        let layout = MintLayout::read(account).ok()??;
+        let layout = MintAccount::read(account)?.layout().ok()?;
         (layout.decimals == token.decimals()).then_some(Self { token: token.into(), mint, layout })
     }
 
     pub(crate) const fn mint(self) -> Pubkey {
         self.mint
+    }
+
+    pub(crate) fn contract(&self) -> &str {
+        self.token.contract()
     }
 
     pub(crate) const fn program(self) -> Pubkey {
@@ -253,10 +267,11 @@ impl SolanaToken {
     }
 
     pub(crate) fn validate_mint(self, account: &RawAccount) -> Result<(), SolanaError> {
-        if MintLayout::read(account)? != Some(self.layout) {
+        let mint = MintAccount::read(account).ok_or(SolanaError::TokenConfiguration)?;
+        if mint.layout()? != self.layout {
             return Err(SolanaError::TokenConfiguration);
         }
-        check_transferable(account)
+        mint.check_transferable()
     }
 
     pub(crate) const fn decimals(self) -> u8 {
@@ -277,13 +292,6 @@ impl SolanaToken {
         account: Option<&RawAccount>,
     ) -> Result<Option<u64>, SolanaError> {
         Ok(self.held_by(owner, account)?.map(|held| held.amount))
-    }
-
-    /// Zero for an account of another token, or one that changed hands.
-    pub(crate) fn balance_elsewhere(self, owner: &Pubkey, account: &RawAccount) -> u64 {
-        TokenAccount::read(account)
-            .filter(|held| held.is_of(self) && held.owner == *owner)
-            .map_or(0, |held| held.amount)
     }
 
     pub(crate) fn spendable_by(
@@ -437,19 +445,19 @@ pub(crate) struct Destination {
 /// Token-2022's reader reads a classic account too, which is the same layout without
 /// extensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TokenAccount {
+pub(crate) struct TokenAccount {
     program: TokenProgram,
     mint: Pubkey,
     /// A classic account's owner can be reassigned, so it may differ from the one its
     /// associated address came from.
-    owner: Pubkey,
-    amount: u64,
+    pub(crate) owner: Pubkey,
+    pub(crate) amount: u64,
     is_frozen: bool,
     is_memo_required: bool,
 }
 
 impl TokenAccount {
-    fn read(account: &RawAccount) -> Option<Self> {
+    pub(crate) fn read(account: &RawAccount) -> Option<Self> {
         let program = TokenProgram::of(account.owner)?;
         let state = StateWithExtensions::<Account>::unpack(account.data.as_deref()?).ok()?;
         Some(Self {
@@ -462,7 +470,7 @@ impl TokenAccount {
         })
     }
 
-    fn is_of(&self, token: SolanaToken) -> bool {
+    pub(crate) fn is_of(&self, token: SolanaToken) -> bool {
         self.program == token.layout.program && self.mint == token.mint
     }
 

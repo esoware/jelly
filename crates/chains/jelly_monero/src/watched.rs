@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use jelly_core::{KeySource, WatchedAddress};
 
@@ -7,7 +7,6 @@ use crate::subaddress::Subaddress;
 #[derive(Debug, Default)]
 pub(crate) struct Watched {
     by_subaddress: BTreeMap<Subaddress, i64>,
-    by_id: HashMap<i64, Subaddress>,
 }
 
 impl From<&[WatchedAddress]> for Watched {
@@ -15,9 +14,7 @@ impl From<&[WatchedAddress]> for Watched {
         let mut watched = Self::default();
         for address in addresses {
             if let KeySource::Subaddress { major, minor } = address.source {
-                let subaddress = Subaddress::new(major, minor);
-                watched.by_subaddress.insert(subaddress, address.id);
-                watched.by_id.insert(address.id, subaddress);
+                watched.by_subaddress.insert(Subaddress::new(major, minor), address.id);
             }
         }
         watched
@@ -39,7 +36,7 @@ impl Watched {
     }
 
     pub(crate) fn subaddress_of(&self, address_id: i64) -> Option<Subaddress> {
-        self.by_id.get(&address_id).copied()
+        self.iter().find(|&(_, known)| known == address_id).map(|(subaddress, _)| subaddress)
     }
 
     pub(crate) fn address_id_of(&self, subaddress: Subaddress) -> Option<i64> {
@@ -49,13 +46,11 @@ impl Watched {
     /// Monero spends within an account and returns change to it, so the account is the
     /// unit.
     pub(crate) fn attribute(&self, subaddress: Subaddress) -> Option<i64> {
-        self.address_id_of(subaddress)
-            .or_else(|| self.address_id_of(subaddress.account_primary()))
-            .or_else(|| {
-                self.iter()
-                    .find(|(watched, _)| watched.major == subaddress.major)
-                    .map(|(_, address_id)| address_id)
-            })
+        self.address_id_of(subaddress).or_else(|| {
+            let mut account = self.by_subaddress.range(subaddress.account_primary()..);
+            let (lowest, &address_id) = account.next()?;
+            (lowest.major == subaddress.major).then_some(address_id)
+        })
     }
 }
 

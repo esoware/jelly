@@ -42,11 +42,11 @@ impl Prices {
             PriceHistoryLoader::new(Arc::clone(&fetch), Arc::clone(&clock));
         let charts = PriceCharts::new(Arc::clone(&fetch), Arc::clone(&clock));
         let (quotes, poller) = PriceFeed::new(currency, Arc::clone(&fetch), Arc::clone(&clock));
-        let token_poller = TokenPoller::new(quotes.clone(), tokens, fetch, clock);
+        let token_poller = TokenPoller::new(quotes.clone(), fetch, clock);
         let (switch, enabled) = watch::channel(is_enabled);
         let loops: [PriceLoop; 3] = [
             Box::pin(history_loader.run(enabled.clone())),
-            Box::pin(token_poller.run(enabled.clone())),
+            Box::pin(token_poller.run(tokens, enabled.clone())),
             Box::pin(poller.run(enabled)),
         ];
         (Self { quotes, history, charts, switch }, loops)

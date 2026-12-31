@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use jelly_core::{
-    BookedPayment, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot, ScanStream,
-    SendBook, SignedTx, TxId,
+    BookedPayment, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot, ScanAdvance,
+    ScanStream, SendBook, SignedTx, TxId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,8 @@ pub(crate) struct States {
     balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
     /// How far this run read histories whose start no server keeps.
     pub(crate) recent: Mutex<BTreeMap<i64, Cursor>>,
+    /// The last pass got further into a history and left some of it to the next.
+    pub(crate) is_behind: AtomicBool,
 }
 
 impl States {
@@ -87,6 +89,7 @@ impl States {
             passes: AtomicUsize::new(0),
             balance_ledgers: Mutex::default(),
             recent: Mutex::default(),
+            is_behind: AtomicBool::new(false),
         }
     }
 
@@ -96,16 +99,28 @@ impl States {
         self.passes.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, XrpError> {
-        let stored = self
-            .cursors
-            .load_scan(CursorScope::Address(address_id), ScanStream::XrpTransactions)
-            .await?;
-        let Some(stored) = stored else { return Ok(Cursor::default()) };
-        Ok(stored.with_bytes(Cursor::decode).unwrap_or_else(|error| {
-            tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
-            Cursor::default()
-        }))
+    pub(crate) async fn cursors(
+        &self,
+        address_ids: impl Iterator<Item = i64> + Send,
+    ) -> Result<BTreeMap<i64, Cursor>, XrpError> {
+        let scopes: Vec<CursorScope> = address_ids.map(CursorScope::Address).collect();
+        let stored = self.cursors.load_scans(&scopes, &[ScanStream::XrpTransactions]).await?;
+        let mut cursors = BTreeMap::new();
+        for ScanAdvance { scope, cursor, .. } in stored {
+            let Some(address_id) = scope.address_id() else { continue };
+            match cursor.with_bytes(Cursor::decode) {
+                Ok(cursor) => {
+                    cursors.insert(address_id, cursor);
+                }
+                Err(error) => tracing::warn!(
+                    target: TARGET,
+                    address_id,
+                    %error,
+                    "this address is walked again"
+                ),
+            }
+        }
+        Ok(cursors)
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), XrpError> {

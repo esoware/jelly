@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
+use std::mem::take;
 
 use jelly_core::{
     Amount, AssetId, ChainId, CoreError, TxCall, TxDetection, TxDirection, TxOutcome, confirmations,
 };
-use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
+use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxRow};
 use serde::{Deserialize, Serialize};
 
 use crate::WalletEngine;
@@ -93,14 +94,14 @@ impl WalletEngine {
             })
             .transpose()?;
         let wallet_id = session.wallet_id();
-        let parties = self.parties(wallet_id).await?;
+        let parties = self.parties(wallet_id, query.chain).await?;
         let party_matches =
             query.search.as_deref().map_or_default(|text| parties.matches(text.trim()));
         let search = query.search.map(|text| match query.chain {
             Some(chain) => self.inner.table.entry(chain).listed_spelling(text.trim()),
             None => text.trim().to_owned(),
         });
-        let (entries, next_cursor) = if let Some(address_id) = query.address_id {
+        let (mut rows, next_cursor) = if let Some(address_id) = query.address_id {
             let filter = TxFilter {
                 wallet_id,
                 chain: query.chain,
@@ -113,9 +114,9 @@ impl WalletEngine {
                 cursor,
             };
             let page = self.inner.store.list_txs(filter).await?;
-            let entries: Vec<Entry> =
-                page.rows.into_iter().map(|row| Entry::Row(Box::new(row))).collect();
-            (entries, page.next_cursor)
+            let tips = self.tips_for(wallet_id, page.rows.iter()).await?;
+            let rows = page.rows.into_iter().map(|row| entry_of_row(row, &tips)).collect();
+            (rows, page.next_cursor)
         } else {
             let filter = TxGroupFilter {
                 wallet_id,
@@ -128,27 +129,11 @@ impl WalletEngine {
                 cursor,
             };
             let page = self.inner.store.list_tx_groups(filter).await?;
-            let entries: Vec<Entry> = page.groups.into_iter().map(Entry::Group).collect();
-            (entries, page.next_cursor)
+            let leads = page.groups.iter().map(|group| &group.members[0].row);
+            let tips = self.tips_for(wallet_id, leads).await?;
+            let groups = page.groups.into_iter().map(|group| entry_of_group(group, &tips));
+            (groups.collect::<Result<Vec<_>, _>>()?, page.next_cursor)
         };
-        let mut tips = self.inner.chains.status.tips();
-        // The board has no heights until the adapters are built, so a read before then
-        // counts from the stored ones.
-        let is_mined_without_tip = entries.iter().any(|entry| {
-            let lead = entry.lead();
-            lead.height.is_some() && !tips.contains_key(&lead.chain)
-        });
-        if is_mined_without_tip {
-            for state in self.inner.store.list_chain_states(wallet_id).await? {
-                if let Some(height) = state.synced_height {
-                    tips.entry(state.chain).or_insert(height);
-                }
-            }
-        }
-        let mut rows = entries
-            .into_iter()
-            .map(|entry| entry.into_entry(&tips))
-            .collect::<Result<Vec<_>, _>>()?;
         for row in &mut rows {
             let chain = row.asset.chain();
             let is_incoming = row.direction == TxDirection::Incoming;
@@ -172,6 +157,24 @@ impl WalletEngine {
         }
         Ok(TxPage { rows, next_cursor: next_cursor.map(PageCursor::token) })
     }
+
+    /// The board has no heights until the adapters are built, so a read before then counts from
+    /// the stored ones.
+    async fn tips_for(
+        &self,
+        wallet_id: i64,
+        mut leads: impl Iterator<Item = &TxRow>,
+    ) -> Result<BTreeMap<ChainId, u64>, CoreError> {
+        let mut tips = self.inner.chains.status.tips();
+        if leads.any(|lead| lead.height.is_some() && !tips.contains_key(&lead.chain)) {
+            for state in self.inner.store.list_chain_states(wallet_id).await? {
+                if let Some(height) = state.synced_height {
+                    tips.entry(state.chain).or_insert(height);
+                }
+            }
+        }
+        Ok(tips)
+    }
 }
 
 /// Spammers send dust with a link to a site that asks for the seed phrase.
@@ -183,27 +186,6 @@ fn has_link(text: &str) -> bool {
                 end.chars().count() > 1 && end.chars().all(char::is_alphabetic)
             })
         })
-}
-
-enum Entry {
-    Row(Box<TxRow>),
-    Group(TxGroup),
-}
-
-impl Entry {
-    fn lead(&self) -> &TxRow {
-        match *self {
-            Self::Row(ref row) => row,
-            Self::Group(ref group) => &group.members[0].row,
-        }
-    }
-
-    fn into_entry(self, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
-        match self {
-            Self::Row(row) => Ok(entry_of_row(*row, tips)),
-            Self::Group(group) => entry_of_group(group, tips),
-        }
-    }
 }
 
 fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
@@ -247,16 +229,15 @@ fn named_block(row: &TxRow) -> Option<u64> {
 /// A spending row records what it sent away and a receiving row what arrived, so what
 /// reached others is the first total less the second.
 fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
-    let TxGroup { direction, members } = group;
-    let lead = &members[0].row;
+    let TxGroup { direction, mut members } = group;
+    let lead = &mut members[0].row;
+    let (txid, chain, asset) = (take(&mut lead.txid), lead.chain, lead.asset);
     let overflow = || StoreError::Overflow { entity: "transaction", column: "amount" };
-    let is = |member: &&TxMember, wanted: TxDirection| member.row.direction == wanted;
-    let add =
-        |left: Amount, right: Amount| lead.asset.checked_add(left, right).ok_or_else(overflow);
+    let add = |left: Amount, right: Amount| asset.checked_add(left, right).ok_or_else(overflow);
     let total = |wanted: TxDirection| {
         members
             .iter()
-            .filter(|member| is(member, wanted))
+            .filter(|member| member.row.direction == wanted)
             .map(|member| member.row.amount)
             .try_fold(Amount::ZERO, add)
     };
@@ -269,12 +250,12 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEnt
         TxDirection::Outgoing => sent.saturating_sub(arrived),
         TxDirection::Incoming | TxDirection::SelfTransfer => arrived,
     };
-    let first_party = |wanted: TxDirection, is_own: Option<bool>| {
+    let mut first_party = |wanted: TxDirection, is_own: Option<bool>| {
         members
-            .iter()
-            .filter(|member| is(member, wanted))
+            .iter_mut()
+            .filter(|member| member.row.direction == wanted)
             .filter(|member| is_own.is_none_or(|own| member.is_counterparty_own == own))
-            .find_map(|member| member.row.counterparty.clone())
+            .find_map(|member| member.row.counterparty.take())
     };
     let counterparty = match direction {
         TxDirection::Incoming => first_party(TxDirection::Incoming, None),
@@ -313,10 +294,9 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEnt
     let rent = Amount::checked_sum(members.iter().filter_map(|member| member.row.rent))
         .ok_or_else(overflow)?;
     let rent = (!rent.is_zero()).then_some(rent);
-    let pays_for = members.iter().find_map(|member| member.row.pays_for.clone());
     Ok(TxEntry {
-        txid: lead.txid.clone(),
-        asset: lead.asset,
+        txid,
+        asset,
         sender_ids: ids(|direction| {
             matches!(direction, TxDirection::Outgoing | TxDirection::SelfTransfer)
         }),
@@ -328,15 +308,15 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEnt
         rent,
         counterparty,
         party: None,
-        pays_for,
-        replaced_txid: members.iter().find_map(|member| member.row.replaced_txid.clone()),
+        pays_for: members.iter_mut().find_map(|member| member.row.pays_for.take()),
+        replaced_txid: members.iter_mut().find_map(|member| member.row.replaced_txid.take()),
         is_cancel: members.iter().any(|member| member.row.is_cancel),
         // An empty one sorts before every other.
-        reference: members.iter().filter_map(|member| member.row.reference.clone()).max(),
+        reference: members.iter_mut().filter_map(|member| member.row.reference.take()).max(),
         call: members.iter().find_map(|member| member.row.call),
         height,
         timestamp_unix_secs,
-        confirmations: depth(lead.chain, counted_from, tips),
+        confirmations: depth(chain, counted_from, tips),
         detection,
         is_unseen: false,
         can_resend: false,
@@ -351,6 +331,7 @@ fn depth(chain: ChainId, height: Option<u64>, tips: &BTreeMap<ChainId, u64>) -> 
 #[cfg(test)]
 mod tests {
     use jelly_core::{CustomToken, TokenId};
+    use jelly_store::TxMember;
 
     use super::*;
 

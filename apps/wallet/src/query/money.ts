@@ -14,8 +14,7 @@ import { holdingsFor } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { chainQueries } from "@/query/chain.ts"
-import { useVisibleAssets } from "@/query/token.ts"
-import { setPriceHistory, setPrices, useFiatCurrency } from "@/store.ts"
+import { hasPriceHistory, setPriceHistory, setPrices, useFiatCurrency } from "@/store.ts"
 
 const PRICE_CHART_REFRESH_MS = 300_000
 
@@ -50,7 +49,7 @@ export const moneyQueries = {
 export function useHoldings(): readonly Holdings[] {
     const chains = useSuspenseQuery(chainQueries.enabled())
     const totals = useSuspenseQuery(moneyQueries.totals())
-    return chains.data.map((chain) => holdingsFor(chain, totals.data))
+    return holdingsFor(chains.data, totals.data)
 }
 
 export function useHasUnreadBalances(only?: ChainId): boolean {
@@ -58,20 +57,23 @@ export function useHasUnreadBalances(only?: ChainId): boolean {
     const chains = only === undefined ? enabledChains : [only]
     const balances = useQuery(moneyQueries.balances()).data ?? []
     const loadingChains = useQuery(chainQueries.loading()).data ?? {}
-    const lists = useQueries({ queries: chains.map((chain) => addressQueries.list(chain)) })
+    const addresses = useQueries({
+        queries: chains.map((chain) => addressQueries.list(chain)),
+        combine: (lists) => lists.flatMap((list) => list.data ?? []),
+    })
     const isScanning = chains.some(
         (chain) => chainMeta(chain).hasSubaddresses && Object.hasOwn(loadingChains, chain),
     )
-    const rows = lists.flatMap((list) => list.data ?? [])
-    return (
-        isScanning || rows.some((row) => balances.every((balance) => balance.addressId !== row.id))
-    )
+    const readIds = new Set(balances.map((balance) => balance.addressId))
+    return isScanning || addresses.some((row) => !readIds.has(row.id))
 }
 
-export function usePriceChartPrefetch(chain: ChainId): (interval: CandleInterval) => void {
+export function usePriceChartPrefetch(
+    chain: ChainId,
+    assets: readonly AssetId[],
+): (interval: CandleInterval) => void {
     const client = useQueryClient()
     const currency = useFiatCurrency()
-    const assets = useVisibleAssets(chain)
     const queueRef = useRef<(() => Promise<unknown>)[]>([])
     const workerCountRef = useRef(0)
 
@@ -115,7 +117,7 @@ export async function loadPrices(): Promise<void> {
     try {
         await Promise.all([
             ipc.listPrices().then(setPrices),
-            ipc.listPriceHistory().then(setPriceHistory),
+            hasPriceHistory() ? null : ipc.listPriceHistory().then(setPriceHistory),
         ])
     } catch {}
 }

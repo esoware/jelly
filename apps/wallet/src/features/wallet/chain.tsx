@@ -148,9 +148,9 @@ export function ChainView() {
     const settings = useSuspenseQuery(settingQueries.all())
     const [action, setAction] = useState<Action>(null)
     const [range, setRange] = useState<ChartRange>("1d")
-    const prefetchCharts = usePriceChartPrefetch(chain)
     const saveShownAsset = useSetShownAsset()
     const assets = useVisibleAssets(chain)
+    const prefetchCharts = usePriceChartPrefetch(chain, assets)
 
     if (holdings === undefined) {
         return null

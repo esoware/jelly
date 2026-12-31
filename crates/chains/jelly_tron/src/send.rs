@@ -2,6 +2,7 @@ use jelly_core::{
     Amount, AssetId, Clock, FeeQuote, FeeSelection, SendAmount, Token, TxPayload, TxRequest,
     UnsignedTx,
 };
+use tokio::try_join;
 
 use crate::abi;
 use crate::address;
@@ -9,7 +10,7 @@ use crate::client::TronClient;
 use crate::config::{TRX, TronConfig};
 use crate::error::TronError;
 use crate::fee::{self, Charge, OriginShare, TxCost};
-use crate::params::ChainParams;
+use crate::params::{ChainParams, ParamCache};
 use crate::payload::TronPayload;
 use crate::preview;
 use crate::raw::{self, Header};
@@ -34,11 +35,11 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) fn unsigned(&self, tokens: &TokenTable) -> Result<UnsignedTx, TronError> {
+    pub(crate) fn unsigned(self, tokens: &TokenTable) -> Result<UnsignedTx, TronError> {
         let facts = self.payload.facts(tokens)?;
         Ok(UnsignedTx {
-            preview: preview::of(self, &facts, tokens),
-            payload: TxPayload::new(self.payload.clone()),
+            preview: preview::of(&self, &facts, tokens),
+            payload: TxPayload::new(self.payload),
             replaces: None,
         })
     }
@@ -65,14 +66,14 @@ impl Plan {
 pub(crate) struct Inputs<'a> {
     pub(crate) client: &'a TronClient,
     pub(crate) config: &'a TronConfig,
-    pub(crate) params: ChainParams,
+    pub(crate) params: &'a ParamCache,
     pub(crate) tokens: &'a TokenTable,
     pub(crate) clock: &'a dyn Clock,
     /// `None` for a quote, which is never signed.
     pub(crate) states: Option<&'a States>,
 }
 
-/// The reads are sequential because the endpoint pacer admits only a small burst.
+/// At most two reads go out at once, because the endpoint pacer admits only a small burst.
 pub(crate) async fn resolve(
     inputs: &Inputs<'_>,
     request: &TxRequest,
@@ -91,6 +92,7 @@ pub(crate) async fn resolve(
     }
 
     let client = inputs.client;
+    let params = inputs.params.get(client, inputs.clock).await;
     let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
     let head = client.newest_head(inputs.clock, None).await?;
     if now_millis
@@ -98,8 +100,8 @@ pub(crate) async fn resolve(
     {
         return Err(TronError::ClockMismatch);
     }
-    let resources = client.resources(&sender.address).await?;
-    let account = client.account(&sender.address).await?;
+    let (resources, account) =
+        try_join!(client.resources(&sender.address), client.account(&sender.address))?;
     if !account.can_sign_alone(&sender.body) {
         return Err(TronError::KeyCannotSignAlone);
     }
@@ -115,7 +117,7 @@ pub(crate) async fn resolve(
         from: sender.body,
         to,
         amount: request.amount,
-        params: inputs.params,
+        params,
         resources,
         trx_balance_sun: account.balance_sun(),
     };
@@ -186,8 +188,9 @@ async fn token_transfer(
     {
         return Err(TronError::Rescaled);
     }
-    let recipient = client.account(&common.to.to_string()).await?;
-    let held = client.token_balance(&common.from, token).await?;
+    let to = common.to.to_string();
+    let (recipient, held) =
+        try_join!(client.account(&to), client.token_balance(&common.from, token))?;
     let amount = match common.amount {
         SendAmount::Max => held,
         SendAmount::Exact { value } => value,

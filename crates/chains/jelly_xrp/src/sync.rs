@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use jelly_core::{
     Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldReason, HeldSend,
     SendStage, TxDirection, TxOutcome, TxRecord, WalletEvent,
@@ -50,8 +52,14 @@ pub(crate) async fn run(
         }
     }
     let mut is_complete = accounts.len() == watched.len();
+    let address_ids = accounts.iter().map(|(entry, _)| entry.address_id);
+    let mut cursors = match states.cursors(address_ids).await {
+        Ok(cursors) => cursors,
+        Err(error) => return Err(failure.unwrap_or(error)),
+    };
     for (entry, account) in accounts {
-        match pass.sync_address(entry, account).await {
+        let cursor = cursors.remove(&entry.address_id).unwrap_or_default();
+        match pass.sync_address(entry, account, cursor).await {
             Ok(is_read) => is_complete &= is_read,
             Err(error) if is_down(&error) => return Err(failure.unwrap_or(error)),
             Err(error) => failure = failure.or(Some(error)),
@@ -85,9 +93,9 @@ impl Pass<'_> {
         &self,
         entry: &Watched,
         account: Option<AccountRoot>,
+        mut cursor: Cursor,
     ) -> Result<bool, XrpError> {
         let Self { client, states, ref ledger, clock, deadline, events } = *self;
-        let mut cursor = states.cursor(entry.address_id).await?;
         if cursor.is_disproved_by(ledger.seq) {
             cursor = Cursor::default();
         }
@@ -96,6 +104,7 @@ impl Pass<'_> {
         if last_change.is_some_and(|last_change| cursor.has_read_through(last_change)) {
             return followed_up.map(|()| true);
         }
+        let start = *cursor.range(ledger.seq).start();
         let mut has_start = true;
         for _ in 0..PAGES_PER_PASS {
             if deadline.is_expired(clock) || cursor.is_past(ledger.seq) {
@@ -106,10 +115,11 @@ impl Pass<'_> {
                 client.history(&entry.address, first_ledger, last_ledger, cursor.marker()).await?;
             if page.first_ledger > first_ledger {
                 // The stored cursor stays where it is, for a server that keeps the ledgers before.
-                let recent = states.recent.lock().get(&entry.address_id).cloned();
+                let recent = states.recent.lock();
                 cursor = recent
+                    .get(&entry.address_id)
                     .filter(|recent| *recent.range(ledger.seq).start() >= page.first_ledger)
-                    .unwrap_or_else(|| Cursor::from_ledger(page.first_ledger));
+                    .map_or_else(|| Cursor::from_ledger(page.first_ledger), Cursor::clone);
                 has_start = false;
                 continue;
             }
@@ -136,7 +146,12 @@ impl Pass<'_> {
             }
         }
         followed_up?;
-        Ok(has_start && cursor.has_read_through(ledger.seq))
+        let is_read = has_start && cursor.has_read_through(ledger.seq);
+        // Or passes would spin on a server that keeps no older ledgers or repeats its markers.
+        if has_start && !is_read && *cursor.range(ledger.seq).start() > start {
+            states.is_behind.store(true, Ordering::Release);
+        }
+        Ok(is_read)
     }
 
     async fn follow_up(

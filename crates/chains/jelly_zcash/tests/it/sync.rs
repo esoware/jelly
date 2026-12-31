@@ -393,6 +393,56 @@ async fn bug_an_address_the_endpoints_refuse_hides_no_other() {
     assert_eq!(sink.records().len(), 1);
 }
 
+#[tokio::test]
+async fn one_check_of_the_tip_covers_every_address_read_before_it() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    adapter.set_watch_set(&crowd(&node, 20)).await.unwrap();
+    let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    assert!(progress.is_history_complete);
+    assert_eq!(node.state.lock().block_hash_reads, 1);
+    assert_eq!(node.cursors.advance_count(), 20);
+}
+
+/// Replaces the tip once a pass has found it, and answers for `RECIPIENT` only from then on.
+#[derive(Debug)]
+struct ReorgingNode {
+    node: Arc<Node>,
+}
+
+#[async_trait]
+impl ZcashNode for ReorgingNode {
+    async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
+        let answer = self.node.get(route).await;
+        if matches!(route, Route::BlockHash(_)) {
+            let mut state = self.node.state.lock();
+            state.hash = "cd".repeat(32);
+            state.refused_address = None;
+        }
+        answer
+    }
+
+    async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
+        self.node.broadcast(raw_hex).await
+    }
+}
+
+#[tokio::test]
+async fn an_address_read_after_the_tip_was_checked_has_it_checked_again() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.refused_address = Some(RECIPIENT.to_owned());
+        state.address_history.insert(RECIPIENT.to_owned(), Vec::new());
+    }
+    let adapter = adapter_through(&node, ReorgingNode { node: Arc::clone(&node) });
+    let late = WatchedAddressBuilder::new(2, CHAIN, RECIPIENT).build();
+    adapter.set_watch_set(&[watched(), late]).await.unwrap();
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.expect_err("the tip is gone");
+    assert_eq!(node.state.lock().block_hash_reads, 2);
+    assert_eq!(node.cursors.advance_count(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn bug_a_wallet_that_grew_by_sixty_addresses_still_reads_its_histories() {
     let node = Node::new();

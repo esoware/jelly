@@ -55,11 +55,11 @@ function emptyTitle(hasUnread: boolean): string {
 
 interface SummaryPanelProps {
     allocation: Allocation
+    hasUnread: boolean
     isPriceFeedEnabled: boolean
 }
 
-function SummaryPanel({ allocation, isPriceFeedEnabled }: SummaryPanelProps) {
-    const hasUnread = useHasUnreadBalances()
+function SummaryPanel({ allocation, hasUnread, isPriceFeedEnabled }: SummaryPanelProps) {
     const hasStaleChain = (useQuery(chainQueries.stale()).data ?? []).length > 0
     const isEmpty = allocation.assets.length === 0
     const isKnown = !isUnvalued(allocation) && !(isEmpty && hasUnread)
@@ -176,13 +176,19 @@ function HoldingRow({
 
 interface HoldingsPanelProps {
     allocation: Allocation
+    hasUnread: boolean
     activeKey: string | null
     onActiveChange: (key: string | null) => void
     onSelect: (asset: AssetId) => void
 }
 
-function HoldingsPanel({ allocation, activeKey, onActiveChange, onSelect }: HoldingsPanelProps) {
-    const hasUnread = useHasUnreadBalances()
+function HoldingsPanel({
+    allocation,
+    hasUnread,
+    activeKey,
+    onActiveChange,
+    onSelect,
+}: HoldingsPanelProps) {
     return (
         <Panel className="flex-1">
             <PanelHeader title="Holdings" count={allocation.assets.length} />
@@ -228,6 +234,7 @@ function emptyWheelLabel(
 
 interface AllocationStageProps {
     allocation: Allocation
+    hasUnread: boolean
     activeKey: string | null
     onActiveChange: (key: string | null) => void
     onSelect: (asset: AssetId) => void
@@ -236,13 +243,13 @@ interface AllocationStageProps {
 
 function AllocationStage({
     allocation,
+    hasUnread,
     activeKey,
     onActiveChange,
     onSelect,
     isPriceFeedEnabled,
 }: AllocationStageProps) {
     const navigate = useNavigate()
-    const hasUnread = useHasUnreadBalances()
     const slices = allocationSlices(allocation)
     const focused =
         allocation.assets.find((entry) => assetKey(entry.asset) === activeKey) ??
@@ -312,6 +319,7 @@ export function PortfolioView() {
     const holdings = useHoldings()
     const prices = usePrices()
     const allocation = allocate(holdings, prices)
+    const hasUnread = useHasUnreadBalances()
     const { isPriceFeedEnabled } = useSuspenseQuery(settingQueries.all()).data
     const saveShownAsset = useSetShownAsset()
     const [activeKey, setActiveKey] = useState<string | null>(null)
@@ -325,9 +333,14 @@ export function PortfolioView() {
     return (
         <>
             <div className="flex w-72 shrink-0 flex-col gap-3">
-                <SummaryPanel allocation={allocation} isPriceFeedEnabled={isPriceFeedEnabled} />
+                <SummaryPanel
+                    allocation={allocation}
+                    hasUnread={hasUnread}
+                    isPriceFeedEnabled={isPriceFeedEnabled}
+                />
                 <HoldingsPanel
                     allocation={allocation}
+                    hasUnread={hasUnread}
                     activeKey={activeKey}
                     onActiveChange={setActiveKey}
                     onSelect={handleSelect}
@@ -346,6 +359,7 @@ export function PortfolioView() {
                 {board === "allocation" ? (
                     <AllocationStage
                         allocation={allocation}
+                        hasUnread={hasUnread}
                         activeKey={activeKey}
                         onActiveChange={setActiveKey}
                         onSelect={handleSelect}

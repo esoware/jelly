@@ -31,7 +31,7 @@ impl PriceFeed {
         let feed = Self { book: watch::Sender::new(PriceBook::new(currency)) };
         let poller = PricePoller {
             feed: feed.clone(),
-            request: QuoteRequest::for_tickers(&Ticker::all().collect()),
+            request: QuoteRequest::for_tickers(Ticker::all().collect()),
             fetch,
             clock,
             schedule: Schedule::default(),
@@ -179,9 +179,7 @@ impl PricePoller {
     /// pair is gone.
     async fn ask_for_every_pair(&mut self) -> Result<Quotes, PriceError> {
         let body = self.fetch.fetch_quotes(&self.request.for_every_pair()).await?;
-        let quotes = self.request.decode(&body)?;
-        self.request.drop_pairs_missing_in(&body);
-        Ok(quotes)
+        self.request.decode_every_pair(&body)
     }
 }
 

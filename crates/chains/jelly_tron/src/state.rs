@@ -1,8 +1,8 @@
 //! Cursors and sends persist as separate blobs, so a scan write can't overwrite a concurrent send.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use jelly_core::{
     BookedPayment, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot, ScanStream,
@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::CHAIN;
-use crate::cursor::{Stream, StreamCursor};
+use crate::cursor::{INDEXER_LAG_MILLIS, Stream, StreamCursor};
 use crate::error::TronError;
 use crate::pending::Tracked;
 use crate::token::TokenTable;
@@ -26,7 +26,7 @@ const SCAN_STREAM: ScanStream = ScanStream::TronTransfers;
 const SCAN_VERSION: u8 = 2;
 const SENDS_VERSION: u8 = 1;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StreamCursors {
     version: u8,
@@ -39,24 +39,37 @@ struct StreamCursors {
     custom_tokens: Vec<String>,
 }
 
+impl Default for StreamCursors {
+    fn default() -> Self {
+        Self {
+            version: SCAN_VERSION,
+            native: StreamCursor::default(),
+            token: StreamCursor::default(),
+            internal: StreamCursor::default(),
+            custom_tokens: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
-struct SendsWire {
+struct SendsWire<P> {
     version: u8,
-    pending: Vec<Tracked>,
+    pending: Vec<P>,
 }
 
 impl BookedPayment for Tracked {
     const SLOT: ReservationSlot = ReservationSlot::TronSends;
 
     fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let pending = sent.iter().map(|(payment, _)| payment.clone()).collect();
+        let pending = sent.iter().map(|(payment, _)| payment).collect();
         let bytes = serde_json::to_vec(&SendsWire { version: SENDS_VERSION, pending })
             .expect("the sends in flight always serialize");
         CursorBytes::new(bytes)
     }
 
     fn decode(_address_id: i64, payload: &[u8]) -> Result<Vec<(Self, SignedTx)>, String> {
-        let wire: SendsWire = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
+        let wire: SendsWire<Self> =
+            serde_json::from_slice(payload).map_err(|error| error.to_string())?;
         if wire.version != SENDS_VERSION {
             return Err(format!("version {} is not supported", wire.version));
         }
@@ -71,8 +84,7 @@ impl BookedPayment for Tracked {
 
 impl StreamCursors {
     fn encode(&self) -> Vec<u8> {
-        let stored = Self { version: SCAN_VERSION, ..self.clone() };
-        serde_json::to_vec(&stored).expect("the history cursors always serialize")
+        serde_json::to_vec(self).expect("the history cursors always serialize")
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -103,13 +115,13 @@ impl StreamCursors {
     fn cover(&mut self, custom_tokens: &[String]) -> bool {
         let is_added = custom_tokens.iter().any(|token| !self.custom_tokens.contains(token));
         let is_removed = self.custom_tokens.iter().any(|token| !custom_tokens.contains(token));
-        if is_added || is_removed {
-            self.native = StreamCursor::default();
-        }
         if is_added {
             self.token = StreamCursor::default();
         }
-        self.custom_tokens = custom_tokens.to_vec();
+        if is_added || is_removed {
+            self.native = StreamCursor::default();
+            self.custom_tokens = custom_tokens.to_vec();
+        }
         is_added || is_removed
     }
 
@@ -125,6 +137,8 @@ pub(crate) struct States {
     /// addresses aren't always left out.
     pub(crate) next_balance: AtomicUsize,
     pub(crate) next_history: AtomicUsize,
+    /// Whether the last pass got further in a history and left more of it for the next one.
+    pub(crate) is_behind: AtomicBool,
     cursors: Arc<dyn CursorStore>,
     streams: Mutex<BTreeMap<i64, StreamCursors>>,
     custom_tokens: Vec<String>,
@@ -137,6 +151,7 @@ impl States {
             sends: SendBook::new(Arc::clone(&cursors)),
             next_balance: AtomicUsize::new(0),
             next_history: AtomicUsize::new(0),
+            is_behind: AtomicBool::new(false),
             cursors,
             streams: Mutex::default(),
             custom_tokens: tokens.custom_keys(),
@@ -150,12 +165,13 @@ impl States {
             address_ids.iter().copied().map(CursorScope::Address).collect();
         let scans =
             self.cursors.load_scans(&scopes, &[SCAN_STREAM]).await.map_err(TronError::Cursor)?;
+        let scans: HashMap<CursorScope, CursorBytes> =
+            scans.into_iter().map(|row| (row.scope, row.cursor)).collect();
         let mut covered_ids = Vec::new();
         for &address_id in address_ids {
-            let scope = CursorScope::Address(address_id);
             let mut streams = StreamCursors::default();
-            if let Some(row) = scans.iter().find(|row| row.scope == scope) {
-                if let Some(stored) = row.cursor.with_bytes(StreamCursors::decode) {
+            if let Some(cursor) = scans.get(&CursorScope::Address(address_id)) {
+                if let Some(stored) = cursor.with_bytes(StreamCursors::decode) {
                     streams = stored;
                 } else {
                     tracing::warn!(
@@ -185,8 +201,24 @@ impl States {
         self.streams.lock().get(&address_id).is_some_and(StreamCursors::is_complete)
     }
 
-    pub(crate) fn set_cursor(&self, address_id: i64, stream: Stream, cursor: StreamCursor) {
-        *self.streams.lock().entry(address_id).or_default().get_mut(stream) = cursor;
+    /// `tip_millis` is the time of the head the walk read up to.
+    pub(crate) fn set_cursor(
+        &self,
+        address_id: i64,
+        stream: Stream,
+        cursor: StreamCursor,
+        tip_millis: i64,
+    ) {
+        let mut streams = self.streams.lock();
+        let held = streams.entry(address_id).or_default().get_mut(stream);
+        // Or passes would spin on an indexer that refuses them, or on a lag that holds more rows than
+        // a pass reads.
+        let has_gone_on = cursor.from_millis > held.from_millis
+            && cursor.from_millis < Some(tip_millis.saturating_sub(INDEXER_LAG_MILLIS));
+        if has_gone_on && !cursor.is_complete {
+            self.is_behind.store(true, Ordering::Release);
+        }
+        *held = cursor;
     }
 
     /// Two payments alike in everything but this would have one id, and the network would take the
@@ -296,9 +328,9 @@ mod tests {
         let (states, store) = states();
         states.load(&[7]).await.expect("a first load");
         let native = StreamCursor { from_millis: Some(9), ..StreamCursor::default() };
-        states.set_cursor(7, Stream::Native, native.clone());
+        states.set_cursor(7, Stream::Native, native.clone(), 0);
         let token = StreamCursor { is_complete: true, ..StreamCursor::default() };
-        states.set_cursor(7, Stream::Token, token.clone());
+        states.set_cursor(7, Stream::Token, token.clone(), 0);
         let (send, signed) = adopted("one", 7);
         states.sends.adopt(vec![7], send.clone(), signed.clone()).await.unwrap();
         states.persist_scan(7).await.expect("progress is recorded");
@@ -326,11 +358,11 @@ mod tests {
         let (states, _) = states();
         assert!(!states.is_complete(7));
         let finished = StreamCursor { is_complete: true, ..StreamCursor::default() };
-        states.set_cursor(7, Stream::Native, finished.clone());
+        states.set_cursor(7, Stream::Native, finished.clone(), 0);
         assert!(!states.is_complete(7));
-        states.set_cursor(7, Stream::Token, finished.clone());
+        states.set_cursor(7, Stream::Token, finished.clone(), 0);
         assert!(!states.is_complete(7), "the internal transfers are still unread");
-        states.set_cursor(7, Stream::Internal, finished);
+        states.set_cursor(7, Stream::Internal, finished, 0);
         assert!(states.is_complete(7));
     }
 
@@ -360,7 +392,7 @@ mod tests {
         let before = states(&[]);
         before.load(&[7]).await.unwrap();
         for stream in Stream::ALL {
-            before.set_cursor(7, stream, walked.clone());
+            before.set_cursor(7, stream, walked.clone(), 0);
         }
         before.persist_scan(7).await.unwrap();
 
@@ -370,7 +402,7 @@ mod tests {
         assert_eq!(with_token.cursor(7, Stream::Token), StreamCursor::default());
         assert_eq!(with_token.cursor(7, Stream::Internal), walked, "it lists no tokens");
         for stream in Stream::ALL {
-            with_token.set_cursor(7, stream, walked.clone());
+            with_token.set_cursor(7, stream, walked.clone(), 0);
         }
         with_token.persist_scan(7).await.unwrap();
 
@@ -386,7 +418,7 @@ mod tests {
             for stream in Stream::ALL {
                 let is_unread = states.cursor(7, stream) == StreamCursor::default();
                 assert_eq!(is_unread, unread.contains(&stream), "{custom:?} {stream:?}");
-                states.set_cursor(7, stream, walked.clone());
+                states.set_cursor(7, stream, walked.clone(), 0);
             }
             states.persist_scan(7).await.unwrap();
         }

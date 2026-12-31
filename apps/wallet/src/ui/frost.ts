@@ -10,6 +10,8 @@ const EDGE_STEPS = 5
 
 const SHADOW_REACH_PX = 48
 
+const SETTLE_MS = 500
+
 interface Cut {
     filter: SVGFilterElement
     key: string
@@ -30,13 +32,19 @@ const surfaces = new Set<HTMLElement>()
 
 const cuts = new Map<HTMLElement, Cut>()
 
-const surfaceObserver = new MutationObserver(paint)
+const mutationObserver = new MutationObserver(wake)
+
+const resizeObserver = new ResizeObserver(wake)
 
 let definitions: SVGSVGElement | null = null
 
 let filterCount = 0
 
 let frame = 0
+
+let settledAtMs = 0
+
+let scaleQuery: MediaQueryList | null = null
 
 function definitionsOf(): SVGSVGElement {
     if (definitions === null) {
@@ -154,31 +162,47 @@ function paint(): void {
     }
 }
 
-function tick(): void {
+function tick(nowMs: number): void {
     paint()
-    frame = requestAnimationFrame(tick)
+    frame = nowMs < settledAtMs ? requestAnimationFrame(tick) : 0
 }
 
-function observeSurfaces(): void {
-    surfaceObserver.disconnect()
-    for (const surface of surfaces) {
-        surfaceObserver.observe(surface, { attributes: true })
-    }
-}
-
-export function frost(surface: HTMLDivElement): () => void {
-    surfaces.add(surface)
-    observeSurfaces()
+function wake(): void {
     paint()
+    settledAtMs = performance.now() + SETTLE_MS
     if (frame === 0) {
         frame = requestAnimationFrame(tick)
     }
+}
+
+function followScale(): void {
+    scaleQuery = matchMedia(`(resolution: ${String(window.devicePixelRatio)}dppx)`)
+    scaleQuery.addEventListener("change", handleScaleChange, { once: true })
+}
+
+function handleScaleChange(): void {
+    followScale()
+    wake()
+}
+
+export function frost(surface: HTMLDivElement): () => void {
+    if (surfaces.size === 0) {
+        mutationObserver.observe(document.body, { attributes: true, subtree: true })
+        resizeObserver.observe(document.body)
+        followScale()
+    }
+    surfaces.add(surface)
+    resizeObserver.observe(surface)
+    wake()
     return () => {
         surfaces.delete(surface)
+        resizeObserver.unobserve(surface)
         release(surface)
-        observeSurfaces()
         paint()
         if (surfaces.size === 0) {
+            mutationObserver.disconnect()
+            resizeObserver.disconnect()
+            scaleQuery?.removeEventListener("change", handleScaleChange)
             cancelAnimationFrame(frame)
             frame = 0
         }

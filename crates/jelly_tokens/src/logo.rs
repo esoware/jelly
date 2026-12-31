@@ -69,18 +69,18 @@ fn read(bytes: &[u8], format: ImageFormat) -> Option<DynamicImage> {
 /// A photo fills the square and loses its sides. A shape on a clear ground keeps all of itself.
 fn square(image: DynamicImage) -> RgbaImage {
     let source = image.into_rgba8();
-    let is_opaque = source.pixels().all(|pixel| pixel.0[3] == u8::MAX);
     let (width, height) = source.dimensions();
-    let edge = if is_opaque { width.min(height) } else { width.max(height) };
     let framed = if width == height {
         source
     } else {
+        let is_opaque = source.pixels().all(|pixel| pixel.0[3] == u8::MAX);
+        let edge = if is_opaque { width.min(height) } else { width.max(height) };
         let mut framed = RgbaImage::new(edge, edge);
         let offset = |side: u32| (i64::from(edge) - i64::from(side)) / 2;
         imageops::replace(&mut framed, &source, offset(width), offset(height));
         framed
     };
-    if edge <= EDGE {
+    if framed.width() <= EDGE {
         return framed;
     }
     let shrunk = imageops::resize(&Weighted(&framed), EDGE, EDGE, FilterType::Lanczos3);
@@ -288,6 +288,12 @@ mod tests {
         let file = include_bytes!("../tests/fixtures/webp_animation.webp");
         let whole = image::load_from_memory(file).unwrap().into_rgba8();
         assert_eq!(decode(file).unwrap().into_rgba8(), whole);
+    }
+
+    #[test]
+    fn a_frame_cut_out_of_a_stored_logo_is_the_same_file() {
+        let stored = draw(&sample()).unwrap().webp;
+        assert_eq!(webp::first_frame(&stored).unwrap().file, stored);
     }
 
     #[test]

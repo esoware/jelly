@@ -42,9 +42,11 @@ impl From<&ChainParameters> for ChainParams {
         };
         let read = |key: &str, fallback: u64| reported_value(key).unwrap_or(fallback);
         let base = Self::FALLBACK;
+        let bandwidth_price_sun = reported_value("getTransactionFee");
+        let energy_price_sun = reported_value("getEnergyFee");
         Self {
-            bandwidth_price_sun: read("getTransactionFee", base.bandwidth_price_sun),
-            energy_price_sun: read("getEnergyFee", base.energy_price_sun),
+            bandwidth_price_sun: bandwidth_price_sun.unwrap_or(base.bandwidth_price_sun),
+            energy_price_sun: energy_price_sun.unwrap_or(base.energy_price_sun),
             create_account_fee_sun: read("getCreateAccountFee", base.create_account_fee_sun),
             create_account_contract_fee_sun: read(
                 "getCreateNewAccountFeeInSystemContract",
@@ -55,8 +57,7 @@ impl From<&ChainParameters> for ChainParams {
                 base.create_account_bandwidth_rate,
             ),
             max_fee_limit_sun: read("getMaxFeeLimit", base.max_fee_limit_sun),
-            is_from_chain: reported_value("getTransactionFee").is_some()
-                && reported_value("getEnergyFee").is_some(),
+            is_from_chain: bandwidth_price_sun.is_some() && energy_price_sun.is_some(),
         }
     }
 }

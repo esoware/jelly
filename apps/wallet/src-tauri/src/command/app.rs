@@ -65,8 +65,8 @@ pub(crate) struct AssetMeta {
 }
 
 #[tauri::command]
-pub(crate) async fn get_app_version(handle: AppHandle) -> Result<String, IpcError> {
-    Ok(handle.package_info().version.to_string())
+pub(crate) async fn get_app_version(handle: AppHandle) -> String {
+    handle.package_info().version.to_string()
 }
 
 #[tauri::command]
@@ -88,8 +88,8 @@ pub(crate) async fn get_startup_status(
 }
 
 #[tauri::command]
-pub(crate) async fn get_system_route() -> Result<SystemRoute, IpcError> {
-    Ok(SystemRoute::read())
+pub(crate) async fn get_system_route() -> SystemRoute {
+    SystemRoute::read()
 }
 
 #[tauri::command]
@@ -100,12 +100,12 @@ pub(crate) async fn get_window_backdrop(
 }
 
 #[tauri::command]
-pub(crate) async fn get_window_controls() -> Result<WindowControls, IpcError> {
-    Ok(WINDOW_CONTROLS)
+pub(crate) async fn get_window_controls() -> WindowControls {
+    WINDOW_CONTROLS
 }
 
 #[tauri::command]
-pub(crate) async fn list_chain_metadata() -> Result<Vec<ChainMeta>, IpcError> {
+pub(crate) async fn list_chain_metadata() -> Vec<ChainMeta> {
     let metadata = jelly_chains::chains().entries().iter().map(|entry| {
         let spec = entry.spec();
         ChainMeta {
@@ -136,22 +136,22 @@ pub(crate) async fn list_chain_metadata() -> Result<Vec<ChainMeta>, IpcError> {
             can_pool_sources: spec.chain.is_utxo(),
         }
     });
-    Ok(metadata.collect())
+    metadata.collect()
 }
 
 #[tauri::command]
-pub(crate) async fn list_coin_metadata() -> Result<Vec<CoinMeta>, IpcError> {
+pub(crate) async fn list_coin_metadata() -> Vec<CoinMeta> {
     let metadata = Coin::ALL.into_iter().map(|coin| CoinMeta {
         coin,
         symbol: coin.symbol(),
         name: coin.display_name(),
         is_real_world_asset: coin.is_real_world_asset(),
     });
-    Ok(metadata.collect())
+    metadata.collect()
 }
 
 #[tauri::command]
-pub(crate) async fn list_asset_metadata() -> Result<Vec<AssetMeta>, IpcError> {
+pub(crate) async fn list_asset_metadata() -> Vec<AssetMeta> {
     let metadata = AssetId::all().filter_map(|asset| {
         Some(AssetMeta {
             asset,
@@ -164,7 +164,7 @@ pub(crate) async fn list_asset_metadata() -> Result<Vec<AssetMeta>, IpcError> {
             },
         })
     });
-    Ok(metadata.collect())
+    metadata.collect()
 }
 
 #[cfg(test)]
@@ -175,7 +175,7 @@ mod tests {
 
     #[tokio::test]
     async fn chain_metadata_carries_every_chains_spec_in_chain_order() {
-        let all = list_chain_metadata().await.unwrap();
+        let all = list_chain_metadata().await;
         assert_eq!(all.iter().map(|metadata| metadata.chain).collect::<Vec<_>>(), ChainId::ALL);
         for metadata in &all {
             let chain = metadata.chain;
@@ -208,7 +208,7 @@ mod tests {
 
     #[tokio::test]
     async fn coin_metadata_carries_the_symbol_name_and_real_world_flag() {
-        let all = list_coin_metadata().await.unwrap();
+        let all = list_coin_metadata().await;
         let find = |coin| {
             all.iter().find(|metadata| metadata.coin == coin).expect("the coin has metadata")
         };
@@ -223,7 +223,7 @@ mod tests {
 
     #[tokio::test]
     async fn asset_metadata_carries_every_asset_in_asset_order() {
-        let all = list_asset_metadata().await.unwrap();
+        let all = list_asset_metadata().await;
         assert_eq!(
             all.iter().map(|metadata| metadata.asset).collect::<Vec<_>>(),
             AssetId::all().collect::<Vec<_>>()

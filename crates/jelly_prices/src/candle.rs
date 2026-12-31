@@ -5,7 +5,7 @@ use serde::{Serialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
 use crate::error::PriceError;
-use crate::kraken::{self, Listed, Pair, RatePair};
+use crate::kraken::{self, Decimal, Listed, Pair, RatePair};
 use crate::price::Price;
 use crate::ticker::Ticker;
 
@@ -73,11 +73,10 @@ impl Candle {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct CandleRequest {
     market: Market,
     interval: CandleInterval,
-    url: String,
     pair: Pair,
 }
 
@@ -85,22 +84,12 @@ impl CandleRequest {
     /// Kraken answers with up to 720 candles of about a hundred bytes each.
     pub(crate) const MAX_BYTES: usize = 262_144;
 
-    pub(crate) fn asset(ticker: Ticker, interval: CandleInterval) -> Self {
-        Self::new(Market::Asset(ticker), interval, Pair::asset(ticker))
+    pub(crate) const fn asset(ticker: Ticker, interval: CandleInterval) -> Self {
+        Self { market: Market::Asset(ticker), interval, pair: Pair::asset(ticker) }
     }
 
-    pub(crate) fn rate(rate: RatePair, interval: CandleInterval) -> Self {
-        Self::new(Market::Rate(rate.currency), interval, rate.pair)
-    }
-
-    fn new(market: Market, interval: CandleInterval, pair: Pair) -> Self {
-        let url = format!(
-            "https://{}/0/public/OHLC?pair={}&interval={}",
-            kraken::HOST,
-            pair.canonical,
-            interval.secs() / 60
-        );
-        Self { market, interval, url, pair }
+    pub(crate) const fn rate(rate: RatePair, interval: CandleInterval) -> Self {
+        Self { market: Market::Rate(rate.currency), interval, pair: rate.pair }
     }
 
     pub(crate) const fn market(&self) -> Market {
@@ -111,21 +100,33 @@ impl CandleRequest {
         self.interval
     }
 
-    pub(crate) fn url(&self) -> &str {
-        &self.url
+    pub(crate) fn url(&self) -> String {
+        format!(
+            "https://{}/0/public/OHLC?pair={}&interval={}",
+            kraken::HOST,
+            self.pair.canonical,
+            self.interval.secs() / 60
+        )
     }
 
     pub(crate) fn decode(&self, body: &str, now_unix_secs: i64) -> Result<Vec<Candle>, PriceError> {
-        // The result also holds Kraken's `last`, a number, so pairs stay raw until picked.
-        let result = kraken::result::<Box<RawValue>>(body)?;
-        let raw_rows = self.pair.find(&result).ok_or(PriceError::Absent)?;
-        let rows: Vec<Row> = serde_json::from_str(raw_rows.get())?;
+        self.candles_in(&kraken::result(body)?, now_unix_secs)
+    }
+
+    /// The result also holds Kraken's `last`, a number, so pairs stay raw until picked.
+    pub(crate) fn candles_in(
+        &self,
+        result: &BTreeMap<String, &RawValue>,
+        now_unix_secs: i64,
+    ) -> Result<Vec<Candle>, PriceError> {
+        let raw_rows = self.pair.find(result).ok_or(PriceError::Absent)?;
+        let rows: Vec<Row<'_>> = serde_json::from_str(raw_rows.get())?;
         let mut candles = BTreeMap::new();
         for (open_unix_secs, open, high, low, close, _, _, _) in rows {
             if open_unix_secs > now_unix_secs || open_unix_secs % self.interval.secs() != 0 {
                 continue;
             }
-            let candle = quote_candle(open_unix_secs, [&open, &high, &low, &close])
+            let candle = quote_candle(open_unix_secs, [&open.0, &high.0, &low.0, &close.0])
                 .filter(Candle::is_bounded)
                 .and_then(|quoted| match self.pair.listed {
                     Listed::AsQuoted => Some(quoted),
@@ -150,7 +151,8 @@ fn quote_candle(open_unix_secs: i64, [open, high, low, close]: [&str; 4]) -> Opt
 }
 
 // Kraken's rows are `[time, open, high, low, close, vwap, volume, count]`.
-type Row = (i64, String, String, String, String, IgnoredAny, IgnoredAny, IgnoredAny);
+type Row<'a> =
+    (i64, Decimal<'a>, Decimal<'a>, Decimal<'a>, Decimal<'a>, IgnoredAny, IgnoredAny, IgnoredAny);
 
 #[cfg(test)]
 mod tests {

@@ -54,6 +54,8 @@ pub struct Request {
     path: String,
     query: String,
     body: Option<String>,
+    /// The address, transaction, or function an answer has to be for.
+    subject: String,
     wanted: Wanted,
     left_out: Option<EndpointLabel>,
 }
@@ -73,6 +75,14 @@ impl Request {
 
     pub fn body(&self) -> Option<&str> {
         self.body.as_deref()
+    }
+
+    pub(crate) fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    fn about(self, subject: &str) -> Self {
+        Self { subject: subject.to_owned(), ..self }
     }
 
     pub(crate) const fn wanted(&self) -> Wanted {
@@ -100,6 +110,7 @@ impl Request {
             path: format!("/wallet/{}", route.as_str()),
             query: String::new(),
             body: Some(body),
+            subject: String::new(),
             wanted: Wanted::Anything,
             left_out: None,
         }
@@ -140,6 +151,7 @@ impl Request {
             path: format!("/v1/accounts/{address}/{list}"),
             query,
             body: None,
+            subject: String::new(),
             wanted: Wanted::Anything,
             left_out: None,
         }
@@ -157,11 +169,11 @@ impl Request {
     }
 
     pub(crate) fn chain_parameters() -> Self {
-        Self::wallet_json(Route::ChainParameters, &serde_json::Map::new())
+        Self::wallet(Route::ChainParameters, String::from("{}"))
     }
 
     pub(crate) fn account(address: &str) -> Self {
-        Self::wallet_json(Route::Account, &ByAddress { address, visible: true })
+        Self::wallet_json(Route::Account, &ByAddress { address, visible: true }).about(address)
     }
 
     pub(crate) fn account_resource(address: &str) -> Self {
@@ -169,7 +181,7 @@ impl Request {
     }
 
     fn constant_call(
-        owner: &address::Body,
+        owner: &str,
         contract: &str,
         signature: &'static str,
         parameter: String,
@@ -177,22 +189,28 @@ impl Request {
         Self::wallet_json(
             Route::ConstantContract,
             &ConstantCallBody {
-                owner_address: &owner.to_string(),
+                owner_address: owner,
                 contract_address: contract,
                 function_selector: signature,
                 parameter,
                 visible: true,
             },
         )
+        .about(signature)
     }
 
     pub(crate) fn balance_of(owner: &address::Body, contract: &str) -> Self {
-        Self::constant_call(owner, contract, abi::BALANCE_OF_SIGNATURE, abi::balance_of_args(owner))
+        Self::constant_call(
+            &owner.to_string(),
+            contract,
+            abi::BALANCE_OF_SIGNATURE,
+            abi::balance_of_args(owner),
+        )
     }
 
     /// For a view that takes no arguments and answers alike whoever asks.
-    pub(crate) fn token_view(contract: &address::Body, signature: &'static str) -> Self {
-        Self::constant_call(contract, &contract.to_string(), signature, String::new())
+    pub(crate) fn token_view(contract: &str, signature: &'static str) -> Self {
+        Self::constant_call(contract, contract, signature, String::new())
     }
 
     pub(crate) fn measure_transfer(
@@ -202,7 +220,7 @@ impl Request {
         amount: u128,
     ) -> Self {
         Self::constant_call(
-            owner,
+            &owner.to_string(),
             contract,
             abi::TRANSFER_SIGNATURE,
             abi::transfer_args(to, amount),
@@ -214,11 +232,11 @@ impl Request {
     }
 
     pub(crate) fn transaction_by_id(txid: &str) -> Self {
-        Self::wallet_json(Route::TransactionById, &ById { value: txid })
+        Self::wallet_json(Route::TransactionById, &ById { value: txid }).about(txid)
     }
 
     pub(crate) fn transaction_info_by_id(txid: &str) -> Self {
-        Self::wallet_json(Route::TransactionInfoById, &ById { value: txid })
+        Self::wallet_json(Route::TransactionInfoById, &ById { value: txid }).about(txid)
     }
 
     pub(crate) fn broadcast_hex(signed: &[u8]) -> Self {

@@ -19,7 +19,7 @@ import { createSignal } from "@/lib/signal.ts"
 import type { Signal } from "@/lib/signal.ts"
 
 function useSignal<T>(signal: Signal<T>): T {
-    return useSyncExternalStore(signal.subscribe, signal.get, signal.get)
+    return useSyncExternalStore(signal.subscribe, signal.get)
 }
 
 function useSignalSelector<T, S>(signal: Signal<T>, select: (value: T) => S): S {
@@ -110,8 +110,16 @@ export function setPriceHistory(history: PriceHistory): void {
     historyState.set({ prices, rates })
 }
 
-export function resetPrices(): void {
+export function hasPriceHistory(): boolean {
+    return Object.keys(historyState.get().prices).length > 0
+}
+
+export function resetQuotes(): void {
     judge(priceState.get().currency, {})
+}
+
+export function resetPrices(): void {
+    resetQuotes()
     historyState.set(NO_HISTORY)
 }
 

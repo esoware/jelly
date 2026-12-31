@@ -18,6 +18,7 @@ use monero_wallet::ed25519::Point;
 use monero_wallet::io::VarInt;
 use monero_wallet::transaction::Transaction;
 use parking_lot::Mutex;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::join;
@@ -29,7 +30,7 @@ use crate::identity;
 use crate::node::MemPool;
 use crate::rpc::{
     FeeEstimateAnswer, Header, HeadersAnswer, HeldTransaction, InfoAnswer, PoolHashesAnswer,
-    PoolStatsAnswer, SendRawAnswer, TipAnswer, TransactionsAnswer, hash_in,
+    PoolStatsAnswer, PrunableHashesAnswer, SendRawAnswer, TipAnswer, TransactionsAnswer, hash_in,
 };
 
 const TARGET: &str = "jelly::monero::daemon";
@@ -37,7 +38,6 @@ const TARGET: &str = "jelly::monero::daemon";
 /// What wallet2 passes.
 const FEE_GRACE_BLOCKS: u32 = 10;
 
-/// The library scales this for JSON and HTTP overhead.
 const SMALL_ANSWER_BYTES: usize = 4096;
 
 /// Room for as many as the wallet remembers.
@@ -52,6 +52,8 @@ const MAX_ASKED_TRANSACTIONS: usize = 100;
 
 /// Two million outputs fit in three bytes, and no block holds as many.
 const COUNT_BYTES: usize = 3;
+
+const UNUSABLE: &str = "the daemon's answer cannot be used";
 
 #[derive(Debug, Clone)]
 struct JellyTransport {
@@ -79,7 +81,7 @@ impl JellyTransport {
                 %error,
                 "the daemon library refused the answer"
             );
-            NetError::protocol(label, "the daemon's answer cannot be used")
+            NetError::protocol(label, UNUSABLE)
         })
     }
 }
@@ -123,6 +125,19 @@ impl JellyTransport {
         self.client.send(&self.endpoint, route, request).await?.into_bytes()
     }
 
+    /// Leaves as much room for JSON and HTTP overhead as the library does, up to the most monerod
+    /// queues.
+    async fn call(
+        &self,
+        route: &str,
+        params: &Value,
+        budget_bytes: usize,
+    ) -> Result<Vec<u8>, NetError> {
+        const MAX_ANSWER_BYTES: usize = 100 * 1024 * 1024;
+        let limit = (budget_bytes * 8 + 65_535).min(MAX_ANSWER_BYTES);
+        self.send(route, params.to_string().as_bytes(), Some(limit)).await
+    }
+
     /// Nodes of 2026 send zeros for each hash, which monero issue 10120 reports, and the library
     /// then asks for every block alone. So the hashes are asked for a hundred at a time and written
     /// into the answer. The library checks each one against the id of its transaction, and an answer
@@ -132,6 +147,10 @@ impl JellyTransport {
         answer: &mut [u8],
         limit: Option<usize>,
     ) -> Result<(), NetError> {
+        let places = ends_of(answer, b"\x0dprunable_hash\x0a\x80");
+        if !places.iter().any(|&at| answer.get(at..at + 32) == Some(&[0; 32])) {
+            return Ok(());
+        }
         let txids_at = |at: usize| {
             let rest = answer.get(at..)?;
             // The low two bits of an epee length say how many bytes it takes.
@@ -140,10 +159,7 @@ impl JellyTransport {
         };
         let blocks = ends_of(answer, b"\x05block\x0a").into_iter();
         let txids: Vec<[u8; 32]> = blocks.filter_map(txids_at).flatten().collect();
-        let places = ends_of(answer, b"\x0dprunable_hash\x0a\x80");
-        if places.len() != txids.len()
-            || !places.iter().any(|&at| answer.get(at..at + 32) == Some(&[0; 32]))
-        {
+        if places.len() != txids.len() {
             return Ok(());
         }
         // All of them. A choice among them would tell the node something about the wallet.
@@ -153,10 +169,12 @@ impl JellyTransport {
             let hashes: Vec<String> = txids.iter().map(hex::encode).collect();
             let asked = json!({ "txs_hashes": hashes, "prune": true }).to_string();
             let held = self.send("get_transactions", asked.as_bytes(), limit).await?;
-            let held: TransactionsAnswer = serde_json::from_slice(&held).unwrap_or_default();
+            let held: PrunableHashesAnswer = serde_json::from_slice(&held).unwrap_or_default();
             for (&at, transaction) in places.iter().zip(&held.txs) {
-                if let Some(hash) = hash_in(&transaction.prunable_hash) {
-                    answer[at..at + 32].copy_from_slice(&hash);
+                if let Some(hash) = hash_in(&transaction.prunable_hash)
+                    && let Some(place) = answer.get_mut(at..at + 32)
+                {
+                    place.copy_from_slice(&hash);
                 }
             }
         }
@@ -331,9 +349,10 @@ impl DaemonEndpoint {
         let txids = txids
             .filter(|_| listed.status == "OK")
             .ok_or_else(|| MoneroError::answer(self.label(), "the node did not list its pool"))?;
-        let unknown: Vec<String> = txids.difference(known).map(hex::encode).collect();
+        let unknown = txids.difference(known).take(MAX_REQUESTS * MAX_ASKED_TRANSACTIONS);
+        let unknown: Vec<String> = unknown.map(hex::encode).collect();
         let mut transactions = Vec::new();
-        for asked in unknown.chunks(MAX_ASKED_TRANSACTIONS).take(MAX_REQUESTS) {
+        for asked in unknown.chunks(MAX_ASKED_TRANSACTIONS) {
             let params = json!({ "txs_hashes": asked, "prune": true });
             let limit = TRANSACTION_ANSWER_BYTES * asked.len();
             let answer: TransactionsAnswer = self.rpc("get_transactions", &params, limit).await?;
@@ -434,12 +453,14 @@ impl DaemonEndpoint {
         params: &Value,
         budget_bytes: usize,
     ) -> Result<T, NetError> {
-        let body = self
-            .daemon
-            .json_rpc_call(method, Some(params.to_string()), budget_bytes)
-            .await
-            .map_err(|error| self.transport.recover(&error))?;
-        serde_json::from_str(&body).map_err(|source| self.unparsed(method, &source))
+        #[derive(Deserialize)]
+        struct Answer<T> {
+            result: Option<T>,
+        }
+        let call = json!({ "jsonrpc": "2.0", "method": method, "params": params, "id": 0 });
+        let answer = self.transport.call("json_rpc", &call, budget_bytes).await?;
+        let answer: Answer<T> = self.parsed(method, &answer)?;
+        answer.result.ok_or_else(|| NetError::protocol(self.label(), UNUSABLE))
     }
 
     async fn rpc<T: DeserializeOwned>(
@@ -448,25 +469,28 @@ impl DaemonEndpoint {
         params: &Value,
         budget_bytes: usize,
     ) -> Result<T, NetError> {
-        let body = self
-            .daemon
-            .rpc_call(route, Some(params.to_string()), budget_bytes)
-            .await
-            .map_err(|error| self.transport.recover(&error))?;
-        serde_json::from_str(&body).map_err(|source| self.unparsed(route, &source))
+        let answer = self.transport.call(route, params, budget_bytes).await?;
+        self.parsed(route, &answer)
     }
 
     /// Logs only the position, because serde's message quotes the answer back.
-    fn unparsed(&self, call: &str, source: &serde_json::Error) -> NetError {
-        tracing::debug!(
-            target: TARGET,
-            endpoint = %self.label(),
-            call,
-            line = source.line(),
-            column = source.column(),
-            "a daemon answer does not parse"
-        );
-        NetError::protocol(self.label(), "the answer is not the shape that was asked for")
+    fn parsed<T: DeserializeOwned>(&self, call: &str, answer: &[u8]) -> Result<T, NetError> {
+        serde_json::from_slice(answer).map_err(|source| {
+            tracing::debug!(
+                target: TARGET,
+                endpoint = %self.label(),
+                call,
+                line = source.line(),
+                column = source.column(),
+                "a daemon answer does not parse"
+            );
+            let detail = if source.is_data() {
+                "the answer is not the shape that was asked for"
+            } else {
+                UNUSABLE
+            };
+            NetError::protocol(self.label(), detail)
+        })
     }
 }
 
@@ -721,9 +745,13 @@ mod tests {
         let mut other_commitment = without_hashes.clone();
         let hash_at = ends_of(&without_hashes, b"\x0dprunable_hash")[0];
         other_commitment[hash_at - b"\x0dprunable_hash".len() - 1] ^= 1;
+        let mut cut = without_hashes.clone();
+        let last_place = ends_of(&cut, b"\x0dprunable_hash\x0a\x80").pop().expect("a hash");
+        cut.truncate(last_place + 8);
         for (case, answer, hashes, first) in [
             ("a hash of nothing", without_hashes.clone(), other_hash, FIRST_BLOCK),
             ("another commitment", other_commitment, hashes.to_vec(), FIRST_BLOCK),
+            ("an answer cut inside a hash", cut, hashes.to_vec(), FIRST_BLOCK),
             ("blocks of other heights", without_hashes, hashes.to_vec(), FIRST_BLOCK + 1),
         ] {
             let server = serving_blocks(answer, hashes).await;

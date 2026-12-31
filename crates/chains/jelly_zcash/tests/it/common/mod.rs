@@ -150,6 +150,7 @@ pub(crate) struct State {
     /// Whether a history page can carry whole transactions.
     pub(crate) has_history_txs: bool,
     pub(crate) single_reads: usize,
+    pub(crate) block_hash_reads: usize,
 }
 
 #[derive(Debug)]
@@ -194,6 +195,7 @@ impl Node {
                 history_pages: Vec::new(),
                 has_history_txs: true,
                 single_reads: 0,
+                block_hash_reads: 0,
             }),
             clock: Arc::new(FakeClock::default()),
             cursors: Arc::new(MemoryCursorStore::new()),
@@ -233,7 +235,10 @@ impl ZcashNode for Node {
                     "backend":{"chain":"main","blocks":state.height + state.backend_lead_blocks,"bestBlockHash":state.hash,"consensus":{"nextblock":branch}}}),
                 )
             }
-            Route::BlockHash(_) => Ok(json!({"blockHash":state.hash})),
+            Route::BlockHash(_) => {
+                state.block_hash_reads += 1;
+                Ok(json!({"blockHash":state.hash}))
+            }
             Route::Block(_) => Ok(
                 json!({"hash":state.hash,"time":self.clock.now_secs().expect("the fake clock reads") - state.block_age_secs}),
             ),

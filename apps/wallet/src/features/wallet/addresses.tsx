@@ -25,7 +25,7 @@ import {
 import { describeFailure } from "@/lib/failure.ts"
 import { NONE, trimmedOrNull } from "@/lib/format.ts"
 import { addressBalance } from "@/lib/portfolio.ts"
-import { addressKeys, addressQueries } from "@/query/address.ts"
+import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys } from "@/query/tx.ts"
@@ -72,10 +72,10 @@ type AddressDialog =
 
 interface LabelFieldProps {
     row: AddressRecord
-    onCommit: (draft: string) => void
+    onRename: (row: AddressRecord, draft: string) => void
 }
 
-function LabelField({ row, onCommit }: LabelFieldProps) {
+function LabelField({ row, onRename }: LabelFieldProps) {
     const [draft, setDraft] = useState<string | null>(null)
 
     if (draft !== null) {
@@ -94,7 +94,7 @@ function LabelField({ row, onCommit }: LabelFieldProps) {
                 }}
                 onBlur={() => {
                     setDraft(null)
-                    onCommit(draft)
+                    onRename(row, draft)
                 }}
                 onKeyDown={(e) => {
                     if (e.key === "Enter") {
@@ -190,7 +190,7 @@ interface AddressRowProps {
     row: AddressRecord
     balance: BalanceRecord | undefined
     isKeyShared: boolean
-    onRename: (draft: string) => void
+    onRename: (row: AddressRecord, draft: string) => void
     onOpen: (dialog: AddressDialog) => void
 }
 
@@ -203,7 +203,7 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
         >
             <div className="flex min-w-0 flex-1 flex-col">
                 <span className="flex min-w-0 items-center gap-2 text-body">
-                    <LabelField row={row} onCommit={onRename} />
+                    <LabelField row={row} onRename={onRename} />
                     {isStandaloneKey(row.source) ? <Badge>Standalone</Badge> : null}
                     <RowActions>
                         <CopyButton value={row.address} />
@@ -555,10 +555,10 @@ interface AddressesPanelProps {
 export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
     const addresses = useQuery(addressQueries.list(chain))
     const balances = useQuery(moneyQueries.balances())
-    const setLabel = useIpcMutation<null, LabelChange>({
+    const { mutate: saveLabel } = useIpcMutation<null, LabelChange>({
         mutationFn: (variables) => ipc.setAddressLabel(variables.addressId, variables.label),
         errorTitle: "Could not save the label",
-        invalidates: [addressKeys.root, txKeys.root],
+        invalidates: [addressQueries.list(chain).queryKey, txKeys.root],
         optimistic: (client, variables) => {
             client.setQueryData(addressQueries.list(chain).queryKey, (current) =>
                 current?.map((row) =>
@@ -568,14 +568,16 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
         },
     })
     const dialog = useDialogPayload<AddressDialog>()
+    const { show: showDialog } = dialog
     const rows = addresses.data ?? []
+    const balanceRows = balances.data ?? []
 
     function handleRename(row: AddressRecord, draft: string): void {
         const label = trimmedOrNull(draft)
         if (label === row.label) {
             return
         }
-        setLabel.mutate({ addressId: row.id, label })
+        saveLabel({ addressId: row.id, label })
     }
 
     return (
@@ -583,14 +585,7 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
             <PanelHeader
                 title="Addresses"
                 count={rows.length}
-                actions={
-                    <AddAddressMenu
-                        chain={chain}
-                        onOpen={(next) => {
-                            dialog.show(next)
-                        }}
-                    />
-                }
+                actions={<AddAddressMenu chain={chain} onOpen={showDialog} />}
             />
 
             <PanelBody>
@@ -611,14 +606,10 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
                         <AddressRow
                             key={row.id}
                             row={row}
-                            balance={addressBalance(balances.data ?? [], row.id, asset)}
+                            balance={addressBalance(balanceRows, row.id, asset)}
                             isKeyShared={keyHolders(rows, row).length > 1}
-                            onRename={(draft) => {
-                                handleRename(row, draft)
-                            }}
-                            onOpen={(next) => {
-                                dialog.show(next)
-                            }}
+                            onRename={handleRename}
+                            onOpen={showDialog}
                         />
                     ))}
                 </ListStatus>

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use jelly_core::{ChainId, CoreError, clean_reference};
 use jelly_store::{ContactEdit, ContactRow, NewContact, PartyMatch};
@@ -30,46 +30,57 @@ pub struct KnownParty {
     pub is_own: bool,
 }
 
-/// By address in history's spelling. Many people can share an exchange's, each with their own
-/// reference.
+/// By address in history's spelling.
 #[derive(Debug, Default)]
 pub(crate) struct Parties {
-    contacts: HashMap<(ChainId, String, Option<String>), String>,
-    own: HashMap<(ChainId, String), Option<String>>,
+    by_chain: BTreeMap<ChainId, BTreeMap<String, Party>>,
+}
+
+#[derive(Debug, Default)]
+struct Party {
+    is_own: bool,
+    /// Of the wallet's own address.
+    label: Option<String>,
+    /// Names by reference, since many people can share an exchange's address. An empty reference
+    /// stands for every one without a contact of its own.
+    contacts: BTreeMap<String, String>,
 }
 
 impl Parties {
+    fn at(&mut self, chain: ChainId, address: String) -> &mut Party {
+        self.by_chain.entry(chain).or_default().entry(address).or_default()
+    }
+
     pub(crate) fn find(
         &self,
         chain: ChainId,
         address: &str,
         reference: Option<&str>,
     ) -> Option<KnownParty> {
-        let contact = |reference| self.contacts.get(&(chain, address.to_owned(), reference));
-        let reference = reference.filter(|text| !text.is_empty()).map(str::to_owned);
-        let contact = contact(reference).or_else(|| contact(None));
-        let own = self.own.get(&(chain, address.to_owned()));
-        let name = contact.cloned().or_else(|| own?.clone());
-        (name.is_some() || own.is_some()).then_some(KnownParty { name, is_own: own.is_some() })
+        let Party { is_own, label, contacts } = self.by_chain.get(&chain)?.get(address)?;
+        let contact = contacts.get(reference.unwrap_or_default()).or_else(|| contacts.get(""));
+        let name = contact.or(label.as_ref()).cloned();
+        (name.is_some() || *is_own).then_some(KnownParty { name, is_own: *is_own })
     }
 
     /// Holds the name that [`Parties::find`] gives each against `text`.
     pub(crate) fn matches(&self, text: &str) -> Vec<PartyMatch> {
         let text = text.to_lowercase();
-        let own = self.own.iter().filter_map(|((chain, address), name)| {
-            Some(((*chain, address.clone(), None), name.as_ref()?))
-        });
-        let mut names: HashMap<_, _> = own.collect();
-        names.extend(self.contacts.iter().map(|(party, name)| (party.clone(), name)));
-        names
-            .into_iter()
-            .map(|((chain, address, reference), name)| PartyMatch {
-                chain,
-                address,
-                reference: reference.unwrap_or_default(),
-                is_match: name.to_lowercase().contains(&text),
-            })
-            .collect()
+        let mut matches = Vec::new();
+        for (&chain, addresses) in &self.by_chain {
+            for (address, Party { label, contacts, .. }) in addresses {
+                let label = label.as_ref().filter(|_| !contacts.contains_key(""));
+                let label = label.map(|name| ("", name));
+                let names = contacts.iter().map(|(reference, name)| (reference.as_str(), name));
+                matches.extend(names.chain(label).map(|(reference, name)| PartyMatch {
+                    chain,
+                    address: address.clone(),
+                    reference: reference.to_owned(),
+                    is_match: name.to_lowercase().contains(&text),
+                }));
+            }
+        }
+        matches
     }
 }
 
@@ -85,15 +96,24 @@ impl WalletEngine {
         Ok(rows.into_iter().map(|row| self.contact_record(row)).collect())
     }
 
-    pub(crate) async fn parties(&self, wallet_id: i64) -> Result<Parties, CoreError> {
+    /// `None` reads those of every chain.
+    pub(crate) async fn parties(
+        &self,
+        wallet_id: i64,
+        chain: Option<ChainId>,
+    ) -> Result<Parties, CoreError> {
         let mut parties = Parties::default();
-        for row in self.inner.store.list_contacts(wallet_id).await? {
+        let mut contacts = self.inner.store.list_contacts(wallet_id).await?;
+        contacts.retain(|row| chain.is_none_or(|chain| chain == row.chain));
+        for row in contacts {
             let ContactRecord { chain, address, reference, name, .. } = self.contact_record(row);
             let address = self.inner.table.entry(chain).listed_spelling(&address);
-            parties.contacts.insert((chain, address, reference), name);
+            parties.at(chain, address).contacts.insert(reference.unwrap_or_default(), name);
         }
-        for row in self.inner.store.list_addresses(wallet_id, None).await? {
-            parties.own.insert((row.chain, row.address), row.label);
+        for row in self.inner.store.list_addresses(wallet_id, chain).await? {
+            let party = parties.at(row.chain, row.address);
+            party.is_own = true;
+            party.label = row.label;
         }
         Ok(parties)
     }
@@ -166,8 +186,12 @@ impl WalletEngine {
 
     fn contact_record(&self, row: ContactRow) -> ContactRecord {
         let ContactRow { id, chain, address, reference, name, note } = row;
-        let request = self.inner.table.payment_request(chain, &address).ok();
-        let tagged = request.and_then(|request| Some((request.address, request.destination_tag?)));
+        let tagged = if self.inner.table.spec(chain).has_destination_tags {
+            let request = self.inner.table.payment_request(chain, &address).ok();
+            request.and_then(|request| Some((request.address, request.destination_tag?)))
+        } else {
+            None
+        };
         let (address, reference) = match tagged {
             Some((address, tag)) => (address, Some(tag.to_string())),
             None => (address, (!reference.is_empty()).then_some(reference)),

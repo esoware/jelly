@@ -37,19 +37,20 @@ export interface Holdings extends AssetTotal {
     tokens: readonly AssetTotal[]
 }
 
-export function holdingsFor(chain: ChainId, totals: readonly AssetTotal[]): Holdings {
-    const asset = nativeAsset(chain)
-    const native = totals.find((row) => isSameAsset(row.asset, asset)) ?? null
-    return {
-        chain,
-        asset,
-        amount: native?.amount ?? "0",
-        held: native?.held ?? [],
-        isUnread: native === null,
-        tokens: totals.filter(
-            (row) => row.asset.kind === "token" && assetChain(row.asset) === chain,
-        ),
-    }
+export function holdingsFor(chains: readonly ChainId[], totals: readonly AssetTotal[]): Holdings[] {
+    const totalsByChain = Map.groupBy(totals, (row) => assetChain(row.asset))
+    return chains.map((chain) => {
+        const rows = totalsByChain.get(chain) ?? []
+        const native = rows.find((row) => row.asset.kind === "native") ?? null
+        return {
+            chain,
+            asset: nativeAsset(chain),
+            amount: native?.amount ?? "0",
+            held: native?.held ?? [],
+            isUnread: native === null,
+            tokens: rows.filter((row) => row.asset.kind === "token"),
+        }
+    })
 }
 
 export function positionOf(holdings: Holdings, asset: AssetId): AssetTotal {

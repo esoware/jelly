@@ -387,7 +387,7 @@ impl SwitchingServers {
 
 #[async_trait]
 impl XrpNode for SwitchingServers {
-    async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
+    async fn call(&self, method: Method, params: &Value) -> Result<Value, XrpError> {
         match method {
             Method::ServerState => {
                 let mut passes = self.passes.lock();
@@ -397,7 +397,7 @@ impl XrpNode for SwitchingServers {
             }
             Method::AccountInfo => Ok(json!({"validated":true,"ledger_index":TIP,"account_data":{
                 "Account":OWNER,"Balance":"10000000","Sequence":7,"OwnerCount":0,"Flags":0}})),
-            Method::AccountTx => Ok(self.history_page(&params)),
+            Method::AccountTx => Ok(self.history_page(params)),
             Method::ServerInfo
             | Method::AccountObjects
             | Method::DepositAuthorized
@@ -437,6 +437,40 @@ async fn a_history_marker_resumed_on_another_server_skips_no_transaction() {
          ledgers {missing:?} were skipped when a marker stored by one server was resumed on \
          another"
     );
+}
+
+async fn has_more_at_once(adapter: &XrpAdapter) -> bool {
+    timeout(Duration::ZERO, adapter.wait_activity()).await.is_ok()
+}
+
+#[tokio::test]
+async fn a_long_history_is_read_on_at_once_and_a_finished_or_pruned_one_waits_for_the_poll() {
+    let adapter = XrpAdapter::new(
+        Arc::new(SwitchingServers::default()),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::new(FakeClock::default()),
+    );
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    for is_read in [false, true, true] {
+        let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert_eq!(progress.is_history_complete, is_read);
+        assert_eq!(has_more_at_once(&adapter).await, !is_read);
+    }
+
+    let pruned = Node::new();
+    pruned.state.lock().first_ledger = 89_999_488;
+    let stuck = Node::new();
+    for sequence in 1..=3 {
+        stuck.state.lock().pages.push_back(json!({"account":OWNER,"validated":true,
+            "ledger_index_min":32_570,"ledger_index_max":90_000_000,"transactions":[],
+            "marker":{"ledger":32_570,"seq":sequence}}));
+    }
+    for node in [pruned, stuck] {
+        let adapter = node.adapter().await;
+        let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert!(!progress.is_history_complete);
+        assert!(!has_more_at_once(&adapter).await, "another pass would get no further");
+    }
 }
 
 #[tokio::test]
@@ -492,7 +526,7 @@ impl Crowd {
 
 #[async_trait]
 impl XrpNode for Crowd {
-    async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
+    async fn call(&self, method: Method, params: &Value) -> Result<Value, XrpError> {
         let pace_secs = if method == Method::AccountTx { 4 } else { 1 };
         self.clock.advance(Duration::from_secs(pace_secs));
         self.calls.lock().push((method, params["account"].clone()));

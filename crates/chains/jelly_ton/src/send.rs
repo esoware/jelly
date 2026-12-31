@@ -37,7 +37,7 @@ struct Sender<'a> {
     valid_until: u32,
     tip: u64,
     known_wallets: Vec<JettonWallet>,
-    comment: Option<String>,
+    comment: Option<&'a str>,
 }
 
 impl Sender<'_> {
@@ -91,8 +91,8 @@ pub(crate) async fn resolve(
     }
     let destination = TonDestination::parse(&request.to)
         .map_err(|_| TonError::Invalid("Enter a valid TON mainnet address or payment request."))?;
-    let comment = request.comment.clone().filter(|comment| !comment.is_empty());
-    if comment.as_ref().is_some_and(|comment| comment.len() > MAX_COMMENT_BYTES) {
+    let comment = request.comment.as_deref().filter(|comment| !comment.is_empty());
+    if comment.is_some_and(|comment| comment.len() > MAX_COMMENT_BYTES) {
         return Err(TonError::Invalid("Use a comment of at most 1024 bytes."));
     }
     if destination.address == source.address {
@@ -193,7 +193,11 @@ async fn native_payment(
             client,
             recipient.to_base64_url_flags(!is_bounceable, false),
             is_max,
-            Transfer::Native { amount_nanogram, is_bounceable, comment: sender.comment.clone() },
+            Transfer::Native {
+                amount_nanogram,
+                is_bounceable,
+                comment: sender.comment.map(str::to_owned),
+            },
         )
         .await?;
     let amount_nanogram = if is_max {
@@ -272,7 +276,7 @@ async fn jetton_payment(
                 amount: value,
                 query_id,
                 attached_nanogram: attached_nanogram(token),
-                comment: sender.comment.clone(),
+                comment: sender.comment.map(str::to_owned),
             },
         )
         .await?;

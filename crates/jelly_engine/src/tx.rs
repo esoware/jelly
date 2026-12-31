@@ -274,7 +274,8 @@ impl WalletEngine {
         *review = Some(pending);
         let to = self.inner.table.entry(chain).listed_spelling(&view.preview.to);
         let reference = reference_of(&view.preview);
-        let payee = self.parties(wallet_id).await?.find(chain, &to, Some(&reference));
+        let parties = self.parties(wallet_id, Some(chain)).await?;
+        let payee = parties.find(chain, &to, Some(&reference));
         Ok(PreparedTx { payee, ..view })
     }
 
@@ -282,12 +283,13 @@ impl WalletEngine {
     /// another payee at the same address.
     async fn repeat_warning(&self, wallet_id: i64, preview: &TxPreview) -> Option<TxWarning> {
         let to = self.inner.table.entry(preview.chain).listed_spelling(&preview.to);
+        let reference = reference_of(preview);
         let pending = self.inner.store.pending_sends(wallet_id).await.ok()?;
         let is_repeat = pending.iter().any(|row| {
             row.asset == preview.asset
                 && row.counterparty.as_ref() == Some(&to)
                 && row.amount == preview.amount
-                && row.reference.clone().unwrap_or_default() == reference_of(preview)
+                && row.reference.as_deref().unwrap_or_default() == reference
         });
         is_repeat.then(|| {
             TxWarning::new(

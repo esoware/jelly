@@ -96,6 +96,14 @@ pub(crate) fn is_key_address(address: &str) -> bool {
 
 /// Blockbook lists a bare pay-to-pubkey output under its key's address, beside the
 /// key-hash outputs.
+pub(crate) fn listed_address(output: &TxOut<Zatoshis>) -> Option<String> {
+    let kind = output.script_kind()?;
+    if let solver::ScriptKind::PubKey { data } = &kind {
+        return pubkey_address(data.as_slice()).ok();
+    }
+    TransparentAddress::from_script_kind(&kind).map(encode)
+}
+
 pub(crate) fn is_pay_to_pubkey(output: &TxOut<Zatoshis>, address: &str) -> bool {
     matches!(
         output.script_kind(),

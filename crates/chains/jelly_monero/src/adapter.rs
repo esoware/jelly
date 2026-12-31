@@ -11,8 +11,10 @@ use jelly_core::{
     FeeQuote, KeyMaterial, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx, WatchedAddress,
     duration_millis, sole_key,
 };
+use monero_interface::FeeRate;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::try_join;
 
 use crate::account::MoneroAccount;
 use crate::broadcast::BroadcastReply;
@@ -20,11 +22,11 @@ use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
 use crate::decoys::{Distribution, RingMaker};
 use crate::error::MoneroError;
-use crate::fee::FeeLadder;
+use crate::fee::{FeeLadder, MoneroPriority};
 use crate::node::{Delivery, MoneroNode, broadcast_through_ring};
 use crate::params::check_chain;
 use crate::pending::InFlight;
-use crate::sign::{Signed, parse_signed, sign};
+use crate::sign::{parse_signed, sign};
 use crate::state::{OwnedOutput, ScanState, timelock_now_secs};
 use crate::subaddress::Subaddress;
 use crate::sync::{Carried, Pass};
@@ -52,7 +54,7 @@ pub struct MoneroAdapter {
     clock: Arc<dyn Clock>,
     state: Mutex<ScanState>,
     watched: RwLock<Arc<Watched>>,
-    awaiting_broadcast: Mutex<VecDeque<Signed>>,
+    awaiting_broadcast: Mutex<VecDeque<InFlight>>,
     fees: AsyncMutex<Option<Cached<FeeLadder>>>,
     distribution: AsyncMutex<Option<Cached<Arc<Distribution>>>>,
     /// Its lock also makes `sync` single-flight.
@@ -201,10 +203,10 @@ impl MoneroAdapter {
     fn plan(
         &self,
         parsed: &send::Request,
-        ladder: &FeeLadder,
+        priority: Option<MoneroPriority>,
+        rate: FeeRate,
         ring_height: u64,
-    ) -> Result<send::Plan, MoneroError> {
-        let (priority, rate) = ladder.resolve(parsed.fee)?;
+    ) -> send::Plan {
         let Subaddress { major, minor } = parsed.subaddress;
         let from = self.account.address(major, minor);
         let now = timelock_now_secs(self.clock.as_ref());
@@ -214,7 +216,7 @@ impl MoneroAdapter {
         let amounts = coins.iter().map(|owned| u128::from(owned.amount()));
         let left_out = amounts.skip(self.config.max_inputs).sum();
         let candidates = coins.into_iter().take(self.config.max_inputs).cloned().collect();
-        Ok(send::Plan {
+        send::Plan {
             recipient: parsed.recipient,
             from,
             subaddress: parsed.subaddress,
@@ -225,19 +227,19 @@ impl MoneroAdapter {
             left_out: Amount::from_base_units(left_out),
             balance: guard.account_balance(major, ring_height, now),
             scan_gap: ring_height.max(guard.tip_height()).saturating_sub(guard.synced_height()),
-        })
+        }
     }
 
-    fn remember_signed(&self, signed: Signed) {
+    fn remember_signed(&self, send: InFlight) {
         let mut guard = self.awaiting_broadcast.lock();
-        guard.retain(|known| known.txid != signed.txid);
-        guard.push_back(signed);
+        guard.retain(|known| known.txid != send.txid);
+        guard.push_back(send);
         while guard.len() > MAX_AWAITING_BROADCAST {
             guard.pop_front();
         }
     }
 
-    fn take_signed(&self, txid: &[u8; 32]) -> Option<Signed> {
+    fn take_signed(&self, txid: &[u8; 32]) -> Option<InFlight> {
         let mut guard = self.awaiting_broadcast.lock();
         let position = guard.iter().position(|known| known.txid == *txid)?;
         guard.remove(position)
@@ -252,34 +254,15 @@ impl MoneroAdapter {
         // Taken before the send is tracked, and so released after a failure drops it. A
         // pass writing in between would store a send the user is told never went out.
         let writer = self.blobs.sends_writer().await;
-        let Some(signed) = self.take_signed(txid) else { return Ok(None) };
-        let Signed {
-            tx,
-            txid,
-            endpoint,
-            key_images,
-            build_height,
-            amount_piconero,
-            recipient,
-            subaddress,
-        } = signed;
-        let ring_endpoint = endpoint.clone();
+        let Some(mut send) = self.take_signed(txid) else { return Ok(None) };
+        let ring_endpoint = send.endpoint.clone();
         {
             let mut guard = self.state.lock();
             // The scan tip can predate this unlock, and the budget counts from now.
-            let sent_at_height = guard.tip_height().max(build_height);
-            guard.sends_mut().begin_first_attempt(InFlight {
-                txid,
-                key_images,
-                raw: tx.raw.as_bytes().to_vec(),
-                sent_at_height,
-                amount_piconero,
-                recipient,
-                subaddress,
-                endpoint,
-            });
+            send.sent_at_height = send.sent_at_height.max(guard.tip_height());
+            guard.sends_mut().begin_first_attempt(send);
         }
-        let mut attempt = FirstAttempt { state: &self.state, txid, is_reserved: false };
+        let mut attempt = FirstAttempt { state: &self.state, txid: *txid, is_reserved: false };
         if let Err(error) = writer.write(&self.state).await {
             drop(attempt);
             // The failed write may have landed, and must not send the payment at the next start.
@@ -362,9 +345,10 @@ impl ChainAdapter for MoneroAdapter {
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let parsed = send::Request::parse(request, &self.watched.read())?;
-        let ladder = self.ladder().await?;
-        let distribution = self.distribution(parsed.subaddress.major).await?;
-        let plan = self.plan(&parsed, &ladder, distribution.height())?;
+        let pricing = async { self.ladder().await?.resolve(parsed.fee) };
+        let ((priority, rate), distribution) =
+            try_join!(pricing, self.distribution(parsed.subaddress.major))?;
+        let plan = self.plan(&parsed, priority, rate, distribution.height());
         let rings = RingMaker {
             node: self.node.as_ref(),
             distribution: &distribution,
@@ -386,10 +370,9 @@ impl ChainAdapter for MoneroAdapter {
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
         let tip = self.state.lock().tip_height();
-        let signed = sign(&self.account, tx, key, tip, self.config.max_payload_age_blocks)?;
-        let answer = signed.tx.clone();
-        self.remember_signed(signed);
-        Ok(answer)
+        let (signed, send) = sign(&self.account, tx, key, tip, self.config.max_payload_age_blocks)?;
+        self.remember_signed(send);
+        Ok(signed)
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {

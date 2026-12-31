@@ -107,9 +107,6 @@ pub enum MoneroError {
     Build(#[source] SendError),
     #[error("the transaction could not be signed")]
     Sign(#[source] SendError),
-
-    #[error("internal: {context}")]
-    Internal { context: &'static str },
 }
 
 impl MoneroError {
@@ -156,8 +153,7 @@ impl MoneroError {
             | Self::WrongKeyLength { .. }
             | Self::KeyNotOwner
             | Self::Build(_)
-            | Self::Sign(_)
-            | Self::Internal { .. } => None,
+            | Self::Sign(_) => None,
         }
     }
 
@@ -199,8 +195,7 @@ impl MoneroError {
             | Self::WrongKeyLength { .. }
             | Self::KeyNotOwner
             | Self::Build(_)
-            | Self::Sign(_)
-            | Self::Internal { .. } => false,
+            | Self::Sign(_) => false,
         }
     }
 
@@ -285,7 +280,6 @@ impl From<MoneroError> for ChainError {
             | MoneroError::Sign(_)) => Self::signing(error),
 
             MoneroError::Entropy { source } => Self::internal("system entropy", source),
-            MoneroError::Internal { context } => Self::internal_without_source(context),
         }
     }
 }

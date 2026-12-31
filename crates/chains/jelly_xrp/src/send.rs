@@ -93,25 +93,30 @@ pub(crate) async fn resolve(
         ));
     }
     let kind = send_kind(request)?;
-    let (sender, recipient) =
-        tokio::try_join!(client.account(&from, &ledger), client.account(&to, &ledger))?;
+    let accounts =
+        async { tokio::try_join!(client.account(&from, &ledger), client.account(&to, &ledger)) };
+    let network_fee = async {
+        match kind {
+            SendKind::Payment => Some(client.network_fee().await),
+            SendKind::AccountDelete => None,
+        }
+    };
+    let (accounts, network_fee) = tokio::join!(accounts, network_fee);
+    let (sender, recipient) = accounts?;
     let sender = sender.ok_or(XrpError::Invalid("Fund this XRP account before sending."))?;
     if sender.has_disabled_master_key() {
         return Err(XrpError::Invalid(
             "This XRP account has disabled its master key and cannot send from Jelly.",
         ));
     }
-    let (fee_drops, normal_fee_drops, reserve_drops) = match kind {
-        SendKind::Payment => {
-            let network = client.network_fee().await?;
-            let fee_drops = payment_fee_drops(network, chosen_drops)?;
-            let normal_drops = Some(network.normal_drops).filter(|drops| *drops <= MAX_FEE_DROPS);
-            (fee_drops, normal_drops, sender.reserve_drops(&ledger)?)
-        }
-        SendKind::AccountDelete => {
-            check_deletable(client, &from, &sender, recipient.is_some(), &ledger).await?;
-            (ledger.reserve_inc, Some(ledger.reserve_inc), 0)
-        }
+    let (fee_drops, normal_fee_drops, reserve_drops) = if let Some(network) = network_fee {
+        let network = network?;
+        let fee_drops = payment_fee_drops(network, chosen_drops)?;
+        let normal_drops = Some(network.normal_drops).filter(|drops| *drops <= MAX_FEE_DROPS);
+        (fee_drops, normal_drops, sender.reserve_drops(&ledger)?)
+    } else {
+        check_deletable(client, &from, &sender, recipient.is_some(), &ledger).await?;
+        (ledger.reserve_inc, Some(ledger.reserve_inc), 0)
     };
     let balance_drops = sender.balance_drops()?;
     // rippled lets the fee of a payment come out of the reserve.

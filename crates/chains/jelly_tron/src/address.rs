@@ -29,9 +29,8 @@ impl Body {
     pub(crate) fn parse(field: &'static str, value: &str) -> Result<Self, TronError> {
         let trimmed = value.trim();
         let stripped = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-        if stripped.len() == 2 * BODY_BYTES
-            && let Ok(raw) = hex::decode(stripped)
-        {
+        let mut raw = [0u8; BODY_BYTES];
+        if hex::decode_to_slice(stripped, &mut raw).is_ok() {
             return Self::from_bytes(field, &raw);
         }
         decode_base58(trimmed)

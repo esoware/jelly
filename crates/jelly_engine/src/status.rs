@@ -21,9 +21,9 @@ pub struct StaleChain {
     pub last_synced_unix_secs: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ChainHeights {
-    pub(crate) tip_height: Option<u64>,
+#[derive(Debug, Default)]
+struct ChainHeights {
+    tip_height: Option<u64>,
     blocks_left: Option<u64>,
     /// A pass can reach the tip with history left unread.
     is_history_complete: bool,
@@ -38,9 +38,8 @@ pub(crate) struct StatusBoard {
 }
 
 impl StatusBoard {
-    #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn heights(&self, chain: ChainId) -> Option<ChainHeights> {
-        self.chains.lock().get(&chain).copied()
+    pub(crate) fn tip(&self, chain: ChainId) -> Option<u64> {
+        self.chains.lock().get(&chain)?.tip_height
     }
 
     /// The preloaded tip stands in until the first pass reports a real one.
@@ -78,10 +77,13 @@ impl StatusBoard {
         let last_synced_unix_secs =
             self.chains.lock().get(&chain).and_then(|heights| heights.last_synced_unix_secs);
         self.stale.send_if_modified(|stale| {
-            let before = stale.clone();
-            stale.retain(|row| row.chain != chain);
-            stale.extend(code.map(|code| StaleChain { chain, code, last_synced_unix_secs }));
-            *stale != before
+            let row = code.map(|code| StaleChain { chain, code, last_synced_unix_secs });
+            if stale.iter().find(|held| held.chain == chain) == row.as_ref() {
+                return false;
+            }
+            stale.retain(|held| held.chain != chain);
+            stale.extend(row);
+            true
         });
     }
 
@@ -191,6 +193,23 @@ mod tests {
         assert!(board.tips().is_empty());
         assert!(board.loading().borrow().is_empty());
         assert!(board.stale().borrow().is_empty());
+    }
+
+    #[test]
+    fn a_chain_that_fails_the_same_way_again_is_no_news() {
+        let board = StatusBoard::default();
+        let mut stale = board.stale();
+        for chain in [ChainId::Bitcoin, ChainId::Litecoin] {
+            board.set_stale(chain, Some(ErrorCode::Rpc));
+        }
+        stale.mark_unchanged();
+        board.set_stale(ChainId::Bitcoin, Some(ErrorCode::Rpc));
+        board.set_stale(ChainId::Monero, None);
+        assert!(!stale.has_changed().unwrap());
+
+        board.set_stale(ChainId::Bitcoin, Some(ErrorCode::Storage));
+        assert!(stale.has_changed().unwrap());
+        assert_eq!(stale.borrow_and_update().len(), 2);
     }
 
     /// A pass can finish without having read a tip.

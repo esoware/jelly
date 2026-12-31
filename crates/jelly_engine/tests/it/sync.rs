@@ -1,3 +1,4 @@
+use std::fs;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -78,6 +79,31 @@ async fn the_watch_set_hands_the_adapter_the_stored_address() {
         stored.address,
         "an adapter is handed the stored address and nothing derived"
     );
+}
+
+#[tokio::test]
+async fn every_pass_hands_over_the_public_key_of_each_ed25519_address() {
+    const TON: ChainId = ChainId::Ton;
+    let harness = harness().await;
+    harness.builder.install(&[TON]);
+    harness.seed_wallet("syncing").await;
+    test_util::wait_for_pass(&harness.engine, TON, 0).await;
+    let state = harness.builder.state(TON);
+    let handed = || {
+        let watched = state.last_watch_set.lock();
+        watched.iter().map(|watched| watched.pubkey.expect("TON signs with ed25519")).collect()
+    };
+
+    add_synced_address(&harness, TON).await;
+    let first: Vec<[u8; 32]> = handed();
+    assert_eq!(first.len(), 1);
+    run_pass(&harness, TON).await;
+    assert_eq!(handed(), first);
+
+    add_synced_address(&harness, TON).await;
+    let both = handed();
+    assert_eq!((both.len(), both[0]), (2, first[0]));
+    assert_ne!(both[1], both[0]);
 }
 
 /// Every pass hands over its watch set first, so a second pass would show as a second
@@ -323,6 +349,30 @@ async fn the_synced_height_survives_a_lock() {
     harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
 
     assert_eq!(test_util::tip_height(&harness.engine, CHAIN), Some(TIP));
+}
+
+#[tokio::test]
+async fn a_pass_that_finds_only_a_new_block_writes_at_most_once_a_minute() {
+    let harness = harness().await;
+    watching(&harness).await;
+    record_first_row(&harness).await;
+    let state = harness.builder.state(CHAIN);
+    state.stop_emitting();
+    let log = harness.scratch.path().join("jelly.sqlite-wal");
+    let log_bytes = || fs::metadata(&log).unwrap().len();
+    let find_block = async |tip: u64| {
+        state.tip.store(tip, Ordering::SeqCst);
+        run_pass(&harness, CHAIN).await;
+        assert_eq!(test_util::tip_height(&harness.engine, CHAIN), Some(tip));
+        log_bytes()
+    };
+
+    let written = log_bytes();
+    for tip in TIP + 1..TIP + 4 {
+        assert_eq!(find_block(tip).await, written, "a commit at {tip}");
+    }
+    harness.clock.advance(Duration::from_secs(60));
+    assert!(find_block(TIP + 4).await > written);
 }
 
 #[tokio::test]

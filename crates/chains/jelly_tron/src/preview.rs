@@ -85,7 +85,7 @@ fn details(plan: &Plan, facts: &Facts) -> Vec<TxDetail> {
 fn warnings(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> Vec<TxWarning> {
     let cost = &plan.cost;
     let mut warnings = Vec::new();
-    let is_to_token = tokens.at(&facts.recipient.to_string()).is_some();
+    let is_to_token = tokens.at(&facts.recipient).is_some();
     if is_to_token || (facts.asset == TRX && plan.recipient.is_contract()) {
         warnings.push(TxWarning::new(
             TxWarningKind::LostFunds,

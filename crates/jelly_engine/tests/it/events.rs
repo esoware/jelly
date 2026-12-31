@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use jelly_core::{
@@ -6,6 +7,7 @@ use jelly_core::{
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
+use tokio::time::timeout;
 
 use crate::common::{self, PASSWORD, harness, harness_with, record, secret};
 
@@ -63,6 +65,25 @@ async fn every_detected_transaction_survives_its_window() {
 
     let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
     assert_eq!(page.rows.len(), 5);
+}
+
+#[tokio::test]
+async fn a_full_window_is_written_at_once() {
+    let config = EngineConfig {
+        event_capacity: NonZeroUsize::new(2).unwrap(),
+        event_flush: Duration::from_secs(3600),
+        ..test_util::config()
+    };
+    let harness = harness_with(config).await;
+    harness.seed_wallet("full").await;
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let mut events = harness.engine.subscribe();
+    let sink = test_util::event_sink(&harness.engine);
+    for txid in ["first", "second"] {
+        sink.emit(WalletEvent::TxDetected(record(added.id, txid))).await;
+    }
+    let sightings = timeout(Duration::from_secs(10), next_sightings(&mut events, 2)).await;
+    assert_eq!(sightings.expect("nothing more fits into the window").len(), 2);
 }
 
 async fn next_sightings(

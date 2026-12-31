@@ -177,12 +177,9 @@ export function chartCandles(
         const openUnixSecs = bucketOf(candle.openUnixSecs)
         const current = buckets.at(-1)
         if (current?.openUnixSecs === openUnixSecs) {
-            buckets[buckets.length - 1] = {
-                ...current,
-                high: larger(current.high, candle.high),
-                low: smaller(current.low, candle.low),
-                close: candle.close,
-            }
+            current.high = larger(current.high, candle.high)
+            current.low = smaller(current.low, candle.low)
+            current.close = candle.close
         } else {
             buckets.push({ ...candle, openUnixSecs })
         }
@@ -222,13 +219,9 @@ interface Domain {
 }
 
 function extentOf(prices: readonly bigint[]): Extent {
-    const [first, ...rest] = prices
-    if (first === undefined) {
-        return { low: 0n, high: 0n }
-    }
-    let low = first
-    let high = first
-    for (const price of rest) {
+    let low = prices.at(0) ?? 0n
+    let high = low
+    for (const price of prices) {
         low = smaller(price, low)
         high = larger(price, high)
     }

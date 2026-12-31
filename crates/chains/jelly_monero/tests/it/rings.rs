@@ -202,6 +202,19 @@ async fn bug_members_a_node_denies_are_replaced_without_asking_again() {
 }
 
 #[tokio::test]
+async fn members_with_torsion_are_left_out_of_a_ring() {
+    let harness = Harness::new().await;
+    let real: Vec<u64> = harness.outputs.iter().map(WalletOutput::index_on_blockchain).collect();
+    let is_twisted = |position: &u64| position.is_multiple_of(3) && !real.contains(position);
+    let twisted = (0..CHAIN_BLOCKS * 4).filter(is_twisted);
+    twisted.for_each(|position| harness.node.twist_member(position));
+
+    let [ring] = &rings_in(&abandoned(&harness, 1_000).await)[..] else { panic!("one input") };
+    assert_eq!(ring.len(), 16);
+    assert!(!ring.iter().any(is_twisted), "wallet2 takes no such member: {ring:?}");
+}
+
+#[tokio::test]
 async fn bug_a_node_that_denies_a_coin_is_not_asked_for_the_blocks_around_it() {
     let harness = Harness::new().await;
     for output in &harness.outputs {

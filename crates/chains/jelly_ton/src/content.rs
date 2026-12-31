@@ -3,8 +3,8 @@
 
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use tonlib_core::cell::Cell;
 use tonlib_core::cell::dict::predefined_readers::val_reader_snake_formatted_string;
+use tonlib_core::cell::{Cell, CellParser};
 
 use crate::dict;
 
@@ -29,9 +29,9 @@ impl Content {
             ON_CHAIN => {
                 let fields = parser.load_maybe_cell_ref().ok()?;
                 let field = |name: &str| {
-                    let key = dict::bits(&Sha256::digest(name));
-                    let value = fields.as_ref().map(|root| dict::find(root, &key)).transpose();
-                    Some(value.ok()?.flatten().map(|value| read_text(&value)))
+                    let find = |root| dict::find(root, &dict::bits(&Sha256::digest(name)));
+                    let value = fields.as_deref().map(find).transpose();
+                    Some(value.ok()?.flatten().map(read_text))
                 };
                 let label = |name: &str| Some(field(name)?.filter(|text| !text.is_empty()));
                 Some(Self {
@@ -86,8 +86,8 @@ pub(crate) fn is_metadata(document: &Value) -> bool {
 
 /// Reads one value in another layout, such as an embedded image, as empty instead of losing the
 /// rest.
-fn read_text(value: &Cell) -> String {
-    let bytes = val_reader_snake_formatted_string(&mut value.parser()).unwrap_or_default();
+fn read_text(mut value: CellParser<'_>) -> String {
+    let bytes = val_reader_snake_formatted_string(&mut value).unwrap_or_default();
     String::from_utf8(bytes).unwrap_or_default()
 }
 

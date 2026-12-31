@@ -193,13 +193,17 @@ export function SearchInput({ value, onValueChange }: SearchInputProps) {
 
 interface ContactTileProps {
     contact: ContactRecord
-    onEdit: () => void
-    onRemove: () => void
+    onEdit: (contact: ContactRecord) => void
+    onRemove: (contact: ContactRecord) => void
 }
 
 function ContactTile({ contact, onEdit, onRemove }: ContactTileProps) {
+    function handleEdit(): void {
+        onEdit(contact)
+    }
+
     return (
-        <Row className="rounded-lg bg-surface" onActivate={onEdit}>
+        <Row className="rounded-lg bg-surface" onActivate={handleEdit}>
             <ContactAvatar name={contact.name} chain={contact.chain} />
             <span className="flex min-w-0 flex-1 flex-col">
                 <span className="flex min-w-0 items-center gap-2">
@@ -224,11 +228,16 @@ function ContactTile({ contact, onEdit, onRemove }: ContactTileProps) {
                             </MenuTrigger>
                             <MenuPopup align="end">
                                 <MenuGroup>
-                                    <MenuItem onClick={onEdit}>
+                                    <MenuItem onClick={handleEdit}>
                                         <Icon name="rename" />
                                         Edit...
                                     </MenuItem>
-                                    <MenuItem tone="danger" onClick={onRemove}>
+                                    <MenuItem
+                                        tone="danger"
+                                        onClick={() => {
+                                            onRemove(contact)
+                                        }}
+                                    >
                                         <Icon name="remove" />
                                         Remove...
                                     </MenuItem>
@@ -449,8 +458,9 @@ export function ContactsView() {
     const contacts = useQuery(contactQueries.all())
     const [search, setSearch] = useState("")
     const dialog = useDialogPayload<ContactDialogPayload>()
+    const { show: showDialog } = dialog
     const removeDialog = useDialogPayload<ContactRecord>()
-    const removed = removeDialog.payload
+    const { show: showRemoveDialog, payload: removed } = removeDialog
 
     const remove = useIpcMutation<null, ContactRecord>({
         mutationFn: (contact) => ipc.deleteContact(contact.id),
@@ -473,12 +483,16 @@ export function ContactsView() {
         .filter((group) => group.members.length > 0)
     const defaultChain = chains.at(0)
 
+    function handleEdit(contact: ContactRecord): void {
+        showDialog({ contact })
+    }
+
     const addButton = (
         <Button
             size="sm"
             disabled={defaultChain === undefined}
             onClick={() => {
-                dialog.show({ contact: null })
+                showDialog({ contact: null })
             }}
         >
             <Icon name="add" />
@@ -533,12 +547,8 @@ export function ContactsView() {
                                         <ContactTile
                                             key={contact.id}
                                             contact={contact}
-                                            onEdit={() => {
-                                                dialog.show({ contact })
-                                            }}
-                                            onRemove={() => {
-                                                removeDialog.show(contact)
-                                            }}
+                                            onEdit={handleEdit}
+                                            onRemove={showRemoveDialog}
                                         />
                                     ))}
                                 </div>

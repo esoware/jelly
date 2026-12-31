@@ -153,7 +153,7 @@ pub fn last_sync_failure(engine: &WalletEngine, chain: ChainId) -> Option<String
 }
 
 pub fn tip_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
-    engine.inner.chains.status.heights(chain)?.tip_height
+    engine.inner.chains.status.tip(chain)
 }
 
 pub async fn list_pending_txs(engine: &WalletEngine) -> Result<Vec<PreparedTx>, CoreError> {

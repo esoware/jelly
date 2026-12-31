@@ -20,7 +20,7 @@ pub(crate) fn builder() -> Builder<Wry> {
     commands(Builder::new())
         .events(collect_events![
             crate::event::BalanceChanged,
-            crate::event::TxDetected,
+            crate::event::TxsDetected,
             crate::event::TxUpdated,
             crate::event::TxConfirmed,
             crate::event::LoadingChainsChanged,
