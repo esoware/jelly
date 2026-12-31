@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote,
-    FeeSelection, PaymentRequest, PendingTxId, RequestedAsset, SignedTx, TxDirection, TxId,
+    FeeSelection, Moment, PaymentRequest, PendingTxId, RequestedAsset, SignedTx, TxDirection, TxId,
     TxOutcome, TxPreview, TxRecord, TxRequest, TxWarning, TxWarningKind, UnsignedTx,
     clean_reference, random_bytes, wire_enum,
 };
@@ -15,7 +15,7 @@ use tokio::sync::OwnedMutexGuard;
 use crate::error::task_error;
 use crate::events::announcement;
 use crate::pending::{PendingTx, PreparedTx};
-use crate::session::{Moment, Session};
+use crate::session::Session;
 use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::tx";

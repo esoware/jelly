@@ -399,8 +399,8 @@ async fn a_chain_is_loading_until_a_pass_reads_all_its_history() {
     let harness = harness().await;
     watching(&harness).await;
     let loading = harness.engine.loading_chains();
-    let is_loading_after_a_pass = async |is_behind: bool| {
-        harness.builder.state(CHAIN).is_behind.store(is_behind, Ordering::SeqCst);
+    let is_loading_after_a_pass = async |is_unread: bool| {
+        harness.builder.state(CHAIN).has_unread_history.store(is_unread, Ordering::SeqCst);
         run_pass(&harness, CHAIN).await;
         loading.borrow().contains_key(&CHAIN)
     };
@@ -414,11 +414,22 @@ async fn a_chain_is_loading_until_a_pass_reads_all_its_history() {
 }
 
 #[tokio::test]
+async fn a_pass_that_can_get_further_is_followed_by_the_next_at_once() {
+    let harness = harness().await;
+    watching(&harness).await;
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    harness.builder.state(CHAIN).is_behind.store(true, Ordering::SeqCst);
+    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+    let next = test_util::wait_for_pass(&harness.engine, CHAIN, passes + 1);
+    timeout(Duration::from_secs(5), next).await.expect("it doesn't wait for the poll");
+}
+
+#[tokio::test]
 async fn bug_a_chain_whose_last_address_was_deleted_waits_out_its_poll_interval() {
     let harness = harness().await;
     let (_, address_id) = watching(&harness).await;
     harness.engine.delete_address(address_id).await.unwrap();
-    harness.builder.state(CHAIN).has_unread_history.store(true, Ordering::SeqCst);
+    harness.builder.state(CHAIN).is_behind.store(true, Ordering::SeqCst);
     run_pass(&harness, CHAIN).await;
 
     let passes = test_util::sync_passes(&harness.engine, CHAIN);
@@ -432,7 +443,7 @@ async fn bug_a_chain_still_reading_its_history_is_loading_again_once_the_wallet_
     let harness = harness().await;
     let (wallet_id, _) = watching(&harness).await;
     let state = harness.builder.state(CHAIN);
-    state.is_behind.store(true, Ordering::SeqCst);
+    state.has_unread_history.store(true, Ordering::SeqCst);
     run_pass(&harness, CHAIN).await;
     let loading = harness.engine.loading_chains();
     assert!(loading.borrow().contains_key(&CHAIN), "the pass left history unread");
@@ -686,13 +697,13 @@ async fn a_failing_chain_keeps_its_last_balances_and_history() {
 
 #[tokio::test]
 async fn bug_a_payment_keeps_its_confirmations_after_an_unlock_while_history_still_loads() {
-    for is_behind in [false, true] {
+    for is_unread in [false, true] {
         let harness = harness().await;
         let (wallet_id, _) = watching(&harness).await;
         record_first_row(&harness).await;
         let state = harness.builder.state(CHAIN);
         state.stop_emitting();
-        state.is_behind.store(is_behind, Ordering::SeqCst);
+        state.has_unread_history.store(is_unread, Ordering::SeqCst);
         state.tip.store(TIP + 499, Ordering::SeqCst);
         harness.clock.advance(Duration::from_secs(60));
         run_pass(&harness, CHAIN).await;
@@ -704,7 +715,7 @@ async fn bug_a_payment_keeps_its_confirmations_after_an_unlock_while_history_sti
         harness.engine.unlock_wallet(wallet_id, password, None).await.unwrap();
 
         let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
-        assert_eq!(page.rows[0].confirmations, 500, "still loading: {is_behind}");
+        assert_eq!(page.rows[0].confirmations, 500, "still loading: {is_unread}");
     }
 }
 

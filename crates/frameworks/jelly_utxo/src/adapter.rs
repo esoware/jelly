@@ -58,8 +58,6 @@ pub struct UtxoAdapter {
     /// Held for a whole pass, which makes `sync` single-flight. The transactions are what a
     /// pass that ran out of time had fetched.
     pass: Mutex<Fetched>,
-    /// The last pass left history undecoded, so the next one starts at once.
-    is_behind: AtomicBool,
     is_blocked: AtomicBool,
 }
 
@@ -93,7 +91,6 @@ impl UtxoAdapter {
             state: RwLock::new(ChainState::default()),
             fee_cache: FeeCache::new(fee_api),
             pass: Mutex::new(Fetched::default()),
-            is_behind: AtomicBool::new(false),
             is_blocked: AtomicBool::new(false),
         })
     }
@@ -279,8 +276,6 @@ impl ChainAdapter for UtxoAdapter {
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut fetched = self.pass.lock().await;
         self.ensure_readable().map_err(|error| error.into_chain_error(self.params.chain))?;
-        // A pass that fails waits out its backoff.
-        self.is_behind.store(false, Ordering::Release);
         let watched = self.watch_set();
         let passed = self
             .run_pass(&watched, &mut fetched, deadline, events)
@@ -299,9 +294,6 @@ impl ChainAdapter for UtxoAdapter {
 
     /// The pool logs its own failures, so this logs only a failed subscription.
     async fn wait_activity(&self) {
-        if self.is_behind.load(Ordering::Acquire) {
-            return;
-        }
         loop {
             let watched = self.watch_set();
             let scripts: Vec<&Script> =

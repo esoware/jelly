@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use async_trait::async_trait;
@@ -167,6 +168,18 @@ pub trait CursorStore: Send + Sync + fmt::Debug {
     ) -> Result<Option<CursorBytes>, CoreError> {
         let rows = self.load_scans(&[scope], &[stream]).await?;
         Ok(rows.into_iter().next().map(|row| row.cursor))
+    }
+
+    /// By address id. An address with nothing stored is left out.
+    async fn load_address_scans(
+        &self,
+        address_ids: &[i64],
+        stream: ScanStream,
+    ) -> Result<BTreeMap<i64, CursorBytes>, CoreError> {
+        let scopes: Vec<CursorScope> =
+            address_ids.iter().copied().map(CursorScope::Address).collect();
+        let rows = self.load_scans(&scopes, &[stream]).await?;
+        Ok(rows.into_iter().filter_map(|row| Some((row.scope.address_id()?, row.cursor))).collect())
     }
 
     async fn load_reservation(

@@ -269,16 +269,15 @@ impl States {
 
     /// Reloads every scan cursor, so history whose events were dropped is walked again.
     pub(crate) async fn load(&self, address_ids: &[i64]) -> Result<(), SolanaError> {
-        let scopes: Vec<CursorScope> =
-            address_ids.iter().copied().map(CursorScope::Address).collect();
-        let scans =
-            self.cursors.load_scans(&scopes, &[SCAN_STREAM]).await.map_err(SolanaError::Cursor)?;
-        let stored: BTreeMap<CursorScope, CursorBytes> =
-            scans.into_iter().map(|row| (row.scope, row.cursor)).collect();
+        let stored = self
+            .cursors
+            .load_address_scans(address_ids, SCAN_STREAM)
+            .await
+            .map_err(SolanaError::Cursor)?;
         let mut addresses = self.addresses.lock();
-        for (&address_id, scope) in address_ids.iter().zip(&scopes) {
+        for &address_id in address_ids {
             let mut state = AddressState::default();
-            if let Some(cursor) = stored.get(scope) {
+            if let Some(cursor) = stored.get(&address_id) {
                 if let Some(read) = cursor.with_bytes(AddressState::decode) {
                     state = read;
                 } else {

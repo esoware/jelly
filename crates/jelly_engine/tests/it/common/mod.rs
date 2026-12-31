@@ -172,6 +172,7 @@ pub(crate) struct FakeState {
     pub(crate) should_reserve: AtomicBool,
     pub(crate) read_started: Notify,
     pub(crate) has_unread_history: AtomicBool,
+    /// Of the next pass alone.
     pub(crate) is_behind: AtomicBool,
     emits_for: Mutex<Option<i64>>,
     counts_for: Mutex<Option<i64>>,
@@ -355,7 +356,6 @@ impl ChainAdapter for FakeAdapter {
         _deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
-        self.state.has_unread_history.store(false, Ordering::SeqCst);
         let _pass = self.state.pass.try_lock().expect("no other pass is running");
         let _gate = self.state.gate.lock().await;
         let should_panic = self.state.should_panic_next_sync.swap(false, Ordering::SeqCst);
@@ -405,14 +405,10 @@ impl ChainAdapter for FakeAdapter {
             .build();
             events.emit(WalletEvent::TxDetected(record)).await;
         }
-        let is_history_complete = !self.state.is_behind.load(Ordering::SeqCst);
-        Ok(ChainSyncProgress::at_tip(self.chain, tip, is_history_complete))
-    }
-
-    async fn wait_activity(&self) {
-        if !self.state.has_unread_history.load(Ordering::SeqCst) {
-            pending::<()>().await;
-        }
+        let is_history_complete = !self.state.has_unread_history.load(Ordering::SeqCst);
+        let is_behind = self.state.is_behind.swap(false, Ordering::SeqCst);
+        let progress = ChainSyncProgress::at_tip(self.chain, tip, is_history_complete);
+        Ok(ChainSyncProgress { is_behind, ..progress })
     }
 
     fn hurry(&self) {

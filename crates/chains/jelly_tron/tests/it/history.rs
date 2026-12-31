@@ -24,7 +24,6 @@ use parking_lot::Mutex;
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use tokio::runtime::Builder;
-use tokio::time::timeout;
 
 use crate::common::{
     Answer, FakeNode, HEAD_MILLIS, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only,
@@ -579,6 +578,7 @@ struct Pass {
     /// The payments it reported, in order.
     reported: Vec<usize>,
     is_complete: bool,
+    is_behind: bool,
 }
 
 impl Indexed {
@@ -622,6 +622,7 @@ impl Indexed {
         Pass {
             reported: records(&sink.drain()).iter().map(|record| id(&record.txid)).collect(),
             is_complete: progress.is_history_complete,
+            is_behind: progress.is_behind,
         }
     }
 
@@ -664,9 +665,8 @@ async fn an_unfinished_walk_stays_due_until_it_is_done() {
 #[tokio::test]
 async fn a_long_history_is_read_on_at_once_and_a_finished_or_refused_one_waits_for_the_poll() {
     let has_more_at_once = async |indexed: &Indexed| {
-        let is_complete = indexed.pass().await.is_complete;
-        let is_ready = timeout(Duration::ZERO, indexed.adapter.wait_activity()).await.is_ok();
-        (is_complete, is_ready)
+        let Pass { is_complete, is_behind, .. } = indexed.pass().await;
+        (is_complete, is_behind)
     };
     let long = Indexed::over(payments(120, -DAY_SECS), 1).await;
     for expected in [(false, true), (false, true), (true, false), (true, false)] {
@@ -718,7 +718,10 @@ async fn a_row_that_cannot_be_read_hides_no_other() {
 #[tokio::test]
 async fn bug_a_history_that_was_empty_at_first_is_read_past_the_budget_later() {
     let indexed = Indexed::over(Vec::new(), 1).await;
-    assert_eq!(indexed.pass().await, Pass { reported: Vec::new(), is_complete: true });
+    assert_eq!(
+        indexed.pass().await,
+        Pass { reported: Vec::new(), is_complete: true, is_behind: false }
+    );
     indexed.list(payments(120, -DAY_SECS));
     assert_eq!(indexed.sweeps(3).await, BTreeSet::from_iter(1..=120));
 }
@@ -824,7 +827,10 @@ async fn large_rows_deep_in_a_history_are_read_and_so_is_everything_around_them(
 #[tokio::test]
 async fn bug_a_history_is_not_complete_while_newer_pages_are_still_unread() {
     let indexed = Indexed::over(vec![Listed::new(1, HEAD_MILLIS - 87_000_000)], 1).await;
-    assert_eq!(indexed.pass().await, Pass { reported: vec![1], is_complete: true });
+    assert_eq!(
+        indexed.pass().await,
+        Pass { reported: vec![1], is_complete: true, is_behind: false }
+    );
 
     let while_closed = payments(121, -DAY_SECS);
     indexed.list(while_closed.into_iter().skip(1));
@@ -1017,7 +1023,10 @@ async fn an_old_payment_a_long_first_sync_reads_does_not_count_towards_a_new_bal
     indexed.indexer.inner.always(Route::Account, account(TRX_OWNER, 7_000_005));
     assert_eq!(indexed.pass().await.reported.len(), 22);
     indexed.list([Listed::new(121, HEAD_MILLIS - 30_000)]);
-    assert_eq!(indexed.pass().await, Pass { reported: vec![121], is_complete: true });
+    assert_eq!(
+        indexed.pass().await,
+        Pass { reported: vec![121], is_complete: true, is_behind: false }
+    );
     indexed.requests();
     indexed.pass().await;
     assert_eq!(indexed.requests(), 0, "the payment of five sun is all the balance moved by");

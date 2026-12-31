@@ -747,7 +747,7 @@ async fn an_unreadable_scan_cursor_blocks_every_operation_and_is_never_overwritt
     assert_eq!(harness.cursors.advance_count(), 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_log_walk_far_behind_the_tip_has_history_left_to_read_and_goes_on_at_once() {
     static SHORT_HISTORY: EvmParams =
         EvmParams { log_window_blocks: 100, backfill_floor: TIP - 99, ..*ETHEREUM };
@@ -760,9 +760,8 @@ async fn a_log_walk_far_behind_the_tip_has_history_left_to_read_and_goes_on_at_o
 
     harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 350))));
     let pass = async || {
-        let is_complete = harness.sync().await.unwrap().is_history_complete;
-        let woken = timeout(Duration::from_secs(1), harness.adapter.wait_activity()).await;
-        (is_complete, woken.is_ok())
+        let progress = harness.sync().await.unwrap();
+        (progress.is_history_complete, progress.is_behind)
     };
     let passes = [pass().await, pass().await, pass().await];
     assert_eq!(

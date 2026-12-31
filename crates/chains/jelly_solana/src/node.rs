@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use jelly_core::{Clock, Deadline, EndpointLabel, FailureKind, RetryPolicy};
 use jelly_net::{
     Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError,
-    Pool, Standing, unparsed,
+    Pool, Standing, json_rpc_decode_result,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -26,8 +26,6 @@ use crate::rpc::{
     BlockhashInfo, Commitment, CommitmentQuery, Contextual, EpochInfo, PrioritizationFee,
     RawAccount, SignatureRow, SignatureStatus, Simulation, TransactionRow,
 };
-
-const MISSHAPEN: &str = "the result is not the shape that was asked for";
 
 /// Agave reports its local ledger's first slot while its long-term storage fails, so an archive
 /// can pass for a pruned node for a while.
@@ -94,7 +92,7 @@ impl Answered {
         let missing =
             || NetError::protocol(&self.endpoint, "a batch answered with too few results");
         let (endpoint, result) = self.results.get(index).ok_or_else(missing)?;
-        decode(endpoint, result)
+        json_rpc_decode_result(endpoint, result)
     }
 
     /// False only after a batch fell back to single calls, since each fails over on its own.
@@ -364,7 +362,7 @@ fn check(endpoint: &EndpointLabel, call: &RpcCall, result: &RawValue) -> Result<
         endpoint: &EndpointLabel,
         result: &RawValue,
     ) -> Result<(), NetError> {
-        decode::<T>(endpoint, result).map(drop)
+        json_rpc_decode_result::<T>(endpoint, result).map(drop)
     }
     match call.method() {
         Method::GetGenesisHash | Method::SendTransaction => reads::<String>(endpoint, result),
@@ -374,7 +372,7 @@ fn check(endpoint: &EndpointLabel, call: &RpcCall, result: &RawValue) -> Result<
         Method::GetBalance => reads::<Contextual<u64>>(endpoint, result),
         Method::GetAccountInfo => reads::<Contextual<Option<RawAccount>>>(endpoint, result),
         Method::GetLatestBlockhash => {
-            let read: Contextual<BlockhashInfo> = decode(endpoint, result)?;
+            let read: Contextual<BlockhashInfo> = json_rpc_decode_result(endpoint, result)?;
             if read.value.last_valid_block_height < call.least_expiry_height {
                 let detail = "its newest blockhash has already expired";
                 return Err(NetError::passed_over(endpoint, detail));
@@ -389,10 +387,6 @@ fn check(endpoint: &EndpointLabel, call: &RpcCall, result: &RawValue) -> Result<
         Method::GetTransaction => reads::<Option<TransactionRow>>(endpoint, result),
         Method::SimulateTransaction => reads::<Contextual<Simulation>>(endpoint, result),
     }
-}
-
-fn decode<T: DeserializeOwned>(endpoint: &EndpointLabel, result: &RawValue) -> Result<T, NetError> {
-    serde_json::from_str(result.get()).map_err(|source| unparsed(endpoint, &source, MISSHAPEN))
 }
 
 /// A call's own error fails them all.

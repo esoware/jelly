@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jelly_core::{
-    BookedPayment, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot, ScanAdvance,
-    ScanStream, SendBook, SignedTx, TxId,
+    BookedPayment, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot, ScanStream,
+    SendBook, SignedTx, TxId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -79,8 +79,6 @@ pub(crate) struct States {
     pub(crate) recent: Mutex<BTreeMap<i64, Cursor>>,
     /// The ledger that held no such account, once the history was read through it.
     pub(crate) absent: Mutex<BTreeMap<i64, u32>>,
-    /// The last pass got further into a history and left some of it to the next.
-    pub(crate) is_behind: AtomicBool,
 }
 
 impl States {
@@ -92,7 +90,6 @@ impl States {
             balance_ledgers: Mutex::default(),
             recent: Mutex::default(),
             absent: Mutex::default(),
-            is_behind: AtomicBool::new(false),
         }
     }
 
@@ -104,13 +101,12 @@ impl States {
 
     pub(crate) async fn cursors(
         &self,
-        address_ids: impl Iterator<Item = i64> + Send,
+        address_ids: &[i64],
     ) -> Result<BTreeMap<i64, Cursor>, XrpError> {
-        let scopes: Vec<CursorScope> = address_ids.map(CursorScope::Address).collect();
-        let stored = self.cursors.load_scans(&scopes, &[ScanStream::XrpTransactions]).await?;
+        let stored =
+            self.cursors.load_address_scans(address_ids, ScanStream::XrpTransactions).await?;
         let mut cursors = BTreeMap::new();
-        for ScanAdvance { scope, cursor, .. } in stored {
-            let Some(address_id) = scope.address_id() else { continue };
+        for (address_id, cursor) in stored {
             match cursor.with_bytes(Cursor::decode) {
                 Ok(cursor) => {
                     cursors.insert(address_id, cursor);

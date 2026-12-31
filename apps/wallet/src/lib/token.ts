@@ -45,12 +45,8 @@ export function tokenEntries(chain: ChainId, tokens: WalletTokens): TokenEntry[]
 }
 
 export function visibleAssets(chain: ChainId, tokens: WalletTokens): AssetId[] {
-    const hiddenKeys = new Set(tokens.hidden.map((token) => tokenKey(token)))
-    const custom = tokens.custom.filter(({ token }) => token.chain === chain)
-    const visible = [...shippedTokens(chain), ...custom]
-        .filter(({ token }) => !hiddenKeys.has(tokenKey(token)))
-        .map(({ token }): AssetId => ({ kind: "token", value: token }))
-    return [nativeAsset(chain), ...visible]
+    const visible = tokenEntries(chain, tokens).filter((entry) => !entry.isHidden)
+    return [nativeAsset(chain), ...visible.map((entry) => entry.asset)]
 }
 
 export function isHiddenAsset(asset: AssetId, tokens: WalletTokens): boolean {

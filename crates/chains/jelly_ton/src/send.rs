@@ -1,5 +1,6 @@
 use jelly_core::{
-    Amount, AssetId, Clock, ClockError, FeeSelection, SendAmount, Token, TxRequest, random_bytes,
+    Amount, AssetId, Clock, ClockError, FeeSelection, Moment, SendAmount, Token, TxRequest,
+    random_bytes,
 };
 use tonlib_core::types::TonAddress;
 
@@ -10,9 +11,7 @@ use crate::error::TonError;
 use crate::history::JettonWallet;
 use crate::jetton::{attached_nanogram, master};
 use crate::payload::{Payment, Transfer};
-use crate::recent::{
-    Estimate, Head, Holding, KEPT_MILLIS, NamedWallet, ReadAt, Recipient, SOURCE_KEPT_MILLIS,
-};
+use crate::recent::{Estimate, Head, Holding, KEPT, NamedWallet, Recipient, SOURCE_KEPT};
 use crate::state::States;
 use crate::watched::Watched;
 
@@ -52,8 +51,8 @@ impl Readings<'_> {
     ) -> Result<Recipient, TonError> {
         let Inputs { client, states, clock, .. } = *self.inputs;
         let kept = states.recent.lock().recipient.clone();
-        let kept = kept
-            .filter(|kept| kept.address == *address && kept.read_at.is_within(KEPT_MILLIS, clock));
+        let kept =
+            kept.filter(|kept| kept.address == *address && kept.read_at.is_within(KEPT, clock));
         if let Some(kept) = self.reuse(kept) {
             return Ok(kept);
         }
@@ -77,7 +76,7 @@ struct Sender<'a> {
     is_deploy: bool,
     valid_until: u32,
     tip: u64,
-    read_at: ReadAt,
+    read_at: Moment,
     known_wallets: Vec<JettonWallet>,
     comment: Option<&'a str>,
 }
@@ -106,13 +105,12 @@ impl Sender<'_> {
         };
         let basis = payment.fee_basis();
         let kept = states.recent.lock().estimate.clone();
-        let kept =
-            kept.filter(|kept| kept.basis == basis && kept.read_at.is_within(KEPT_MILLIS, clock));
+        let kept = kept.filter(|kept| kept.basis == basis && kept.read_at.is_within(KEPT, clock));
         let estimate_nanogram = if let Some(kept) = readings.reuse(kept) {
             kept.fee_nanogram
         } else {
             let fee_nanogram = client.estimate_fee_nanogram(&payment).await?;
-            let estimate = Estimate { basis, fee_nanogram, read_at: ReadAt::now(clock) };
+            let estimate = Estimate { basis, fee_nanogram, read_at: Moment::now(clock) };
             states.recent.lock().estimate = Some(estimate);
             fee_nanogram
         };
@@ -183,13 +181,13 @@ async fn attempt(
     let is_usable = |tip: u64, account: &Account| seen.can_follow(tip, account, clock);
     let kept = states.recent.lock().heads.get(&source_id).cloned();
     let kept = kept.filter(|head| {
-        head.read_at.is_within(SOURCE_KEPT_MILLIS, clock) && is_usable(head.tip, &head.account)
+        head.read_at.is_within(SOURCE_KEPT, clock) && is_usable(head.tip, &head.account)
     });
     let Head { tip, account, read_at } = if let Some(head) = readings.reuse(kept) {
         head
     } else {
         let (tip, account) = client.head(&source.address, is_usable).await?;
-        let head = Head { tip, account, read_at: ReadAt::now(clock) };
+        let head = Head { tip, account, read_at: Moment::now(clock) };
         if is_usable(tip, &head.account) {
             states.keep_head(source_id, head.clone());
         }
@@ -321,7 +319,7 @@ async fn jetton_payment(
     let owner = &sender.source.address;
     let key = (sender.source.address_id, token);
     let kept = states.recent.lock().wallets.get(&key).cloned();
-    let kept = kept.filter(|kept| kept.read_at.is_within(SOURCE_KEPT_MILLIS, clock));
+    let kept = kept.filter(|kept| kept.read_at.is_within(SOURCE_KEPT, clock));
     let wallet = if let Some(kept) = readings.reuse(kept) {
         kept.address
     } else {
@@ -336,7 +334,7 @@ async fn jetton_payment(
     }
     let kept = states.recent.lock().holdings.get(&key).cloned();
     let holding = match readings.reuse(kept.filter(|kept| kept.wallet == wallet)) {
-        Some(kept) if kept.read_at.is_within(SOURCE_KEPT_MILLIS, clock) => kept,
+        Some(kept) if kept.read_at.is_within(SOURCE_KEPT, clock) => kept,
         kept => {
             let account = client.account(&wallet, sender.tip).await?;
             let lt = account.last_transaction_id.lt;

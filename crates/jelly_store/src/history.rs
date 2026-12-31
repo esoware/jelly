@@ -39,17 +39,18 @@ macro_rules! is_pending_send {
 
 /// Only one of a payment and its replacement confirms, so until one has, the newest stands for
 /// both.
+///
+/// The planner would otherwise walk the whole chain or wallet once for every row in the subqueries
+/// here and below.
 macro_rules! is_superseded {
     () => {
         "(t.height IS NULL AND t.outcome IN ('success','unknown') \
-           AND EXISTS (SELECT 1 FROM txs r \
+           AND EXISTS (SELECT 1 FROM txs r INDEXED BY idx_txs_replaced \
              WHERE r.chain = t.chain AND r.wallet_id = t.wallet_id AND r.replaced_txid = t.txid \
                AND r.outcome <> 'replaced'))"
     };
 }
 
-/// The planner would otherwise read `idx_txs_wallet_time` here, which walks the whole wallet once
-/// for every row.
 macro_rules! group_direction {
     () => {
         "CASE \

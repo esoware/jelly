@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
@@ -86,8 +85,6 @@ pub(crate) struct States {
     /// Whether the last pass to reach each address read all of it.
     read: Mutex<BTreeMap<i64, bool>>,
     asked: Mutex<BTreeSet<(i64, Token)>>,
-    /// The last pass got further into a history and left some of it to the next.
-    pub(crate) is_behind: AtomicBool,
 }
 
 impl States {
@@ -103,7 +100,6 @@ impl States {
             turns: Mutex::default(),
             read: Mutex::default(),
             asked: Mutex::default(),
-            is_behind: AtomicBool::new(false),
         }
     }
 
@@ -186,11 +182,9 @@ impl States {
 
     pub(crate) async fn stored_cursors(
         &self,
-        address_ids: impl Iterator<Item = i64>,
+        address_ids: &[i64],
     ) -> Result<BTreeMap<i64, CursorBytes>, TonError> {
-        let scopes: Vec<CursorScope> = address_ids.map(CursorScope::Address).collect();
-        let rows = self.cursors.load_scans(&scopes, &[ScanStream::TonTransactions]).await?;
-        Ok(rows.into_iter().filter_map(|row| Some((row.scope.address_id()?, row.cursor))).collect())
+        Ok(self.cursors.load_address_scans(address_ids, ScanStream::TonTransactions).await?)
     }
 
     pub(crate) fn cursor(&self, address_id: i64, stored: Option<CursorBytes>) -> Cursor {

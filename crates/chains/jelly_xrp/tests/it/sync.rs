@@ -525,10 +525,6 @@ async fn a_history_marker_resumed_on_another_server_skips_no_transaction() {
     );
 }
 
-async fn has_more_at_once(adapter: &XrpAdapter) -> bool {
-    timeout(Duration::ZERO, adapter.wait_activity()).await.is_ok()
-}
-
 #[tokio::test]
 async fn a_long_history_is_read_on_at_once_and_a_finished_or_pruned_one_waits_for_the_poll() {
     let adapter = XrpAdapter::new(
@@ -540,7 +536,7 @@ async fn a_long_history_is_read_on_at_once_and_a_finished_or_pruned_one_waits_fo
     for is_read in [false, true, true] {
         let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
         assert_eq!(progress.is_history_complete, is_read);
-        assert_eq!(has_more_at_once(&adapter).await, !is_read);
+        assert_eq!(progress.is_behind, !is_read);
     }
 
     let pruned = Node::new();
@@ -555,7 +551,7 @@ async fn a_long_history_is_read_on_at_once_and_a_finished_or_pruned_one_waits_fo
         let adapter = node.adapter().await;
         let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
         assert!(!progress.is_history_complete);
-        assert!(!has_more_at_once(&adapter).await, "another pass would get no further");
+        assert!(!progress.is_behind, "another pass would get no further");
     }
 }
 

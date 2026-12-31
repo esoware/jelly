@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use jelly_core::{
     Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldReason, HeldSend,
     SendStage, TxDirection, TxOutcome, TxRecord, WalletEvent,
@@ -22,6 +20,7 @@ struct Pass<'a> {
     clock: &'a dyn Clock,
     deadline: Deadline,
     events: &'a dyn EventSink,
+    is_behind: bool,
 }
 
 pub(crate) async fn run(
@@ -35,7 +34,7 @@ pub(crate) async fn run(
     states.sends.ensure_readable()?;
     let ledger = client.newest_ledger(clock).await?;
     let tip = u64::from(ledger.seq);
-    let pass = Pass { client, states, ledger, clock, deadline, events };
+    let mut pass = Pass { client, states, ledger, clock, deadline, events, is_behind: false };
     let start = states.begin_pass().checked_rem(watched.len()).unwrap_or(0);
     let (left_out, reached) = watched.split_at(start);
     // Every balance comes before the histories, which can take many passes.
@@ -52,8 +51,8 @@ pub(crate) async fn run(
         }
     }
     let mut is_complete = accounts.len() == watched.len();
-    let address_ids = accounts.iter().map(|(entry, _)| entry.address_id);
-    let mut cursors = match states.cursors(address_ids).await {
+    let address_ids: Vec<i64> = accounts.iter().map(|(entry, _)| entry.address_id).collect();
+    let mut cursors = match states.cursors(&address_ids).await {
         Ok(cursors) => cursors,
         Err(error) => return Err(failure.unwrap_or(error)),
     };
@@ -65,7 +64,11 @@ pub(crate) async fn run(
             Err(error) => failure = failure.or(Some(error)),
         }
     }
-    failure.map_or_else(|| Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete)), Err)
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let is_behind = pass.is_behind;
+    Ok(ChainSyncProgress { is_behind, ..ChainSyncProgress::at_tip(CHAIN, tip, is_complete) })
 }
 
 /// No server answered, so asking about another address can only take as long again.
@@ -90,12 +93,12 @@ impl Pass<'_> {
     }
 
     async fn sync_address(
-        &self,
+        &mut self,
         entry: &Watched,
         account: Option<AccountRoot>,
         mut cursor: Cursor,
     ) -> Result<bool, XrpError> {
-        let Self { client, states, ref ledger, clock, deadline, events } = *self;
+        let Self { client, states, ref ledger, clock, deadline, events, .. } = *self;
         if cursor.is_disproved_by(ledger.seq) {
             cursor = Cursor::default();
         }
@@ -157,7 +160,7 @@ impl Pass<'_> {
         let is_read = has_start && cursor.has_read_through(ledger.seq);
         // Or passes would spin on a server that keeps no older ledgers or repeats its markers.
         if has_start && !is_read && *cursor.range(ledger.seq).start() > start {
-            states.is_behind.store(true, Ordering::Release);
+            self.is_behind = true;
         }
         if is_absent && is_read {
             states.absent.lock().insert(entry.address_id, ledger.seq);

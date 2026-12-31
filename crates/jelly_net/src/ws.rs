@@ -30,7 +30,7 @@ use crate::credentials::Credentials;
 use crate::dialer::{Dialer, Socket};
 use crate::endpoint::{Endpoint, UrlRejection};
 use crate::error::NetError;
-use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse, decode_result, envelope_result};
+use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse, envelope_result, json_rpc_decode_result};
 use crate::pool::{Outcome, Pool};
 use crate::retry_after::RetryAfter;
 
@@ -120,7 +120,7 @@ impl WsClient {
     ) -> Result<T, NetError> {
         let connection = self.connection().await?;
         let raw = connection.call(method, params).await?;
-        decode_result(self.label(), &raw)
+        json_rpc_decode_result(self.label(), &raw)
     }
 
     pub async fn register(&self, subscriptions: &[WsSubscription]) -> Result<(), NetError> {

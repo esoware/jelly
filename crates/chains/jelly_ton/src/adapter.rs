@@ -1,7 +1,5 @@
-use std::future::pending;
 use std::iter::once;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use jelly_core::{
@@ -94,16 +92,9 @@ impl ChainAdapter for TonAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let _guard = self.gate.lock().await;
-        self.states.is_behind.store(false, Ordering::Release);
         let watched = self.watch_set();
         let clock = self.clock.as_ref();
         Ok(sync::run(&self.client, &self.states, &watched, clock, deadline, events).await?)
-    }
-
-    async fn wait_activity(&self) {
-        if !self.states.is_behind.load(Ordering::Acquire) {
-            pending::<()>().await;
-        }
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {

@@ -20,6 +20,7 @@ use crate::watched::Watched;
 const TARGET: &str = "jelly::tron::walk";
 
 /// Swallows failures, since the `/v1` routes have one host, which may be down or out of budget.
+/// Returns whether another walk would get further at once.
 pub(crate) async fn run(
     inputs: &PassInputs<'_>,
     entry: &Watched,
@@ -28,7 +29,7 @@ pub(crate) async fn run(
     events: &dyn EventSink,
     gate: &mut Gate,
     has_own_send: bool,
-) {
+) -> bool {
     let mut walk = AddressWalk {
         inputs: *inputs,
         entry,
@@ -41,6 +42,7 @@ pub(crate) async fn run(
         listed: HashMap::new(),
         unsettled: Vec::new(),
         explained: Explained::default(),
+        is_behind: false,
     };
     for stream in Stream::ALL {
         let cursor = inputs.states.cursor(entry.address_id, stream);
@@ -63,6 +65,7 @@ pub(crate) async fn run(
         }
     }
     walk.gate.reconcile(&walk.explained);
+    walk.is_behind
 }
 
 struct PageEnd {
@@ -92,6 +95,7 @@ struct AddressWalk<'a> {
     listed: HashMap<String, Option<i64>>,
     unsettled: Vec<Inclusion>,
     explained: Explained,
+    is_behind: bool,
 }
 
 impl AddressWalk<'_> {
@@ -115,7 +119,12 @@ impl AddressWalk<'_> {
 
         if cursor != before {
             let tip_millis = self.head.block.timestamp_millis;
-            states.set_cursor(address_id, stream, cursor.clone(), tip_millis);
+            // Or passes would spin on an indexer that refuses them, or on a lag that holds more rows
+            // than a pass reads.
+            let has_gone_on = cursor.from_millis > before.from_millis
+                && cursor.from_millis < Some(tip_millis.saturating_sub(INDEXER_LAG_MILLIS));
+            self.is_behind |= has_gone_on && !cursor.is_complete;
+            states.set_cursor(address_id, stream, cursor.clone());
             states.persist_scan(address_id).await?;
             let fresh = mem::take(&mut self.fresh);
             self.gate.reported.entry(stream).or_default().add(cursor, fresh);

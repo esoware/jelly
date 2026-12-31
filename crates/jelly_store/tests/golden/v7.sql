@@ -130,6 +130,8 @@ CREATE TABLE txs (
   UNIQUE (address_id, asset, txid)
 ) STRICT;
 
+CREATE INDEX idx_txs_chain_time ON txs (wallet_id, chain, sort_time DESC, id DESC);
+
 CREATE INDEX idx_txs_chain_txid ON txs (chain, txid);
 
 CREATE INDEX idx_txs_replaced ON txs (chain, replaced_txid) WHERE replaced_txid IS NOT NULL;

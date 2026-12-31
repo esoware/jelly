@@ -112,6 +112,7 @@ fn filters(
 
 pub(super) struct LogWalk {
     pub(super) window: WindowSize,
+    /// It read a whole window that ends over another one short of the tip.
     pub(super) is_behind: bool,
 }
 

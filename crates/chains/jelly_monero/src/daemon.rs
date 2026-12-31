@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::EndpointLabel;
-use jelly_net::{Connect, Endpoint, HttpClient, HttpRequest, Identity, NetError};
+use jelly_net::{Connect, Endpoint, HttpClient, HttpRequest, Identity, NetError, unparsed};
 use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
 use monero_epee::{Epee, EpeeEntry, HEADER, Type, VERSION};
 use monero_interface::{
@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use tokio::join;
 
 use crate::broadcast::BroadcastReply;
+use crate::config::BATCH_BLOCKS;
 use crate::error::MoneroError;
 use crate::fee::{self, FeeLadder, MoneroPriority};
 use crate::identity;
@@ -66,9 +67,9 @@ const FIRST_BLOCK_WITH_SMALL_PROOFS: usize = 1_686_275;
 
 /// The most read at once from a node that may have to be asked for the prunable hashes.
 ///
-/// A batch sized by whole blocks would not arrive in time with them. No fewer than
-/// `MoneroConfig::batch_blocks`, because a recheck needs every block it asks for.
-const MAX_BLOCKS_WITH_HASHES: usize = 100;
+/// A batch sized by whole blocks would not arrive in time with them. No fewer than a batch, because
+/// a recheck needs every block it asks for.
+const MAX_BLOCKS_WITH_HASHES: usize = BATCH_BLOCKS;
 
 const UNUSABLE: &str = "the daemon's answer cannot be used";
 
@@ -549,7 +550,7 @@ impl DaemonEndpoint {
         }
         let call = json!({ "jsonrpc": "2.0", "method": method, "params": params, "id": 0 });
         let answer = self.transport.call("json_rpc", &call, budget_bytes).await?;
-        let answer: Answer<T> = self.parsed(method, &answer)?;
+        let answer: Answer<T> = self.parsed(&answer)?;
         answer.result.ok_or_else(|| NetError::protocol(self.label(), UNUSABLE))
     }
 
@@ -560,27 +561,11 @@ impl DaemonEndpoint {
         budget_bytes: usize,
     ) -> Result<T, NetError> {
         let answer = self.transport.call(route, params, budget_bytes).await?;
-        self.parsed(route, &answer)
+        self.parsed(&answer)
     }
 
-    /// Logs only the position, because serde's message quotes the answer back.
-    fn parsed<T: DeserializeOwned>(&self, call: &str, answer: &[u8]) -> Result<T, NetError> {
-        serde_json::from_slice(answer).map_err(|source| {
-            tracing::debug!(
-                target: TARGET,
-                endpoint = %self.label(),
-                call,
-                line = source.line(),
-                column = source.column(),
-                "a daemon answer does not parse"
-            );
-            let detail = if source.is_data() {
-                "the answer is not the shape that was asked for"
-            } else {
-                UNUSABLE
-            };
-            NetError::protocol(self.label(), detail)
-        })
+    fn parsed<T: DeserializeOwned>(&self, answer: &[u8]) -> Result<T, NetError> {
+        serde_json::from_slice(answer).map_err(|source| unparsed(self.label(), &source, UNUSABLE))
     }
 }
 

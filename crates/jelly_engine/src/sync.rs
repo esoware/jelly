@@ -1,3 +1,4 @@
+use std::future::ready;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -68,9 +69,10 @@ impl ChainLoop {
             let Some(outcome) = outcome else {
                 continue;
             };
-            let has_synced = matches!(outcome, Ok(true));
+            let has_synced = matches!(outcome, Ok(Some(_)));
+            let is_behind = matches!(outcome, Ok(Some(progress)) if progress.is_behind);
             // Adding an address kicks the loop.
-            let has_no_address = matches!(outcome, Ok(false));
+            let has_no_address = matches!(outcome, Ok(None));
             let wait = match outcome {
                 Ok(_) => {
                     failures = 0;
@@ -108,7 +110,7 @@ impl ChainLoop {
                 () = self.supervision.cancelled() => break,
                 () = self.slot.kicked() => {}
                 Ok(()) = self.network_returned.changed(), if failures > 0 => {}
-                // An adapter with history left to read answers at once until its next sync.
+                () = ready(()), if is_behind => {}
                 () = self.adapter.wait_activity(), if has_synced => {}
                 () = sleep(wait), if !has_no_address => {}
             }
@@ -117,13 +119,19 @@ impl ChainLoop {
 
     /// Canceling the supervision token drops the pass at an await. Committed batches stay
     /// atomic, and uncommitted work resumes from the last cursor.
-    async fn pass(&self, inner: &Arc<Inner>, written: &mut Written) -> Result<bool, CoreError> {
+    ///
+    /// `None` for a chain without an address.
+    async fn pass(
+        &self,
+        inner: &Arc<Inner>,
+        written: &mut Written,
+    ) -> Result<Option<ChainSyncProgress>, CoreError> {
         let chain = self.chain;
         let session = inner.session.current().ok_or(CoreError::Locked)?;
         let rows = inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         if rows.is_empty() {
             inner.chains.status.set_loading(chain, false);
-            return Ok(false);
+            return Ok(None);
         }
         inner.chains.status.expect_first_pass(chain);
         self.adapter.set_watch_set(&watch_set(&session, rows).await?).await?;
@@ -153,7 +161,7 @@ impl ChainLoop {
                 }
             }
         }
-        Ok(true)
+        Ok(Some(progress))
     }
 
     /// Only this writes these columns. A tip can wait, since it only stands in until the first

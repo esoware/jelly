@@ -1,5 +1,4 @@
 use std::fmt;
-use std::mem::replace;
 use std::str;
 
 use async_trait::async_trait;
@@ -818,13 +817,11 @@ pub(crate) const fn is_invisible(c: char) -> bool {
 
 /// `None` when nothing visible is left.
 pub fn clean_label(raw: &str, max_chars: usize) -> Option<String> {
-    let mut is_after_space = true;
-    let spaced = raw
+    let visible: String = raw
         .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .filter(|&c| !(c.is_control() || is_invisible(c)))
-        .filter(|&c| !(replace(&mut is_after_space, c == ' ') && c == ' '));
-    let mut label: String = spaced.take(max_chars).collect();
-    label.truncate(label.trim_end().len());
+        .filter(|c| c.is_whitespace() || !(c.is_control() || is_invisible(*c)))
+        .collect();
+    let spaced = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label = spaced.chars().take(max_chars).collect::<String>().trim_end().to_owned();
     (!label.is_empty()).then_some(label)
 }

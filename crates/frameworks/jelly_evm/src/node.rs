@@ -175,8 +175,9 @@ pub struct PooledNode {
     clock: Arc<dyn Clock>,
     /// Endpoints whose newest block was old, and when to stop asking them last.
     stuck_until: Mutex<HashMap<EndpointLabel, Deadline>>,
-    /// The same for shipped endpoints that refused a method outright.
-    refusing_until: Mutex<HashMap<Method, HashMap<EndpointLabel, Deadline>>>,
+    /// The same for shipped endpoints that refused a method outright. By URL, since a label has no
+    /// path, so one the user added can share it.
+    refusing_until: Mutex<HashMap<Method, HashMap<String, Deadline>>>,
 }
 
 impl PooledNode {
@@ -200,12 +201,8 @@ impl PooledNode {
         let is_stuck = self.stuck_until.lock().get(label).is_some_and(is_running);
         let is_refusing = || {
             let refusing_until = self.refusing_until.lock();
-            // A label has no path, so a URL of the user's own can share it.
-            endpoint.origin() == EndpointOrigin::Default
-                && refusing_until
-                    .get(&method)
-                    .and_then(|until| until.get(label))
-                    .is_some_and(is_running)
+            let until = refusing_until.get(&method).and_then(|until| until.get(endpoint.url()));
+            until.is_some_and(is_running)
         };
         if is_stuck || is_refusing() { Standing::Fallback } else { Standing::Preferred }
     }
@@ -219,7 +216,7 @@ impl PooledNode {
         {
             let until = self.clock.deadline_in(ASKED_LAST_FOR);
             let mut refusing_until = self.refusing_until.lock();
-            refusing_until.entry(method).or_default().insert(endpoint.label().clone(), until);
+            refusing_until.entry(method).or_default().insert(endpoint.url().to_owned(), until);
         }
     }
 

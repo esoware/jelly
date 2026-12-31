@@ -4,7 +4,9 @@ use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, wire_enum};
+use jelly_core::{
+    ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, Moment, wire_enum,
+};
 use jelly_keypair::Seed;
 use jelly_store::AddressRow;
 use jelly_vault::{UnlockedVault, VaultError, VaultPassword};
@@ -52,28 +54,6 @@ pub enum LockState {
 impl LockState {
     pub const fn is_unlocked(&self) -> bool {
         matches!(*self, Self::Unlocked { .. })
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Moment {
-    elapsed_millis: u64,
-    unix_millis: Option<u64>,
-}
-
-impl Moment {
-    pub(crate) fn now(clock: &dyn Clock) -> Self {
-        Self { elapsed_millis: clock.elapsed_millis(), unix_millis: clock.now_millis().ok() }
-    }
-
-    /// macOS and Linux stop the monotonic clock in a suspend, and the wall clock can be set back.
-    pub(crate) fn since(self, earlier: Self) -> Duration {
-        let elapsed = self.elapsed_millis.saturating_sub(earlier.elapsed_millis);
-        let on_the_wall = self
-            .unix_millis
-            .zip(earlier.unix_millis)
-            .map_or(0, |(now, then)| now.saturating_sub(then));
-        Duration::from_millis(elapsed.max(on_the_wall))
     }
 }
 

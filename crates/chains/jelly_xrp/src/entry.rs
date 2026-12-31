@@ -114,7 +114,7 @@ impl ChainEntry for XrpEntry {
     }
 
     fn tagged_address(&self, address: &str, tag: u32) -> Option<String> {
-        address::tagged(address, tag)
+        address::validate(&format!("{address}?dt={tag}")).ok().map(Address::into_value)
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {

@@ -157,7 +157,7 @@ pub fn json_rpc_decode<T: DeserializeOwned>(
     label: &EndpointLabel,
     body: &str,
 ) -> Result<T, NetError> {
-    decode_result(label, json_rpc_result(label, body)?)
+    json_rpc_decode_result(label, json_rpc_result(label, body)?)
 }
 
 pub(crate) fn json_rpc_result<'a>(
@@ -169,7 +169,7 @@ pub(crate) fn json_rpc_result<'a>(
     envelope_result(label, envelope)
 }
 
-pub(crate) fn decode_result<T: DeserializeOwned>(
+pub fn json_rpc_decode_result<T: DeserializeOwned>(
     label: &EndpointLabel,
     raw: &RawValue,
 ) -> Result<T, NetError> {

@@ -83,11 +83,11 @@ impl States {
         &self,
         watched: &[Watched],
     ) -> Result<BTreeMap<i64, Cursor>, ZcashError> {
-        let scopes: Vec<CursorScope> =
-            watched.iter().map(|entry| CursorScope::Address(entry.address_id)).collect();
-        let stored = self.cursors.load_scans(&scopes, &[ScanStream::ZcashTransactions]).await?;
-        let readable = stored.into_iter().filter_map(|row| {
-            Some((row.scope.address_id()?, row.cursor.with_bytes(Cursor::decode).ok()?))
+        let address_ids: Vec<i64> = watched.iter().map(|entry| entry.address_id).collect();
+        let stored =
+            self.cursors.load_address_scans(&address_ids, ScanStream::ZcashTransactions).await?;
+        let readable = stored.into_iter().filter_map(|(address_id, cursor)| {
+            Some((address_id, cursor.with_bytes(Cursor::decode).ok()?))
         });
         Ok(readable.collect())
     }

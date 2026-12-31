@@ -696,6 +696,7 @@ const fn progress_of(restore_height: u64, synced: u64, tip: u64) -> ChainSyncPro
     let is_restore_reached = restore_height <= tip.saturating_add(720);
     ChainSyncProgress {
         blocks_left: Some(tip.saturating_sub(synced)),
+        is_behind: synced < tip,
         ..ChainSyncProgress::at_tip(CHAIN, tip, synced >= tip && is_restore_reached)
     }
 }
@@ -712,15 +713,15 @@ mod tests {
     fn progress_reports_the_blocks_between_the_scan_and_the_tip() {
         let full = progress_of(500, 1_100, 1_100);
         assert_eq!((full.blocks_left, full.tip_height), (Some(0), Some(1_100)));
-        assert!(full.is_history_complete);
+        assert!(full.is_history_complete && !full.is_behind);
 
         let partial = progress_of(500, 600, 1_100);
         assert_eq!((partial.blocks_left, partial.tip_height), (Some(500), Some(1_100)));
-        assert!(!partial.is_history_complete);
+        assert!(!partial.is_history_complete && partial.is_behind);
 
         let ahead = progress_of(500, 1_200, 1_100);
         assert_eq!((ahead.blocks_left, ahead.tip_height), (Some(0), Some(1_100)));
-        assert!(ahead.is_history_complete, "the node is behind");
+        assert!(ahead.is_history_complete && !ahead.is_behind, "the node is behind");
 
         let reached = |restore_height| progress_of(restore_height, restore_height, 1_100);
         assert!(reached(1_100 + 720).is_history_complete);

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -141,7 +140,6 @@ impl ChainAdapter for TronAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut gates = self.pass.lock().await;
-        self.states.is_behind.store(false, Ordering::Release);
         self.states.sends.ensure_readable()?;
         if self.is_hurried.swap(false, Ordering::AcqRel) {
             gates.clear();
@@ -156,12 +154,6 @@ impl ChainAdapter for TronAdapter {
             clock: self.clock.as_ref(),
         };
         Ok(sync::run(&inputs, &watched, &mut gates, deadline, events).await?)
-    }
-
-    async fn wait_activity(&self) {
-        if !self.states.is_behind.load(Ordering::Acquire) {
-            pending::<()>().await;
-        }
     }
 
     fn hurry(&self) {

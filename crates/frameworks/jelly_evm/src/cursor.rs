@@ -183,9 +183,6 @@ impl ScanCursor {
     /// A removed token took the owner's calls to it out of the native rows, and only the history
     /// service lists those, so a log walk doesn't start over.
     pub(crate) fn cover(&mut self, custom_tokens: &[String]) {
-        if self.custom_tokens == custom_tokens {
-            return;
-        }
         if custom_tokens.iter().any(|token| !self.custom_tokens.contains(token)) {
             self.rewind();
         } else if custom_tokens.len() < self.custom_tokens.len() {

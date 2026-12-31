@@ -260,9 +260,6 @@ impl ChainAdapter for EvmAdapter {
     }
 
     async fn wait_activity(&self) {
-        if self.pass.lock().await.is_behind {
-            return;
-        }
         if Duration::from_millis(self.params.block_millis) < self.params.watch_floor
             && self.clock.now_secs().is_ok_and(|now| self.ledger.lock().has_fresh_send(now))
         {

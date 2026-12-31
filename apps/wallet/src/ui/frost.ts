@@ -169,11 +169,13 @@ function paint(): void {
 
 function tick(nowMs: number): void {
     paint()
+    mutationObserver.takeRecords()
     frame = nowMs < settledAtMs ? requestAnimationFrame(tick) : 0
 }
 
 function wake(): void {
     paint()
+    mutationObserver.takeRecords()
     settledAtMs = performance.now() + SETTLE_MS
     if (frame === 0) {
         frame = requestAnimationFrame(tick)

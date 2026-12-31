@@ -478,6 +478,7 @@ fn rewind_to_v2(directory: &Path) {
     connection
         .execute_batch(
             "DROP INDEX idx_txs_unmined; DROP INDEX idx_txs_replaced; \
+             DROP INDEX idx_txs_chain_time; \
              DROP TABLE custom_tokens; DROP TABLE hidden_assets; \
              ALTER TABLE wallet_chain_state DROP COLUMN is_history_complete; \
              ALTER TABLE balances DROP COLUMN held; \

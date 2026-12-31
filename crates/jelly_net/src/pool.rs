@@ -166,7 +166,6 @@ impl Candidate<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Dial<'a> {
     candidate: Candidate<'a>,
     turn: Deadline,
@@ -399,16 +398,16 @@ impl<C: Send + Sync + 'static> Pool<C> {
                             continue;
                         }
                     };
-                    let dial = Dial {
+                    let turn = deadline.min(self.clock().deadline_in(self.timeouts.per_attempt));
+                    dialing.push(Dial {
                         candidate,
-                        turn: deadline.min(self.clock().deadline_in(self.timeouts.per_attempt)),
+                        turn,
                         started_millis: self.clock().elapsed_millis(),
                         is_overdue: false,
-                    };
-                    dialing.push(dial);
+                    });
                     opening.push(async move {
-                        let opened = self.connection(endpoint, dial.turn).await;
-                        (dial, permit, opened)
+                        let opened = self.connection(endpoint, turn).await;
+                        (endpoint, permit, opened)
                     });
                     is_next_due = false;
                 }
@@ -421,15 +420,13 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     }
                     continue;
                 };
-                let Some((dial, permit, opened)) = finished else { break };
-                let Dial { candidate, turn, started_millis, .. } = dial;
-                let endpoint = candidate.endpoint;
+                let Some((endpoint, permit, opened)) = finished else { break };
                 is_next_due = true;
                 let place = dialing
                     .iter()
                     .position(|open| ptr::eq(open.candidate.endpoint, endpoint))
                     .expect("a dial is listed until it ends");
-                dialing.remove(place);
+                let Dial { candidate, turn, started_millis, .. } = dialing.remove(place);
                 let mut silent: Vec<Dial<'_>> = Vec::new();
                 let result = match opened {
                     Ok(connection) => {

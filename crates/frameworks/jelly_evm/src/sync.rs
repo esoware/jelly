@@ -78,8 +78,6 @@ impl PassInputs<'_> {
 #[derive(Debug)]
 pub(crate) struct Carried {
     window: WindowSize,
-    /// The log walk read a whole window that ends over another one short of the tip.
-    pub(crate) is_behind: bool,
     logs_until: Deadline,
     indexing_by_address: HashMap<i64, Indexing>,
     log_news: HashMap<i64, (Sheet, u64)>,
@@ -100,7 +98,6 @@ impl Carried {
     pub(crate) fn new(params: &EvmParams, config: &EvmConfig) -> Self {
         Self {
             window: WindowSize::new(params, config),
-            is_behind: false,
             logs_until: Deadline::EXPIRED,
             indexing_by_address: HashMap::new(),
             log_news: HashMap::new(),
@@ -136,6 +133,7 @@ pub(crate) async fn run(
             tip_height: None,
             blocks_left: None,
             is_history_complete: true,
+            is_behind: false,
         });
     }
 
@@ -186,12 +184,12 @@ pub(crate) async fn run(
         }
     }
     let is_indexed = inputs.history.is_some() && carried.logs_until.is_expired(inputs.clock);
-    carried.is_behind = false;
+    let mut is_behind = false;
     if !is_indexed {
         let due = due(inputs, watched, &sheets, &cursors, &mut carried.log_news, tip);
         let walk = log_history(inputs, &due, &mut cursors, tip, carried.window).await;
         carried.window = walk.window;
-        carried.is_behind = walk.is_behind;
+        is_behind = walk.is_behind;
         // The log scan records every native transfer eventually, so a delta for a
         // change it hasn't reached yet would record the transfer twice.
         if inputs.params.has_native_transfer_logs {
@@ -239,7 +237,8 @@ pub(crate) async fn run(
     });
 
     let indexing_by_address = is_indexed.then_some(&carried.indexing_by_address);
-    Ok(progress(inputs, watched, &cursors, indexing_by_address, tip))
+    let progress = progress(inputs, watched, &cursors, indexing_by_address, tip);
+    Ok(ChainSyncProgress { is_behind, ..progress })
 }
 
 /// An indexed cursor can trail the tip for a long time, because a quiet address is seldom reread.
@@ -271,14 +270,13 @@ pub(crate) async fn load_cursors(
     cursors: &dyn CursorStore,
     address_ids: &[i64],
 ) -> Result<BTreeMap<i64, ScanCursor>, EvmError> {
-    let scopes: Vec<CursorScope> = address_ids.iter().copied().map(CursorScope::Address).collect();
-    let rows = cursors.load_scans(&scopes, &[SCAN_STREAM]).await.map_err(EvmError::Cursor)?;
-    rows.into_iter()
-        .map(|row| {
-            row.scope
-                .address_id()
-                .zip(row.cursor.with_bytes(ScanCursor::decode))
-                .ok_or(EvmError::UnreadableState)
+    let stored =
+        cursors.load_address_scans(address_ids, SCAN_STREAM).await.map_err(EvmError::Cursor)?;
+    stored
+        .into_iter()
+        .map(|(address_id, cursor)| {
+            let cursor = cursor.with_bytes(ScanCursor::decode).ok_or(EvmError::UnreadableState)?;
+            Ok((address_id, cursor))
         })
         .collect()
 }

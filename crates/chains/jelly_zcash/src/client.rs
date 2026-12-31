@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use jelly_core::{Clock, ClockError, Deadline, HeldSend, is_too_young_to_lag};
+use jelly_core::{Clock, HeldSend, Moment, is_too_young_to_lag};
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -40,8 +40,8 @@ const MAX_NODE_LAG_SECONDS: i64 = 1_500;
 const MAX_NODE_LEAD_SECONDS: i64 = 120;
 const MAX_HISTORY_PAGES: u32 = 10_000;
 const MAX_UNSPENT_ROWS: usize = 100_000;
-const TIP_KEPT_SECS: u32 = 60;
-const COINS_KEPT_SECS: u32 = 30;
+const TIP_KEPT: Duration = Duration::from_secs(60);
+const COINS_KEPT: Duration = Duration::from_secs(30);
 
 pub(crate) const NOT_UP_TO_DATE: ZcashError =
     ZcashError::Invalid("The Zcash endpoint is not up to date. Try again shortly.");
@@ -63,21 +63,7 @@ pub(crate) struct ZcashClient {
 #[derive(Debug)]
 struct Kept<T> {
     value: T,
-    until: Deadline,
-    /// macOS and Linux stop the monotonic clock in a suspend.
-    until_unix_secs: i64,
-}
-
-impl<T> Kept<T> {
-    fn new(value: T, lasts_secs: u32, clock: &dyn Clock) -> Result<Self, ClockError> {
-        let until = clock.deadline_in(Duration::from_secs(u64::from(lasts_secs)));
-        let until_unix_secs = clock.now_secs()?.saturating_add(i64::from(lasts_secs));
-        Ok(Self { value, until, until_unix_secs })
-    }
-
-    fn is_fresh(&self, clock: &dyn Clock) -> Result<bool, ClockError> {
-        Ok(!self.until.is_expired(clock) && clock.now_secs()? < self.until_unix_secs)
-    }
+    read_at: Moment,
 }
 
 /// With their confirmations.
@@ -435,7 +421,7 @@ impl ZcashClient {
             }
             tip = self.tip_of(next, generation).await?;
         }
-        *kept = Some(Kept::new(tip.clone(), TIP_KEPT_SECS, clock)?);
+        *kept = Some(Kept { value: tip.clone(), read_at: Moment::now(clock) });
         Ok(tip)
     }
 
@@ -451,7 +437,7 @@ impl ZcashClient {
         let mut kept = self.kept_tip.lock().await;
         if let Some(recent) = kept.as_ref()
             && recent.value.generation == self.generation.load(Ordering::Acquire)
-            && recent.is_fresh(clock)?
+            && recent.read_at.is_within(TIP_KEPT, clock)
             && let Ok(tip) = recent.value.for_signing(clock)
         {
             return Ok(tip);
@@ -510,7 +496,7 @@ impl ZcashClient {
             kept.generation = tip.generation;
         }
         if let Some(recent) = kept.rows.get(address)
-            && recent.is_fresh(clock)?
+            && recent.read_at.is_within(COINS_KEPT, clock)
             && !is_paying()
         {
             return Ok(Arc::clone(&recent.value));
@@ -531,7 +517,7 @@ impl ZcashClient {
         });
         let rows = rows.collect::<Result<CoinRows, ZcashError>>()?;
         if !is_paying() {
-            let recent = Kept::new(Arc::clone(&rows), COINS_KEPT_SECS, clock)?;
+            let recent = Kept { value: Arc::clone(&rows), read_at: Moment::now(clock) };
             kept.rows.insert(address.to_owned(), recent);
         }
         Ok(rows)

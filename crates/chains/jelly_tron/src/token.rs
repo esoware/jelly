@@ -8,41 +8,38 @@ const LISTED: [TokenId; 2] = [TokenId::WbtcTrc20, TokenId::UsdtTrc20];
 
 #[derive(Debug)]
 pub(crate) struct TokenTable {
-    tokens: Vec<Token>,
-    contracts: Vec<(address::Body, Token)>,
+    tokens: Vec<(address::Body, Token)>,
 }
 
 impl TokenTable {
     pub(crate) fn new(custom: &[CustomToken]) -> Self {
         let listed = LISTED.into_iter().map(Token::Listed);
-        let tokens: Vec<Token> = listed.chain(custom.iter().copied().map(Token::Custom)).collect();
-        let contract_of = |&token: &Token| {
+        let tokens = listed.chain(custom.iter().copied().map(Token::Custom));
+        let with_contract = |token: Token| {
             Some((address::Body::parse("token contract", token.contract()).ok()?, token))
         };
-        let contracts = tokens.iter().filter_map(contract_of).collect();
-        Self { tokens, contracts }
+        Self { tokens: tokens.filter_map(with_contract).collect() }
     }
 
-    pub(crate) fn all(&self) -> &[Token] {
-        &self.tokens
+    pub(crate) fn all(&self) -> impl Iterator<Item = Token> {
+        self.tokens.iter().map(|(_, token)| *token)
     }
 
     pub(crate) fn custom_keys(&self) -> Vec<String> {
-        self.tokens
-            .iter()
+        self.all()
             .filter(|token| matches!(token, Token::Custom(_)))
-            .map(|token| AssetId::Token(*token).key())
+            .map(|token| AssetId::Token(token).key())
             .collect()
     }
 
     pub(crate) fn at(&self, contract: &address::Body) -> Option<Token> {
-        self.contracts.iter().find(|(body, _)| body == contract).map(|(_, token)| *token)
+        self.tokens.iter().find(|(body, _)| body == contract).map(|(_, token)| *token)
     }
 
     pub(crate) fn of_asset(&self, asset: AssetId) -> Result<Option<Token>, TronError> {
         match asset {
             AssetId::Native(CHAIN) => Ok(None),
-            AssetId::Token(token) if self.tokens.contains(&token) => Ok(Some(token)),
+            AssetId::Token(token) if self.all().any(|held| held == token) => Ok(Some(token)),
             other @ (AssetId::Native(_) | AssetId::Token(_)) => {
                 Err(TronError::ForeignAsset { asset: other })
             }
@@ -62,7 +59,7 @@ mod tests {
     #[test]
     fn the_token_table_is_total_over_the_assets_this_chain_serves() {
         let table = TokenTable::new(&[]);
-        for &token in table.all() {
+        for token in table.all() {
             assert_eq!(token.chain(), ChainId::Tron);
             assert_eq!(table.at(&body(token.contract())), Some(token));
             assert_eq!(table.of_asset(AssetId::Token(token)).expect("a tron token"), Some(token));

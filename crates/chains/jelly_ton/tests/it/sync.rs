@@ -14,7 +14,6 @@ use jelly_net::{NetError, PublicLink};
 use jelly_ton::{Method, TonAdapter, TonError, TonNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::time::timeout;
 use tonlib_core::cell::Cell;
 use tonlib_core::tlb_types::block::message::CommonMsgInfo;
 use tonlib_core::types::TonAddress;
@@ -326,10 +325,6 @@ async fn jetton_balances_do_not_wait_for_a_long_wallet_history() {
     }
 }
 
-async fn has_more_at_once(adapter: &TonAdapter) -> bool {
-    timeout(Duration::ZERO, adapter.wait_activity()).await.is_ok()
-}
-
 #[tokio::test]
 async fn a_long_history_is_read_on_at_once_and_a_finished_or_refused_one_waits_for_the_poll() {
     // A pass reads three pages, so this history of six takes two.
@@ -346,11 +341,10 @@ async fn a_long_history_is_read_on_at_once_and_a_finished_or_refused_one_waits_f
     };
 
     let (_, adapter) = long().await;
-    assert!(!has_more_at_once(&adapter).await, "no pass has run");
     for is_read in [false, true, true] {
         let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
         assert_eq!(progress.is_history_complete, is_read);
-        assert_eq!(has_more_at_once(&adapter).await, !is_read);
+        assert_eq!(progress.is_behind, !is_read);
     }
 
     let (node, adapter) = long().await;
@@ -360,7 +354,6 @@ async fn a_long_history_is_read_on_at_once_and_a_finished_or_refused_one_waits_f
     }
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
     assert_eq!(node.count(Method::GetTransactions), 2, "a page and a refusal");
-    assert!(!has_more_at_once(&adapter).await, "it would only be refused again");
 }
 
 #[tokio::test]

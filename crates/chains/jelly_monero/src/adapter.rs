@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::fmt;
-use std::future::pending;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
@@ -354,16 +353,6 @@ impl ChainAdapter for MoneroAdapter {
             watched: &watched,
         };
         Ok(sync::run(&pass, &mut carried).await?)
-    }
-
-    async fn wait_activity(&self) {
-        let has_blocks_left = {
-            let state = self.state.lock();
-            state.synced_height() < state.tip_height()
-        };
-        if !has_blocks_left {
-            pending::<()>().await;
-        }
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {

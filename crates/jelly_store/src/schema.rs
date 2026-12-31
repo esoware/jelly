@@ -263,6 +263,7 @@ DROP TABLE contacts_v5;
 const V7: &str = "
 CREATE INDEX idx_txs_unmined ON txs (wallet_id) WHERE height IS NULL;
 CREATE INDEX idx_txs_replaced ON txs (chain, replaced_txid) WHERE replaced_txid IS NOT NULL;
+CREATE INDEX idx_txs_chain_time ON txs (wallet_id, chain, sort_time DESC, id DESC);
 ";
 
 /// Drops the balance-delta placeholders that earlier builds stored beside the transaction they

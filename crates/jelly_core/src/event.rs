@@ -20,11 +20,20 @@ pub struct ChainSyncProgress {
     /// False while any of a watched address's history is still unread. The heights can't say so,
     /// because some adapters reach the tip before they walk back. Only a finished pass's counts.
     pub is_history_complete: bool,
+    /// Another pass would get further at once. Unread history alone doesn't say so, since a server
+    /// can refuse it. Only a finished pass's counts.
+    pub is_behind: bool,
 }
 
 impl ChainSyncProgress {
     pub const fn at_tip(chain: ChainId, tip: u64, is_history_complete: bool) -> Self {
-        Self { chain, tip_height: Some(tip), blocks_left: None, is_history_complete }
+        Self {
+            chain,
+            tip_height: Some(tip),
+            blocks_left: None,
+            is_history_complete,
+            is_behind: false,
+        }
     }
 }
 

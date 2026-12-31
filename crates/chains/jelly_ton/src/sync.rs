@@ -1,8 +1,6 @@
-use std::sync::atomic::Ordering;
-
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend,
-    SendStage, Token, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
+    Moment, SendStage, Token, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
 };
 
 use crate::client::{Account, AccountState, Position, TonClient};
@@ -10,7 +8,7 @@ use crate::config::CHAIN;
 use crate::cursor::{Cursor, Stream};
 use crate::error::TonError;
 use crate::history::{JettonWallet, Reader, Reading, Returns};
-use crate::recent::{Head, Holding, ReadAt};
+use crate::recent::{Head, Holding};
 use crate::state::States;
 use crate::watched::Watched;
 
@@ -25,9 +23,10 @@ struct Pass<'a> {
     deadline: Deadline,
     events: &'a dyn EventSink,
     number: usize,
-    read_at: ReadAt,
+    read_at: Moment,
     /// A payment from the address was on its way when the pass got to it.
     has_send: bool,
+    is_behind: bool,
 }
 
 pub(crate) async fn run(
@@ -45,7 +44,8 @@ pub(crate) async fn run(
         let turn = states.turns.lock().get(&entry.address_id).copied().unwrap_or(0);
         (!states.sends.has_any_at(entry.address_id), turn)
     });
-    let mut stored = states.stored_cursors(watched.iter().map(|entry| entry.address_id)).await?;
+    let address_ids: Vec<i64> = watched.iter().map(|entry| entry.address_id).collect();
+    let mut stored = states.stored_cursors(&address_ids).await?;
     let mut tip = None;
     let mut failure = None;
     // Every balance comes before any history, which can take many passes.
@@ -63,7 +63,7 @@ pub(crate) async fn run(
             let seen = cursor.seen();
             let is_usable = |tip: u64, account: &Account| seen.can_follow(tip, account, clock);
             let newest = client.head(&entry.address, is_usable).await;
-            newest.map(|(tip, account)| Head { tip, account, read_at: ReadAt::now(clock) })
+            newest.map(|(tip, account)| Head { tip, account, read_at: Moment::now(clock) })
         };
         let head = match read {
             Ok(head) => head,
@@ -94,6 +94,7 @@ pub(crate) async fn run(
         )));
         accounts.push((entry, cursor, head));
     }
+    let mut is_behind = false;
     for (place, (entry, cursor, head)) in accounts.into_iter().enumerate() {
         if deadline.is_expired(clock) {
             break;
@@ -101,10 +102,21 @@ pub(crate) async fn run(
         let number = states.next_turn(entry.address_id);
         let read_at = head.read_at;
         let has_send = states.sends.has_any_at(entry.address_id);
-        let pass =
-            Pass { client, states, entry, clock, deadline, events, number, read_at, has_send };
+        let mut pass = Pass {
+            client,
+            states,
+            entry,
+            clock,
+            deadline,
+            events,
+            number,
+            read_at,
+            has_send,
+            is_behind: false,
+        };
         match pass.sync_address(cursor, head.tip, &head.account).await {
             Ok(is_read) => {
+                is_behind |= pass.is_behind;
                 states.mark_read(entry.address_id, is_read);
                 // Paced requests can end every pass at the same address, so it begins the next one.
                 if !is_read && place > 0 && deadline.is_expired(clock) {
@@ -125,7 +137,7 @@ pub(crate) async fn run(
         None => client.tip().await?,
     };
     let is_complete = watched.iter().all(|entry| states.is_read(entry.address_id));
-    Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete))
+    Ok(ChainSyncProgress { is_behind, ..ChainSyncProgress::at_tip(CHAIN, tip, is_complete) })
 }
 
 /// The node answered, so it can still answer something else.
@@ -158,7 +170,7 @@ fn turns(count: usize, start: usize) -> impl Iterator<Item = usize> {
 
 impl Pass<'_> {
     async fn sync_address(
-        &self,
+        &mut self,
         mut cursor: Cursor,
         tip: u64,
         account: &Account,
@@ -273,7 +285,7 @@ impl Pass<'_> {
     }
 
     async fn sync_wallet(
-        &self,
+        &mut self,
         reader: &Reader<'_>,
         cursor: &mut Cursor,
         account: &Account,
@@ -384,7 +396,7 @@ impl Pass<'_> {
     ///
     /// `wallet_head_lt` is where the wallet walk ends, or `None` while a jetton is unresolved.
     async fn sync_jetton(
-        &self,
+        &mut self,
         reader: &Reader<'_>,
         cursor: &mut Cursor,
         index: usize,
@@ -460,7 +472,7 @@ impl Pass<'_> {
     }
 
     async fn walk(
-        &self,
+        &mut self,
         reader: &Reader<'_>,
         cursor: &mut Cursor,
         stream: Stream,
@@ -513,7 +525,7 @@ impl Pass<'_> {
         }
         let walk = cursor.walk_mut(stream);
         if has_read_page && walk.unread().is_some() {
-            self.states.is_behind.store(true, Ordering::Release);
+            self.is_behind = true;
         }
         Ok(walk.is_at(head.lt))
     }

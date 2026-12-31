@@ -111,7 +111,7 @@ statements! {
 
     /// A revert goes with the block that ran it. A send that failed without a block stays failed.
     CLEAR_INCLUSION =
-        "UPDATE txs SET height = NULL, timestamp = NULL, \
+        "UPDATE txs INDEXED BY idx_txs_chain_txid SET height = NULL, timestamp = NULL, \
            outcome = CASE WHEN outcome = 'failed' AND height IS NOT NULL THEN 'unknown' \
              ELSE outcome END \
          WHERE chain = ?1 AND txid = ?2 AND wallet_id = ?3";

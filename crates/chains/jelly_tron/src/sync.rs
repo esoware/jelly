@@ -72,6 +72,7 @@ pub(crate) async fn run(
             }
         }
     }
+    let mut is_behind = false;
     let start = next_history.load(Ordering::Relaxed) % watched.len();
     let (left_out, reached) = watched.split_at(start);
     for (offset, entry) in reached.iter().chain(left_out).enumerate() {
@@ -82,10 +83,13 @@ pub(crate) async fn run(
         next_history.store(start + offset + 1, Ordering::Relaxed);
         let gate = gates.entry(entry.address_id).or_default();
         let has_own_send = reported_sends.contains(&entry.address_id);
-        walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;
+        is_behind |= walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;
         events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
     }
-    failure.map_or_else(|| Ok(progress(inputs, watched, tip)), Err)
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(ChainSyncProgress { is_behind, ..progress(inputs, watched, tip) })
 }
 
 fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: BlockRef) -> ChainSyncProgress {
@@ -119,7 +123,7 @@ async fn balances(
             .holding(HeldReason::Staked, Amount::from_base_units(staked)),
     ));
     let mut balances = vec![(TRX, trx_balance)];
-    for &token in inputs.tokens.all() {
+    for token in inputs.tokens.all() {
         if deadline.is_expired(inputs.clock) {
             break;
         }

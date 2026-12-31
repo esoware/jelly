@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
 
 use bitcoin::{OutPoint, Script, Txid};
 use jelly_core::{
@@ -84,9 +83,11 @@ impl UtxoAdapter {
         loop {
             let mut round = snapshot.next_round(&scripts, limit);
             if !self.fetch_round(&snapshot, &round, fetched, deadline).await? {
-                self.is_behind.store(!is_late, Ordering::Release);
                 let tip = u64::from(snapshot.tip.height);
-                return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
+                return Ok((!is_late).then(|| ChainSyncProgress {
+                    is_behind: true,
+                    ..ChainSyncProgress::at_tip(params.chain, tip, false)
+                }));
             }
             // No server has these, so another round wouldn't get further.
             let unread = snapshot.unread(&round, fetched);
@@ -139,8 +140,8 @@ impl UtxoAdapter {
                 self.client.outdated.lock().insert(snapshot.server.clone());
             }
             if is_caught_up || is_stuck || deadline.is_expired(self.clock.as_ref()) {
-                self.is_behind.store(!is_caught_up && !is_stuck, Ordering::Release);
-                return Ok(Some(progress));
+                let is_behind = !is_caught_up && !is_stuck;
+                return Ok(Some(ChainSyncProgress { is_behind, ..progress }));
             }
         }
     }
@@ -266,22 +267,21 @@ impl UtxoAdapter {
         &self,
         watched: impl IntoIterator<Item = &'a Watched>,
     ) -> Result<HashMap<i64, SyncCursor>, UtxoError> {
-        let scopes: Vec<CursorScope> =
-            watched.into_iter().map(|entry| CursorScope::Address(entry.address_id)).collect();
-        if scopes.is_empty() {
+        let address_ids: Vec<i64> = watched.into_iter().map(|entry| entry.address_id).collect();
+        if address_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let rows = self
+        let stored = self
             .cursors
-            .load_scans(&scopes, &[self.params.scan_stream])
+            .load_address_scans(&address_ids, self.params.scan_stream)
             .await
             .map_err(UtxoError::Cursor)?;
-        rows.into_iter()
-            .map(|row| {
-                row.scope
-                    .address_id()
-                    .zip(row.cursor.with_bytes(SyncCursor::decode))
-                    .ok_or(UtxoError::UnreadableState)
+        stored
+            .into_iter()
+            .map(|(address_id, cursor)| {
+                let cursor =
+                    cursor.with_bytes(SyncCursor::decode).ok_or(UtxoError::UnreadableState)?;
+                Ok((address_id, cursor))
             })
             .collect()
     }
