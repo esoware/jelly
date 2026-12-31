@@ -195,7 +195,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    pub fn set_chain_state(
+    pub(crate) fn set_chain_state(
         &self,
         wallet_id: i64,
         chain: ChainId,

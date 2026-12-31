@@ -37,48 +37,14 @@ macro_rules! is_pending_send {
     };
 }
 
-/// No index finds a pending send or a replacement, so one walk of the wallet's history finds both.
-macro_rules! unsettled {
-    () => {
-        concat!(
-            "WITH unsettled AS MATERIALIZED (\
-               SELECT id, chain, asset, txid, outcome, replaced_txid, ",
-            is_pending_send!(),
-            " AS is_pending \
-               FROM txs WHERE wallet_id = ?1 AND (height IS NULL OR replaced_txid IS NOT NULL)) "
-        )
-    };
-}
-
 /// Only one of a payment and its replacement confirms, so until one has, the newest stands for
 /// both.
 macro_rules! is_superseded {
-    ($has_replacement:expr) => {
-        concat!(
-            "(t.height IS NULL AND t.outcome IN ('success','unknown') AND ",
-            $has_replacement,
-            ")"
-        )
-    };
-}
-
-macro_rules! has_unsettled_replacement {
     () => {
-        "(t.chain, t.txid) IN (SELECT chain, replaced_txid FROM unsettled \
-           WHERE replaced_txid IS NOT NULL AND outcome <> 'replaced')"
-    };
-}
-
-/// Only a payment the wallet sent is ever replaced. An index tells that first, since finding the
-/// replacement reads every row of the chain.
-macro_rules! has_replacement {
-    () => {
-        "EXISTS (SELECT 1 FROM txs o INDEXED BY idx_txs_chain_txid \
-             WHERE o.chain = t.chain AND o.txid = t.txid AND o.wallet_id = t.wallet_id \
-               AND o.direction IN ('outgoing','self')) \
-           AND EXISTS (SELECT 1 FROM txs r INDEXED BY idx_txs_chain_txid \
+        "(t.height IS NULL AND t.outcome IN ('success','unknown') \
+           AND EXISTS (SELECT 1 FROM txs r \
              WHERE r.chain = t.chain AND r.wallet_id = t.wallet_id AND r.replaced_txid = t.txid \
-               AND r.outcome <> 'replaced')"
+               AND r.outcome <> 'replaced'))"
     };
 }
 
@@ -169,7 +135,7 @@ macro_rules! is_party_match {
 /// Filtering switched-off chains and hidden tokens here, before `LIMIT`, keeps their rows from
 /// taking a page's slots.
 macro_rules! list {
-    ($rows:expr, $is_pending:expr, $has_replacement:expr, $page:literal) => {
+    ($rows:expr, $is_pending:expr, $page:literal) => {
         concat!(
             "SELECT t.id AS id, t.sort_time AS sort_time, ",
             $is_pending,
@@ -189,7 +155,7 @@ macro_rules! list {
                AND (?4 IS NULL OR t.address_id = ?4) \
                AND (?5 IS NULL OR t.txid = ?5) \
                AND (?5 IS NOT NULL OR NOT ",
-            is_superseded!($has_replacement),
+            is_superseded!(),
             ") \
                AND (?6 IS NULL OR t.direction = ?6) \
                AND (?7 IS NULL OR instr(lower(t.txid), ?7) > 0 \
@@ -204,7 +170,7 @@ macro_rules! list {
 
 /// The lead row is the earliest, so a group keeps its place as later rows arrive.
 macro_rules! group_list {
-    ($rows:expr, $is_pending:expr, $has_replacement:expr, $page:literal) => {
+    ($rows:expr, $is_pending:expr, $page:literal) => {
         concat!(
             "SELECT t.id AS id, t.chain AS chain, t.asset AS asset, t.txid AS txid, \
                t.sort_time AS sort_time, ",
@@ -225,7 +191,7 @@ macro_rules! group_list {
                  WHERE h.wallet_id = t.wallet_id AND h.asset = t.asset)) \
                AND (?4 IS NULL OR t.txid = ?4) \
                AND (?4 IS NOT NULL OR NOT ",
-            is_superseded!($has_replacement),
+            is_superseded!(),
             ") \
                AND NOT EXISTS (SELECT 1 FROM txs e INDEXED BY idx_txs_chain_txid \
                  WHERE e.chain = t.chain AND e.txid = t.txid AND e.wallet_id = t.wallet_id \
@@ -252,31 +218,18 @@ statements! {
         list!(
             concat!("txs t WHERE NOT ", is_pending_send!()),
             "0",
-            has_replacement!(),
             " AND (t.sort_time, t.id) < (?9, ?10) \
               ORDER BY t.sort_time DESC, t.id DESC \
               LIMIT ?11"
         );
 
-    /// `NOT INDEXED` still allows the lookup by id, which the planner would pass over to walk the
-    /// wallet again.
-    LIST_PENDING =
-        concat!(
-            unsettled!(),
-            list!(
-                "txs t NOT INDEXED WHERE t.id IN (SELECT id FROM unsettled WHERE is_pending)",
-                "1",
-                has_unsettled_replacement!(),
-                ""
-            ),
-        );
+    LIST_PENDING = list!(concat!("txs t WHERE ", is_pending_send!()), "1", "");
 
     /// An index finds the rows of one transaction, and they are too few to page.
     LIST_TX =
         list!(
             "txs t INDEXED BY idx_txs_chain_txid WHERE t.chain = ?2 AND t.txid = ?5",
             is_pending_send!(),
-            has_replacement!(),
             ""
         );
 
@@ -284,29 +237,27 @@ statements! {
         group_list!(
             concat!("txs t WHERE NOT ", is_group_pending!()),
             "0",
-            has_replacement!(),
             " AND (t.sort_time, t.id) < (?8, ?9) \
               ORDER BY t.sort_time DESC, t.id DESC \
               LIMIT ?10"
         );
 
     GROUP_LIST_PENDING =
-        concat!(
-            unsettled!(),
-            group_list!(
+        group_list!(
+            concat!(
                 "txs t INDEXED BY idx_txs_chain_txid WHERE (t.chain, t.txid, t.asset) IN \
-                   (SELECT chain, txid, asset FROM unsettled WHERE is_pending)",
-                "1",
-                has_unsettled_replacement!(),
-                ""
+                   (SELECT chain, txid, asset FROM txs WHERE wallet_id = ?1 AND ",
+                is_pending_send!(),
+                ")"
             ),
+            "1",
+            ""
         );
 
     GROUP_LIST_TX =
         group_list!(
             "txs t INDEXED BY idx_txs_chain_txid WHERE t.chain = ?2 AND t.txid = ?4",
             is_group_pending!(),
-            has_replacement!(),
             ""
         );
 

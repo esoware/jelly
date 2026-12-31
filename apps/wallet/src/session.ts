@@ -48,8 +48,7 @@ async function prefetchSession(client: QueryClient): Promise<void> {
 }
 
 const INVALIDATE_DEBOUNCE_MS = 250
-const NETWORK_RETURN_COOLDOWN_MS = 10_000
-const NETWORK_RETRY_DELAYS_MS = [1000, 5000]
+const NETWORK_RETURN_DELAY_MS = 2000
 const KEPT_ON_LOCK_HASHES = new Set([
     hashKey(walletQueries.lockState().queryKey),
     hashKey(walletQueries.all().queryKey),
@@ -189,27 +188,17 @@ async function resumeSession(client: QueryClient): Promise<void> {
     }
 }
 
-function retryFailures(client: QueryClient): void {
-    attempt("Network return", () => ipc.networkReturned())
-    void client.refetchQueries(
-        { type: "active", predicate: ({ state }) => state.status === "error" },
-        { cancelRefetch: false },
-    )
-}
-
 function watchNetworkReturn(client: QueryClient): void {
-    let returnedAtMs = Number.NEGATIVE_INFINITY
+    let timer: ReturnType<typeof setTimeout> | undefined
     window.addEventListener("online", () => {
-        const nowMs = performance.now()
-        if (nowMs - returnedAtMs < NETWORK_RETURN_COOLDOWN_MS) {
-            return
-        }
-        returnedAtMs = nowMs
-        for (const delayMs of NETWORK_RETRY_DELAYS_MS) {
-            setTimeout(() => {
-                retryFailures(client)
-            }, delayMs)
-        }
+        clearTimeout(timer)
+        timer = setTimeout(() => {
+            attempt("Network return", () => ipc.networkReturned())
+            void client.refetchQueries(
+                { type: "active", predicate: ({ state }) => state.status === "error" },
+                { cancelRefetch: false },
+            )
+        }, NETWORK_RETURN_DELAY_MS)
     })
 }
 

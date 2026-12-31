@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use jelly_core::{Clock, CustomToken, FiatCurrency};
 use tokio::sync::watch;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
 use crate::book::{PriceBook, PriceSnapshot, Published};
 use crate::error::PriceError;
@@ -16,9 +16,6 @@ use crate::switch::{wait_until_disabled, wait_until_enabled};
 use crate::ticker::Ticker;
 
 const TARGET: &str = "jelly::prices::feed";
-
-/// The page calls a price outdated after 15 minutes, and the usual delay comes on top of this.
-const LOCKED_POLL_INTERVAL: Duration = Duration::from_mins(10);
 
 #[derive(Debug, Clone)]
 pub(crate) struct PriceFeed {
@@ -141,8 +138,7 @@ impl PricePoller {
                         Ok(()) = self.network_returned.changed(), if report.is_failure() => {}
                         () = sleep(delay) => {}
                     }
-                    let unlock = unlocked.wait_for(|&is_unlocked| is_unlocked);
-                    let _ = timeout(LOCKED_POLL_INTERVAL, unlock).await;
+                    let _ = unlocked.wait_for(|&is_unlocked| is_unlocked).await;
                 } => true,
             };
             if !is_running {
@@ -670,7 +666,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_locked_wallet_asks_every_eleven_minutes_and_an_unlock_asks_at_once() {
+    async fn a_locked_wallet_asks_for_nothing_and_an_unlock_asks_at_once() {
         let harness = answering_everything();
         let fetch = Arc::clone(&harness.fetch);
         let (switch, enabled) = watch::channel(true);
@@ -681,13 +677,13 @@ mod tests {
 
         lock.send_replace(false);
         sleep(Duration::from_hours(1)).await;
-        assert_eq!(fetch.count(), 6, "an hour fits five waits of 660 to 675 seconds");
+        assert_eq!(fetch.count(), 1, "nobody sees a price while the wallet is locked");
 
         lock.send_replace(true);
         settle().await;
-        assert_eq!(fetch.count(), 7, "an unlock asks at once");
+        assert_eq!(fetch.count(), 2, "an unlock asks at once");
         sleep(Duration::from_secs(76)).await;
-        assert_eq!(fetch.count(), 8, "an open wallet is back to a request a minute");
+        assert_eq!(fetch.count(), 3, "an open wallet is back to a request a minute");
 
         drop(switch);
         task.await.expect("the task ends when the switch is dropped");

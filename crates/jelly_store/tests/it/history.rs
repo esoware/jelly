@@ -477,7 +477,8 @@ fn rewind_to_v2(directory: &Path) {
     let connection = Connection::open(common::db_path(directory)).expect("the file opens");
     connection
         .execute_batch(
-            "DROP TABLE custom_tokens; DROP TABLE hidden_assets; \
+            "DROP INDEX idx_txs_unmined; DROP INDEX idx_txs_replaced; \
+             DROP TABLE custom_tokens; DROP TABLE hidden_assets; \
              ALTER TABLE wallet_chain_state DROP COLUMN is_history_complete; \
              ALTER TABLE balances DROP COLUMN held; \
              ALTER TABLE txs DROP COLUMN has_stand_in_height; \

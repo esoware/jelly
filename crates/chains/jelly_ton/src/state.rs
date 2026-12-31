@@ -75,8 +75,6 @@ pub(crate) struct States {
     /// The engine takes a read of the stored cursor for the start of a pass, so a payment reads this
     /// once there is one.
     known: Mutex<BTreeMap<i64, (Seen, Vec<JettonWallet>)>>,
-    /// The last mark of each account whose time no slow clock cut.
-    pub(crate) uncut: Mutex<BTreeMap<(i64, Option<Token>), Seen>>,
     /// The added jettons whose decimals a payment has compared.
     pub(crate) checked: Mutex<BTreeSet<Token>>,
     pub(crate) recent: Mutex<Recent>,
@@ -99,7 +97,6 @@ impl States {
             cursors,
             custom,
             known: Mutex::default(),
-            uncut: Mutex::default(),
             checked: Mutex::default(),
             recent: Mutex::default(),
             paid: Mutex::default(),

@@ -24,12 +24,15 @@ pub(crate) fn deserialize_address<'de, D: Deserializer<'de>>(
 }
 
 /// The next endpoint can answer from an earlier block.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Seen {
     tip: u64,
     lt: u64,
     utime: u32,
+    /// False when a slow clock cut the time, maybe to before the transaction.
+    #[serde(default)]
+    is_utime_whole: bool,
 }
 
 impl Seen {
@@ -45,32 +48,21 @@ impl Seen {
     }
 
     /// A block without `account`'s last transaction is older than the first one seen with it, so
-    /// that one stays. A slow clock can cut its time to before the transaction, so it has to be
-    /// `last_uncut`, the last one this run took with a whole time.
-    fn followed_by(
-        self,
-        tip: u64,
-        account: &Account,
-        clock: &dyn Clock,
-        last_uncut: &mut Self,
-    ) -> Self {
+    /// that one stays once its time is whole.
+    fn followed_by(self, tip: u64, account: &Account, clock: &dyn Clock) -> Self {
         let lt = account.last_transaction_id.lt;
-        if lt == self.lt && self == *last_uncut {
+        if lt == self.lt && self.is_utime_whole {
             return self;
         }
         let utime = account.seen_utime(clock);
-        let seen = self.advanced_to(tip, lt, utime);
-        if utime == account.sync_utime {
-            *last_uncut = seen;
-        }
-        seen
+        Self { is_utime_whole: utime == account.sync_utime, ..self.advanced_to(tip, lt, utime) }
     }
 
     fn advanced_to(self, tip: u64, lt: u64, utime: u32) -> Self {
         if utime > self.utime {
-            Self { tip, lt, utime }
+            Self { tip, lt, utime, ..self }
         } else {
-            Self { tip: tip.max(self.tip), lt, utime: self.utime }
+            Self { tip: tip.max(self.tip), lt, ..self }
         }
     }
 }
@@ -205,6 +197,8 @@ pub(crate) struct JettonCursor {
     balance_tip: u64,
     #[serde(default)]
     balance_utime: u32,
+    #[serde(default)]
+    is_balance_utime_whole: bool,
     walk: Walk,
 }
 
@@ -218,6 +212,7 @@ impl JettonCursor {
             balance_lt: 0,
             balance_tip: 0,
             balance_utime: 0,
+            is_balance_utime_whole: false,
             walk: Walk::default(),
         }
     }
@@ -248,7 +243,12 @@ impl JettonCursor {
     }
 
     pub(crate) const fn seen(&self) -> Seen {
-        Seen { tip: self.balance_tip, lt: self.balance_lt, utime: self.balance_utime }
+        Seen {
+            tip: self.balance_tip,
+            lt: self.balance_lt,
+            utime: self.balance_utime,
+            is_utime_whole: self.is_balance_utime_whole,
+        }
     }
 
     /// `before` is what [`Self::seen`] was before the balance was read, which moves `balance_lt`.
@@ -258,11 +258,11 @@ impl JettonCursor {
         tip: u64,
         account: &Account,
         clock: &dyn Clock,
-        last_uncut: &mut Seen,
     ) {
-        let Seen { tip, utime, .. } = before.followed_by(tip, account, clock, last_uncut);
+        let Seen { tip, utime, is_utime_whole, .. } = before.followed_by(tip, account, clock);
         self.balance_tip = tip;
         self.balance_utime = utime;
+        self.is_balance_utime_whole = is_utime_whole;
     }
 
     const fn confirm(&mut self, balance: Amount, head_lt: u64) {
@@ -346,14 +346,8 @@ impl Cursor {
         self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
     }
 
-    pub(crate) fn mark_seen(
-        &mut self,
-        tip: u64,
-        account: &Account,
-        clock: &dyn Clock,
-        last_uncut: &mut Seen,
-    ) {
-        self.seen = self.seen.followed_by(tip, account, clock, last_uncut);
+    pub(crate) fn mark_seen(&mut self, tip: u64, account: &Account, clock: &dyn Clock) {
+        self.seen = self.seen.followed_by(tip, account, clock);
     }
 
     /// Starts over when a walk began at a head that a node made up, since the logical time of an
@@ -455,7 +449,7 @@ mod tests {
         let [wallet, payee] = ["0b", "c1"].map(|byte| format!("0:{}", byte.repeat(32)));
         let sender = format!("-1:{}", "d2".repeat(32));
         let stored = format!(
-            r#"{{"version":3,"seen":{{"tip":100,"lt":7,"utime":9}},"wallet":{walk},"jettons":[{{"token":"usdt_jetton","wallet":"{wallet}","is_confirmed":true,"balance":"5","balance_lt":7,"balance_tip":100,"balance_utime":9,"walk":{walk}}}],"returns":{{"sends":[{{"txid":"aa","lt":5,"utime":9,"height":100,"asset":{{"kind":"native","value":"ton"}},"direction":"outgoing","outcome":"success","amount":"5","fee_nanogram":1,"counterparty":null,"comment":null,"awaits":[{{"part":{{"kind":"bounce","to":"{payee}","value_nanogram":5}},"returned_by":null}}],"excesses":[]}}],"orphans":[{{"back":{{"kind":"bounce"}},"lt":6,"utime":9,"height":100,"txid":"bb","from":"{sender}","value_nanogram":5,"fee_nanogram":1}}]}}}}"#
+            r#"{{"version":3,"seen":{{"tip":100,"lt":7,"utime":9,"is_utime_whole":true}},"wallet":{walk},"jettons":[{{"token":"usdt_jetton","wallet":"{wallet}","is_confirmed":true,"balance":"5","balance_lt":7,"balance_tip":100,"balance_utime":9,"is_balance_utime_whole":true,"walk":{walk}}}],"returns":{{"sends":[{{"txid":"aa","lt":5,"utime":9,"height":100,"asset":{{"kind":"native","value":"ton"}},"direction":"outgoing","outcome":"success","amount":"5","fee_nanogram":1,"counterparty":null,"comment":null,"awaits":[{{"part":{{"kind":"bounce","to":"{payee}","value_nanogram":5}},"returned_by":null}}],"excesses":[]}}],"orphans":[{{"back":{{"kind":"bounce"}},"lt":6,"utime":9,"height":100,"txid":"bb","from":"{sender}","value_nanogram":5,"fee_nanogram":1}}]}}}}"#
         );
         let cursor = Cursor::decode(stored.as_bytes()).unwrap();
         assert_eq!(cursor.jettons[0].wallet.to_hex(), wallet);

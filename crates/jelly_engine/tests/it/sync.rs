@@ -194,6 +194,7 @@ async fn history_read_before_the_adapters_are_built_counts_from_the_stored_heigh
     let state = harness.builder.state(CHAIN);
     state.stop_emitting();
     state.tip.store(TIP + 99, Ordering::SeqCst);
+    harness.clock.advance(Duration::from_secs(60));
     run_pass(&harness, CHAIN).await;
 
     harness.engine.lock_wallet().await;
@@ -358,6 +359,7 @@ async fn a_tip_first_reported_in_flight_is_still_announced() {
 async fn the_synced_height_survives_a_lock() {
     let harness = harness().await;
     let (wallet_id, _) = watching(&harness).await;
+    harness.clock.advance(Duration::from_secs(60));
     record_first_row(&harness).await;
 
     // Locking clears the status board, and with no pass finishing only the store can refill it.
@@ -366,22 +368,6 @@ async fn the_synced_height_survives_a_lock() {
     harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
 
     assert_eq!(test_util::tip_height(&harness.engine, CHAIN), Some(TIP));
-}
-
-#[tokio::test]
-async fn a_tip_that_waits_for_its_write_survives_a_lock() {
-    let harness = harness().await;
-    let (wallet_id, _) = watching(&harness).await;
-    record_first_row(&harness).await;
-    let state = harness.builder.state(CHAIN);
-    state.tip.store(TIP + 1, Ordering::SeqCst);
-    run_pass(&harness, CHAIN).await;
-
-    harness.engine.lock_wallet().await;
-    state.should_hang_sync.store(true, Ordering::SeqCst);
-    harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
-
-    assert_eq!(test_util::tip_height(&harness.engine, CHAIN), Some(TIP + 1));
 }
 
 #[tokio::test]
@@ -460,26 +446,6 @@ async fn bug_a_chain_still_reading_its_history_is_loading_again_once_the_wallet_
         loading.borrow().contains_key(&CHAIN),
         "no pass has read all of the history yet, so the chain must count as loading"
     );
-}
-
-#[tokio::test]
-async fn a_replaced_loop_leaves_what_its_successor_stored_about_the_history() {
-    let harness = harness().await;
-    let (wallet_id, _) = watching(&harness).await;
-    // Its new tip still waits for its write when the loop ends.
-    run_pass(&harness, CHAIN).await;
-    let state = harness.builder.state(CHAIN);
-    state.is_behind.store(true, Ordering::SeqCst);
-    let passes = test_util::sync_passes(&harness.engine, CHAIN);
-    harness.engine.read_history_again(CHAIN).await.unwrap();
-    test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
-
-    harness.engine.lock_wallet().await;
-    state.should_hang_sync.store(true, Ordering::SeqCst);
-    let handed = state.watch_set_count();
-    harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
-    state.watch_sets_reach(handed + 1).await;
-    assert!(harness.engine.loading_chains().borrow().contains_key(&CHAIN));
 }
 
 #[tokio::test]
@@ -728,6 +694,7 @@ async fn bug_a_payment_keeps_its_confirmations_after_an_unlock_while_history_sti
         state.stop_emitting();
         state.is_behind.store(is_behind, Ordering::SeqCst);
         state.tip.store(TIP + 499, Ordering::SeqCst);
+        harness.clock.advance(Duration::from_secs(60));
         run_pass(&harness, CHAIN).await;
 
         // Locking clears the status board, and with no pass finishing only the store can refill it.

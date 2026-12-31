@@ -40,9 +40,10 @@ impl WalletEngine {
 
     pub async fn delete_endpoint_health(
         &self,
-        endpoints: Vec<(ChainId, String)>,
+        chain: ChainId,
+        url: String,
     ) -> Result<(), CoreError> {
-        Ok(self.inner.store.delete_endpoint_health(endpoints).await?)
+        Ok(self.inner.store.delete_endpoint_health(chain, url).await?)
     }
 
     pub async fn list_endpoint_health(&self) -> Result<Vec<EndpointHealthRecord>, CoreError> {

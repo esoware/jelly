@@ -157,7 +157,9 @@ impl RingMaker<'_> {
             let picks: Vec<_> =
                 coins.iter().map(|coin| self.pick(coin, ASKED_POSITIONS - 1)).collect();
             for (coin, picked) in coins.iter().zip(picks) {
-                let picked = picked.await.map_err(|_| MoneroError::Decoys)??;
+                let picked = picked
+                    .await
+                    .map_err(|_| MoneroError::Task { what: "the decoy selection" })??;
                 offers.push(self.offer(coin, picked));
             }
         }

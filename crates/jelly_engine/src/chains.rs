@@ -127,8 +127,6 @@ pub(crate) struct Chains {
     /// Held from reading the poll intervals until their loops start, so the newest read wins.
     pacing: AsyncMutex<()>,
     network_returned: watch::Sender<()>,
-    /// Left unwritten by the loops that a lock ended.
-    pub(crate) last_progress: Mutex<Vec<(ChainId, ChainStatePatch)>>,
     pub(crate) status: StatusBoard,
 }
 
@@ -508,7 +506,6 @@ impl WalletEngine {
             let default_secs = self.inner.table.spec(chain).poll_secs;
             let interval_secs = poll_secs.get(&chain).copied().unwrap_or(default_secs);
             let chain_loop = ChainLoop {
-                wallet_id: session.wallet_id(),
                 chain,
                 adapter: Arc::clone(adapter),
                 slot: self.inner.chains.slot(chain),

@@ -361,7 +361,8 @@ async fn scan_forward(
     spawn_fetch(pass, &mut fetching, start, budget_end, carried.request_blocks);
 
     while let Some(joined) = fetching.join_next().await {
-        let Fetched { to, answer, took_millis } = joined.map_err(|_| MoneroError::ScanTask)?;
+        let Fetched { to, answer, took_millis } =
+            joined.map_err(|_| MoneroError::Task { what: "the block scan" })?;
         let (mut blocks, endpoint) =
             answer.inspect_err(|error| carried.note_failure(pass.config, error))?;
         if blocks.is_empty() {
@@ -510,7 +511,7 @@ async fn scan(
         (scanner, scanned)
     })
     .await
-    .map_err(|_| MoneroError::ScanTask)?;
+    .map_err(|_| MoneroError::Task { what: "the block scan" })?;
     carried.scanner = Some(scanner);
     scanned
 }

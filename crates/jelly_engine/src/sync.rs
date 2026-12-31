@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-use std::mem::take;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -27,20 +25,16 @@ const SYNC_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Each write costs an fsync, and a fast chain has a new tip on every pass.
 const TIP_WRITE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// From one pass to the next.
+/// What a loop last stored of its progress.
 #[derive(Debug, Default)]
-struct Carried {
-    /// By address row, whose key never changes. Each costs a SLIP-10 derivation or a vault read.
-    pubkeys: BTreeMap<i64, [u8; 32]>,
+struct Written {
     progress: ChainStatePatch,
-    written: ChainStatePatch,
-    tip_write_due: Option<Deadline>,
+    next_tip_due: Option<Deadline>,
 }
 
 /// Exactly one runs per chain per supervision token, so a pass never overlaps itself.
 #[derive(Debug)]
 pub(crate) struct ChainLoop {
-    pub(crate) wallet_id: i64,
     pub(crate) chain: ChainId,
     pub(crate) adapter: Arc<dyn ChainAdapter>,
     pub(crate) slot: Arc<ChainSlot>,
@@ -52,13 +46,13 @@ pub(crate) struct ChainLoop {
 impl ChainLoop {
     pub(crate) async fn run(mut self, weak: Weak<Inner>) {
         let mut failures: u32 = 0;
-        let mut carried = Carried::default();
+        let mut written = Written::default();
         while let Some(inner) = weak.upgrade() {
             self.network_returned.mark_unchanged();
             let interrupted = self.slot.interrupt.notified();
             let pass = async {
                 let _turn = self.slot.turn.lock().await;
-                let pass = AssertUnwindSafe(self.pass(&inner, &mut carried)).catch_unwind();
+                let pass = AssertUnwindSafe(self.pass(&inner, &mut written)).catch_unwind();
                 tokio::select! {
                     biased;
                     () = interrupted => None,
@@ -119,22 +113,11 @@ impl ChainLoop {
                 () = sleep(wait), if !has_no_address => {}
             }
         }
-        let Some(inner) = weak.upgrade() else {
-            return;
-        };
-        if inner.session.current().is_some_and(|session| !session.cancel.is_cancelled()) {
-            // A loop that replaced this one may have stored its own flag by now.
-            carried.progress.is_history_complete = None;
-            carried.written.is_history_complete = None;
-            self.write_progress(&inner, &mut carried).await;
-        } else if carried.progress != carried.written {
-            inner.chains.last_progress.lock().push((self.chain, carried.progress));
-        }
     }
 
     /// Canceling the supervision token drops the pass at an await. Committed batches stay
     /// atomic, and uncommitted work resumes from the last cursor.
-    async fn pass(&self, inner: &Arc<Inner>, carried: &mut Carried) -> Result<bool, CoreError> {
+    async fn pass(&self, inner: &Arc<Inner>, written: &mut Written) -> Result<bool, CoreError> {
         let chain = self.chain;
         let session = inner.session.current().ok_or(CoreError::Locked)?;
         let rows = inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
@@ -143,8 +126,7 @@ impl ChainLoop {
             return Ok(false);
         }
         inner.chains.status.expect_first_pass(chain);
-        let watched = watch_set(&session, rows, &mut carried.pubkeys).await?;
-        self.adapter.set_watch_set(&watched).await?;
+        self.adapter.set_watch_set(&watch_set(&session, rows).await?).await?;
 
         let losses = inner.events.losses();
         let sink = inner.events.sink(session.wallet_id());
@@ -156,7 +138,7 @@ impl ChainLoop {
         })?;
         inner.events.stored_since(losses).await?;
         inner.chains.status.record_success(chain, progress, inner.clock.now_secs().ok());
-        self.persist_progress(inner, progress, carried).await;
+        self.persist_progress(inner, session.wallet_id(), progress, written).await;
         if let Some(tip) = progress.tip_height {
             let prior_tip = self.slot.announce_tip(tip);
             announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
@@ -175,33 +157,28 @@ impl ChainLoop {
     }
 
     /// Only this writes these columns. A tip can wait, since it only stands in until the first
-    /// pass after an unlock. The loop writes the last one when it ends, unless a lock ended it.
+    /// pass after an unlock.
     async fn persist_progress(
         &self,
         inner: &Inner,
+        wallet_id: i64,
         progress: ChainSyncProgress,
-        carried: &mut Carried,
+        written: &mut Written,
     ) {
-        carried.progress = ChainStatePatch {
-            synced_height: progress.tip_height.or(carried.progress.synced_height),
+        let progress = ChainStatePatch {
+            synced_height: progress.tip_height.or(written.progress.synced_height),
             is_history_complete: Some(progress.is_history_complete),
             ..ChainStatePatch::default()
         };
-        if carried.progress.is_history_complete != carried.written.is_history_complete
-            || carried.tip_write_due.is_none_or(|due| due.is_expired(inner.clock.as_ref()))
-        {
-            self.write_progress(inner, carried).await;
-        }
-    }
-
-    async fn write_progress(&self, inner: &Inner, carried: &mut Carried) {
-        if carried.progress == carried.written {
+        let is_due = progress.is_history_complete != written.progress.is_history_complete
+            || written.next_tip_due.is_none_or(|due| due.is_expired(inner.clock.as_ref()));
+        if !is_due || progress == written.progress {
             return;
         }
-        match inner.store.set_chain_state(self.wallet_id, self.chain, carried.progress).await {
+        match inner.store.set_chain_state(wallet_id, self.chain, progress).await {
             Ok(()) => {
-                carried.written = carried.progress;
-                carried.tip_write_due = Some(inner.clock.deadline_in(TIP_WRITE_INTERVAL));
+                let next_tip_due = Some(inner.clock.deadline_in(TIP_WRITE_INTERVAL));
+                *written = Written { progress, next_tip_due };
             }
             Err(error) => tracing::warn!(
                 target: TARGET,
@@ -212,57 +189,32 @@ impl ChainLoop {
     }
 }
 
-/// One commit for every loop that a lock ended, since each costs an fsync.
-pub(crate) async fn write_last_progress(inner: &Inner, wallet_id: i64) {
-    let last_progress = take(&mut *inner.chains.last_progress.lock());
-    if last_progress.is_empty() {
-        return;
-    }
-    let writing = inner.store.transact(move |writer| {
-        last_progress
-            .into_iter()
-            .try_for_each(|(chain, patch)| writer.set_chain_state(wallet_id, chain, patch))
-    });
-    if let Err(error) = writing.await {
-        tracing::warn!(
-            target: TARGET,
-            %error,
-            "could not record how far a chain is synced"
-        );
-    }
-}
-
 async fn watch_set(
     session: &Arc<Session>,
     rows: Vec<AddressRow>,
-    pubkeys: &mut BTreeMap<i64, [u8; 32]>,
 ) -> Result<Vec<WatchedAddress>, CoreError> {
-    let is_ed25519 =
-        |row: &AddressRow| session.entry(row.chain).spec().key_kind == KeyKind::Ed25519Seed;
-    let unknown: Vec<AddressRow> = rows
-        .iter()
-        .filter(|row| is_ed25519(row) && !pubkeys.contains_key(&row.id))
-        .cloned()
-        .collect();
-    if !unknown.is_empty() {
-        let derived: Vec<(i64, [u8; 32])> = session
-            .derive(move |session| {
-                let pubkey_of = |row: &AddressRow| {
-                    let key = derive::resolve_key(session, row)?;
-                    Ok((row.id, Ed25519Key::try_from(&key)?.public_bytes()))
-                };
-                unknown.iter().map(pubkey_of).collect::<Result<_, CoreError>>()
-            })
-            .await?;
-        pubkeys.extend(derived);
-    }
-    let watched = rows.into_iter().map(|row| WatchedAddress {
-        id: row.id,
-        address: Address::assume_canonical(row.chain, row.address),
-        source: row.source,
-        pubkey: pubkeys.get(&row.id).copied(),
-    });
-    Ok(watched.collect())
+    session
+        .derive(move |session| {
+            rows.into_iter()
+                .map(|row| {
+                    let is_ed25519 =
+                        session.entry(row.chain).spec().key_kind == KeyKind::Ed25519Seed;
+                    let pubkey = if is_ed25519 {
+                        let key = derive::resolve_key(session, &row)?;
+                        Some(Ed25519Key::try_from(&key)?.public_bytes())
+                    } else {
+                        None
+                    };
+                    Ok(WatchedAddress {
+                        id: row.id,
+                        address: Address::assume_canonical(row.chain, row.address),
+                        source: row.source,
+                        pubkey,
+                    })
+                })
+                .collect::<Result<_, CoreError>>()
+        })
+        .await
 }
 
 /// Unchanged history would otherwise leave the interface's counts stale.

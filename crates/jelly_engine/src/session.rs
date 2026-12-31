@@ -18,7 +18,6 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::WalletEngine;
 use crate::error::{blocking, derivation_slot, task_error};
 use crate::seed::SeedKeys;
-use crate::sync::write_last_progress;
 
 const TARGET: &str = "jelly::engine::session";
 
@@ -376,7 +375,6 @@ impl WalletEngine {
             *review = None;
             let wallet_id = session.wallet_id();
             drop(session);
-            write_last_progress(&inner, wallet_id).await;
             tracing::info!(
                 target: TARGET,
                 wallet_id,

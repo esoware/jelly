@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fmt, fs, io};
@@ -43,9 +42,8 @@ pub struct Services {
     network: Arc<Network>,
     proxy_write: AsyncMutex<()>,
     /// Held from a reload's table read to its registry write, so a stale reload can't land
-    /// after a newer one. Keeps the chains of a failed reload, since the next one loads their
-    /// rows too.
-    endpoint_reload: AsyncMutex<Vec<ChainId>>,
+    /// after a newer one.
+    endpoint_reload: AsyncMutex<()>,
     prices: Prices,
     prices_path: PathBuf,
     token_index: TokenIndex,
@@ -115,15 +113,13 @@ impl Services {
                 .map_err(unreadable_database)?;
             let health_records =
                 engine.list_endpoint_health().await.map_err(unreadable_database)?;
-            let (listed, removed): (Vec<_>, Vec<_>) =
-                health_records.into_iter().partition(listed_in(network.registry()));
-            for EndpointHealthRecord { chain, url, health } in listed {
-                network.health().restore(chain, url, health);
-            }
-            if !removed.is_empty() {
+            for EndpointHealthRecord { chain, url, health } in health_records {
                 // The URL of a removed endpoint can hold an API key.
-                let urls = removed.into_iter().map(|record| (record.chain, record.url)).collect();
-                engine.delete_endpoint_health(urls).await.map_err(unreadable_database)?;
+                if matches!(network.registry().find(chain, &url), Ok(Some(_))) {
+                    network.health().restore(chain, url, health);
+                } else {
+                    engine.delete_endpoint_health(chain, url).await.map_err(unreadable_database)?;
+                }
             }
             Ok::<_, StartupError>(network)
         }
@@ -163,7 +159,7 @@ impl Services {
             engine: Mutex::new(Some(engine)),
             network,
             proxy_write: AsyncMutex::new(()),
-            endpoint_reload: AsyncMutex::new(Vec::new()),
+            endpoint_reload: AsyncMutex::new(()),
             prices,
             prices_path,
             token_index,
@@ -245,11 +241,9 @@ impl Services {
 
     pub async fn endpoints_changed(&self, chain: ChainId) -> Result<(), IpcError> {
         let engine = self.engine()?;
-        let mut edited = self.endpoint_reload.lock().await;
-        edited.push(chain);
+        let _reloading = self.endpoint_reload.lock().await;
         load_endpoint_overrides(&engine, self.network.registry()).await?;
-        engine.endpoints_changed(&edited);
-        edited.clear();
+        engine.endpoints_changed(&[chain]);
         Ok(())
     }
 
@@ -282,7 +276,7 @@ impl Services {
         let engine = self.engine()?;
         let shipped = self.network.registry().defaults(chain).map_err(unreadable_registry)?;
         if shipped.endpoints.iter().all(|endpoint| endpoint.url != canonical_url) {
-            engine.delete_endpoint_health(vec![(chain, canonical_url.clone())]).await?;
+            engine.delete_endpoint_health(chain, canonical_url.clone()).await?;
         }
         engine.delete_endpoint(chain, canonical_url).await?;
         self.endpoints_changed(chain).await
@@ -361,7 +355,7 @@ impl Services {
         };
         let mut health_records = self.network.health().touched();
         // A request can outlive its deleted endpoint, whose URL can carry a credential.
-        health_records.retain(listed_in(self.network.registry()));
+        health_records.retain(|record| self.find_listed(record.chain, &record.url).is_ok());
         if let Err(error) = engine.put_endpoint_health(health_records).await {
             tracing::warn!(target: TARGET, %error, "endpoint health wasn't written");
         }
@@ -380,20 +374,6 @@ impl Services {
     }
 }
 
-/// Health is kept under an endpoint's canonical URL, so a listed one matches as it is.
-fn listed_in(registry: &EndpointRegistry) -> impl FnMut(&EndpointHealthRecord) -> bool {
-    let mut lists: HashMap<ChainId, Vec<EndpointStatus>> = HashMap::new();
-    move |record| {
-        lists
-            .entry(record.chain)
-            .or_insert_with(|| {
-                registry.configured(record.chain).map_err(unreadable_registry).unwrap_or_default()
-            })
-            .iter()
-            .any(|status| status.endpoint.url() == record.url)
-    }
-}
-
 /// Deletes a stored row the registry can't parse, since the endpoint list can't show it for
 /// the user to delete.
 async fn load_endpoint_overrides(
@@ -403,7 +383,7 @@ async fn load_endpoint_overrides(
     for (chain, url, validation) in registry.load_overrides(engine.list_endpoints().await?) {
         let transport = jelly_chains::chains().spec(chain).transport_for(&url);
         let deleted = async {
-            engine.delete_endpoint_health(vec![(chain, url.clone())]).await?;
+            engine.delete_endpoint_health(chain, url.clone()).await?;
             engine.delete_endpoint(chain, url).await
         };
         match deleted.await {
