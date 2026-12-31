@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alloy::hex;
@@ -8,15 +7,15 @@ use alloy::primitives::{Address, B256, U256};
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, ScanStream, TokenId, TxCall, TxDetection, TxDirection, TxOutcome, WalletEvent,
-    WatchedAddress,
+    Deadline, ScanStream, SystemClock, TokenId, Transport, TxCall, TxDetection, TxDirection,
+    TxOutcome, WalletEvent, WatchedAddress,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances},
 };
 use jelly_evm::{
     EtherscanHistory, EvmAdapter, EvmConfig, EvmError, HistoryApi, HistoryPage, InternalRow,
     Method, NativeRow, TokenRow, test_util::FakeHistory,
 };
-use jelly_net::test_util::{LoopbackHttp, ServedRequest};
+use jelly_net::test_util::{self, LoopbackHttp, ServedRequest};
 use serde_json::Value;
 use tokio::time::timeout;
 
@@ -1192,10 +1191,9 @@ async fn a_busy_or_unreadable_history_host_is_passed_over_for_the_next() {
 #[tokio::test]
 async fn bug_a_rate_limit_partway_through_a_history_keeps_the_pages_already_read() {
     const ROWS: usize = 4_500;
-    let has_refused = AtomicBool::new(false);
-    let service = LoopbackHttp::start(move |request| {
+    let service = LoopbackHttp::start(|request| {
         let (page, size) = (param_of(request, "page"), param_of(request, "offset"));
-        if page == 4 && !has_refused.swap(true, Ordering::SeqCst) {
+        if page == 4 {
             return ("200 OK", fixture("etherscan.json", "rate_limited"));
         }
         let rows: Vec<Value> = ((page - 1) * size..ROWS.min(page * size))
@@ -1208,7 +1206,14 @@ async fn bug_a_rate_limit_partway_through_a_history_keeps_the_pages_already_read
     })
     .await
     .expect("the loopback service starts");
-    let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]);
+    let url = format!("{}/api", service.url());
+    // On a clock that stands still, the cooldown never ends and the pool waits all it may.
+    let pool = test_util::http_pool(
+        ChainId::Ethereum,
+        Transport::HttpJsonrpc,
+        Arc::new(SystemClock),
+        &[&url],
+    );
     let history = EtherscanHistory::new(pool, "a-key", ETHEREUM);
     let owner: Address = OWNER.parse().unwrap();
 
@@ -1218,7 +1223,7 @@ async fn bug_a_rate_limit_partway_through_a_history_keeps_the_pages_already_read
         .expect("the read finished inside its budget");
     let rows = read.as_ref().map(|page| page.rows().len());
     assert!(
-        matches!(rows, Ok(3_000..)),
+        matches!(rows, Ok(3_000)),
         "three pages of a thousand rows came back before the refusal: {rows:?}"
     );
 }

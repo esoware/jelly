@@ -13,7 +13,6 @@ import type { AddressRecord, AssetId, BalanceRecord, ChainId } from "@/ipc/bindi
 import { ipc } from "@/ipc/client.ts"
 import {
     SCRIPT_LABELS,
-    addressName,
     chainMeta,
     chainName,
     describeKeySource,
@@ -118,7 +117,7 @@ function LabelField({ row, onCommit }: LabelFieldProps) {
                 setDraft(row.label ?? "")
             }}
         >
-            {addressName(row)}
+            {row.label ?? <MiddleTruncate value={row.address} className="font-mono text-caption" />}
         </button>
     )
 }
@@ -211,10 +210,12 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
                         <AddressMenu row={row} isKeyShared={isKeyShared} onOpen={onOpen} />
                     </RowActions>
                 </span>
-                <MiddleTruncate
-                    value={row.address}
-                    className="font-mono text-caption text-fg-muted"
-                />
+                {row.label === null ? null : (
+                    <MiddleTruncate
+                        value={row.address}
+                        className="font-mono text-caption text-fg-muted"
+                    />
+                )}
             </div>
             <div className="shrink-0 text-caption text-fg-muted">
                 {balance === undefined ? null : (

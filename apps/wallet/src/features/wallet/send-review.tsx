@@ -6,7 +6,7 @@ import { preparedOf } from "@/features/wallet/send-state.ts"
 import type { SendController } from "@/features/wallet/send-state.ts"
 import type { PendingTxId, TxPreview, TxWarning, TxWarningKind } from "@/ipc/bindings.gen.ts"
 import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
-import { addressName, chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
+import { chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
 import { partyName } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
 import { useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
@@ -57,8 +57,9 @@ interface SourceNameProps {
 function SourceName({ preview }: SourceNameProps) {
     const addresses = useQuery(addressQueries.list(preview.chain))
     const source = addresses.data?.find((row) => row.address === preview.from.at(0))
-    return preview.from.length === 1 && source !== undefined ? (
-        <span className="wrap-anywhere">{addressName(source)}</span>
+    const label = source?.label ?? null
+    return preview.from.length === 1 && label !== null ? (
+        <span className="wrap-anywhere">{label}</span>
     ) : null
 }
 
