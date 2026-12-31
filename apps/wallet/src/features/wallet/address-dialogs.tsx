@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
+import type { QueryKey } from "@tanstack/react-query"
 import { useState } from "react"
 
 import type { AddressRecord, ChainId, KeySource, ScriptKind } from "@/ipc/bindings.gen.ts"
@@ -14,7 +15,7 @@ import {
 import { describeFailure } from "@/lib/failure.ts"
 import { phraseWords, trimmedOrNull } from "@/lib/format.ts"
 import { holdsFunds } from "@/lib/portfolio.ts"
-import { addressKeys } from "@/query/address.ts"
+import { addressQueries } from "@/query/address.ts"
 import { moneyKeys, moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys, txQueries } from "@/query/tx.ts"
@@ -45,7 +46,9 @@ import type { DetailRow } from "@/widgets/copyable.tsx"
 import { TypedConfirmDialog } from "@/widgets/dialogs.tsx"
 import { useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
-const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root, walletKeys.root]
+function addressChangeKeys(chain: ChainId): readonly QueryKey[] {
+    return [addressQueries.list(chain).queryKey, moneyKeys.root, txKeys.root, walletKeys.root]
+}
 
 type ScriptChoice = ScriptKind | "default"
 
@@ -136,7 +139,7 @@ export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
     const add = useIpcMutation<number>({
         mutationFn: () => ipc.addAddress(chain, script, trimmedOrNull(label)),
         errorTitle: null,
-        invalidates: ADDRESS_CHANGE_KEYS,
+        invalidates: addressChangeKeys(chain),
         successToast: "Address added",
         onDone: () => {
             dialog.onOpenChange(false)
@@ -184,7 +187,7 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
     const add = useIpcMutation<null>({
         mutationFn: () => ipc.addAddressAt(chain, trimmedPath, script, trimmedOrNull(label)),
         errorTitle: null,
-        invalidates: ADDRESS_CHANGE_KEYS,
+        invalidates: addressChangeKeys(chain),
         successToast: "Address added",
         onDone: () => {
             dialog.onOpenChange(false)
@@ -250,7 +253,7 @@ export function GenerateKeyDialog({ chain, ...dialog }: GenerateKeyDialogProps) 
     const generate = useIpcMutation<null>({
         mutationFn: () => ipc.createImportedAddress(chain, script, trimmedOrNull(label)),
         errorTitle: null,
-        invalidates: ADDRESS_CHANGE_KEYS,
+        invalidates: addressChangeKeys(chain),
         successToast: "Key generated",
         onDone: () => {
             dialog.onOpenChange(false)
@@ -316,7 +319,7 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
                 trimmedOrNull(label),
             ),
         errorTitle: null,
-        invalidates: ADDRESS_CHANGE_KEYS,
+        invalidates: addressChangeKeys(chain),
         successToast: "Key imported",
         onDone: () => {
             dialog.onOpenChange(false)
@@ -433,7 +436,7 @@ export function RemoveAddressDialog({ row, ...dialog }: RemoveAddressDialogProps
     const remove = useIpcMutation<null, number>({
         mutationFn: ipc.deleteAddress,
         errorTitle: "Could not remove the address",
-        invalidates: ADDRESS_CHANGE_KEYS,
+        invalidates: addressChangeKeys(row.chain),
         successToast: "Address removed",
         onDone: () => {
             dialog.onOpenChange(false)
@@ -495,16 +498,17 @@ interface DeleteKey {
 }
 
 interface DeleteKeyDialogProps extends DialogStateProps {
+    chain: ChainId
     rows: readonly AddressRecord[]
     addressId: number
 }
 
-export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogProps) {
+export function DeleteKeyDialog({ chain, rows, addressId, ...dialog }: DeleteKeyDialogProps) {
     const balances = useQuery(moneyQueries.balances())
     const deleteKey = useIpcMutation<null, DeleteKey>({
         mutationFn: (variables) =>
             ipc.deleteKey(variables.addressId, variables.password, variables.confirmation),
-        invalidates: ADDRESS_CHANGE_KEYS,
+        invalidates: addressChangeKeys(chain),
         shouldRefreshOnError: true,
         errorTitle: null,
         successToast: "Key deleted",

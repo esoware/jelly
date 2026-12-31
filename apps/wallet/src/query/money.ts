@@ -56,16 +56,19 @@ export function useHasUnreadBalances(only?: ChainId): boolean {
     const enabledChains = useSuspenseQuery(chainQueries.enabled()).data
     const chains = only === undefined ? enabledChains : [only]
     const balances = useQuery(moneyQueries.balances()).data ?? []
-    const loadingChains = useQuery(chainQueries.loading()).data ?? {}
+    const isScanning = useQuery({
+        ...chainQueries.loading(),
+        select: (loadingChains) =>
+            chains.some(
+                (chain) => chainMeta(chain).hasSubaddresses && Object.hasOwn(loadingChains, chain),
+            ),
+    }).data
     const addresses = useQueries({
         queries: chains.map((chain) => addressQueries.list(chain)),
         combine: (lists) => lists.flatMap((list) => list.data ?? []),
     })
-    const isScanning = chains.some(
-        (chain) => chainMeta(chain).hasSubaddresses && Object.hasOwn(loadingChains, chain),
-    )
     const readIds = new Set(balances.map((balance) => balance.addressId))
-    return isScanning || addresses.some((row) => !readIds.has(row.id))
+    return isScanning === true || addresses.some((row) => !readIds.has(row.id))
 }
 
 export function usePriceChartPrefetch(

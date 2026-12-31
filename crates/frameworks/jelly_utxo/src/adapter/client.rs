@@ -247,8 +247,8 @@ impl UtxoClient {
             .call("transactions", async |client| {
                 let missing = fetched.lock().lacking(txids);
                 for batches in missing.chunks(2 * MAX_BATCH) {
-                    let served = client.txs(batches).await?;
-                    fetched.lock().add(served.into_iter().flatten());
+                    let served = batches.iter().copied().zip(client.txs(batches).await?);
+                    fetched.lock().add(served.filter_map(|(txid, tx)| Some((txid, tx.ok()?))));
                 }
                 let is_last = answers.fetch_add(1, Ordering::Relaxed) + 1 == MAX_REFUSALS;
                 if is_last || fetched.lock().lacking(txids).is_empty() {

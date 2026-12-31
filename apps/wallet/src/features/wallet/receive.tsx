@@ -14,7 +14,7 @@ import {
     nativeAsset,
 } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { addressKeys, addressQueries } from "@/query/address.ts"
+import { addressQueries } from "@/query/address.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txPageQuery, txQueries } from "@/query/tx.ts"
 import { Button } from "@/ui/button.tsx"
@@ -66,7 +66,7 @@ function ReceiveBody({ chain, asset }: ReceiveBodyProps) {
     const add = useIpcMutation<number, ScriptKind | null>({
         mutationFn: (script) => ipc.addAddress(chain, script, null),
         errorTitle: "Could not add the address",
-        invalidates: [addressKeys.root],
+        invalidates: [addressQueries.list(chain).queryKey],
         onDone: setChosenId,
     })
 

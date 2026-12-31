@@ -321,14 +321,10 @@ export function PortfolioView() {
     const allocation = allocate(holdings, prices)
     const hasUnread = useHasUnreadBalances()
     const { isPriceFeedEnabled } = useSuspenseQuery(settingQueries.all()).data
-    const saveShownAsset = useSetShownAsset()
+    const { mutate: saveShownAsset } = useSetShownAsset()
     const [activeKey, setActiveKey] = useState<string | null>(null)
     const [board, setBoard] = useState<Board>("allocation")
     const [search, setSearch] = useState("")
-
-    function handleSelect(asset: AssetId): void {
-        saveShownAsset.mutate(asset)
-    }
 
     return (
         <>
@@ -343,7 +339,7 @@ export function PortfolioView() {
                     hasUnread={hasUnread}
                     activeKey={activeKey}
                     onActiveChange={setActiveKey}
-                    onSelect={handleSelect}
+                    onSelect={saveShownAsset}
                 />
             </div>
             <Panel className="min-w-0 flex-1">
@@ -362,7 +358,7 @@ export function PortfolioView() {
                         hasUnread={hasUnread}
                         activeKey={activeKey}
                         onActiveChange={setActiveKey}
-                        onSelect={handleSelect}
+                        onSelect={saveShownAsset}
                         isPriceFeedEnabled={isPriceFeedEnabled}
                     />
                 ) : (

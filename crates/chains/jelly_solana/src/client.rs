@@ -68,6 +68,7 @@ pub(crate) struct StatusReading {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TokenHolding {
     pub(crate) token: SolanaToken,
+    pub(crate) account: Pubkey,
     pub(crate) balance: Option<u64>,
 }
 
@@ -143,35 +144,33 @@ impl SolanaClient {
     ) -> Result<Vec<Holdings>, SolanaError> {
         let min_context_slot = Some(least_slot);
         let query = CommitmentQuery { commitment: READ_COMMITMENT, min_context_slot };
-        let reads: Vec<(&Pubkey, Option<SolanaToken>)> = owners
+        let reads: Vec<(&Pubkey, Option<(SolanaToken, Pubkey)>)> = owners
             .iter()
             .flat_map(|owner| {
-                iter::once(None)
-                    .chain(tokens.iter().copied().map(Some))
-                    .map(move |token| (owner, token))
+                let held = tokens.iter().map(move |token| Some((*token, token.account_of(owner))));
+                iter::once(None).chain(held).map(move |held| (owner, held))
             })
             .collect();
         let mut holdings: Vec<Holdings> = Vec::with_capacity(owners.len());
         for reads in reads.chunks(self.batch_size) {
             let calls: Vec<RpcCall> = reads
                 .iter()
-                .map(|(owner, token)| match token {
+                .map(|(owner, held)| match held {
                     None => RpcCall::new(Method::GetBalance, &(owner.to_string(), query)),
-                    Some(token) => account_call(&token.account_of(owner), min_context_slot),
+                    Some((_, account)) => account_call(account, min_context_slot),
                 })
                 .collect();
             let answered = self.node.batch(&calls).await?;
-            for (at, &(owner, token)) in reads.iter().enumerate() {
-                let Some(token) = token else {
+            for (at, &(owner, held)) in reads.iter().enumerate() {
+                let Some((token, account)) = held else {
                     let lamports: Contextual<u64> = answered.decode_at(at)?;
                     let tokens = Vec::with_capacity(tokens.len());
                     holdings.push(Holdings { lamports: lamports.value, tokens });
                     continue;
                 };
-                let account = account_at(&answered, at)?;
-                let balance = token.balance_of(owner, account.as_ref())?;
+                let balance = token.balance_of(owner, account_at(&answered, at)?.as_ref())?;
                 let owned = holdings.last_mut().expect("an owner's coin is read first");
-                owned.tokens.push(TokenHolding { token, balance });
+                owned.tokens.push(TokenHolding { token, account, balance });
             }
         }
         Ok(holdings)

@@ -42,6 +42,10 @@ impl JsonRpcRequest {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+
+    pub fn into_string(self) -> String {
+        self.text
+    }
 }
 
 impl JsonRpcBatch {
@@ -61,6 +65,10 @@ impl JsonRpcBatch {
 
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+
+    pub fn into_string(self) -> String {
+        self.text
     }
 
     pub(crate) fn ids(&self) -> &[u64] {
@@ -149,9 +157,16 @@ pub fn json_rpc_decode<T: DeserializeOwned>(
     label: &EndpointLabel,
     body: &str,
 ) -> Result<T, NetError> {
-    let envelope: JsonRpcResponse<&RawValue> = serde_json::from_str(body)
+    decode_result(label, json_rpc_result(label, body)?)
+}
+
+pub(crate) fn json_rpc_result<'a>(
+    label: &EndpointLabel,
+    body: &'a str,
+) -> Result<&'a RawValue, NetError> {
+    let envelope = serde_json::from_str(body)
         .map_err(|source| unparsed(label, &source, "the answer is not a json-rpc response"))?;
-    decode_result(label, envelope_result(label, envelope)?)
+    envelope_result(label, envelope)
 }
 
 pub(crate) fn decode_result<T: DeserializeOwned>(

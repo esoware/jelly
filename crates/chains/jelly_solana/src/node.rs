@@ -201,7 +201,7 @@ impl PooledNode {
         let standing = |endpoint: &Endpoint| self.standing(call, endpoint);
         self.pool
             .call_ranked(method.as_str(), error::classify, standing, async |endpoint| {
-                let answer = endpoint.rpc(&request, None).await;
+                let answer = endpoint.rpc_raw(&request, None).await;
                 let result = usable(endpoint.label(), call, answer)?;
                 Ok(Answered::new(endpoint.label().clone(), vec![result]))
             })
@@ -441,7 +441,7 @@ async fn answer_each(
 ) -> Result<Vec<Result<Box<RawValue>, NetError>>, NetError> {
     let mut answers = Vec::with_capacity(items.len());
     for item in items {
-        answers.push(match endpoint.rpc::<Box<RawValue>>(item, None).await {
+        answers.push(match endpoint.rpc_raw(item, None).await {
             Err(error @ NetError::Rpc { .. }) => Err(error),
             answer => Ok(answer?),
         });

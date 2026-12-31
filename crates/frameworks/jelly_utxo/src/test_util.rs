@@ -262,7 +262,8 @@ pub fn signed_by(
     funding: &[&Transaction],
     tx: Transaction,
 ) -> Transaction {
-    let prevouts = PrevoutMap::index(funding.iter().copied());
+    let txids: Vec<Txid> = funding.iter().map(|tx| tx.compute_txid()).collect();
+    let prevouts = PrevoutMap::index(txids.iter().zip(funding.iter().copied()));
     let spent: Vec<Utxo> = tx
         .input
         .iter()

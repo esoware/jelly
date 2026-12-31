@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::mem;
 
 use jelly_core::{Deadline, EventSink, TxId, TxOutcome, TxRecordBuilder, WalletEvent};
@@ -36,8 +36,7 @@ pub(crate) async fn run(
         deadline,
         events,
         gate,
-        heights: HashMap::new(),
-        whole_txids: HashSet::new(),
+        whole_heights: HashMap::new(),
         fresh: HashMap::new(),
         listed: HashMap::new(),
         unsettled: Vec::new(),
@@ -84,10 +83,9 @@ struct AddressWalk<'a> {
     deadline: Deadline,
     events: &'a dyn EventSink,
     gate: &'a mut Gate,
-    /// A TRC-20 row names no block, so a height from the native stream, walked first, saves a
-    /// receipt lookup.
-    heights: HashMap<String, u64>,
-    whole_txids: HashSet<String>,
+    /// The height of each transaction whose TRX record is whole. A TRC-20 row names no block, so
+    /// one from the native stream, walked first, saves a receipt lookup.
+    whole_heights: HashMap<String, Option<u64>>,
     /// The block times of the rows this stream's walk reported placed.
     fresh: HashMap<String, i64>,
     /// The block times of the rows a fork could still drop that this stream listed again.
@@ -225,7 +223,8 @@ impl AddressWalk<'_> {
                 for row in &rows {
                     cursor.advance(row.timestamp_millis(), tip_millis);
                     // A native row lists its internal transfers, so its TRX record is whole.
-                    self.whole_txids.insert(row.txid().to_owned());
+                    let known = self.whole_heights.entry(row.txid().to_owned()).or_default();
+                    *known = row.height().or(*known);
                     self.report(stream, row).await?;
                 }
                 end
@@ -281,9 +280,6 @@ impl AddressWalk<'_> {
         stream: Stream,
         row: &T,
     ) -> Result<(), TronError> {
-        if let Some(height) = row.height() {
-            self.heights.insert(row.txid().to_owned(), height);
-        }
         if self.is_reported(stream, row.txid()) {
             return Ok(());
         }
@@ -298,7 +294,7 @@ impl AddressWalk<'_> {
     /// `rows`, never just this one.
     async fn internal(&mut self, row: &InternalRow, rows: &[InternalRow]) -> Result<(), TronError> {
         let txid = row.txid();
-        if self.whole_txids.contains(txid)
+        if self.whole_heights.contains_key(txid)
             || self.is_reported(Stream::Internal, txid)
             || !row.pays(&self.entry.body)
         {
@@ -306,7 +302,7 @@ impl AddressWalk<'_> {
         }
         self.ensure_time()?;
         let called = self.inputs.client.transaction(txid).await?;
-        self.whole_txids.insert(txid.to_owned());
+        self.whole_heights.insert(txid.to_owned(), None);
         // The native stream lists the address's own calls, with their fees and all they moved.
         if called.sender().is_none_or(|sender| sender == self.entry.body) {
             return Ok(());
@@ -357,7 +353,8 @@ impl AddressWalk<'_> {
     }
 
     async fn height<T: Recorded + Sync>(&self, row: &T) -> Result<RowHeight, TronError> {
-        if let Some(height) = row.height().or_else(|| self.heights.get(row.txid()).copied()) {
+        let known = || self.whole_heights.get(row.txid()).copied().flatten();
+        if let Some(height) = row.height().or_else(known) {
             return Ok(RowHeight { height: Some(height), is_stand_in: false });
         }
         let Some(mined_millis) = row.timestamp_millis() else {

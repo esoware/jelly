@@ -17,7 +17,7 @@ use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::jsonrpc::{
     JsonRpcBatch, JsonRpcError, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch,
-    json_rpc_refusal,
+    json_rpc_refusal, json_rpc_result,
 };
 use crate::proxy::HttpRoute;
 use crate::public_dns::PublicResolver;
@@ -349,6 +349,16 @@ impl HttpEndpoint {
     ) -> Result<T, NetError> {
         let request = HttpRequest::post_json(request.as_str()).with_timeout(timeout);
         json_rpc_decode(self.label(), &self.send("", request).await?.into_rpc_body()?)
+    }
+
+    pub async fn rpc_raw(
+        &self,
+        request: &JsonRpcRequest,
+        timeout: impl Into<Option<Duration>>,
+    ) -> Result<Box<RawValue>, NetError> {
+        let request = HttpRequest::post_json(request.as_str()).with_timeout(timeout);
+        let body = self.send("", request).await?.into_rpc_body()?;
+        Ok(json_rpc_result(self.label(), &body)?.to_owned())
     }
 
     /// A call's own error stays with its element. A rate limit is the endpoint's, so it fails the

@@ -70,17 +70,20 @@ impl<'de> Deserialize<'de> for MempoolInfo {
         // Fulcrum copies only the keys its daemon returned, and Litecoin Core has no
         // incrementalrelayfee.
         #[derive(Deserialize)]
-        struct Wire {
-            mempoolminfee: Option<Box<RawValue>>,
-            minrelaytxfee: Option<Box<RawValue>>,
-            incrementalrelayfee: Option<Box<RawValue>>,
+        struct Wire<'a> {
+            #[serde(borrow)]
+            mempoolminfee: Option<&'a RawValue>,
+            #[serde(borrow)]
+            minrelaytxfee: Option<&'a RawValue>,
+            #[serde(borrow)]
+            incrementalrelayfee: Option<&'a RawValue>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
         Ok(Self {
-            mempool_min_fee: read_relay_fee::<D>(wire.mempoolminfee.as_deref())?,
-            min_relay_tx_fee: read_relay_fee::<D>(wire.minrelaytxfee.as_deref())?,
-            incremental_relay_fee: read_relay_fee::<D>(wire.incrementalrelayfee.as_deref())?,
+            mempool_min_fee: read_relay_fee::<D>(wire.mempoolminfee)?,
+            min_relay_tx_fee: read_relay_fee::<D>(wire.minrelaytxfee)?,
+            incremental_relay_fee: read_relay_fee::<D>(wire.incrementalrelayfee)?,
         })
     }
 }

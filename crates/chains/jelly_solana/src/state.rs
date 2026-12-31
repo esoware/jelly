@@ -132,22 +132,23 @@ impl AddressState {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SendsWire {
+struct SendsWire<P> {
     version: u8,
-    pending: Vec<Tracked>,
+    pending: Vec<P>,
 }
 
 impl BookedPayment for Tracked {
     const SLOT: ReservationSlot = ReservationSlot::SolanaSends;
 
     fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
-        let pending = sent.iter().map(|&(payment, _)| payment.clone()).collect();
+        let pending = sent.iter().map(|&(payment, _)| payment).collect();
         let wire = SendsWire { version: SENDS_VERSION, pending };
         CursorBytes::new(serde_json::to_vec(&wire).expect("sends in flight are plain json"))
     }
 
     fn decode(address_id: i64, payload: &[u8]) -> Result<Vec<(Self, SignedTx)>, String> {
-        let wire: SendsWire = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
+        let wire: SendsWire<Self> =
+            serde_json::from_slice(payload).map_err(|error| error.to_string())?;
         if wire.version != SENDS_VERSION {
             return Err(format!("version {} is not supported", wire.version));
         }

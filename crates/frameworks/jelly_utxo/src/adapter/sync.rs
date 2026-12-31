@@ -174,9 +174,9 @@ impl UtxoAdapter {
         if snapshot.heights.contains_key(&txid) {
             return;
         }
-        let own_scripts: Vec<&Script> =
+        let own_scripts: HashSet<&Script> =
             scripts.iter().map(|entry| entry.script.script_pubkey()).collect();
-        let known = sent.spends().into_iter().zip(sent.prevouts.iter().cloned()).collect();
+        let known = sent.spends().into_iter().zip(&sent.prevouts).collect();
         let prevouts = PrevoutMap { known };
         for entry in scripts {
             let script_pubkey = entry.script.script_pubkey();

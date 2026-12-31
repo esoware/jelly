@@ -8,6 +8,7 @@ use jelly_keypair::{
     wif_version,
 };
 use zcash_protocol::value::MAX_MONEY;
+use zcash_script::script::Code;
 use zeroize::Zeroizing;
 
 use crate::address::{self, pubkey_address};
@@ -70,7 +71,7 @@ impl ChainEntry for ZcashEntry {
     /// the parameters of any payment after the first.
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-            return Ok(PaymentRequest::to(address::validate(value)?.into_value()));
+            return Ok(PaymentRequest::to(address::validate(value)?));
         };
         let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
         uri.check(CHAIN)?;
@@ -86,7 +87,7 @@ impl ChainEntry for ZcashEntry {
             return Err(unsupported);
         }
         let amount = uri.coins("amount", CHAIN)?;
-        Ok(PaymentRequest::to(address::validate(target)?.into_value()).of_coin(amount))
+        Ok(PaymentRequest::to(address::validate(target)?).of_coin(amount))
     }
 
     fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
@@ -99,7 +100,7 @@ impl ChainEntry for ZcashEntry {
     }
 
     fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
-        address::address_of(script_pubkey)
+        address::address_of(&Code(script_pubkey.to_vec()))
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {

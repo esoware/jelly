@@ -1,6 +1,6 @@
 use std::fmt;
 
-use jelly_core::{Address, AddressError};
+use jelly_core::AddressError;
 use jelly_keypair::Secp256k1Key;
 
 use crate::config::CHAIN;
@@ -15,10 +15,10 @@ const MAX_BASE58_CHARS: usize = 35;
 
 pub(crate) const TAIL_BYTES: usize = 20;
 
-pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
+pub(crate) fn validate(value: &str) -> Result<String, AddressError> {
     let trimmed = value.trim();
     decode_base58(trimmed)?;
-    Ok(Address::assume_canonical(CHAIN, trimmed))
+    Ok(trimmed.to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

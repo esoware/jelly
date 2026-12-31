@@ -303,13 +303,13 @@ fn targets<'a>(
     let mut targets = Vec::new();
     for (&entry, holdings) in watched.iter().zip(holdings) {
         targets.push(Target { entry, token: None, account: entry.address.clone(), is_held: true });
-        for &TokenHolding { token, balance } in &holdings.tokens {
+        for &TokenHolding { token, account, balance } in &holdings.tokens {
             let is_held = balance.is_some();
             if is_held
                 || inputs.states.token_account(entry.address_id, token.asset()).is_some()
                 || inputs.states.is_token_unread(entry.address_id, token)
             {
-                let account = token.account_of(&entry.owner).to_string();
+                let account = account.to_string();
                 targets.push(Target { entry, token: Some(token), account, is_held });
             }
         }

@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::mem::take;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, CoreError, TxCall, TxDetection, TxDirection, TxOutcome, confirmations,
+    Amount, AssetId, ChainAdapter, ChainId, CoreError, Resender, TxCall, TxDetection, TxDirection,
+    TxOutcome, UnseenTx, confirmations,
 };
 use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxRow};
 use serde::{Deserialize, Serialize};
@@ -134,6 +135,7 @@ impl WalletEngine {
             let groups = page.groups.into_iter().map(|group| entry_of_group(group, &tips));
             (groups.collect::<Result<Vec<_>, _>>()?, page.next_cursor)
         };
+        let mut unseen_by_chain: BTreeMap<ChainId, Vec<UnseenTx>> = BTreeMap::new();
         for row in &mut rows {
             let chain = row.asset.chain();
             let is_incoming = row.direction == TxDirection::Incoming;
@@ -145,14 +147,16 @@ impl WalletEngine {
             if is_incoming && row.party.is_none() && reference.is_some_and(has_link) {
                 row.reference = None;
             }
-            if !is_incoming
-                && row.height.is_none()
-                && let Ok(adapter) = self.adapter(chain)
-                && let Some(resender) = adapter.resender()
-                && let Some(tx) = resender.unseen().iter().find(|tx| tx.txid.value() == row.txid)
-            {
-                row.is_unseen = true;
-                row.can_resend = tx.can_resend;
+            if !is_incoming && row.height.is_none() {
+                let unseen = unseen_by_chain.entry(chain).or_insert_with(|| {
+                    let adapter = self.adapter(chain).ok();
+                    let resender = adapter.as_deref().and_then(ChainAdapter::resender);
+                    resender.map_or_default(Resender::unseen)
+                });
+                if let Some(tx) = unseen.iter().find(|tx| tx.txid.value() == row.txid) {
+                    row.is_unseen = true;
+                    row.can_resend = tx.can_resend;
+                }
             }
         }
         Ok(TxPage { rows, next_cursor: next_cursor.map(PageCursor::token) })

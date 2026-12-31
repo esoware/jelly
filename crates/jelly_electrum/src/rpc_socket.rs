@@ -96,7 +96,7 @@ impl RpcSocket {
     ) -> Result<T, ElectrumError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = JsonRpcRequest::new(id, method.as_str(), params)?;
-        let raws = self.dispatch(method, id, 1, encode_line(request.as_str())).await?;
+        let raws = self.dispatch(method, id, 1, encode_line(request.into_string())).await?;
         let raw = raws.into_iter().next().expect("a group of one id answers with one result")?;
         decode(self.label(), method, &raw)
     }
@@ -155,7 +155,7 @@ impl RpcSocket {
             .zip(items)
             .map(|(id, item)| JsonRpcRequest::new(id, method.as_str(), &(item,)))
             .collect::<Result<Vec<_>, _>>()?;
-        let line = encode_line(JsonRpcBatch::new(&requests).as_str());
+        let line = encode_line(JsonRpcBatch::new(&requests).into_string());
         let slots = self.slots_per_batch.load(Ordering::Relaxed);
         let _held = self.batch_slots.acquire_many(slots).await.expect("nothing closes the slots");
         self.dispatch(method, first_id, items.len(), line).await

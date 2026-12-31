@@ -148,7 +148,7 @@ export function ChainView() {
     const settings = useSuspenseQuery(settingQueries.all())
     const [action, setAction] = useState<Action>(null)
     const [range, setRange] = useState<ChartRange>("1d")
-    const saveShownAsset = useSetShownAsset()
+    const { mutate: saveShownAsset } = useSetShownAsset()
     const assets = useVisibleAssets(chain)
     const prefetchCharts = usePriceChartPrefetch(chain, assets)
 
@@ -185,9 +185,7 @@ export function ChainView() {
                     holdings={holdings}
                     asset={asset}
                     assets={assets}
-                    onAssetChange={(next) => {
-                        saveShownAsset.mutate(next)
-                    }}
+                    onAssetChange={saveShownAsset}
                     onAssetMenuOpenChange={handleAssetMenuOpenChange}
                     onSend={() => {
                         setAction("send")

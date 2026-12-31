@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use bitcoin::{OutPoint, Script, Transaction, TxIn, TxOut, Txid};
@@ -51,14 +51,14 @@ impl fmt::Display for RefusedUnspent {
 pub(crate) struct Funding<'a> {
     pub(crate) params: &'a UtxoParams,
     pub(crate) txs: &'a BTreeMap<Txid, Transaction>,
-    pub(crate) prevouts: &'a PrevoutMap,
-    pub(crate) own_scripts: Vec<&'a Script>,
+    pub(crate) prevouts: &'a PrevoutMap<'a>,
+    pub(crate) own_scripts: HashSet<&'a Script>,
 }
 
 impl Funding<'_> {
     fn owns(&self, txout: &TxOut) -> bool {
         let locking = self.params.locking(txout.script_pubkey.as_script());
-        self.own_scripts.contains(&locking.script)
+        self.own_scripts.contains(locking.script)
     }
 
     fn is_own(&self, tx: &Transaction) -> bool {
@@ -82,9 +82,9 @@ impl Funding<'_> {
             if known.len() < tx.input.len() {
                 return None;
             }
-            let prevouts: Vec<TxOut> = known.iter().map(|&(_, txout)| txout.clone()).collect();
+            let prevouts: Vec<&TxOut> = known.iter().map(|&(_, txout)| txout).collect();
             let signed = signatures(tx, &prevouts);
-            let mut inputs = signed.iter().zip(&prevouts);
+            let mut inputs = signed.iter().zip(prevouts);
             if inputs.any(|(signed, txout)| signed.is_none() && needs_signature(txout)) {
                 return None;
             }
@@ -185,14 +185,14 @@ mod tests {
 
     fn funding<'a>(
         txs: &'a BTreeMap<Txid, Transaction>,
-        prevouts: &'a PrevoutMap,
+        prevouts: &'a PrevoutMap<'a>,
         ours: &'a TestKey,
     ) -> Funding<'a> {
         Funding {
             params: &BITCOIN,
             txs,
             prevouts,
-            own_scripts: vec![ours.script().script_pubkey()],
+            own_scripts: HashSet::from([ours.script().script_pubkey()]),
         }
     }
 
@@ -209,7 +209,7 @@ mod tests {
             value: bitcoin::Amount::from_sat(RECEIVED_SAT),
             height: Some(MINED_AT),
         };
-        let prevouts = PrevoutMap::index(txs.values());
+        let prevouts = PrevoutMap::index(&txs);
         let funding = funding(&txs, &prevouts, &received.ours);
         let (kept, refused) =
             verified_unspents(from_ref(&honest), received.ours.script(), &[], &funding);
@@ -262,7 +262,7 @@ mod tests {
             params: &BITCOIN,
             txs: &txs,
             prevouts: &prevouts,
-            own_scripts: vec![ours.script_pubkey()],
+            own_scripts: HashSet::from([ours.script_pubkey()]),
         };
         let (kept, refused) = verified_unspents(from_ref(&listed), &ours, &[], &funding);
         assert!(kept.is_empty());
@@ -281,7 +281,7 @@ mod tests {
             value: bitcoin::Amount::from_sat(RECEIVED_SAT),
             height: Some(MINED_AT),
         };
-        let prevouts = PrevoutMap::index(txs.values());
+        let prevouts = PrevoutMap::index(&txs);
         let (kept, refused) = verified_unspents(
             &[entry, entry],
             received.ours.script(),
@@ -327,7 +327,7 @@ mod tests {
             listed(hogex.compute_txid(), 1),
             listed(payment, 0),
         ];
-        let prevouts = PrevoutMap::index(txs.values());
+        let prevouts = PrevoutMap::index(&txs);
         for (params, pegged_out) in [(&*LITECOIN, Origin::Pegout), (&*BITCOIN, Origin::Ordinary)] {
             let funding = Funding { params, ..funding(&txs, &prevouts, &received.ours) };
             let (kept, refused) =
@@ -368,7 +368,7 @@ mod tests {
         };
         let txs = BTreeMap::from([(txid, tx)]);
         let prevouts = PrevoutMap::default();
-        let own_scripts = vec![script.script_pubkey()];
+        let own_scripts = HashSet::from([script.script_pubkey()]);
 
         let on_bitcoin_cash = Funding {
             params: &BITCOIN_CASH,
@@ -443,7 +443,7 @@ mod tests {
             params: &BITCOIN_CASH,
             txs: &txs,
             prevouts: &prevouts,
-            own_scripts: vec![script.script_pubkey()],
+            own_scripts: HashSet::from([script.script_pubkey()]),
         };
 
         let (kept, refused) = verified_unspents(&listed, &script, &[], &on_bitcoin_cash);
@@ -482,7 +482,7 @@ mod tests {
             .into_iter()
             .map(|tx| (tx.compute_txid(), tx.clone()))
             .collect();
-        let prevouts = PrevoutMap::index(txs.values());
+        let prevouts = PrevoutMap::index(&txs);
         let listed = |txid, vout, value| Unspent {
             outpoint: OutPoint { txid, vout },
             value: bitcoin::Amount::from_sat(value),
@@ -504,7 +504,8 @@ mod tests {
         assert_eq!(origin_of(change.compute_txid()), Some(Origin::Own));
         assert_eq!(kept.iter().filter(|coin| coin.is_trusted()).count(), 1);
 
-        let unread = PrevoutMap::index([&change]);
+        let own = change.clone();
+        let unread = PrevoutMap::index([(&own.compute_txid(), &own)]);
         let from_nothing = Transaction { input: Vec::new(), ..made_up.clone() };
         for (tx, prevouts) in [(change, &unread), (made_up, &prevouts), (from_nothing, &prevouts)] {
             let txid = tx.compute_txid();

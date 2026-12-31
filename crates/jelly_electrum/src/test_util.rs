@@ -400,7 +400,7 @@ async fn serve(state: Weak<State>, stream: DuplexStream) {
         replies.extend(fake.take_notifications());
         drop(fake);
         for text in replies {
-            if stream.write_all(&encode_line(&text)).await.is_err() || stream.flush().await.is_err()
+            if stream.write_all(&encode_line(text)).await.is_err() || stream.flush().await.is_err()
             {
                 return;
             }

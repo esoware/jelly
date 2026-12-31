@@ -15,6 +15,13 @@ pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
     Ok(Address::assume_canonical(CHAIN, canonical))
 }
 
+pub(crate) fn tagged(address: &str, tag: u32) -> Option<String> {
+    let XrpDestination { account, tag: None } = XrpDestination::parse(address).ok()? else {
+        return None;
+    };
+    Some(x_address(&account, tag))
+}
+
 pub(crate) fn request(value: &str) -> Result<PaymentRequest, AddressError> {
     let XrpDestination { account, tag } = XrpDestination::parse(value)?;
     let query = value.split_once('?').map_or("", |(_, query)| query);

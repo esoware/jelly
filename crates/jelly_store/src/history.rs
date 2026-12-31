@@ -476,7 +476,7 @@ impl PageCursor {
     }
 
     pub fn token(self) -> String {
-        hex::encode([self.sort_time.to_be_bytes(), self.id.to_be_bytes()].concat())
+        format!("{:016x}{:016x}", self.sort_time, self.id)
     }
 }
 

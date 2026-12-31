@@ -44,7 +44,7 @@ impl AdapterBuilder for AdapterFactory {
             );
             return every_chain_failed(request);
         };
-        let network = match attached.with_proxy(request.proxy.clone()) {
+        let network = match attached.with_proxy(request.proxy.clone()).await {
             Ok(network) => network,
             Err(error) => {
                 tracing::error!(

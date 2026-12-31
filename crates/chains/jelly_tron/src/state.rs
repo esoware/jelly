@@ -113,6 +113,9 @@ impl StreamCursors {
     /// A removed token took the fees of its transfers off the TRX rows, and only the native stream
     /// lists those.
     fn cover(&mut self, custom_tokens: &[String]) -> bool {
+        if self.custom_tokens == custom_tokens {
+            return false;
+        }
         let is_added = custom_tokens.iter().any(|token| !self.custom_tokens.contains(token));
         let is_removed = self.custom_tokens.iter().any(|token| !custom_tokens.contains(token));
         if is_added {

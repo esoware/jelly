@@ -90,6 +90,7 @@ export function SourceFields({
     totalFor,
 }: SourceFieldsProps) {
     const first = sources.at(0) ?? null
+    const sourceIds = sources.map((row) => String(row.id))
     let sourceLabel = <span className="truncate font-mono text-caption">Choose an address</span>
     if (sources.length > 1) {
         sourceLabel = (
@@ -117,7 +118,7 @@ export function SourceFields({
             >
                 {chainMeta(chain).canPoolSources ? (
                     <MultiSelect
-                        values={sources.map((row) => String(row.id))}
+                        values={sourceIds}
                         onValuesChange={(next) => {
                             onSourcesChange(
                                 next.includes(ALL_ADDRESSES)

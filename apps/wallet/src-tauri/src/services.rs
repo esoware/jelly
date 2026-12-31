@@ -203,7 +203,7 @@ impl Services {
     /// The price feed follows the route even while locked.
     pub async fn set_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), IpcError> {
         let _writing = self.proxy_write.lock().await;
-        let prepared = self.network.prepare_proxy(proxy.clone()).map_err(|error| {
+        let prepared = self.network.prepare_proxy(proxy.clone()).await.map_err(|error| {
             tracing::warn!(target: TARGET, %error, "the outbound route was refused");
             IpcError::invalid_input("That proxy address cannot be used.")
         })?;

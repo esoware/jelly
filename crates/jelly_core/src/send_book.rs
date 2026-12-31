@@ -154,7 +154,8 @@ impl<P: BookedPayment> SendBook<P> {
     }
 
     pub fn find(&self, txid: &TxId) -> Option<HeldSend<P>> {
-        self.held(|entry| entry.is(txid)).pop()
+        let entries = self.entries.lock();
+        entries.iter().rfind(|entry| entry.is(txid)).map(|entry| entry.held.clone())
     }
 
     pub fn has(&self, txid: &TxId) -> bool {

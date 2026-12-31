@@ -1,6 +1,6 @@
 use bitcoin::CompressedPublicKey;
 use bitcoin::hashes::Hash as _;
-use jelly_core::{Address, AddressError, KeyError};
+use jelly_core::{AddressError, KeyError};
 use zcash_address::unified::{self, Container as _, Receiver};
 use zcash_address::{ConversionError, ParseError, ToAddress as _, TryFromAddress, ZcashAddress};
 use zcash_protocol::{consensus::NetworkType, value::Zatoshis};
@@ -19,16 +19,16 @@ use crate::config::CHAIN;
 const MAX_ADDRESS_LENGTH: usize = 1_024;
 
 /// Keeps the kind of address the user entered, which the review has to show.
-pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
-    Ok(Address::assume_canonical(CHAIN, parse(value)?.1.encode()))
+pub(crate) fn validate(value: &str) -> Result<String, AddressError> {
+    Ok(parse(value)?.1.encode())
 }
 
 pub(crate) fn script_pubkey(value: &str) -> Option<Vec<u8>> {
     Some(parse(value).ok()?.0.script().to_bytes())
 }
 
-pub(crate) fn address_of(script_pubkey: &[u8]) -> Option<String> {
-    let script = script::PubKey::parse(&Code(script_pubkey.to_vec())).ok()?;
+pub(crate) fn address_of(script_pubkey: &Code) -> Option<String> {
+    let script = script::PubKey::parse(script_pubkey).ok()?;
     TransparentAddress::from_script_pubkey(&script).map(encode)
 }
 

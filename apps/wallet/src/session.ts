@@ -5,15 +5,14 @@ import type { RegisteredRouter } from "@tanstack/react-router"
 import { events } from "@/ipc/bindings.gen.ts"
 import type { ChainId, DetectedTx, LockState, StartupStatus } from "@/ipc/bindings.gen.ts"
 import { ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
-import { allChains, installCustomTokens } from "@/lib/chain.ts"
+import { installCustomTokens } from "@/lib/chain.ts"
 import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { isHiddenAsset } from "@/lib/token.ts"
-import { describeIncomingTx } from "@/lib/tx.ts"
+import { describeIncomingTx, txKey } from "@/lib/tx.ts"
 import { addressKeys, addressQueries } from "@/query/address.ts"
 import { appQueries } from "@/query/app.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactQueries } from "@/query/contact.ts"
-import { endpointQueries } from "@/query/endpoint.ts"
 import { loadPrices, moneyKeys, moneyQueries } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { tokenQueries } from "@/query/token.ts"
@@ -39,7 +38,6 @@ async function prefetchSession(client: QueryClient): Promise<void> {
         client.query(moneyQueries.totals()),
         client.query(chainQueries.loading()),
         client.query(chainQueries.stale()),
-        ...allChains().map((chain) => client.query(endpointQueries.list(chain))),
     ])
 
     let chains: readonly ChainId[] = []
@@ -66,36 +64,44 @@ const KEPT_ON_LOCK_HASHES = new Set([
 
 const NEWS_CONFIRMATIONS = 1000
 
+const MAX_INCOMING_TOASTS = 3
+
 function isNews({ timestampUnixSecs, confirmations }: DetectedTx): boolean {
     return timestampUnixSecs === null
         ? confirmations < NEWS_CONFIRMATIONS
         : unixSecondsOf(Date.now()) - timestampUnixSecs < SECONDS_PER_DAY
 }
 
-async function announceIncoming(client: QueryClient, detected: DetectedTx): Promise<void> {
+async function announceIncoming(
+    client: QueryClient,
+    chain: ChainId,
+    detected: readonly DetectedTx[],
+): Promise<void> {
     const lock = client.getQueryData(walletQueries.lockState().queryKey)
     if (lock?.kind !== "unlocked") {
         return
     }
-    const query = txPageQuery({
-        chain: detected.txid.chain,
-        asset: detected.asset,
-        txid: detected.txid.value,
-    })
     try {
         const tokens = await client.query(tokenQueries.all())
-        if (isHiddenAsset(detected.asset, tokens)) {
+        const news = detected.filter((tx) => isNews(tx) && !isHiddenAsset(tx.asset, tokens))
+        const [txid, ...otherTxids] = new Set(news.map((tx) => tx.txid.value))
+        if (txid === undefined) {
             return
         }
+        const query = txPageQuery({ chain, txid: otherTxids.length === 0 ? txid : null })
         const page = await client.query({
             ...txQueries.page(query),
             staleTime: 0,
             gcTime: 0,
             retry: false,
         })
-        const entry = page.rows.at(0)
-        const description = entry === undefined ? null : describeIncomingTx(entry, currentPrices())
-        if (description !== null) {
+        const newsKeys = new Set(news.map((tx) => txKey({ txid: tx.txid.value, asset: tx.asset })))
+        const prices = currentPrices()
+        const descriptions = page.rows
+            .filter((row) => newsKeys.has(txKey(row)))
+            .flatMap((row) => describeIncomingTx(row, prices) ?? [])
+            .slice(0, MAX_INCOMING_TOASTS)
+        for (const description of descriptions.toReversed()) {
             notify.success("Incoming transaction", description)
         }
     } catch {}
@@ -216,13 +222,9 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
     subscribe(events.txsDetected, (txs) => {
         scheduleInvalidation(txKeys.root)
         scheduleInvalidation(moneyKeys.root)
-        for (const chain of new Set(txs.map((tx) => tx.txid.chain))) {
+        for (const [chain, detected] of Map.groupBy(txs, (tx) => tx.txid.chain)) {
             scheduleInvalidation(addressQueries.list(chain).queryKey)
-        }
-        for (const tx of txs) {
-            if (isNews(tx)) {
-                void announceIncoming(client, tx)
-            }
+            void announceIncoming(client, chain, detected)
         }
     })
 

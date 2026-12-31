@@ -545,6 +545,7 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
     const current = useQuery({
         ...txQueries.page(txPageQuery({ chain, asset, addressId, txid: opened.txid })),
         staleTime: 0,
+        gcTime: 0,
     })
     const row = current.data?.rows.at(0) ?? opened
     const [replacement, setReplacement] = useState<PendingChange | null>(null)

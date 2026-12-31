@@ -9,10 +9,8 @@ use jelly_net::{
     Standing,
 };
 use parking_lot::Mutex;
-use serde::{
-    Deserialize,
-    de::{DeserializeOwned, IgnoredAny},
-};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use zeroize::Zeroizing;
 
 use crate::abi;
@@ -173,7 +171,7 @@ impl Answered {
         self.body.trim() == "{}"
     }
 
-    pub(crate) fn decode<T: DeserializeOwned>(&self) -> Result<T, TronError> {
+    pub(crate) fn decode<'a, T: Deserialize<'a>>(&'a self) -> Result<T, TronError> {
         if let Some(detail) = &self.fault {
             return Err(TronError::Fault {
                 endpoint: self.endpoint.clone(),
@@ -592,7 +590,7 @@ mod tests {
                 (r#"{"data":[7]}"#, true),
             ] {
                 let answer = answered(stream.route(), body);
-                let is_read = answer.is_readable(&request) && answer.decode::<Page>().is_ok();
+                let is_read = answer.is_readable(&request) && answer.decode::<Page<'_>>().is_ok();
                 assert_eq!(is_read, is_page, "{stream:?}: {body}");
             }
         }

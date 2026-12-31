@@ -246,17 +246,16 @@ fn shared_among(
     watched: &[WatchedScript<'_>],
     histories: &[Vec<HistoryEntry>],
 ) -> Vec<BTreeSet<(Txid, i64)>> {
-    let mut holders: BTreeMap<Txid, Vec<usize>> = BTreeMap::new();
+    let mut holders: Vec<(Txid, usize)> = Vec::new();
     for (index, history) in histories.iter().enumerate() {
-        for item in history {
-            holders.entry(item.txid).or_default().push(index);
-        }
+        holders.extend(history.iter().map(|item| (item.txid, index)));
     }
+    holders.sort_unstable();
     let mut shared = vec![BTreeSet::new(); histories.len()];
-    for (txid, indexes) in holders {
-        for &index in &indexes {
-            let others = indexes.iter().filter(|other| **other != index);
-            shared[index].extend(others.map(|&other| (txid, watched[other].address_id)));
+    for together in holders.chunk_by(|(one, _), (next, _)| one == next) {
+        for &(txid, index) in together {
+            let others = together.iter().filter(|(_, other)| *other != index);
+            shared[index].extend(others.map(|&(_, other)| (txid, watched[other].address_id)));
         }
     }
     shared
@@ -279,8 +278,8 @@ pub(crate) struct Fetched {
 }
 
 impl Fetched {
-    pub(crate) fn add(&mut self, served: impl IntoIterator<Item = Transaction>) {
-        self.txs.extend(served.into_iter().map(|tx| (tx.compute_txid(), tx)));
+    pub(crate) fn add(&mut self, served: impl IntoIterator<Item = (Txid, Transaction)>) {
+        self.txs.extend(served);
     }
 
     pub(crate) fn lacking<'a>(&self, txids: impl IntoIterator<Item = &'a Txid>) -> Vec<Txid> {
@@ -309,7 +308,7 @@ pub(crate) fn reconcile(
     events: &dyn EventSink,
 ) -> PassOutcome {
     let mut addresses = Vec::with_capacity(watched.len());
-    let prevouts = PrevoutMap::index(fetched.txs.values());
+    let prevouts = PrevoutMap::index(&fetched.txs);
     let Snapshot { tip, ref heights, .. } = *snapshot;
     let funding = Funding {
         params,
@@ -660,9 +659,11 @@ mod tests {
         let watched = watched.as_slice();
         let round = snapshot.next_round(watched, usize::MAX);
         let mut fetched = Fetched::default();
-        fetched.add(client.txs(&fetched.missing(&round)).await?.into_iter().flatten());
+        let keyed = |tx: Transaction| (tx.compute_txid(), tx);
+        let served = client.txs(&fetched.missing(&round)).await?;
+        fetched.add(served.into_iter().flatten().map(keyed));
         let parents = snapshot.missing_parents(&round, &fetched);
-        fetched.add(client.txs(&parents).await?.into_iter().flatten());
+        fetched.add(client.txs(&parents).await?.into_iter().flatten().map(keyed));
         assert!(snapshot.unread(&round, &fetched).is_empty());
         let heights: Vec<u32> = round.heights.iter().copied().collect();
         let headers = client.block_headers(&heights).await?;
@@ -759,7 +760,7 @@ mod tests {
             params: &BITCOIN,
             txs: &BTreeMap::from([(replacement.compute_txid(), replacement)]),
             prevouts: &PrevoutMap::default(),
-            own_scripts: Vec::new(),
+            own_scripts: HashSet::new(),
         };
         assert_eq!(
             settled_pending(&watched, &heights, None, &read, &funding),
@@ -892,7 +893,8 @@ mod tests {
         let wanted = BTreeSet::from([chain.payment.compute_txid(), newer.compute_txid()]);
         assert_eq!(round.txids, wanted, "the coin's transaction and the newest of the rest");
         let mut fetched = Fetched::default();
-        fetched.add([&chain.payment, &newer, &chain.funding, &older].map(Clone::clone));
+        let served = [&chain.payment, &newer, &chain.funding, &older];
+        fetched.add(served.map(|tx| (tx.compute_txid(), tx.clone())));
         let first = reconcile(&BITCOIN, &watched, &snapshot, &round, &fetched, &events);
         fetched.keep_later(&round);
         assert_eq!(fetched.txs.len(), 1, "only what a later round decodes is kept");

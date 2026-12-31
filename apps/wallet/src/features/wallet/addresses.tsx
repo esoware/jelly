@@ -24,7 +24,7 @@ import {
 } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { NONE, trimmedOrNull } from "@/lib/format.ts"
-import { addressBalance } from "@/lib/portfolio.ts"
+import { addressBalance, groupBalances } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -529,6 +529,7 @@ function AddressDialogs({ chain, rows, dialog }: AddressDialogsProps) {
             return (
                 <DeleteKeyDialog
                     {...dialog.props}
+                    chain={chain}
                     rows={rows}
                     addressId={dialog.payload.addressId}
                 />
@@ -570,7 +571,7 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
     const dialog = useDialogPayload<AddressDialog>()
     const { show: showDialog } = dialog
     const rows = addresses.data ?? []
-    const balanceRows = balances.data ?? []
+    const addressBalances = groupBalances(balances.data ?? [])
 
     function handleRename(row: AddressRecord, draft: string): void {
         const label = trimmedOrNull(draft)
@@ -606,7 +607,7 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
                         <AddressRow
                             key={row.id}
                             row={row}
-                            balance={addressBalance(balanceRows, row.id, asset)}
+                            balance={addressBalance(addressBalances, row.id, asset)}
                             isKeyShared={keyHolders(rows, row).length > 1}
                             onRename={handleRename}
                             onOpen={showDialog}

@@ -153,10 +153,15 @@ function paint(): void {
     if (app === null) {
         return
     }
-    const stack = [...surfaces]
-        .map((surface) => ({ surface, zIndexes: zIndexesOf(surface) }))
-        .toSorted(compareStacking)
-        .map(({ surface }) => surface)
+    const shown: Stacked[] = []
+    for (const surface of surfaces) {
+        if (Number(getComputedStyle(surface).opacity) === 0) {
+            release(surface)
+        } else {
+            shown.push({ surface, zIndexes: zIndexesOf(surface) })
+        }
+    }
+    const stack = shown.toSorted(compareStacking).map(({ surface }) => surface)
     for (const [i, layer] of [app, ...stack].entries()) {
         cutThrough(layer, stack.slice(i))
     }

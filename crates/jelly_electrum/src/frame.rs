@@ -21,9 +21,8 @@ pub(crate) fn parse_frame(line: &[u8]) -> Result<Frame, serde_json::Error> {
     serde_json::from_slice(line).map(Frame::Single)
 }
 
-pub(crate) fn encode_line(body: &str) -> Vec<u8> {
-    let mut line = Vec::with_capacity(body.len() + 1);
-    line.extend_from_slice(body.as_bytes());
+pub(crate) fn encode_line(body: String) -> Vec<u8> {
+    let mut line = body.into_bytes();
     line.push(TERMINATOR);
     line
 }

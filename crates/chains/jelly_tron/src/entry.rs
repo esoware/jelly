@@ -1,6 +1,6 @@
 use jelly_core::{
-    Address, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
-    KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport, payment_uri,
+    AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind, KeyMaterial,
+    PaymentRequest, ScriptKind, SecretText, Transport, payment_uri,
 };
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
@@ -58,19 +58,19 @@ impl ChainEntry for TronEntry {
 
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-            return Ok(PaymentRequest::to(address::validate(value)?.into_value()));
+            return Ok(PaymentRequest::to(address::validate(value)?));
         };
         uri.check(CHAIN)?;
         // Another name can stand for a token, which an ignored one would turn into TRX.
         if uri.params().any(|(name, _)| !name.eq_ignore_ascii_case("amount")) {
             return Err(AddressError::UnsupportedRequest { chain: CHAIN });
         }
-        let address = address::validate(uri.target)?.into_value();
+        let address = address::validate(uri.target)?;
         Ok(PaymentRequest::to(address).of_coin(uri.coins("amount", CHAIN)?))
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {
-        address::validate(value).map(Address::into_value)
+        address::validate(value)
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {

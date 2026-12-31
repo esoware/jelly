@@ -336,11 +336,8 @@ impl ChainAdapter for EvmAdapter {
             Err(refused) => {
                 let is_absent = matches!(&refused, EvmError::Net(error) if error.is_unsent())
                     || matches!(&refused, EvmError::Rejected(rejection) if rejection.retry.proves_absent());
-                let released = {
-                    let mut ledger = self.ledger.lock();
-                    let entry = ledger.entry(txid).cloned();
-                    entry.filter(|_| is_absent && ledger.release_only_attempt(txid))
-                };
+                let released =
+                    if is_absent { self.ledger.lock().release_only_attempt(txid) } else { None };
                 let Some(released) = released else {
                     return Err(ChainError::unresolved(refused));
                 };

@@ -142,7 +142,7 @@ pub(crate) fn summarize(
                 is_spender = true;
                 ours_in_zat = add(ours_in_zat, value_zat)?;
             } else if sender.is_none() {
-                sender = address_of(&output.script_pubkey().0.0);
+                sender = address_of(&output.script_pubkey().0);
             }
             match owner {
                 Some(owner) => {
@@ -165,10 +165,10 @@ pub(crate) fn summarize(
             ours_out_zat = add(ours_out_zat, value_zat)?;
         } else {
             if recipient.is_none() {
-                recipient = address_of(&output.script_pubkey().0.0);
+                recipient = address_of(&output.script_pubkey().0);
             }
             if stranger.is_none() && owner.is_none() {
-                stranger = address_of(&output.script_pubkey().0.0);
+                stranger = address_of(&output.script_pubkey().0);
             }
         }
     }

@@ -332,7 +332,7 @@ impl WsConnection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = JsonRpcRequest::new(id, method, params)?;
         let wait = self.inner.register(id)?;
-        if self.outgoing.send(Message::text(request.as_str())).await.is_err() {
+        if self.outgoing.send(Message::text(request.into_string())).await.is_err() {
             self.inner.abandon(id);
             return Err(closed(&self.inner.label));
         }

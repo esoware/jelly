@@ -22,8 +22,9 @@ use crate::token::TokenTable;
 const TARGET: &str = "jelly::tron::history";
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct Page {
-    pub(crate) data: Vec<Box<RawValue>>,
+pub(crate) struct Page<'a> {
+    #[serde(borrow)]
+    pub(crate) data: Vec<&'a RawValue>,
     #[serde(default)]
     meta: PageMeta,
 }
@@ -33,14 +34,14 @@ struct PageMeta {
     fingerprint: Option<String>,
 }
 
-impl Page {
+impl Page<'_> {
     pub(crate) fn fingerprint(&self) -> Option<&str> {
         self.meta.fingerprint.as_deref()
     }
 
     /// Passes over a row that doesn't decode, since it would hide every newer payment for good.
     pub(crate) fn rows<T: DeserializeOwned>(self) -> Vec<T> {
-        let read = |row: Box<RawValue>| {
+        let read = |row: &RawValue| {
             let row = serde_json::from_str(row.get()).ok();
             if row.is_none() {
                 tracing::warn!(target: TARGET, "skipped an unreadable history row");
@@ -511,8 +512,7 @@ struct TokenTransfer {
 /// so each token's net into one record.
 #[derive(Debug)]
 pub(crate) struct TokenTx {
-    txid: String,
-    timestamp_millis: Option<i64>,
+    /// Never empty.
     rows: Vec<TokenRow>,
 }
 
@@ -520,14 +520,10 @@ impl TokenTx {
     pub(crate) fn group(rows: Vec<TokenRow>) -> Vec<Self> {
         let mut txs: Vec<Self> = Vec::new();
         for row in rows {
-            if let Some(tx) = txs.iter_mut().find(|tx| tx.txid == row.transaction_id) {
+            if let Some(tx) = txs.iter_mut().find(|tx| tx.txid() == row.transaction_id) {
                 tx.rows.push(row);
             } else {
-                txs.push(Self {
-                    txid: row.transaction_id.clone(),
-                    timestamp_millis: row.block_timestamp,
-                    rows: vec![row],
-                });
+                txs.push(Self { rows: vec![row] });
             }
         }
         txs
@@ -536,11 +532,11 @@ impl TokenTx {
 
 impl Row for TokenTx {
     fn txid(&self) -> &str {
-        &self.txid
+        self.rows[0].txid()
     }
 
     fn timestamp_millis(&self) -> Option<i64> {
-        self.timestamp_millis
+        self.rows[0].timestamp_millis()
     }
 }
 
@@ -565,7 +561,7 @@ impl Recorded for TokenTx {
                 moved.add(watched, from, to, amount)?;
             }
             let asset = AssetId::Token(transfers.first()?.token);
-            moved.record(asset, address_id, &self.txid, watched)
+            moved.record(asset, address_id, self.txid(), watched)
         };
         transfers.chunk_by(|one, next| one.token == next.token).filter_map(net).collect()
     }
@@ -946,16 +942,16 @@ mod tests {
 
     #[test]
     fn an_empty_page_still_carries_its_fingerprint_and_an_odd_row_hides_no_other() {
-        let page: Page =
+        let page: Page<'_> =
             serde_json::from_str(r#"{"data":[],"meta":{"fingerprint":"Fp1"}}"#).expect("a page");
         assert_eq!(page.fingerprint(), Some("Fp1"));
         assert!(page.data.is_empty());
 
-        let odd: Page =
+        let odd: Page<'_> =
             serde_json::from_str(r#"{"data":[7,{"transaction_id":"aa"}]}"#).expect("a page");
         assert_eq!(odd.fingerprint(), None);
         assert_eq!(odd.rows::<TokenRow>().len(), 1);
-        serde_json::from_str::<Page>("{}").expect_err("an answer without rows");
+        serde_json::from_str::<Page<'_>>("{}").expect_err("an answer without rows");
     }
 
     fn step(note: &str, is_rejected: bool, call_value: &str) -> InternalRow {

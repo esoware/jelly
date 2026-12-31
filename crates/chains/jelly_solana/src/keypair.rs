@@ -1,5 +1,5 @@
 use jelly_core::{KeyError, KeyKind, KeyMaterial};
-use jelly_keypair::{Ed25519Key, HEX_KEY_FORMAT, decode_secret_hex};
+use jelly_keypair::{Ed25519Key, HEX_KEY_FORMAT, decode_keypair_hex, decode_secret_hex};
 use zeroize::Zeroizing;
 
 const SEED_BYTES: usize = 32;
@@ -58,10 +58,7 @@ fn decode(input: &str) -> Result<Decoded, KeyError> {
         raw[..SEED_BYTES].copy_from_slice(seed.as_slice());
         return Ok(Decoded { format: HEX_KEY_FORMAT, raw, count: SEED_BYTES });
     }
-    let body = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
-    if body.len() == KEYPAIR_BYTES * 2 && body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
-        hex::decode_to_slice(body, raw.as_mut_slice()).map_err(|_| KeyError::UnknownFormat)?;
+    if let Some(raw) = decode_keypair_hex(trimmed) {
         return Ok(Decoded { format: KEYPAIR_FORMAT, raw, count: KEYPAIR_BYTES });
     }
     let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);

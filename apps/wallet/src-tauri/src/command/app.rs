@@ -3,6 +3,7 @@ use jelly_net::SystemRoute;
 use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
+use tokio::task::spawn_blocking;
 
 use crate::command::open_in_browser;
 use crate::error::IpcError;
@@ -89,7 +90,8 @@ pub(crate) async fn get_startup_status(
 
 #[tauri::command]
 pub(crate) async fn get_system_route() -> SystemRoute {
-    SystemRoute::read()
+    // On macOS the read runs a program.
+    spawn_blocking(SystemRoute::read).await.expect("reading the settings does not panic")
 }
 
 #[tauri::command]

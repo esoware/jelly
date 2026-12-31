@@ -25,8 +25,6 @@ export function spendableAmount({ amount, held }: BalanceRecord): bigint {
     return held.reduce((left, entry) => left - BigInt(entry.amount), BigInt(amount))
 }
 
-const WEIGHT_SCALE = 1_000_000n
-
 const TENTHS_PER_PERCENT = 10n
 
 const TENTHS_PER_WHOLE = 1000n
@@ -60,12 +58,18 @@ export function positionOf(holdings: Holdings, asset: AssetId): AssetTotal {
     return held ?? { asset, amount: "0", held: [] }
 }
 
+type AddressBalances = ReadonlyMap<number, readonly BalanceRecord[]>
+
+export function groupBalances(balances: readonly BalanceRecord[]): AddressBalances {
+    return Map.groupBy(balances, (row) => row.addressId)
+}
+
 export function addressBalance(
-    balances: readonly BalanceRecord[],
+    balances: AddressBalances,
     addressId: number,
     asset: AssetId,
 ): BalanceRecord | undefined {
-    return balances.find((row) => row.addressId === addressId && isSameAsset(row.asset, asset))
+    return balances.get(addressId)?.find((row) => isSameAsset(row.asset, asset))
 }
 
 export function holdsFunds(
@@ -128,7 +132,7 @@ export function sliceWeights(allocation: Allocation): SliceWeight[] {
         .filter((entry) => entry.value > 0n)
         .map(({ asset, value }) => ({
             asset,
-            weight: Math.max(1, Number((value * WEIGHT_SCALE) / allocation.total)),
+            weight: Math.max(1, Number((value * TENTHS_PER_WHOLE) / allocation.total)),
         }))
 }
 

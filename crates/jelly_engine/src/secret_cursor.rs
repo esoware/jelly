@@ -120,14 +120,14 @@ fn check_frames(vault: &UnlockedVault) -> Result<(), VaultError> {
         let route = blob.with_bytes(|bytes| {
             let frame = decode(bytes)
                 .ok_or(VaultError::Corrupt { reason: "a secret state frame is unreadable" })?;
-            let is_routed = ScanStream::parse(frame.label).is_some_and(is_secret_scan)
-                || ReservationSlot::parse(frame.label).is_some_and(is_secret_slot);
-            if !is_routed {
+            let scan = ScanStream::parse(frame.label).filter(|&stream| is_secret_scan(stream));
+            let slot = ReservationSlot::parse(frame.label).filter(|&slot| is_secret_slot(slot));
+            if scan.is_none() && slot.is_none() {
                 return Err(VaultError::Corrupt {
                     reason: "a secret state frame has an unknown route",
                 });
             }
-            Ok((frame.scope, frame.label.to_owned()))
+            Ok((frame.scope, scan, slot))
         })?;
         if !routes.insert(route) {
             return Err(VaultError::Corrupt { reason: "secret state frames share a route" });

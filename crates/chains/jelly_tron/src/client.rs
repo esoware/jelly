@@ -300,7 +300,7 @@ impl TronClient {
                 }
                 answer => answer?,
             };
-            let page: Page = answer.decode()?;
+            let page: Page<'_> = answer.decode()?;
             // `TronGrid` gives a fingerprint only if more rows follow.
             if fingerprint.is_some() && page.data.is_empty() {
                 return Err(answer.unusable("history row"));

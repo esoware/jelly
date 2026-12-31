@@ -1,4 +1,5 @@
 use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
+use zcash_script::script::Code;
 
 use crate::address::{address_of, script_pubkey};
 use crate::config::CHAIN;
@@ -11,7 +12,7 @@ pub(crate) fn zec(zat: u64) -> String {
 
 pub(crate) fn of(payment: &Payment) -> TxPreview {
     let mut warnings = Vec::new();
-    let paid = script_pubkey(&payment.to).and_then(|script| address_of(&script));
+    let paid = script_pubkey(&payment.to).and_then(|script| address_of(&Code(script)));
     if let Some(paid) = paid.filter(|paid| *paid != payment.to) {
         let text = format!(
             "This pays the transparent address {paid}, which Activity shows instead. The addresses \

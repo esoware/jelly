@@ -235,10 +235,8 @@ pub(super) async fn indexed_history(
             || unpriced_from.is_some();
         if !is_truncated {
             let listed = positions_of(records.iter());
-            let removed = drop_reorganized(inputs, cursor, start..=u64::MAX, listed, tip).await;
-            state.emitted.retain(|record| {
-                !removed.iter().any(|txid| txid.to_string() == record.txid.value())
-            });
+            let dropped = drop_reorganized(inputs, cursor, start..=u64::MAX, listed, tip).await;
+            state.emitted.retain(|record| !dropped.contains(&record.txid));
         }
         let has_coin_change = cursor.native_balance.is_some()
             && sheet.native.is_some()

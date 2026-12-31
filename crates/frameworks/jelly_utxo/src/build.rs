@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version;
 use bitcoin::{Script, ScriptBuf, Transaction, TxIn, TxOut, Witness};
@@ -22,12 +24,12 @@ pub(crate) fn participants(
     inputs: &[&Utxo],
     has_change: bool,
 ) -> Vec<String> {
+    let spent: HashSet<&Script> = inputs.iter().map(|coin| coin.script_pubkey()).collect();
     sources
         .iter()
         .enumerate()
         .filter(|&(position, source)| {
-            (has_change && position == 0)
-                || inputs.iter().any(|coin| coin.script_pubkey() == source.script.script_pubkey())
+            (has_change && position == 0) || spent.contains(source.script.script_pubkey())
         })
         .map(|(_, source)| source.address.to_owned())
         .collect()

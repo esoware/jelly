@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use alloy::eips::BlockNumberOrTag;
+use alloy::hex;
 use alloy::primitives::{Address, B256, Bytes, U256};
 use jelly_core::{ChainId, TokenFacts};
 
@@ -479,7 +480,7 @@ impl EvmClient {
     }
 
     pub(crate) async fn send_raw(&self, raw: &[u8]) -> Result<B256, EvmError> {
-        let call = RpcCall::new(Method::SendRawTransaction, &(Bytes::copy_from_slice(raw),));
+        let call = RpcCall::new(Method::SendRawTransaction, &(hex::encode_prefixed(raw),));
         self.node.broadcast(&call).await?.decode(Method::SendRawTransaction)
     }
 }

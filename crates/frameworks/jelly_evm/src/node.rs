@@ -272,7 +272,7 @@ impl PooledNode {
         let request = document(1, call)?;
         let classify = Self::classifier(method);
         let run = async |endpoint: Arc<HttpEndpoint>| {
-            let answer = endpoint.rpc::<Box<RawValue>>(&request, REQUEST_TIMEOUT).await;
+            let answer = endpoint.rpc_raw(&request, REQUEST_TIMEOUT).await;
             // A host over its limit never passed the bytes on, so another may take them.
             // Solana's nodes answer the same code when behind, so `jelly_net` leaves it.
             if let Err(NetError::Rpc { endpoint, code: -32_005 | -32_097, message }) = &answer

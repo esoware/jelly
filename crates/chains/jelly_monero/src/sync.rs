@@ -580,9 +580,9 @@ async fn read_pool(
     known.extend(unread.iter().map(|&(txid, _)| txid));
     {
         let state = pass.state.lock();
+        let mined = state.txids_from(0);
         // The engine has a row for a send of this wallet since it went out.
-        unread
-            .retain(|(txid, _)| state.sends().sent_from(txid).is_none() && !state.has_mined(txid));
+        unread.retain(|(txid, _)| state.sends().sent_from(txid).is_none() && !mined.contains(txid));
     }
     let scanned = if unread.is_empty() {
         Vec::new()

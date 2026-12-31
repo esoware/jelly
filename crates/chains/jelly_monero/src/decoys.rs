@@ -14,7 +14,7 @@ use monero_wallet::{DEFAULT_LOCK_WINDOW, OutputWithDecoys, WalletOutput};
 use parking_lot::Mutex;
 use rand_core_06::{OsRng, RngCore as _};
 use tokio::runtime::Handle;
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 use zeroize::Zeroizing;
 
 use crate::address::has_prime_order;
@@ -81,6 +81,9 @@ const OUTPUT_DATA_BYTES: usize = 104;
 /// Asked for with each ring, as in wallet2, because a second request for what a node denies would
 /// show it the members the ring keeps.
 const ASKED_POSITIONS: usize = 75;
+
+/// Each copies every count, about twenty megabytes.
+const PICKS_AT_ONCE: usize = 4;
 
 /// Lets the library pick positions without a node hearing of them.
 struct Picker<'a> {
@@ -150,8 +153,13 @@ impl RingMaker<'_> {
             return Err(MoneroError::Decoys);
         }
         let mut offers = Vec::with_capacity(coins.len());
-        for coin in coins {
-            offers.push(self.offer(coin).await?);
+        for coins in coins.chunks(PICKS_AT_ONCE) {
+            let picks: Vec<_> =
+                coins.iter().map(|coin| self.pick(coin, ASKED_POSITIONS - 1)).collect();
+            for (coin, picked) in coins.iter().zip(picks) {
+                let picked = picked.await.map_err(|_| MoneroError::Decoys)??;
+                offers.push(self.offer(coin, picked));
+            }
         }
         self.state.lock().sends_mut().remember_rings(rings_of(coins, &offers));
         // Also if none is new, since the last write may have failed.
@@ -195,8 +203,7 @@ impl RingMaker<'_> {
     }
 
     /// The coin's own position, then the rest of the ring it was offered with, then new decoys.
-    async fn offer(&self, coin: &OwnedOutput) -> Result<Vec<u64>, MoneroError> {
-        let mut picked = self.pick(coin, ASKED_POSITIONS - 1).await?;
+    fn offer(&self, coin: &OwnedOutput, mut picked: Vec<u64>) -> Vec<u64> {
         picked.sort_by_cached_key(|_| OsRng.next_u64());
         let place = coin.output().index_on_blockchain();
         let state = self.state.lock();
@@ -208,29 +215,27 @@ impl RingMaker<'_> {
         let kept = ring.into_iter().flatten().copied().filter(|&position| position < count);
         let mut seen = BTreeSet::new();
         let positions = once(place).chain(kept).chain(picked);
-        Ok(positions.filter(|&position| seen.insert(position)).take(ASKED_POSITIONS).collect())
+        positions.filter(|&position| seen.insert(position)).take(ASKED_POSITIONS).collect()
     }
 
     /// The coin's own position and `decoys` others.
     ///
     /// Takes about ten milliseconds, because the library copies every count and checks the points
     /// of every decoy.
-    async fn pick(&self, coin: &OwnedOutput, decoys: usize) -> Result<Vec<u64>, MoneroError> {
-        let height = height_index(self.distribution.height())?;
+    fn pick(&self, coin: &OwnedOutput, decoys: usize) -> JoinHandle<Result<Vec<u64>, MoneroError>> {
         let ring_len = u8::try_from(decoys + 1).expect("the library counts a ring in a byte");
         let distribution = Arc::clone(self.distribution);
         let output = coin.output().clone();
         spawn_blocking(move || {
+            let height = height_index(distribution.height())?;
             let picker = Picker { distribution: &distribution, height, real: real_member(&output) };
             Handle::current()
                 .block_on(OutputWithDecoys::new(&mut OsRng, &picker, ring_len, height, output))
                 .map(|picked| picked.decoys().positions())
-        })
-        .await
-        .map_err(|_| MoneroError::Decoys)?
-        .map_err(|error| {
-            tracing::debug!(target: TARGET, %error, "ring selection failed");
-            MoneroError::Decoys
+                .map_err(|error| {
+                    tracing::debug!(target: TARGET, %error, "ring selection failed");
+                    MoneroError::Decoys
+                })
         })
     }
 }
@@ -296,7 +301,8 @@ mod tests {
         let coin = recorded_outputs().swap_remove(0);
         let mut decoys = Vec::new();
         while decoys.len() < count {
-            let picked = maker.pick(&coin, AT_ONCE).await.expect("the chain has enough");
+            let picked = maker.pick(&coin, AT_ONCE).await.expect("the pick runs");
+            let picked = picked.expect("the chain has enough");
             assert_eq!(picked.len(), AT_ONCE + 1);
             decoys.extend(picked.into_iter().filter(|&position| position != 0));
         }

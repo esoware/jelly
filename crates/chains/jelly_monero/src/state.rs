@@ -576,7 +576,7 @@ impl ScanState {
         gone
     }
 
-    pub(crate) fn has_mined(&self, txid: &[u8; 32]) -> bool {
+    fn has_mined(&self, txid: &[u8; 32]) -> bool {
         self.outputs.iter().any(|output| {
             output.output.transaction() == *txid
                 || output.mined_spend().is_some_and(|spend| spend.txid == *txid)

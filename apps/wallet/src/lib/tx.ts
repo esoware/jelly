@@ -56,8 +56,8 @@ export function directionSign(direction: TxDirection): bigint {
     return direction === "outgoing" ? -1n : 1n
 }
 
-function txKey(row: TxEntry): string {
-    return `${row.txid}:${assetKey(row.asset)}`
+export function txKey({ txid, asset }: Pick<TxEntry, "txid" | "asset">): string {
+    return `${txid}:${assetKey(asset)}`
 }
 
 type TxProgress = "pending" | "confirming" | "confirmed"

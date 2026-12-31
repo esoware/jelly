@@ -64,6 +64,8 @@ forward! { read =>
         |reader| reader.list_chain_states(wallet_id);
 
     fn get_address(address_id: i64) -> AddressRow = |reader| reader.get_address(address_id);
+    fn get_addresses(address_ids: Vec<i64>) -> Vec<AddressRow> =
+        |reader| address_ids.iter().map(|&address_id| reader.get_address(address_id)).collect();
     fn list_addresses(wallet_id: i64, chain: Option<ChainId>) -> Vec<AddressRow> =
         |reader| reader.list_addresses(wallet_id, chain);
     fn count_standalone_keys(wallet_id: i64) -> u32 =

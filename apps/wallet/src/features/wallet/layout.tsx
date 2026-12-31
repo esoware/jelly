@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { Outlet, useMatch, useNavigate, useParams } from "@tanstack/react-router"
 import { useState } from "react"
 import type { ComponentProps, ReactNode } from "react"
@@ -10,7 +10,6 @@ import { chainName, withShownAsset } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { describeStaleChain } from "@/lib/failure.ts"
 import { allocate } from "@/lib/portfolio.ts"
-import type { Holdings } from "@/lib/portfolio.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { useHoldings } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -33,8 +32,8 @@ const CONTACTS = "contacts"
 
 type WalletView = ChainId | typeof PORTFOLIO | typeof CONTACTS
 
-function walletViews(holdings: readonly Holdings[]): WalletView[] {
-    return [PORTFOLIO, CONTACTS, ...holdings.map((entry) => entry.chain)]
+function walletViews(chains: readonly ChainId[]): WalletView[] {
+    return [PORTFOLIO, CONTACTS, ...chains]
 }
 
 export function useSetShownAsset() {
@@ -155,15 +154,17 @@ export function HeroFigure({ isLong, children }: HeroFigureProps) {
     )
 }
 
+function PortfolioMark() {
+    return <AllocationMark allocation={allocate(useHoldings(), usePrices())} />
+}
+
 interface WalletNavProps {
-    holdings: readonly Holdings[]
+    chains: readonly ChainId[]
     view: WalletView
 }
 
-function WalletNav({ holdings, view }: WalletNavProps) {
+function WalletNav({ chains, view }: WalletNavProps) {
     const navigate = useNavigate()
-    const prices = usePrices()
-    const allocation = allocate(holdings, prices)
 
     return (
         <SegmentedTabs
@@ -184,7 +185,7 @@ function WalletNav({ holdings, view }: WalletNavProps) {
                         item={{
                             value: PORTFOLIO,
                             label: "Portfolio",
-                            icon: <AllocationMark allocation={allocation} />,
+                            icon: <PortfolioMark />,
                         }}
                     />
                     <SegmentedTab
@@ -196,7 +197,7 @@ function WalletNav({ holdings, view }: WalletNavProps) {
                     />
                 </SegmentedGroup>
                 <Carousel activeKey={view} className="flex-1 px-2">
-                    {holdings.map(({ chain }) => (
+                    {chains.map((chain) => (
                         <SegmentedTab
                             key={chain}
                             item={{
@@ -216,16 +217,18 @@ export function WalletLayout() {
     const { chain } = useParams({ strict: false })
     const contactsMatch = useMatch({ from: "/_unlocked/wallet/contacts", shouldThrow: false })
     const view: WalletView = chain ?? (contactsMatch === undefined ? PORTFOLIO : CONTACTS)
-    const holdings = useHoldings()
+    const chains = useSuspenseQuery(chainQueries.enabled()).data
 
     return (
-        <div
-            style={chain === undefined ? undefined : accentStyle(CHAIN_BRANDS[chain].color)}
-            className="flex h-full flex-col gap-3 px-3 pt-1 pb-3 transition-[--color-accent] duration-base ease-enter"
-        >
-            <WalletNav holdings={holdings} view={view} />
+        <div className="flex h-full flex-col gap-3 px-3 pt-1 pb-3">
+            <div
+                style={chain === undefined ? undefined : accentStyle(CHAIN_BRANDS[chain].color)}
+                className="transition-[--color-accent] duration-base ease-enter"
+            >
+                <WalletNav chains={chains} view={view} />
+            </div>
             <StepTransition
-                step={walletViews(holdings).indexOf(view)}
+                step={walletViews(chains).indexOf(view)}
                 className="flex min-h-0 flex-1 gap-3"
             >
                 <Outlet />

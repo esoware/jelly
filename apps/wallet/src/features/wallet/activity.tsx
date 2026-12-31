@@ -26,6 +26,7 @@ import {
     DIRECTION_TITLES,
     TX_DIRECTIONS,
     UNSEEN_LABEL,
+    hasNotRun,
     isBalanceChange,
     isPendingSend,
     isTxDirection,
@@ -73,14 +74,20 @@ interface TxStream {
 }
 
 const REFRESH_MS = 60_000
+const SEARCH_GC_MS = 60_000
 
 function isSettled(row: TxEntry): boolean {
-    return txProgress(assetChain(row.asset), row.confirmations) === "confirmed"
+    return (
+        hasNotRun(row) ||
+        isBalanceChange(row) ||
+        txProgress(assetChain(row.asset), row.confirmations) === "confirmed"
+    )
 }
 
 function useTxStream(chain: ChainId | null, filter: TxFilter, search: string): TxStream {
     const query = useInfiniteQuery({
         ...txQueries.stream(txPageQuery({ chain, ...filter, search: search || null })),
+        gcTime: search === "" ? Number.POSITIVE_INFINITY : SEARCH_GC_MS,
         placeholderData: keepPreviousData,
         refetchInterval: ({ state }) => {
             const isFinal =

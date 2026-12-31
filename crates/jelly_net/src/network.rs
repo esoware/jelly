@@ -7,6 +7,7 @@ use jelly_core::{
     BuildError, ChainId, ChainSpec, Clock, PinStore, ProxySetting, Transport, random_bytes,
 };
 use parking_lot::RwLock;
+use tokio::task::spawn_blocking;
 
 use crate::connect::{Connect, NoIdentity};
 use crate::dialer::Dialer;
@@ -91,15 +92,19 @@ impl Network {
     }
 
     /// Lets the caller persist the setting before any traffic uses it.
-    pub fn prepare_proxy(&self, proxy: Option<ProxySetting>) -> Result<PreparedProxy, NetError> {
+    pub async fn prepare_proxy(
+        &self,
+        proxy: Option<ProxySetting>,
+    ) -> Result<PreparedProxy, NetError> {
         let current = self.egress();
         // A client keeps the system proxy it was built with.
-        let http = if current.proxy == proxy && proxy != Some(ProxySetting::System) {
-            current.http.clone()
-        } else {
-            HttpClient::new(proxy.as_ref())?
-        };
-        Ok(PreparedProxy { http, proxy })
+        if current.proxy == proxy && proxy != Some(ProxySetting::System) {
+            return Ok(PreparedProxy { http: current.http.clone(), proxy });
+        }
+        // On macOS reading the system proxy runs a program.
+        spawn_blocking(move || Ok(PreparedProxy { http: HttpClient::new(proxy.as_ref())?, proxy }))
+            .await
+            .map_err(|source| NetError::config("the http client could not be built", source))?
     }
 
     /// Pools built before this keep the old route until rebuilt.
@@ -111,9 +116,9 @@ impl Network {
         }
     }
 
-    pub fn with_proxy(&self, proxy: Option<ProxySetting>) -> Result<Self, NetError> {
+    pub async fn with_proxy(&self, proxy: Option<ProxySetting>) -> Result<Self, NetError> {
         let current = self.egress();
-        let prepared = Arc::new(self.prepare_proxy(proxy)?);
+        let prepared = Arc::new(self.prepare_proxy(proxy).await?);
         // The system proxy may have changed since the shared client was built.
         if prepared.proxy == current.proxy {
             let mut shared = self.egress.write();
@@ -253,9 +258,10 @@ mod tests {
         for is_rebuild in [false, true] {
             network.apply_proxy(PreparedProxy { http: http.clone(), proxy: proxy.clone() });
             if is_rebuild {
-                network.with_proxy(proxy.clone()).expect("a route");
+                network.with_proxy(proxy.clone()).await.expect("a route");
             } else {
-                network.apply_proxy(network.prepare_proxy(proxy.clone()).expect("a route"));
+                let prepared = network.prepare_proxy(proxy.clone()).await;
+                network.apply_proxy(prepared.expect("a route"));
             }
 
             let label = EndpointLabel::new("http", "target.invalid", None);
@@ -268,11 +274,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bug_a_connection_through_a_proxy_gets_longer_than_a_direct_one() {
+    #[tokio::test]
+    async fn bug_a_connection_through_a_proxy_gets_longer_than_a_direct_one() {
         let direct = direct_network(&[]);
         let socks = ProxySetting::Socks5h { url: "127.0.0.1:9050".to_owned() };
-        let proxied = direct.with_proxy(Some(socks)).expect("a route");
+        let proxied = direct.with_proxy(Some(socks)).await.expect("a route");
         assert!(proxied.connect_timeout() > direct.connect_timeout());
     }
 
