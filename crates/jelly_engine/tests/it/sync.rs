@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use jelly_core::{ChainId, ChainSyncProgress, Clock as _, ErrorCode, TxId, WalletEvent};
+use jelly_core::{ChainId, ChainSyncProgress, Clock as _, CoreError, ErrorCode, TxId, WalletEvent};
 use jelly_engine::{EngineConfig, StaleChain, TxQuery, test_util};
 use tokio::sync::broadcast;
 use tokio::time::{pause, sleep, timeout};
@@ -594,6 +594,34 @@ async fn a_network_that_returns_during_a_failing_pass_brings_one_more() {
     pause();
     sleep(Duration::from_hours(1)).await;
     assert_eq!(state.watch_set_count(), handed + 2);
+}
+
+#[tokio::test]
+async fn a_return_to_the_window_runs_a_pass_without_hurrying_it() {
+    let harness = harness().await;
+    watching(&harness).await;
+    poll_daily(&harness, CHAIN).await;
+    let state = harness.builder.state(CHAIN);
+    let hurries = || state.hurries.load(Ordering::SeqCst);
+    let hurries_before = hurries();
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+
+    harness.engine.wake_chains().await.unwrap();
+    test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
+    assert_eq!(hurries(), hurries_before);
+
+    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+    assert_eq!(hurries(), hurries_before + 1, "the user asked for a sync");
+}
+
+#[tokio::test]
+async fn a_locked_wallet_wakes_no_chain() {
+    let harness = harness().await;
+    watching(&harness).await;
+    harness.engine.lock_wallet().await;
+
+    let refused = harness.engine.wake_chains().await;
+    assert!(matches!(refused, Err(CoreError::Locked)), "{refused:?}");
 }
 
 #[tokio::test]

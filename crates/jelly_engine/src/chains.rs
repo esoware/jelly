@@ -338,6 +338,16 @@ impl WalletEngine {
         Ok(chains)
     }
 
+    /// For a return to the window. The loops ran on meanwhile, so quiet histories keep their own
+    /// timers.
+    pub async fn wake_chains(&self) -> Result<(), CoreError> {
+        self.require_session().await?;
+        for chain in self.inner.chains.adapters().built() {
+            self.inner.chains.slot(chain).kick();
+        }
+        Ok(())
+    }
+
     /// Wakes only the loops that wait out a failure.
     pub fn network_returned(&self) {
         self.inner.chains.network_returned.send_replace(());

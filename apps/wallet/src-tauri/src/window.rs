@@ -134,7 +134,7 @@ fn sync_on_return(window: &WebviewWindow) {
         let runtime = async_runtime::handle();
         let _entered = runtime.inner().enter();
         // Refused only while no wallet is open.
-        services.spawn(async move { drop(engine.sync_now(None).await) });
+        services.spawn(async move { drop(engine.wake_chains().await) });
     });
 }
 

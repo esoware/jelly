@@ -150,6 +150,7 @@ pub(crate) struct FakeState {
     pub(crate) resent: Mutex<Vec<TxId>>,
     pub(crate) unseen: Mutex<Vec<UnseenTx>>,
     pass_number: AtomicU64,
+    pub(crate) hurries: AtomicU64,
     pub(crate) last_watch_set: Mutex<Vec<WatchedAddress>>,
     last_from: Mutex<Vec<String>>,
     /// Like a real signer that rebuilds the preview from the payload, `sign_tx` refuses
@@ -412,6 +413,10 @@ impl ChainAdapter for FakeAdapter {
         if !self.state.has_unread_history.load(Ordering::SeqCst) {
             pending::<()>().await;
         }
+    }
+
+    fn hurry(&self) {
+        self.state.hurries.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
