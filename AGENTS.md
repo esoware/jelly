@@ -124,6 +124,8 @@ Copy is any text a user reads. That means every string the frontend renders, plu
 
 - An error enum reaches the frontend through one conversion into `ChainError` or `CoreError`, or into `StartupError` during startup, and that conversion names every variant with no wildcard arm. The same goes for a helper that classifies its own enum, such as `kind()`, `outcome()`, or `label()`: list every variant, so a new one has to decide its answer. Where only one variant matters, use `if let` or `matches!` rather than a `match` with a wildcard.
 - Declare a closed enum, one whose unit variants each have a fixed string on the wire or in storage, with `jelly_core::wire_enum!` at the visibility it needs, and re-export a public one from `lib.rs`.
+- Outside tests, a function returns a struct with named fields, not a tuple, when two of the elements share a type or one is a `bool`. The compiler can't catch a swapped `(String, String)`, and a bare `bool` doesn't say what it answers.
+- A parameter that picks which of two operations a function runs is an enum, not a `bool`. A `bool` that is only a value, such as `is_enabled` in a setter, is fine.
 - Secrets live in `zeroize` or `secrecy` types, and code reads them through their `with_bytes` closure. A secret type gets no `as_bytes`, no `Serialize`, and a redacted `Debug` with a test that proves it.
 - Every spawned task has an owner that can stop it. That's a `TaskTracker` with a `CancellationToken`, a `JoinSet`, or a `JoinHandle` someone holds. No detached `tokio::spawn`.
 

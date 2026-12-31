@@ -1,5 +1,5 @@
 use jelly_engine::BackdropSetting;
-use jelly_win32::{BackdropLayer, EffectsWatch, Tint};
+use jelly_win32::{BackdropLayer, EffectsWatch, Tint, WatchedEffects};
 use parking_lot::Mutex;
 use tauri::{App, AppHandle, Manager as _, WebviewWindow};
 
@@ -31,15 +31,16 @@ pub(super) fn attach(app: &App, window: &WebviewWindow) -> WindowBackdrop {
         return WindowBackdrop::Solid;
     }
     let handle = app.handle().clone();
-    let (has_effects, effects) = match jelly_win32::watch_effects(move |has_effects| {
-        update_backdrop(&handle, move |backdrop| backdrop.has_effects = has_effects);
-    }) {
-        Ok(watched) => watched,
-        Err(error) => {
-            tracing::warn!(target: TARGET, %error, "the transparency setting couldn't be read");
-            return WindowBackdrop::Solid;
-        }
-    };
+    let WatchedEffects { is_enabled, watch } =
+        match jelly_win32::watch_effects(move |has_effects| {
+            update_backdrop(&handle, move |backdrop| backdrop.has_effects = has_effects);
+        }) {
+            Ok(watched) => watched,
+            Err(error) => {
+                tracing::warn!(target: TARGET, %error, "the transparency setting couldn't be read");
+                return WindowBackdrop::Solid;
+            }
+        };
     let layer = match jelly_win32::attach_backdrop(window, BACKDROP_TINT) {
         Ok(layer) => layer,
         Err(error) => {
@@ -47,8 +48,12 @@ pub(super) fn attach(app: &App, window: &WebviewWindow) -> WindowBackdrop {
             return WindowBackdrop::Solid;
         }
     };
-    let backdrop =
-        Backdrop { layer, setting: BackdropSetting::default(), has_effects, _effects: effects };
+    let backdrop = Backdrop {
+        layer,
+        setting: BackdropSetting::default(),
+        has_effects: is_enabled,
+        _effects: watch,
+    };
     backdrop.paint();
     app.manage(Mutex::new(backdrop));
 

@@ -186,8 +186,9 @@ pub(crate) async fn run(
     carried.is_behind = false;
     if !is_indexed {
         let due = due(inputs, watched, &sheets, &cursors, &mut carried.log_news, tip);
-        (carried.window, carried.is_behind) =
-            log_history(inputs, &due, &mut cursors, tip, carried.window).await;
+        let walk = log_history(inputs, &due, &mut cursors, tip, carried.window).await;
+        carried.window = walk.window;
+        carried.is_behind = walk.is_behind;
         // The log scan records every native transfer eventually, so a delta for a
         // change it hasn't reached yet would record the transfer twice.
         if inputs.params.has_native_transfer_logs {

@@ -144,10 +144,16 @@ impl Drop for EffectsWatch {
     }
 }
 
-/// Returns whether effects are on now, and calls `on_change` from a system thread.
+#[derive(Debug)]
+pub struct WatchedEffects {
+    pub is_enabled: bool,
+    pub watch: EffectsWatch,
+}
+
+/// Calls `on_change` from a system thread.
 pub fn watch_effects(
     on_change: impl Fn(bool) + Send + 'static,
-) -> Result<(bool, EffectsWatch), Win32Error> {
+) -> Result<WatchedEffects, Win32Error> {
     let settings = UISettings::new()?;
     let handler =
         TypedEventHandler::new(move |sender: Ref<'_, UISettings>, _args: Ref<'_, IInspectable>| {
@@ -159,5 +165,5 @@ pub fn watch_effects(
     let token = settings.AdvancedEffectsEnabledChanged(&handler)?;
     let watch = EffectsWatch { settings, token };
     let is_enabled = watch.settings.AdvancedEffectsEnabled()?;
-    Ok((is_enabled, watch))
+    Ok(WatchedEffects { is_enabled, watch })
 }

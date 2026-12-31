@@ -27,7 +27,13 @@ pub(crate) fn subject_public_key_info(certificate: &[u8]) -> Option<&[u8]> {
     element(rest)
 }
 
-pub(crate) fn public_key_parts(spki: &[u8]) -> Option<(&[u8], &[u8])> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PublicKeyParts<'a> {
+    pub(crate) algorithm: &'a [u8],
+    pub(crate) key: &'a [u8],
+}
+
+pub(crate) fn public_key_parts(spki: &[u8]) -> Option<PublicKeyParts<'_>> {
     if spki.first() != Some(&SEQUENCE) {
         return None;
     }
@@ -41,36 +47,45 @@ pub(crate) fn public_key_parts(spki: &[u8]) -> Option<(&[u8], &[u8])> {
         return None;
     }
     let (&unused_bits, key) = content(bits)?.split_first()?;
-    (unused_bits == 0).then_some((algorithm, key))
+    (unused_bits == 0).then_some(PublicKeyParts { algorithm, key })
 }
 
 fn element(input: &[u8]) -> Option<&[u8]> {
-    let (header, length) = header(input)?;
-    input.get(..header.checked_add(length)?)
+    input.get(..header(input)?.end()?)
 }
 
 fn content(input: &[u8]) -> Option<&[u8]> {
-    let (header, length) = header(input)?;
-    input.get(header..header.checked_add(length)?)
+    let header = header(input)?;
+    input.get(header.length..header.end()?)
 }
 
 fn skip(input: &[u8]) -> Option<&[u8]> {
-    let (header, length) = header(input)?;
-    input.get(header.checked_add(length)?..)
+    input.get(header(input)?.end()?..)
 }
 
-fn header(input: &[u8]) -> Option<(usize, usize)> {
+struct Header {
+    length: usize,
+    content_length: usize,
+}
+
+impl Header {
+    const fn end(&self) -> Option<usize> {
+        self.length.checked_add(self.content_length)
+    }
+}
+
+fn header(input: &[u8]) -> Option<Header> {
     let first_length_byte = *input.get(1)?;
     if first_length_byte < 0x80 {
-        return Some((2, usize::from(first_length_byte)));
+        return Some(Header { length: 2, content_length: usize::from(first_length_byte) });
     }
     let count = usize::from(first_length_byte - 0x80);
     if count == 0 || count > 4 {
         return None;
     }
     let bytes = input.get(2..2 + count)?;
-    let length = bytes.iter().fold(0, |length, byte| length * 256 + usize::from(*byte));
-    Some((2 + count, length))
+    let content_length = bytes.iter().fold(0, |length, byte| length * 256 + usize::from(*byte));
+    Some(Header { length: 2 + count, content_length })
 }
 
 #[cfg(test)]
@@ -106,7 +121,8 @@ mod tests {
     #[test]
     fn a_key_splits_into_its_algorithm_and_its_bits() {
         let spki = [0x30, 0x08, 0x30, 0x02, 0x06, 0x00, 0x03, 0x02, 0x00, 0x07];
-        assert_eq!(public_key_parts(&spki), Some(([0x06, 0x00].as_slice(), [0x07].as_slice())));
+        let parts = PublicKeyParts { algorithm: &[0x06, 0x00], key: &[0x07] };
+        assert_eq!(public_key_parts(&spki), Some(parts));
 
         for malformed in [
             // Unused bits in the key.

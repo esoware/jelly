@@ -332,7 +332,7 @@ impl Pass<'_> {
         let is_seqno_used = account.last_transaction_id.lt > payment.before_lt
             && account
                 .sequence(&payment.pubkey, payment.version)
-                .is_ok_and(|(next_seqno, _)| next_seqno > payment.seqno);
+                .is_ok_and(|sequence| sequence.next_seqno > payment.seqno);
         let is_dead = is_seqno_used || account.sync_utime > payment.valid_until;
         let SendStage::Sent(signed) = stage else {
             self.states.sends.release_unsent(|held| is_dead && held.payment == payment);

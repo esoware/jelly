@@ -171,14 +171,20 @@ pub(crate) fn facts(
     let Some(layout) = MintLayout::read(mint)? else { return Ok(None) };
     check_transferable(mint)?;
     let labels = own_labels(mint).or_else(|| metaplex_labels(metaplex?));
-    let (name, symbol) = labels.unzip();
-    Ok(Some(TokenFacts::new(layout.decimals, name.as_deref(), symbol.as_deref())))
+    let name = labels.as_ref().map(|labels| labels.name.as_str());
+    let symbol = labels.as_ref().map(|labels| labels.symbol.as_str());
+    Ok(Some(TokenFacts::new(layout.decimals, name, symbol)))
 }
 
-fn own_labels(mint: &RawAccount) -> Option<(String, String)> {
+struct Labels {
+    name: String,
+    symbol: String,
+}
+
+fn own_labels(mint: &RawAccount) -> Option<Labels> {
     let mint = StateWithExtensions::<Mint>::unpack(mint.data.as_deref()?).ok()?;
     let metadata = mint.get_variable_len_extension::<TokenMetadata>().ok()?;
-    Some((metadata.name, metadata.symbol))
+    Some(Labels { name: metadata.name, symbol: metadata.symbol })
 }
 
 /// The leading fields of a Metaplex metadata account. Its strings are padded with zeros.
@@ -191,12 +197,12 @@ struct MetaplexHead {
     symbol: String,
 }
 
-fn metaplex_labels(account: &RawAccount) -> Option<(String, String)> {
+fn metaplex_labels(account: &RawAccount) -> Option<Labels> {
     if account.owner != METAPLEX_PROGRAM {
         return None;
     }
     let head = MetaplexHead::deserialize(&mut account.data.as_deref()?).ok()?;
-    Some((head.name, head.symbol))
+    Some(Labels { name: head.name, symbol: head.symbol })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

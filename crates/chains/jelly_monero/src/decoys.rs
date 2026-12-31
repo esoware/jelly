@@ -265,6 +265,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{PUBLIC_SPEND, pooled, recorded_outputs};
+    use crate::subaddress::Lookahead;
 
     /// Drawn anew around the recorded coin, the first output of the chain.
     async fn decoys_picked(cumulative_outputs: Vec<u64>, count: usize) -> Vec<u64> {
@@ -275,7 +276,7 @@ mod tests {
         let maker = RingMaker {
             node: &node,
             distribution: &distribution,
-            state: &Mutex::new(ScanState::new(PUBLIC_SPEND, 0, (1, 1))),
+            state: &Mutex::new(ScanState::new(PUBLIC_SPEND, 0, Lookahead::new(1, 1))),
             blobs: &Blobs::new(Arc::new(MemoryCursorStore::new())),
         };
         let coin = recorded_outputs().swap_remove(0);

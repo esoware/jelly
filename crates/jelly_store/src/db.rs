@@ -127,15 +127,15 @@ pub(crate) fn open(
         }
         Err(other) => return Err(other),
     };
-    let (version, supported) = schema::versions(&writer, schema::MIGRATIONS)?;
-    if version == 0 && moved_to.is_none() {
+    let versions = schema::versions(&writer, schema::MIGRATIONS)?;
+    if versions.found == 0 && moved_to.is_none() {
         moved_to = last_damaged(directory)?;
     }
     let mut idle = Vec::with_capacity(IDLE_READERS);
     for _ in 0..IDLE_READERS {
         idle.push(open_reader(&path)?);
     }
-    if (1..supported).contains(&version) {
+    if (1..versions.supported).contains(&versions.found) {
         let copy = directory.join(COPY_FILE);
         let _ = fs::remove_file(&copy);
         if let Err(error) = writer.execute("VACUUM INTO ?1", [copy.to_str()]) {

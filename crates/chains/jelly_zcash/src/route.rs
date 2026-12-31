@@ -21,9 +21,15 @@ pub enum Route<'a> {
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub(crate) path: String,
+    pub(crate) query: String,
+}
+
 impl Route<'_> {
-    pub(crate) fn path_and_query(self) -> (String, String) {
-        match self {
+    pub(crate) fn target(self) -> Target {
+        let (path, query) = match self {
             Self::Status => (String::from("api/v2"), String::new()),
             Self::BlockHash(height) => (format!("api/v2/block-index/{height}"), String::new()),
             // A server that knows `pageSize` leaves out the other transactions of the block.
@@ -40,7 +46,8 @@ impl Route<'_> {
                 format!("api/v2/address/{address}"),
                 format!("details=txs&page={page}&pageSize={TXS_PER_PAGE}"),
             ),
-        }
+        };
+        Target { path, query }
     }
 }
 
@@ -69,7 +76,7 @@ mod tests {
                 "details=txs&page=3&pageSize=50",
             ),
         ] {
-            assert_eq!(route.path_and_query(), (path, query.to_owned()), "{route:?}");
+            assert_eq!(route.target(), Target { path, query: query.to_owned() }, "{route:?}");
         }
     }
 }

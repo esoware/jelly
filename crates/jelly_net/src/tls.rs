@@ -17,7 +17,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::NetError;
-use crate::spki::{public_key_parts, spki_sha256, subject_public_key_info};
+use crate::spki::{PublicKeyParts, public_key_parts, spki_sha256, subject_public_key_info};
 
 /// Key hashes are safe to log, and a report needs both.
 #[derive(Debug, thiserror::Error)]
@@ -269,9 +269,10 @@ impl ServerCertVerifier for TofuVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let (algorithm_id, key) = subject_public_key_info(cert.as_ref())
-            .and_then(public_key_parts)
-            .ok_or(CertificateError::BadEncoding)?;
+        let PublicKeyParts { algorithm: algorithm_id, key } =
+            subject_public_key_info(cert.as_ref())
+                .and_then(public_key_parts)
+                .ok_or(CertificateError::BadEncoding)?;
         let candidates = self
             .provider
             .signature_verification_algorithms

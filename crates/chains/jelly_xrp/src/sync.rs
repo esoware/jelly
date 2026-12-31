@@ -101,14 +101,14 @@ impl Pass<'_> {
             if deadline.is_expired(clock) || cursor.is_past(ledger.seq) {
                 break;
             }
-            let (first_ledger, last_ledger) = cursor.range(ledger.seq);
+            let (first_ledger, last_ledger) = cursor.range(ledger.seq).into_inner();
             let page =
                 client.history(&entry.address, first_ledger, last_ledger, cursor.marker()).await?;
             if page.first_ledger > first_ledger {
                 // The stored cursor stays where it is, for a server that keeps the ledgers before.
                 let recent = states.recent.lock().get(&entry.address_id).cloned();
                 cursor = recent
-                    .filter(|recent| recent.range(ledger.seq).0 >= page.first_ledger)
+                    .filter(|recent| *recent.range(ledger.seq).start() >= page.first_ledger)
                     .unwrap_or_else(|| Cursor::from_ledger(page.first_ledger));
                 has_start = false;
                 continue;

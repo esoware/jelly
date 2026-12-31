@@ -40,6 +40,12 @@ pub(crate) struct Lookup<T> {
 }
 
 #[derive(Debug)]
+pub(crate) struct Listing<T> {
+    pub(crate) rows: Vec<T>,
+    pub(crate) is_last: bool,
+}
+
+#[derive(Debug)]
 pub(crate) struct TronClient {
     node: Arc<dyn TronNode>,
     /// Never refreshed. A stale share moves only the quoted burn, never the fee limit or the
@@ -275,7 +281,7 @@ impl TronClient {
         Ok(Lookup { row: answer.decode()?, endpoint, is_conclusive })
     }
 
-    /// Whole blocks of rows, and whether they are the last ones.
+    /// Whole blocks of rows.
     ///
     /// A page can cut its last block, so that one is left to the next page. Only a fingerprint gets
     /// past a block that fills a page.
@@ -284,7 +290,7 @@ impl TronClient {
         stream: Stream,
         address: &str,
         order: Order,
-    ) -> Result<(Vec<T>, bool), TronError> {
+    ) -> Result<Listing<T>, TronError> {
         let mut page_rows = MAX_PAGE_ROWS;
         let mut fingerprint: Option<String> = None;
         let mut rows: Vec<T> = Vec::new();
@@ -309,12 +315,12 @@ impl TronClient {
             let is_last = fingerprint.is_none() || page.data.is_empty();
             rows.extend(page.rows());
             if is_last {
-                return Ok((rows, true));
+                return Ok(Listing { rows, is_last: true });
             }
             let cut_millis = rows.last().and_then(Row::timestamp_millis);
             if rows.first().is_some_and(|row| row.timestamp_millis() != cut_millis) {
                 rows.retain(|row| row.timestamp_millis() != cut_millis);
-                return Ok((rows, false));
+                return Ok(Listing { rows, is_last: false });
             }
         }
     }

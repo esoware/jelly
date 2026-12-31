@@ -98,6 +98,11 @@ pub(crate) struct Account {
     pub(crate) last_transaction_id: Position,
 }
 
+pub(crate) struct Sequence {
+    pub(crate) next_seqno: u32,
+    pub(crate) is_deploy: bool,
+}
+
 impl Account {
     pub(crate) fn is_timely(&self, clock: &dyn Clock) -> bool {
         clock.now_secs().is_ok_and(|now_unix_secs| {
@@ -113,14 +118,13 @@ impl Account {
         latest.map_or(self.sync_utime, |latest| self.sync_utime.min(latest))
     }
 
-    /// The next seqno, and whether the payment deploys the wallet.
     pub(crate) fn sequence(
         &self,
         pubkey: &[u8; 32],
         version: Version,
-    ) -> Result<(u32, bool), TonError> {
+    ) -> Result<Sequence, TonError> {
         match self.state {
-            AccountState::Uninitialized => Ok((0, true)),
+            AccountState::Uninitialized => Ok(Sequence { next_seqno: 0, is_deploy: true }),
             AccountState::Active => {
                 let mismatch = TonError::Invalid(match version {
                     Version::V5r1 => "This TON account does not match an enabled V5R1 wallet.",
@@ -150,7 +154,7 @@ impl Account {
                 if public_key.as_slice() != pubkey || wallet_id != wallet.wallet_id || !is_enabled {
                     return Err(mismatch);
                 }
-                Ok((seqno, false))
+                Ok(Sequence { next_seqno: seqno, is_deploy: false })
             }
             AccountState::Frozen => {
                 Err(TonError::Invalid("This TON wallet is frozen and cannot send from Jelly."))

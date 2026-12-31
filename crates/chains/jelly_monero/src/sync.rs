@@ -30,7 +30,7 @@ use crate::rpc::hash_in;
 use crate::state::{
     BlockLink, BlockRef, DoubtedOutput, OwnedOutput, ScanState, followed, timelock_now_secs,
 };
-use crate::subaddress::Subaddress;
+use crate::subaddress::{Lookahead, Subaddress};
 use crate::watched::Watched;
 
 const TARGET: &str = "jelly::monero::sync";
@@ -95,22 +95,26 @@ impl Carried {
 /// Finds only what is paid to a subaddress it registered before.
 struct WindowScanner {
     scanner: Scanner,
-    window: (u32, u32),
-    step: (u32, u32),
+    window: Lookahead,
+    step: Lookahead,
 }
 
 impl WindowScanner {
-    fn new(account: &MoneroAccount, step: (u32, u32)) -> Self {
-        Self { scanner: Scanner::new(account.view_pair().clone()), window: (0, 0), step }
+    fn new(account: &MoneroAccount, step: Lookahead) -> Self {
+        let scanner = Scanner::new(account.view_pair().clone());
+        Self { scanner, window: Lookahead::new(0, 0), step }
     }
 
     /// Each subaddress costs a point multiplication, so callers run this on a blocking thread.
-    fn widen(&mut self, (major, minor): (u32, u32)) {
+    fn widen(&mut self, wanted: Lookahead) {
         let known = self.window;
-        self.window = (major.max(known.0), minor.max(known.1));
-        for account in 0..self.window.0 {
-            let first = if account < known.0 { known.1 } else { 0 };
-            for address in first..self.window.1 {
+        self.window = Lookahead {
+            major: wanted.major.max(known.major),
+            minor: wanted.minor.max(known.minor),
+        };
+        for account in 0..self.window.major {
+            let first = if account < known.major { known.minor } else { 0 };
+            for address in first..self.window.minor {
                 if let Some(index) = SubaddressIndex::new(account, address) {
                     self.scanner.register_subaddress(index);
                 }
@@ -433,7 +437,7 @@ async fn scan(
     carried: &mut Carried,
     blocks: Vec<ScannableBlock>,
 ) -> Result<Vec<Scanned>, MoneroError> {
-    let step = (pass.config.lookahead_major, pass.config.lookahead_minor);
+    let step = pass.config.lookahead();
     let window = pass.state.lock().window(step);
     let account = Arc::clone(pass.account);
     let scanner = carried.scanner.take();
@@ -661,7 +665,11 @@ mod tests {
         let scan_at = |version: u8| {
             let mut block = block_around(Vec::new(), 1);
             block.block.header.hardfork_version = version;
-            scan_blocks(&mut WindowScanner::new(&account, (1, 1)), &account, vec![block])
+            scan_blocks(
+                &mut WindowScanner::new(&account, Lookahead::new(1, 1)),
+                &account,
+                vec![block],
+            )
         };
         assert!(
             scan_at(MAX_HARDFORK_VERSION).is_ok(),
@@ -695,8 +703,12 @@ mod tests {
         block.block = Block::new(block.block.header, miner, Vec::new()).expect("a block");
 
         let account = recorded_account();
-        let scanned = scan_blocks(&mut WindowScanner::new(&account, (1, 1)), &account, vec![block])
-            .expect("the block scans");
+        let scanned = scan_blocks(
+            &mut WindowScanner::new(&account, Lookahead::new(1, 1)),
+            &account,
+            vec![block],
+        )
+        .expect("the block scans");
         let amounts: Vec<u64> = scanned[0].outputs.iter().map(OwnedOutput::amount).collect();
         assert!(recorded.output_amount > 1, "the RingCT data holds more");
         assert_eq!(amounts, [1, 1]);

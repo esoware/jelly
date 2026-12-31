@@ -20,6 +20,12 @@ use crate::utxo::{Utxo, sum};
 /// before Bitcoin Core 29.1 want that much, and Dogecoin Core's wallet adds it.
 const LEVEL_STEPS: u64 = 10;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BumpGoal {
+    SpeedUp,
+    Cancel,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Replacing {
     original: Original,
@@ -38,8 +44,9 @@ impl Replacing {
         original: Original,
         eviction: Eviction,
         ancestors: Vec<Unconfirmed>,
-        is_cancel: bool,
+        goal: BumpGoal,
     ) -> Result<Self, UtxoError> {
+        let is_cancel = goal == BumpGoal::Cancel;
         let txid = original.txid();
         let pays = |entry: &Watched, script: &Script| entry.script.script_pubkey() == script;
         let spenders = spenders(watched, &original)?;

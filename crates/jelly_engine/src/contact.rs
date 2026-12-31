@@ -73,6 +73,11 @@ impl Parties {
     }
 }
 
+struct Payee {
+    address: String,
+    reference: String,
+}
+
 impl WalletEngine {
     pub async fn list_contacts(&self) -> Result<Vec<ContactRecord>, CoreError> {
         let session = self.require_session().await?;
@@ -102,7 +107,7 @@ impl WalletEngine {
         note: Option<&str>,
     ) -> Result<ContactRecord, CoreError> {
         let session = self.require_session().await?;
-        let (address, reference) = self.contact_payee(chain, address, reference)?;
+        let Payee { address, reference } = self.contact_payee(chain, address, reference)?;
         let new = NewContact {
             wallet_id: session.wallet_id(),
             chain,
@@ -126,7 +131,7 @@ impl WalletEngine {
         let session = self.require_session().await?;
         let wallet_id = session.wallet_id();
         let current = self.inner.store.get_contact(wallet_id, contact_id).await?;
-        let (address, reference) = self.contact_payee(current.chain, address, reference)?;
+        let Payee { address, reference } = self.contact_payee(current.chain, address, reference)?;
         let edit =
             ContactEdit { address, reference, name: contact_name(name)?, note: contact_note(note) };
         let row = self.inner.store.update_contact(wallet_id, contact_id, edit).await?;
@@ -138,25 +143,25 @@ impl WalletEngine {
         Ok(self.inner.store.delete_contact(session.wallet_id(), contact_id).await?)
     }
 
-    /// The address and the reference to store. An XRP tag is a part of the address, as in 0.5.0.
+    /// An XRP tag is a part of the address, as in 0.5.0.
     fn contact_payee(
         &self,
         chain: ChainId,
         address: &str,
         reference: Option<&str>,
-    ) -> Result<(String, String), CoreError> {
+    ) -> Result<Payee, CoreError> {
         let request = self.inner.table.payment_request(chain, address)?;
         let typed = reference.map(clean_reference).filter(|text| !text.is_empty());
         let linked = request.destination_tag.map(|tag| tag.to_string()).or(request.comment);
         let reference = typed.or(linked).unwrap_or_default();
         if reference.is_empty() || !self.inner.table.spec(chain).has_destination_tags {
-            return Ok((request.address, reference));
+            return Ok(Payee { address: request.address, reference });
         }
         let tag = reference
             .parse()
             .map_err(|_| CoreError::invalid_input("Enter the tag as a whole number."))?;
         let tagged = self.inner.table.entry(chain).tagged_address(&request.address, tag);
-        Ok((tagged.unwrap_or(request.address), String::new()))
+        Ok(Payee { address: tagged.unwrap_or(request.address), reference: String::new() })
     }
 
     fn contact_record(&self, row: ContactRow) -> ContactRecord {

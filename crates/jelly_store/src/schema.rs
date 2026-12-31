@@ -327,11 +327,16 @@ fn drop_placeholders(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch("DROP INDEX v3_placeholders")
 }
 
+pub(crate) struct Versions {
+    pub(crate) found: u32,
+    pub(crate) supported: u32,
+}
+
 /// `user_version` sits in the file header, so reading it parses no schema.
 pub(crate) fn versions(
     connection: &Connection,
     migrations: &[Migration],
-) -> Result<(u32, u32), StoreError> {
+) -> Result<Versions, StoreError> {
     let stamp: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let found = u32::try_from(stamp)
         .map_err(|_| StoreError::Decode { entity: "pragma", column: "user_version" })?;
@@ -339,7 +344,7 @@ pub(crate) fn versions(
     if found > supported {
         return Err(StoreError::SchemaTooNew { found, supported });
     }
-    Ok((found, supported))
+    Ok(Versions { found, supported })
 }
 
 pub(crate) fn migrate(
@@ -353,7 +358,7 @@ pub(crate) fn migrate(
     // Immediate, so another connection can't migrate between this read and the commit.
     let transaction =
         connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
-    let (found, supported) = versions(&transaction, migrations)?;
+    let Versions { found, supported } = versions(&transaction, migrations)?;
     if found < supported {
         tracing::info!(target: "jelly::store", found, supported, "migrating the wallet database");
         for migration in &migrations[found as usize..] {
