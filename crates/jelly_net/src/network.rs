@@ -85,6 +85,7 @@ impl Network {
         self.egress.read().http.clone()
     }
 
+    #[cfg(feature = "test-util")]
     pub fn proxy(&self) -> Option<ProxySetting> {
         self.egress.read().proxy.clone()
     }
@@ -133,15 +134,17 @@ impl Network {
     }
 
     fn connect_timeout(&self) -> Duration {
-        if self.proxy().is_some() { PROXIED_CONNECT_TIMEOUT } else { CONNECT_TIMEOUT }
+        let is_proxied = self.egress.read().proxy.is_some();
+        if is_proxied { PROXIED_CONNECT_TIMEOUT } else { CONNECT_TIMEOUT }
     }
 
     pub fn ws_dialer(&self) -> Result<Dialer, NetError> {
-        Dialer::ca_validated(self.proxy(), self.connect_timeout())
+        Dialer::ca_validated(self.egress().proxy.as_ref(), self.connect_timeout())
     }
 
     pub fn electrum_dialer(&self, chain: ChainId) -> Result<Dialer, NetError> {
-        Dialer::pinned(Arc::clone(&self.pins), chain, self.proxy(), self.connect_timeout())
+        let pins = Arc::clone(&self.pins);
+        Dialer::pinned(pins, chain, self.egress().proxy.as_ref(), self.connect_timeout())
     }
 
     pub fn primary_pool<C, K>(

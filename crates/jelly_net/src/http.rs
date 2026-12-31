@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{EndpointLabel, FailureKind, ProxySetting};
+use reqwest::IntoUrl;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::redirect::Policy as RedirectPolicy;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use url::Url;
@@ -14,7 +16,8 @@ use crate::connect::{Connect, Identity, IdentityCheck};
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::jsonrpc::{
-    JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch, json_rpc_refusal,
+    JsonRpcBatch, JsonRpcError, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch,
+    json_rpc_refusal,
 };
 use crate::proxy::HttpRoute;
 use crate::public_dns::PublicResolver;
@@ -80,46 +83,46 @@ impl HttpClient {
         Ok(Self { inner, public, route })
     }
 
-    pub async fn send(
+    pub async fn send<'a>(
         &self,
-        endpoint: &Endpoint,
+        endpoint: &'a Endpoint,
         path: &str,
         request: HttpRequest<'_>,
-    ) -> Result<HttpResponse, NetError> {
+    ) -> Result<HttpResponse<'a>, NetError> {
         let url = endpoint.join(path, "");
         self.send_to(endpoint.label(), &url, request).await
     }
 
     /// Takes a finished URL. A caller with an [`Endpoint`] uses [`HttpClient::send`],
     /// which keeps an API key in the endpoint's query.
-    pub async fn send_to(
+    pub async fn send_to<'a>(
         &self,
-        label: &EndpointLabel,
+        label: &'a EndpointLabel,
         url: &str,
         request: HttpRequest<'_>,
-    ) -> Result<HttpResponse, NetError> {
+    ) -> Result<HttpResponse<'a>, NetError> {
         send_with(&self.inner, label, url, request).await
     }
 
     /// For a URL from someone with no standing. A proxy looks the host up on its own network, and
     /// a direct connection reaches only public addresses.
-    pub(crate) async fn send_public(
+    pub(crate) async fn send_public<'a>(
         &self,
-        label: &EndpointLabel,
+        label: &'a EndpointLabel,
         url: &Url,
         request: HttpRequest<'_>,
-    ) -> Result<HttpResponse, NetError> {
+    ) -> Result<HttpResponse<'a>, NetError> {
         let client = if self.route.is_direct(url) { &self.public } else { &self.inner };
-        send_with(client, label, url.as_str(), request).await
+        send_with(client, label, url.clone(), request).await
     }
 }
 
-async fn send_with(
+async fn send_with<'a>(
     client: &reqwest::Client,
-    label: &EndpointLabel,
-    url: &str,
+    label: &'a EndpointLabel,
+    url: impl IntoUrl,
     request: HttpRequest<'_>,
-) -> Result<HttpResponse, NetError> {
+) -> Result<HttpResponse<'a>, NetError> {
     let mut builder = match request.method {
         HttpMethod::Get => client.get(url),
         HttpMethod::Post => client.post(url),
@@ -139,7 +142,7 @@ async fn send_with(
     let status = response.status().as_u16();
     let retry_after = RetryAfter::of(response.headers());
     let body = read_body(label, response, request.timeout, request.max_bytes).await?;
-    Ok(HttpResponse { label: label.clone(), status, body, retry_after })
+    Ok(HttpResponse { label, status, body, retry_after })
 }
 
 async fn read_body(
@@ -148,12 +151,16 @@ async fn read_body(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, NetError> {
+    let too_large = || NetError::TooLarge { endpoint: label.clone(), max_bytes };
+    if response.content_length().is_some_and(|length| length > max_bytes as u64) {
+        return Err(too_large());
+    }
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) =
         response.chunk().await.map_err(|source| transport_error(label, timeout, source))?
     {
         if body.len() + chunk.len() > max_bytes {
-            return Err(NetError::TooLarge { endpoint: label.clone(), max_bytes });
+            return Err(too_large());
         }
         body.extend_from_slice(&chunk);
     }
@@ -239,14 +246,14 @@ impl<'a> HttpRequest<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub struct HttpResponse {
-    label: EndpointLabel,
+pub struct HttpResponse<'a> {
+    label: &'a EndpointLabel,
     status: u16,
     body: Vec<u8>,
     retry_after: Option<RetryAfter>,
 }
 
-impl HttpResponse {
+impl<'a> HttpResponse<'a> {
     pub const fn status(&self) -> u16 {
         self.status
     }
@@ -257,26 +264,45 @@ impl HttpResponse {
 
     pub fn into_body(self) -> Result<String, NetError> {
         let (label, body) = self.into_success()?;
-        String::from_utf8(body).map_err(|_| NetError::protocol(&label, "the response is not utf-8"))
+        String::from_utf8(body).map_err(|_| NetError::protocol(label, "the response is not utf-8"))
     }
 
     /// Some hosts send a JSON-RPC error under an HTTP status of its own, such as Pocket Network's
     /// 500 for what a node refused. The statuses left out say more than such a body would.
     fn into_rpc_body(self) -> Result<String, NetError> {
         if !matches!(self.status, 200..300 | 413 | 429 | 503)
-            && let Some(error) = json_rpc_refusal(&self.label, &self.body)
+            && let Some(error) = json_rpc_refusal(self.label, &self.body)
         {
             return Err(error);
         }
         self.into_body()
     }
 
-    fn into_success(self) -> Result<(EndpointLabel, Vec<u8>), NetError> {
+    fn into_success(self) -> Result<(&'a EndpointLabel, Vec<u8>), NetError> {
         match self.status {
             200..300 => Ok((self.label, self.body)),
-            status => Err(NetError::refused(self.label, status, self.retry_after)),
+            429 => Err(NetError::RateLimited {
+                endpoint: self.label.clone(),
+                retry_after: self.retry_after,
+                message: stated_reason(&self.body),
+            }),
+            status => Err(NetError::refused(self.label.clone(), status, self.retry_after)),
         }
     }
+}
+
+/// Sentio puts the message at the top, JSON-RPC in `error`.
+fn stated_reason(body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        message: Option<String>,
+        error: Option<JsonRpcError>,
+    }
+
+    let Refusal { message, error } = serde_json::from_slice(body).ok()?;
+    message.or_else(|| {
+        error.map(|(JsonRpcError::Object { message, .. } | JsonRpcError::Message(message))| message)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -302,7 +328,7 @@ impl HttpEndpoint {
         &self,
         path: &str,
         request: HttpRequest<'_>,
-    ) -> Result<HttpResponse, NetError> {
+    ) -> Result<HttpResponse<'_>, NetError> {
         self.client.send(&self.endpoint, path, request).await
     }
 
@@ -311,7 +337,7 @@ impl HttpEndpoint {
         path: &str,
         query: &str,
         request: HttpRequest<'_>,
-    ) -> Result<HttpResponse, NetError> {
+    ) -> Result<HttpResponse<'_>, NetError> {
         let url = self.endpoint.join(path, query);
         self.client.send_to(self.label(), &url, request).await
     }

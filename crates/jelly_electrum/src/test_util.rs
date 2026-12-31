@@ -167,7 +167,7 @@ impl FakeElectrum {
     }
 
     pub fn calls_to(&self, method: Method) -> Vec<Call> {
-        self.calls().into_iter().filter(|call| call.method == method).collect()
+        self.state.calls.lock().iter().filter(|call| call.method == method).cloned().collect()
     }
 
     pub fn has_been_called(&self, method: Method) -> bool {

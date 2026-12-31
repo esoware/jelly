@@ -86,18 +86,21 @@ impl TimeoutPolicy {
     const DEFAULT: Self =
         Self { per_attempt: Duration::from_secs(15), walk: Duration::from_secs(45) };
 
+    /// A fee quote waits for this walk before it asks the Electrum server, which can price it too.
+    const FEE: Self = Self { per_attempt: Duration::from_secs(5), walk: Duration::from_secs(10) };
+
     /// Monero daemon block scans and output distribution calls are slow.
     const SLOW: Self = Self { per_attempt: Duration::from_secs(30), walk: Duration::from_secs(90) };
 
     pub const fn for_transport(transport: Transport) -> Self {
         match transport {
             Transport::MoneroRpc => Self::SLOW,
+            Transport::FeeApi => Self::FEE,
             Transport::ElectrumSsl
             | Transport::HttpJsonrpc
             | Transport::WsJsonrpc
             | Transport::Blockbook
             | Transport::TronHttp
-            | Transport::FeeApi
             | Transport::HistoryApi => Self::DEFAULT,
         }
     }
@@ -473,13 +476,12 @@ impl<C: Send + Sync + 'static> Pool<C> {
     /// A disqualification from a concurrent walk outlasts this walk's late confirmation.
     fn admit(&self, endpoint: &Endpoint, connection: &Arc<C>) -> Result<(), Failed> {
         let mut admissions = self.admissions.lock();
-        let admission = admissions
-            .entry(endpoint.url().to_owned())
-            .or_insert(Admission::Verified { connection: None });
-        if let Some(error) = admission.refusal(endpoint) {
+        let known = admissions.get(endpoint.url());
+        if let Some(error) = known.and_then(|admission| admission.refusal(endpoint)) {
             return Err(Failed::Rotate(error));
         }
-        *admission = Admission::Verified { connection: Some(Arc::clone(connection)) };
+        let verified = Admission::Verified { connection: Some(Arc::clone(connection)) };
+        admissions.insert(endpoint.url().to_owned(), verified);
         Ok(())
     }
 
@@ -520,7 +522,11 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     "endpoint identity confirmed"
                 );
                 // The check was a request too, and the permit is for one.
-                sleep(self.runtime.pacer().take_turn(endpoint.url())).await;
+                let wait = self.runtime.pacer().take_turn(endpoint.url());
+                // tokio rounds even an empty sleep up to its next timer tick.
+                if !wait.is_zero() {
+                    sleep(wait).await;
+                }
                 Ok(())
             }
             Identity::Unchecked => Ok(()),

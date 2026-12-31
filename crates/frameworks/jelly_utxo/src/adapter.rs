@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitcoin::Transaction;
+use bitcoin::{Script, Transaction};
 use jelly_core::{
     Address, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline,
     EventSink, FeeBump, FeeQuote, HeldSend, KeyMaterial, PendingTracker, Resender, ScriptProbe,
@@ -303,11 +303,9 @@ impl ChainAdapter for UtxoAdapter {
             return;
         }
         loop {
-            let scripts: Vec<bitcoin::ScriptBuf> = self
-                .watch_set()
-                .iter()
-                .map(|entry| entry.script.script_pubkey().to_owned())
-                .collect();
+            let watched = self.watch_set();
+            let scripts: Vec<&Script> =
+                watched.iter().map(|entry| entry.script.script_pubkey()).collect();
             if let Ok(client) = self.client.watch_client().await {
                 match client.watch(&scripts).await {
                     Ok(()) => return,

@@ -181,6 +181,24 @@ async fn a_json_rpc_error_keeps_its_code_and_message_under_any_http_status() {
     }
 }
 
+/// Sentio's answer to a log query that is too wide, and JSON-RPC's to a caller that asks too often.
+#[tokio::test]
+async fn a_429_keeps_the_reason_its_body_gives() {
+    for (body, reason) in [
+        (r#"{"code":8,"message":"up to 100 blocks","details":[]}"#, Some("up to 100 blocks")),
+        (r#"{"id":1,"error":{"code":-32097,"message":"slow down"}}"#, Some("slow down")),
+        ("<html>slow down</html>", None),
+        ("", None),
+    ] {
+        for (refused, batched) in answers("429 Too Many Requests", body).await {
+            assert_eq!(refused.kind(), FailureKind::RateLimited, "{body}, batched {batched}");
+            assert!(refused.to_string().ends_with("rate limited"), "{refused}");
+            let NetError::RateLimited { message, .. } = refused else { panic!("{refused}") };
+            assert_eq!(message.as_deref(), reason, "{body}, batched {batched}");
+        }
+    }
+}
+
 /// Both to a single request and to a batch.
 async fn answers(status: &'static str, body: &str) -> [(NetError, bool); 2] {
     let body = body.to_owned();
@@ -230,6 +248,24 @@ async fn a_request_without_its_own_cap_still_refuses_an_endless_body() {
         "{:?}",
         sent.map(|response| response.status())
     );
+}
+
+#[tokio::test]
+async fn a_body_that_says_it_is_over_the_cap_is_refused_before_it_arrives() {
+    let (address, server) = loopback_server(async |mut stream| {
+        read_head(&mut stream).await?;
+        stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n").await?;
+        pending::<io::Result<()>>().await
+    })
+    .await
+    .expect("a loopback server");
+    let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
+    let http = HttpClient::new(None).expect("the client builds");
+
+    let sent = http.send(&endpoint, "", HttpRequest::get().with_max_bytes(10)).await;
+    server.abort();
+
+    assert!(matches!(sent, Err(NetError::TooLarge { max_bytes: 10, .. })), "{sent:?}");
 }
 
 const DECODED_BYTES: usize = 16_384;

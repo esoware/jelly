@@ -8,7 +8,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::endpoint::Endpoint;
 use crate::error::{NetError, within};
-use crate::proxy;
+use crate::proxy::{self, SocketRoute};
 use crate::tls::{self, PinnedTls};
 
 pub trait Socket: AsyncRead + AsyncWrite + Send + Unpin + fmt::Debug + 'static {}
@@ -24,14 +24,14 @@ enum Trust {
 #[derive(Clone)]
 pub struct Dialer {
     trust: Trust,
-    proxy: Option<ProxySetting>,
+    route: SocketRoute,
     connect_timeout: Duration,
 }
 
 impl fmt::Debug for Dialer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dialer")
-            .field("is_proxied", &self.proxy.is_some())
+            .field("is_proxied", &!matches!(self.route, SocketRoute::Direct))
             .field("connect_timeout", &self.connect_timeout)
             .finish_non_exhaustive()
     }
@@ -41,19 +41,19 @@ impl Dialer {
     pub fn pinned(
         pins: Arc<dyn PinStore>,
         chain: ChainId,
-        proxy: Option<ProxySetting>,
+        proxy: Option<&ProxySetting>,
         connect_timeout: Duration,
     ) -> Result<Self, NetError> {
         let trust = Trust::Pinned(Arc::new(PinnedTls::new(pins, chain)?));
-        Ok(Self { trust, proxy, connect_timeout })
+        Ok(Self { trust, route: SocketRoute::of(proxy)?, connect_timeout })
     }
 
     pub(crate) fn ca_validated(
-        proxy: Option<ProxySetting>,
+        proxy: Option<&ProxySetting>,
         connect_timeout: Duration,
     ) -> Result<Self, NetError> {
         let trust = Trust::CaValidated(TlsConnector::from(tls::ca_validated_client_config()?));
-        Ok(Self { trust, proxy, connect_timeout })
+        Ok(Self { trust, route: SocketRoute::of(proxy)?, connect_timeout })
     }
 
     pub async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Socket>, NetError> {
@@ -63,7 +63,7 @@ impl Dialer {
     async fn open(&self, endpoint: &Endpoint) -> Result<Box<dyn Socket>, NetError> {
         let label = endpoint.label();
         let (host, port) = endpoint.host_port();
-        let tunnel = proxy::route_socket(self.proxy.as_ref(), endpoint).await?;
+        let tunnel = proxy::route_socket(&self.route, endpoint).await?;
         if endpoint.is_plaintext() {
             return Ok(tunnel);
         }
@@ -94,7 +94,7 @@ mod tests {
                 url: "socks5h://private-user:private-password@proxy.example".to_owned(),
             },
         ] {
-            let dialer = Dialer::ca_validated(Some(proxy), Duration::from_secs(5))
+            let dialer = Dialer::ca_validated(Some(&proxy), Duration::from_secs(5))
                 .expect("a ca validated dialer");
             let rendered = format!("{dialer:?}");
             assert!(!rendered.contains("private-user"), "{rendered}");

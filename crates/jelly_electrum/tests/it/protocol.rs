@@ -67,7 +67,7 @@ mod scripts {
         let fake = FakeElectrum::new();
         fake.always(Method::GetHistory, Answer::Result(raw(HISTORY, "/result")));
         let client = fake.client().await.expect("the fake negotiates");
-        let answered = client.histories(&[script()]).await.expect("a history");
+        let answered = client.histories(&[&script()]).await.expect("a history");
         let entries = answered[0].as_ref().expect("one script, one history");
         let want = vector(HISTORY);
 
@@ -94,7 +94,7 @@ mod scripts {
         let fake = FakeElectrum::new();
         fake.always(Method::GetHistory, Answer::Result(raw(HISTORY, "/result")));
         let client = fake.client().await.expect("the fake negotiates");
-        client.histories(&[script()]).await.expect("a history");
+        client.histories(&[&script()]).await.expect("a history");
 
         let published = text_at(&vector(HISTORY), "/scripthash");
         let asked = fake.calls_to(Method::GetHistory);
@@ -110,7 +110,7 @@ mod scripts {
         let entry = format!(r#"[{{"tx_hash":"{GENESIS_COINBASE_TXID}","height":0,"fee":-0.5}}]"#);
         fake.always(Method::GetHistory, Answer::Result(entry));
         let client = fake.client().await.expect("the fake negotiates");
-        let histories = client.histories(&[script()]).await.expect("a history");
+        let histories = client.histories(&[&script()]).await.expect("a history");
         assert_eq!(histories[0].as_ref().map(Vec::len).ok(), Some(1));
     }
 
@@ -128,7 +128,7 @@ mod scripts {
         ] {
             let listed = heights.map(|height| (GENESIS_COINBASE_TXID, height));
             fake.always(Method::GetHistory, listing(&listed));
-            let histories = client.histories(&[script()]).await.expect("a history");
+            let histories = client.histories(&[&script()]).await.expect("a history");
             let history = histories[0].as_ref().expect("one script, one history");
             assert_eq!(*history, [HistoryEntry { txid, height }], "{heights:?}");
         }
@@ -155,7 +155,7 @@ mod scripts {
             fake.always(Method::GetHistory, listing(entries));
             fake.always(Method::ScripthashSubscribe, Answer::Result(status.to_owned()));
             fake.forget_calls();
-            let histories = client.histories(&[script()]).await.expect("a history");
+            let histories = client.histories(&[&script()]).await.expect("a history");
             assert_eq!(histories[0].as_ref().map(Vec::len).ok(), Some(entries.len()));
             fake.calls_to(Method::GetHistory).len()
         };
@@ -189,7 +189,7 @@ mod scripts {
         let fake = FakeElectrum::new();
         fake.always(Method::ListUnspent, Answer::Result(raw(LISTUNSPENT, "/result")));
         let client = fake.client().await.expect("the fake negotiates");
-        let answered = client.unspents(&[script()]).await.expect("unspents");
+        let answered = client.unspents(&[&script()]).await.expect("unspents");
         let unspents = answered[0].as_ref().expect("one script, one list");
         let want = vector(LISTUNSPENT);
 

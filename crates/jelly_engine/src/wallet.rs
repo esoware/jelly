@@ -446,10 +446,11 @@ impl WalletEngine {
                     Ok::<_, CoreError>(derive::expected_address(session, &row)? == row.address)
                 })
                 .await?
-        } else if let Some(stored) =
-            session.vault_read(|vault| Ok(vault.read_first(BlobKind::PassphraseVerifier)))?
-        {
-            stored.with_bytes(|tag| seed::is_verifier_match(session.seed(), tag))
+        } else if let Some(is_match) = session.vault_read(|vault| {
+            let is_match = |tag: &[u8]| seed::is_verifier_match(session.seed(), tag);
+            Ok(vault.read_first(BlobKind::PassphraseVerifier).map(|tag| tag.with_bytes(is_match)))
+        })? {
+            is_match
         } else {
             // Releases through 0.4.0 could die between saving the seed and its verifier, then
             // opened that wallet with any passphrase. Its subaddresses can come from several,
@@ -496,14 +497,7 @@ impl WalletEngine {
     async fn wallet_record(&self, row: WalletRow) -> Result<WalletRecord, CoreError> {
         let settings = self.inner.store.get_wallet_settings(row.id).await?;
         let states = self.inner.store.list_chain_states(row.id).await?;
-        let addresses = self.inner.store.list_addresses(row.id, None).await?;
-        let standalone_keys: BTreeSet<String> = addresses
-            .into_iter()
-            .filter_map(|address| match address.source {
-                KeySource::Imported { vault_entry } => Some(vault_entry),
-                KeySource::Derived { .. } | KeySource::Subaddress { .. } => None,
-            })
-            .collect();
+        let standalone_key_count = self.inner.store.count_standalone_keys(row.id).await?;
         Ok(WalletRecord {
             id: row.id,
             name: row.name,
@@ -513,7 +507,7 @@ impl WalletEngine {
             restore_heights: restore_heights(&states),
             poll_secs: poll_overrides(&states),
             enabled_chains: enabled_chains(&states),
-            standalone_key_count: u32::try_from(standalone_keys.len()).unwrap_or(u32::MAX),
+            standalone_key_count,
         })
     }
 }

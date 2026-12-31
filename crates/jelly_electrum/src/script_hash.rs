@@ -6,6 +6,7 @@ use serde::{Serialize, Serializer};
 
 const HASH_BYTES: usize = 32;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ElectrumScriptHash([u8; HASH_BYTES]);
 
 impl ElectrumScriptHash {

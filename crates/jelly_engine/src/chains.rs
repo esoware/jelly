@@ -10,7 +10,7 @@ use jelly_core::{
     AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError, CursorScope,
     CustomToken, ScanAdvance, ScanStream,
 };
-use jelly_store::{ChainStatePatch, ChainStateRow, Patch, SyncBatch};
+use jelly_store::{ChainStatePatch, ChainStateRow, Patch};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch};
 use tokio::time::sleep;
@@ -125,6 +125,8 @@ pub(crate) struct Chains {
     pub(crate) showing: AsyncMutex<()>,
     /// Held from reading the poll intervals until their loops start, so the newest read wins.
     pacing: AsyncMutex<()>,
+    /// Left unwritten by the loops that a lock ended.
+    pub(crate) last_progress: Mutex<Vec<(ChainId, ChainStatePatch)>>,
     pub(crate) status: StatusBoard,
 }
 
@@ -297,12 +299,18 @@ impl WalletEngine {
             let scopes = address_ids.iter().copied().map(CursorScope::Address).collect();
             let entry = self.inner.table.entry(chain);
             let scans = store.load_scans(scopes, ScanStream::ALL.to_vec()).await?;
-            let rewound = scans.into_iter().filter_map(|scan| {
-                entry.rewind_scan(&scan.cursor).map(|cursor| ScanAdvance { cursor, ..scan })
-            });
-            let batch = SyncBatch { scans: rewound.collect(), ..SyncBatch::default() };
-            store.forget_reconstructible_scans(address_ids).await?;
-            store.apply_sync_batch(batch).await?;
+            let rewound: Vec<ScanAdvance> = scans
+                .into_iter()
+                .filter_map(|scan| {
+                    entry.rewind_scan(&scan.cursor).map(|cursor| ScanAdvance { cursor, ..scan })
+                })
+                .collect();
+            store
+                .transact(move |writer| {
+                    writer.forget_reconstructible_scans(&address_ids)?;
+                    rewound.iter().try_for_each(|advance| writer.put_scan(advance))
+                })
+                .await?;
             Ok::<_, CoreError>(())
         };
         let forgotten = forgetting.await;
@@ -434,8 +442,7 @@ impl WalletEngine {
     ) -> Result<BuildPlan, CoreError> {
         let wallet_id = session.wallet_id();
         let states = self.inner.store.list_chain_states(wallet_id).await?;
-        let rows = self.inner.store.list_tokens(wallet_id).await?;
-        let tokens: Vec<CustomToken> = rows.into_iter().map(|row| row.token).collect();
+        let tokens = self.inner.store.list_bare_tokens(wallet_id).await?;
         let (proxy, api_keys) =
             self.inner.settings.read(|stored| (stored.proxy.clone(), stored.api_keys())).await;
         let published = self.inner.chains.adapters();

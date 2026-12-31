@@ -549,9 +549,7 @@ impl TronNode for Indexer {
         let status = |status: u16| NetError::Status { endpoint: endpoint(), status };
         let page = match self.fault() {
             None => self.page(request.query()),
-            Some(Fault::TooMany) => {
-                Err(NetError::RateLimited { endpoint: endpoint(), retry_after: None })
-            }
+            Some(Fault::TooMany) => Err(NetError::rate_limited(&endpoint())),
             Some(Fault::BadFingerprint) => Err(status(400)),
             Some(Fault::NoList) => Ok(String::from(r#"{"success":true}"#)),
             Some(Fault::NoRows) => Ok(fixture!("page_empty").to_owned()),

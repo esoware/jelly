@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jelly_core::KeyMaterial;
@@ -102,7 +102,7 @@ impl Vault {
     /// A header MAC failure means corruption, a commitment mismatch means a wrong password,
     /// and an AEAD failure after that means corruption.
     pub fn unlock(&self, password: &VaultPassword) -> Result<UnlockedVault, VaultError> {
-        let (file, master, mac_key) = self.read_authentic()?;
+        let (file, master, mac_key) = self.read_authentic(&self.path)?;
         let derivation = file.derivation();
         let password_keys =
             derivation.proven_keys(&master, password, &self.wallet_id, &file.commitment)?;
@@ -122,12 +122,13 @@ impl Vault {
 
     fn read_authentic(
         &self,
+        path: &Path,
     ) -> Result<(VaultFile, MasterKey, SecretBox<[u8; KEY_LEN]>), VaultError> {
-        let bytes = fs::read(&self.path).map_err(|error| {
+        let bytes = fs::read(path).map_err(|error| {
             if error.kind() == ErrorKind::NotFound {
-                VaultError::FileNotFound(self.path.clone())
+                VaultError::FileNotFound(path.to_path_buf())
             } else {
-                VaultError::io(&self.path, error)
+                VaultError::io(path, error)
             }
         })?;
         let file = VaultFile::parse(&bytes)?;
@@ -145,13 +146,12 @@ impl Vault {
     /// never authorizes deleting a key that could belong to a moved vault. With the key gone
     /// there is none to protect, and the file can never open again.
     pub fn authorize_destruction(&self) -> Result<(), VaultError> {
-        let refusal = match self.read_authentic() {
+        let refusal = match self.read_authentic(&self.path) {
             Ok(_) | Err(VaultError::KeychainMissing) => return Ok(()),
             Err(error @ VaultError::FileNotFound(_)) => error,
             Err(error) => return Err(error),
         };
-        let staged = Self { path: self.staged_path(), ..self.clone() };
-        match staged.read_authentic() {
+        match self.read_authentic(&self.staged_path()) {
             Ok(_) | Err(VaultError::KeychainMissing) => Ok(()),
             Err(VaultError::FileNotFound(_)) => {
                 if self.is_claimed()? {
@@ -257,8 +257,8 @@ impl UnlockedVault {
         self.entries_of_kind(kind).next()
     }
 
-    pub fn read_first(&self, kind: BlobKind) -> Option<SecretBlob> {
-        self.find(kind).map(|(_, blob)| blob.duplicate())
+    pub fn read_first(&self, kind: BlobKind) -> Option<&SecretBlob> {
+        self.find(kind).map(|(_, blob)| blob)
     }
 
     /// For a secret that leaves the application. Checks the password here, so no caller can
@@ -283,10 +283,14 @@ impl UnlockedVault {
 
     /// Costs a full KDF pass on purpose.
     pub fn verify_password(&self, password: &VaultPassword) -> Result<(), VaultError> {
+        self.proven_master(password).map(drop)
+    }
+
+    fn proven_master(&self, password: &VaultPassword) -> Result<MasterKey, VaultError> {
         let master = self.handle.master()?;
         let SessionKeys { derivation, commitment, .. } = &self.keys;
         derivation.proven_keys(&master, password, &self.handle.wallet_id, commitment)?;
-        Ok(())
+        Ok(master)
     }
 
     pub fn insert(&mut self, blob: SecretBlob) -> Result<EntryId, VaultError> {
@@ -327,8 +331,7 @@ impl UnlockedVault {
         current: &VaultPassword,
         new: &VaultPassword,
     ) -> Result<(), VaultError> {
-        self.verify_password(current)?;
-        let master = self.handle.master()?;
+        let master = self.proven_master(current)?;
         let kdf_params = self.keys.derivation.kdf_params;
         let keys = SessionKeys::derive(&master, new, &self.handle.wallet_id, kdf_params)?;
         drop(master);
@@ -354,27 +357,27 @@ impl UnlockedVault {
     /// 0.5.0 kept the scan in the vault file, so it moves out before that is written again.
     fn load_state(&mut self) -> Result<(), VaultError> {
         let path = self.handle.state_path();
-        if path.exists() {
-            let bytes = fs::read(&path).map_err(|error| VaultError::io(path, error))?;
-            let plaintext = VaultFile::parse(&bytes)?.open(&self.keys.cipher)?;
-            let state = payload::decode(&plaintext)?;
-            // The vault file still holds a copy until it is written again.
-            self.entries.retain(|_, blob| blob.kind() != BlobKind::MoneroScanState);
-            self.entries.extend(state);
-        } else if self.find(BlobKind::MoneroScanState).is_some() {
-            self.persist(VaultPart::MoneroScan)?;
-        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if self.find(BlobKind::MoneroScanState).is_some() {
+                    self.persist(VaultPart::MoneroScan)?;
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(VaultError::io(path, error)),
+        };
+        let plaintext = VaultFile::parse(&bytes)?.open(&self.keys.cipher)?;
+        let state = payload::decode(&plaintext)?;
+        // The vault file still holds a copy until it is written again.
+        self.entries.retain(|_, blob| blob.kind() != BlobKind::MoneroScanState);
+        self.entries.extend(state);
         Ok(())
     }
 
     fn seal(&self, part: VaultPart) -> Result<Vec<u8>, VaultError> {
-        let entries = self
-            .entries
-            .iter()
-            .filter(|(_, blob)| VaultPart::of(blob.kind()) == part)
-            .map(|(id, blob)| (*id, blob.duplicate()))
-            .collect();
-        let plaintext = payload::encode(&entries)?;
+        let entries = self.entries.iter().filter(|(_, blob)| VaultPart::of(blob.kind()) == part);
+        let plaintext = payload::encode(entries)?;
         Ok(VaultFile::seal(&self.handle.wallet_id, &self.keys, plaintext)?.to_bytes())
     }
 }

@@ -1,9 +1,5 @@
 use jelly_core::{KeyError, ScriptKind};
-use jelly_keypair::{
-    parse_path,
-    test_util::{key_at, test_seed},
-    wif_encode,
-};
+use jelly_keypair::{test_util::key_at, wif_encode};
 use jelly_litecoin::ENTRY;
 
 /// `m/44'/2'/0'/0/0`, cross-checked against an independent implementation.
@@ -17,9 +13,9 @@ fn the_litecoin_wif_round_trips() {
 
     let imported = ENTRY.import_key(LITECOIN_WIF, None).unwrap();
     assert_eq!(imported.named_script, None);
-    let derived = test_seed().secp256k1_at(&parse_path(litecoin_path).unwrap()).unwrap();
+    let derived = key_at(litecoin_path);
     imported.material.with_bytes(|bytes| {
-        derived.with_secret_bytes(|secret| assert_eq!(bytes, secret.as_slice()));
+        derived.with_bytes(|secret| assert_eq!(bytes, secret));
     });
 }
 

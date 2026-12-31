@@ -247,6 +247,9 @@ impl ServerCertVerifier for TofuVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let sha256 = spki_sha256(end_entity.as_ref()).ok_or(CertificateError::BadEncoding)?;
         let host = server_name.to_str().to_ascii_lowercase();
+        if self.pins.get(self.chain, &host, self.port) == Some(SpkiPin { sha256 }) {
+            return Ok(ServerCertVerified::assertion());
+        }
         let is_ca_valid = self
             .ca
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)

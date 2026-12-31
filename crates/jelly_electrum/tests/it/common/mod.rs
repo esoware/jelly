@@ -1,6 +1,6 @@
 use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version;
-use bitcoin::{ScriptBuf, Transaction};
+use bitcoin::{Script, ScriptBuf, Transaction};
 use jelly_electrum::test_util::Answer;
 use serde_json::Value;
 
@@ -75,6 +75,10 @@ pub(crate) const fn tx() -> Transaction {
 
 pub(crate) fn script() -> ScriptBuf {
     ScriptBuf::from_hex("76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac").expect("a script")
+}
+
+pub(crate) fn borrowed(scripts: &[ScriptBuf]) -> Vec<&Script> {
+    scripts.iter().map(ScriptBuf::as_script).collect()
 }
 
 pub(crate) fn header_hex(index: usize) -> String {

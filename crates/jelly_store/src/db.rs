@@ -2,7 +2,7 @@
 //! one snapshot.
 
 use std::fs::{self, File, TryLockError};
-use std::io::ErrorKind;
+use std::io::{self, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
 const IDLE_READERS: usize = 2;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
+const READ_AHEAD_BYTES: usize = 1 << 20;
 
 /// The replacement starts empty. Balances and history re-sync, but everything else exists
 /// only in the file at `moved_to`.
@@ -108,6 +109,13 @@ pub(crate) fn open(
     let path = directory.join(DB_FILE);
     // Read now so a broken clock fails the open, not the first write.
     let now_unix_secs = clock.now_secs()?;
+
+    // The check below asks for pages in tree order, which a cold disk answers one at a time. No
+    // connection may be open yet, since closing the file drops SQLite's locks on Linux and macOS.
+    if let Ok(file) = File::open(&path) {
+        let mut pages = BufReader::with_capacity(READ_AHEAD_BYTES, file);
+        let _ = io::copy(&mut pages, &mut io::sink());
+    }
 
     let opened = match open_checked(&path) {
         // The check also reports a page that it failed to read just once.

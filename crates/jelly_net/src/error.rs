@@ -29,7 +29,12 @@ pub enum NetError {
     #[error("{endpoint}: http {status}")]
     Status { endpoint: EndpointLabel, status: u16 },
     #[error("{endpoint}: rate limited")]
-    RateLimited { endpoint: EndpointLabel, retry_after: Option<RetryAfter> },
+    RateLimited {
+        endpoint: EndpointLabel,
+        retry_after: Option<RetryAfter>,
+        /// Some hosts refuse the request itself with a 429, such as a wide log query.
+        message: Option<String>,
+    },
     #[error("{endpoint}: rpc error {code}: {message}")]
     Rpc { endpoint: EndpointLabel, code: i64, message: String },
     /// Not the endpoint's failure. An attempt returns this only before it submits anything.
@@ -82,7 +87,7 @@ impl NetError {
     }
 
     pub fn rate_limited(label: &EndpointLabel) -> Self {
-        Self::RateLimited { endpoint: label.clone(), retry_after: None }
+        Self::RateLimited { endpoint: label.clone(), retry_after: None, message: None }
     }
 
     pub fn passed_over(label: &EndpointLabel, detail: &'static str) -> Self {
@@ -99,8 +104,11 @@ impl NetError {
         retry_after: Option<RetryAfter>,
     ) -> Self {
         match status {
-            429 => Self::RateLimited { endpoint, retry_after },
-            503 => Self::endpoint(&endpoint, FailureKind::Unavailable, Unavailable { retry_after }),
+            429 => Self::RateLimited { endpoint, retry_after, message: None },
+            503 => {
+                let source = Box::new(Unavailable { retry_after });
+                Self::Endpoint { endpoint, kind: FailureKind::Unavailable, source }
+            }
             _ => Self::Status { endpoint, status },
         }
     }

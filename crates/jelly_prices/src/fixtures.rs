@@ -16,7 +16,7 @@ pub(crate) fn planned(tickers: &[Ticker]) -> QuoteRequest {
 
 pub(crate) fn rate_limited(wait: Duration) -> PriceError {
     let retry_after = Some(RetryAfter::After(wait));
-    NetError::RateLimited { endpoint: endpoint(), retry_after }.into()
+    NetError::RateLimited { endpoint: endpoint(), retry_after, message: None }.into()
 }
 
 pub(crate) async fn settle() {

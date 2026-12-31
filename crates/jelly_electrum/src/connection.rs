@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bitcoin::consensus::encode::serialize_hex;
-use bitcoin::{ScriptBuf, Transaction, Txid, block};
+use bitcoin::{Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FeeRate};
 use jelly_net::{NetError, WsSockets};
 use serde::Deserialize;
@@ -33,7 +33,7 @@ pub(crate) struct Connection {
     version: ServerVersion,
     chain: ElectrumChain,
     registration: AsyncMutex<Option<Registration>>,
-    histories: AsyncMutex<HashMap<ScriptBuf, ReadHistory>>,
+    histories: AsyncMutex<HashMap<ElectrumScriptHash, ReadHistory>>,
 }
 
 struct ReadHistory {
@@ -43,7 +43,7 @@ struct ReadHistory {
 }
 
 struct Registration {
-    scripts: Vec<ScriptBuf>,
+    hashes: Vec<ElectrumScriptHash>,
     seen: u64,
     wakes: Interval,
 }
@@ -93,21 +93,21 @@ impl Connection {
     }
 
     /// Waits without the lock so concurrent callers all wake on the next push.
-    pub(crate) async fn watch(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
+    pub(crate) async fn watch(&self, hashes: &[ElectrumScriptHash]) -> Result<(), ElectrumError> {
         let seen = {
             let mut registration = self.registration.lock().await;
             let Some(registered) = registration.as_mut() else {
                 self.tip().await?;
-                self.register_scripts(scripts).await?;
+                self.register_scripts(hashes).await?;
                 let seen = *self.socket.notices().borrow();
                 let mut wakes = interval(WATCH_FLOOR);
                 wakes.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                *registration = Some(Registration { scripts: scripts.to_vec(), seen, wakes });
+                *registration = Some(Registration { hashes: hashes.to_vec(), seen, wakes });
                 return Ok(());
             };
-            if registered.scripts != scripts {
-                self.register_scripts(scripts).await?;
-                registered.scripts = scripts.to_vec();
+            if registered.hashes != hashes {
+                self.register_scripts(hashes).await?;
+                registered.hashes = hashes.to_vec();
             }
             registered.seen
         };
@@ -123,8 +123,8 @@ impl Connection {
     }
 
     /// A refusal is fine, since the header subscription still wakes the watch every block.
-    async fn register_scripts(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
-        match self.statuses(scripts).await {
+    async fn register_scripts(&self, hashes: &[ElectrumScriptHash]) -> Result<(), ElectrumError> {
+        match self.statuses(hashes).await {
             Err(error @ ElectrumError::Net(NetError::RateLimited { .. })) => {
                 tracing::debug!(
                     target: TARGET,
@@ -140,9 +140,9 @@ impl Connection {
     /// Asking again is allowed, and answers with the status as it is now.
     async fn statuses(
         &self,
-        scripts: &[ScriptBuf],
+        hashes: &[ElectrumScriptHash],
     ) -> Result<Vec<Result<Option<String>, ElectrumError>>, ElectrumError> {
-        self.socket.call_each(Method::ScripthashSubscribe, &script_hashes(scripts)).await
+        self.socket.call_each(Method::ScripthashSubscribe, hashes).await
     }
 
     /// The headers are the proof. `server.features` names a genesis too, but that is only a claim.
@@ -167,8 +167,8 @@ impl Connection {
         &self,
         heights: &[u32],
     ) -> Result<Vec<block::Header>, ElectrumError> {
-        let params: Vec<(u32,)> = heights.iter().map(|height| (*height,)).collect();
-        let hexes: Vec<String> = self.socket.call_many(Method::BlockHeader, &params).await?;
+        let answers = self.socket.call_each(Method::BlockHeader, heights).await?;
+        let hexes: Vec<String> = answers.into_iter().collect::<Result<_, _>>()?;
         let headers = hexes
             .iter()
             .map(|text| self.header(Method::BlockHeader, text))
@@ -187,27 +187,27 @@ impl Connection {
     /// minute.
     pub(crate) async fn histories(
         &self,
-        scripts: &[ScriptBuf],
+        hashes: &[ElectrumScriptHash],
     ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
         let mut known = self.histories.lock().await;
-        for (script, status) in scripts.iter().zip(self.statuses(scripts).await?) {
-            if known.get(script).is_some_and(|read| !status.is_ok_and(|now| now == read.status)) {
-                known.remove(script);
+        for (hash, status) in hashes.iter().zip(self.statuses(hashes).await?) {
+            if known.get(hash).is_some_and(|read| !status.is_ok_and(|now| now == read.status)) {
+                known.remove(hash);
             }
         }
-        let changed: Vec<ScriptBuf> =
-            scripts.iter().filter(|script| !known.contains_key(*script)).cloned().collect();
+        let changed: Vec<ElectrumScriptHash> =
+            hashes.iter().filter(|hash| !known.contains_key(*hash)).copied().collect();
         let answers: Vec<Result<Vec<ListedTx>, ElectrumError>> =
-            self.socket.call_each(Method::GetHistory, &script_hashes(&changed)).await?;
+            self.socket.call_each(Method::GetHistory, &changed).await?;
         let mut answers = answers.into_iter();
-        let histories = scripts.iter().map(|script| {
-            if let Some(read) = known.get(script) {
+        let histories = hashes.iter().map(|hash| {
+            if let Some(read) = known.get(hash) {
                 return Ok(read.entries.clone());
             }
             let listed = answers.next().expect("one answer for each changed script")?;
             let entries = history_of(&listed);
             let read = ReadHistory { status: status_of(&listed), entries: entries.clone() };
-            known.insert(script.clone(), read);
+            known.insert(*hash, read);
             Ok(entries)
         });
         Ok(histories.collect())
@@ -215,18 +215,17 @@ impl Connection {
 
     pub(crate) async fn unspents(
         &self,
-        scripts: &[ScriptBuf],
+        hashes: &[ElectrumScriptHash],
     ) -> Result<Vec<Result<Vec<Unspent>, ElectrumError>>, ElectrumError> {
-        self.socket.call_each(Method::ListUnspent, &script_hashes(scripts)).await
+        self.socket.call_each(Method::ListUnspent, hashes).await
     }
 
     pub(crate) async fn txs(
         &self,
         txids: &[Txid],
     ) -> Result<Vec<Result<Transaction, ElectrumError>>, ElectrumError> {
-        let params: Vec<(Txid,)> = txids.iter().map(|txid| (*txid,)).collect();
         let hexes: Vec<Result<String, ElectrumError>> =
-            self.socket.call_each(Method::GetTransaction, &params).await?;
+            self.socket.call_each(Method::GetTransaction, txids).await?;
         let mut txs = Vec::with_capacity(hexes.len());
         for (text, wanted) in hexes.into_iter().zip(txids) {
             let tx = text.and_then(|text| self.decode_tx(&text));
@@ -352,8 +351,4 @@ impl Connection {
 struct TipWire {
     height: u32,
     hex: String,
-}
-
-fn script_hashes(scripts: &[ScriptBuf]) -> Vec<(ElectrumScriptHash,)> {
-    scripts.iter().map(|script| (ElectrumScriptHash::of(script),)).collect()
 }

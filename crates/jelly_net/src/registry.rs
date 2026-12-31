@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use jelly_core::{ChainEntry, ChainId, ChainSpec, EndpointOverride, Transport};
 use parking_lot::RwLock;
@@ -16,28 +16,31 @@ pub struct EndpointStatus {
 }
 
 #[derive(Debug)]
-struct LoadedOverride {
-    row: EndpointOverride,
-    endpoint: Endpoint,
-}
-
-#[derive(Debug)]
 pub struct EndpointRegistry {
     chains: ChainEntries,
     defaults: HashMap<ChainId, DefaultEndpoints>,
-    overrides: RwLock<HashMap<ChainId, Vec<LoadedOverride>>>,
+    shipped: BTreeMap<ChainId, Vec<EndpointStatus>>,
+    lists: RwLock<BTreeMap<ChainId, Vec<EndpointStatus>>>,
 }
 
 impl EndpointRegistry {
     pub fn new(chains: ChainEntries) -> Self {
-        let defaults = chains
-            .iter()
-            .map(|entry| {
-                let chain = entry.spec().chain;
-                (chain, DefaultEndpoints::parse(chain, entry.default_endpoints()))
-            })
-            .collect();
-        Self { chains, defaults, overrides: RwLock::default() }
+        let mut defaults = HashMap::new();
+        let mut shipped = BTreeMap::new();
+        for entry in chains {
+            let chain = entry.spec().chain;
+            let file = DefaultEndpoints::parse(chain, entry.default_endpoints());
+            let list = file.endpoints.iter().map(|entry| {
+                let endpoint = Endpoint::parse(chain, entry.transport, &entry.url)
+                    .expect("a compiled-in endpoint url parses")
+                    .with_note(entry.note.clone());
+                EndpointStatus { endpoint, is_enabled: true }
+            });
+            shipped.insert(chain, list.collect());
+            defaults.insert(chain, file);
+        }
+        let lists = RwLock::new(shipped.clone());
+        Self { chains, defaults, shipped, lists }
     }
 
     fn spec(&self, chain: ChainId) -> Result<&'static ChainSpec, NetError> {
@@ -55,17 +58,9 @@ impl EndpointRegistry {
     /// Stored rows passed the plaintext check when the user added them.
     ///
     /// The store finds a row by exact URL, so one whose canonical form changed couldn't be deleted.
-    /// Shipped rows match by URL alone, since a fee service's suggests another transport.
     fn parse_stored(&self, chain: ChainId, url: &str) -> Result<Endpoint, NetError> {
         let endpoint = self.parse_for_chain(chain, url, PlaintextPolicy::Allowed)?;
-        let is_shipped = self
-            .defaults(chain)
-            .is_ok_and(|defaults| defaults.endpoints.iter().any(|entry| entry.url == url));
-        if is_shipped || endpoint.url() == url {
-            Ok(endpoint)
-        } else {
-            Err(UrlRejection::Unparsable.into())
-        }
+        if endpoint.url() == url { Ok(endpoint) } else { Err(UrlRejection::Unparsable.into()) }
     }
 
     fn parse_for_chain(
@@ -86,66 +81,52 @@ impl EndpointRegistry {
         &self,
         rows: impl IntoIterator<Item = (ChainId, EndpointOverride)>,
     ) -> Vec<(ChainId, String, NetError)> {
-        let mut by_chain: HashMap<ChainId, Vec<LoadedOverride>> = HashMap::new();
+        let mut lists = self.shipped.clone();
+        let mut own: HashMap<ChainId, Vec<EndpointStatus>> = HashMap::new();
         let mut refused = Vec::new();
-        for (chain, row) in rows {
-            match self.parse_stored(chain, &row.url) {
-                Ok(parsed) => {
-                    let origin =
-                        if row.is_pinned { EndpointOrigin::Pinned } else { EndpointOrigin::User };
-                    let endpoint = parsed.with_origin(origin);
-                    by_chain.entry(chain).or_default().push(LoadedOverride { row, endpoint });
+        for (chain, EndpointOverride { url, is_enabled, is_pinned }) in rows {
+            let shipped = lists
+                .get_mut(&chain)
+                .and_then(|list| list.iter_mut().find(|status| status.endpoint.url() == url));
+            // Matched before it is parsed, since a fee service's URL suggests another transport.
+            if let Some(status) = shipped {
+                status.is_enabled = is_enabled;
+                if is_pinned {
+                    status.endpoint = status.endpoint.clone().with_origin(EndpointOrigin::Pinned);
                 }
-                Err(error) => refused.push((chain, row.url, error)),
+                continue;
+            }
+            let origin = if is_pinned { EndpointOrigin::Pinned } else { EndpointOrigin::User };
+            match self.parse_stored(chain, &url) {
+                Ok(parsed) => {
+                    let endpoint = parsed.with_origin(origin);
+                    own.entry(chain).or_default().push(EndpointStatus { endpoint, is_enabled });
+                }
+                Err(error) => refused.push((chain, url, error)),
             }
         }
-        *self.overrides.write() = by_chain;
+        for (chain, list) in &mut lists {
+            // The sort is stable, so among pins the user's own go first.
+            let mut ordered = own.remove(chain).unwrap_or_default();
+            ordered.append(list);
+            ordered.sort_by_key(|status| status.endpoint.origin());
+            *list = ordered;
+        }
+        *self.lists.write() = lists;
         refused
     }
 
     pub fn configured(&self, chain: ChainId) -> Result<Vec<EndpointStatus>, NetError> {
-        let overrides = self.overrides.read();
-        let rows = overrides.get(&chain).map_or(&[][..], Vec::as_slice);
-        let by_url: HashMap<&str, &EndpointOverride> =
-            rows.iter().map(|loaded| (loaded.row.url.as_str(), &loaded.row)).collect();
-        let curated = &self.defaults(chain)?.endpoints;
-        let curated_urls: HashSet<&str> = curated.iter().map(|entry| entry.url.as_str()).collect();
-
-        let mut ordered: Vec<(EndpointOrigin, usize, EndpointStatus)> =
-            Vec::with_capacity(rows.len() + curated.len());
-
-        for (index, LoadedOverride { row, endpoint }) in rows.iter().enumerate() {
-            if curated_urls.contains(row.url.as_str()) {
-                continue;
-            }
-            let status = EndpointStatus { endpoint: endpoint.clone(), is_enabled: row.is_enabled };
-            ordered.push((endpoint.origin(), index, status));
-        }
-
-        for (index, entry) in curated.iter().enumerate() {
-            let row = by_url.get(entry.url.as_str()).copied();
-            let is_pinned = row.is_some_and(|row| row.is_pinned);
-            let origin = if is_pinned { EndpointOrigin::Pinned } else { EndpointOrigin::Default };
-            let endpoint = Endpoint::parse(chain, entry.transport, &entry.url)?
-                .with_origin(origin)
-                .with_note(entry.note.clone());
-            ordered.push((
-                origin,
-                rows.len() + index,
-                EndpointStatus { endpoint, is_enabled: row.is_none_or(|row| row.is_enabled) },
-            ));
-        }
-
-        ordered.sort_by_key(|(origin, index, _)| (*origin, *index));
-        Ok(ordered.into_iter().map(|(_, _, status)| status).collect())
+        self.lists.read().get(&chain).cloned().ok_or(NetError::NoEndpoints { chain })
     }
 
     pub fn enabled(&self, chain: ChainId, transport: Transport) -> Result<Vec<Endpoint>, NetError> {
-        Ok(self
-            .configured(chain)?
-            .into_iter()
+        let lists = self.lists.read();
+        let list = lists.get(&chain).ok_or(NetError::NoEndpoints { chain })?;
+        Ok(list
+            .iter()
             .filter(|row| row.is_enabled && row.endpoint.transport() == transport)
-            .map(|row| row.endpoint)
+            .map(|row| row.endpoint.clone())
             .collect())
     }
 
@@ -162,20 +143,19 @@ impl EndpointRegistry {
     }
 
     pub fn find(&self, chain: ChainId, url: &str) -> Result<Option<Endpoint>, NetError> {
-        let wanted = self.spec(chain)?.transport_for(url);
-        for row in self.configured(chain)? {
-            let transport = row.endpoint.transport();
-            // Canonicalizing under a row's transport rewrites the scheme, so `wss://host`
-            // would match `https://host`. The typed scheme picks the transport.
-            if (transport == Transport::WsJsonrpc) != (wanted == Transport::WsJsonrpc) {
-                continue;
-            }
-            if canonicalize(url, transport, PlaintextPolicy::Allowed)
-                .is_ok_and(|candidate| candidate == row.endpoint.url())
-            {
-                return Ok(Some(row.endpoint));
-            }
-        }
-        Ok(None)
+        let spec = self.spec(chain)?;
+        // Canonicalizing under a transport rewrites the scheme, so `wss://host` would match
+        // `https://host`. The typed scheme picks the transport.
+        let is_socket = spec.transport_for(url) == Transport::WsJsonrpc;
+        let spellings: Vec<String> = spec
+            .transports
+            .iter()
+            .filter(|&&transport| (transport == Transport::WsJsonrpc) == is_socket)
+            .filter_map(|&transport| canonicalize(url, transport, PlaintextPolicy::Allowed).ok())
+            .collect();
+        let lists = self.lists.read();
+        let list = lists.get(&chain).ok_or(NetError::NoEndpoints { chain })?;
+        let mut endpoints = list.iter().map(|row| &row.endpoint);
+        Ok(endpoints.find(|row| spellings.iter().any(|spelling| spelling == row.url())).cloned())
     }
 }

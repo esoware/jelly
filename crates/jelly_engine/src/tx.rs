@@ -8,7 +8,7 @@ use jelly_core::{
     TxOutcome, TxPreview, TxRecord, TxRequest, TxWarning, TxWarningKind, UnsignedTx,
     clean_reference, random_bytes, wire_enum,
 };
-use jelly_store::{AddressRow, SyncBatch, TxFilter};
+use jelly_store::{AddressRow, TxFilter};
 use secrecy::SecretString;
 use tokio::sync::OwnedMutexGuard;
 
@@ -174,13 +174,13 @@ impl WalletEngine {
         let txid = signed.txid;
         let to = self.inner.table.entry(chain).listed_spelling(&spent.preview().to);
         let record = sent_record(&spent, to, &txid, seen_unix_secs);
-        let batch = SyncBatch { txs: vec![record.clone()], ..SyncBatch::default() };
-        match self.inner.store.apply_sync_batch(batch).await {
-            Ok(writes) => {
-                if let Some(event) = announcement(record, writes.txs[0]) {
-                    self.inner.events.publish(event);
-                }
-            }
+        let recording = self.inner.store.transact(move |writer| {
+            let write = writer.put_tx(&record)?;
+            Ok(announcement(record, write))
+        });
+        match recording.await {
+            Ok(Some(event)) => self.inner.events.publish(event),
+            Ok(None) => {}
             Err(error) => tracing::warn!(
                 target: TARGET,
                 %error,

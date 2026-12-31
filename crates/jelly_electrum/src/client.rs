@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bitcoin::{ScriptBuf, Transaction, Txid, block};
+use bitcoin::{Script, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FailureKind, FeeRate, Transport};
 use jelly_net::{Identity, NetError, TimeoutPolicy, WsSockets};
 use tokio::sync::Mutex as AsyncMutex;
@@ -15,6 +15,7 @@ use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo};
 use crate::header::Tip;
 use crate::history::HistoryEntry;
+use crate::script_hash::ElectrumScriptHash;
 use crate::unspent::Unspent;
 #[cfg(feature = "test-util")]
 use crate::version::ProtocolVersion;
@@ -111,16 +112,18 @@ impl ElectrumClient {
     /// `ElectrumX` and Blockstream's electrs refuse an address with a long history.
     pub async fn histories(
         &self,
-        scripts: &[ScriptBuf],
+        scripts: &[&Script],
     ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
-        self.read(async |connection| connection.histories(scripts).await).await
+        let hashes = script_hashes(scripts);
+        self.read(async |connection| connection.histories(&hashes).await).await
     }
 
     pub async fn unspents(
         &self,
-        scripts: &[ScriptBuf],
+        scripts: &[&Script],
     ) -> Result<Vec<Result<Vec<Unspent>, ElectrumError>>, ElectrumError> {
-        self.read(async |connection| connection.unspents(scripts).await).await
+        let hashes = script_hashes(scripts);
+        self.read(async |connection| connection.unspents(&hashes).await).await
     }
 
     pub async fn txs(
@@ -150,8 +153,8 @@ impl ElectrumClient {
 
     /// Returns at once on a fresh registration, so the caller also syncs after a
     /// reconnect. Canceling the wait loses no push.
-    pub async fn watch(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
-        self.connection().await?.watch(scripts).await
+    pub async fn watch(&self, scripts: &[&Script]) -> Result<(), ElectrumError> {
+        self.connection().await?.watch(&script_hashes(scripts)).await
     }
 
     /// Never retries, since a transport failure leaves the outcome unknown. Look the txid
@@ -240,6 +243,10 @@ impl ElectrumClient {
             *guard = None;
         }
     }
+}
+
+fn script_hashes(scripts: &[&Script]) -> Vec<ElectrumScriptHash> {
+    scripts.iter().map(|script| ElectrumScriptHash::of(script)).collect()
 }
 
 const fn assert_send_sync<T: Send + Sync>() {}

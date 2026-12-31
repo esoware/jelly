@@ -4,7 +4,7 @@ use jelly_core::{
 };
 use jelly_keypair::{
     PathTemplate, Secp256k1Key, Seed, parse_path,
-    test_util::{BIP84_WIF, test_seed, uncompressed_wif},
+    test_util::{BIP84_WIF, key_at, uncompressed_wif},
     wif_encode,
 };
 use jelly_zcash::{ENTRY, SPEC};
@@ -219,8 +219,7 @@ fn an_uppercase_shielded_address_is_refused_as_shielded_like_its_lowercase_spell
 fn a_bitcoin_wif_and_bare_hex_import_and_name_their_formats() {
     let from_wif = ENTRY.import_key(BIP84_WIF, None).unwrap();
     assert_eq!(ENTRY.recognize_key(BIP84_WIF), Some("Bitcoin WIF key"));
-    let derived = test_seed().secp256k1_at(&parse_path("m/84'/0'/0'/0/0").unwrap()).unwrap();
-    let secret = derived.with_secret_bytes(|bytes| hex::encode(bytes));
+    let secret = key_at("m/84'/0'/0'/0/0").with_bytes(|bytes| hex::encode(bytes));
     from_wif.material.with_bytes(|bytes| assert_eq!(hex::encode(bytes), secret));
     for input in [secret.clone(), format!(" 0x{} ", secret.to_uppercase())] {
         assert_eq!(ENTRY.recognize_key(&input), Some("32-byte hex key"));

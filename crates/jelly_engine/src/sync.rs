@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::mem::take;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -9,7 +10,7 @@ use jelly_core::{
     Subaddresses, TxId, WalletEvent, WatchedAddress, confirmations, full_jitter,
 };
 use jelly_keypair::Ed25519Key;
-use jelly_store::{AddressRow, ChainStatePatch, TxFilter};
+use jelly_store::{AddressRow, ChainStatePatch, MinedTx};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -112,8 +113,13 @@ impl ChainLoop {
                 () = sleep(wait) => {}
             }
         }
-        if let Some(inner) = weak.upgrade() {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        if inner.session.current().is_some_and(|session| !session.cancel.is_cancelled()) {
             self.write_progress(&inner, &mut carried).await;
+        } else if carried.progress != carried.written {
+            inner.chains.last_progress.lock().push((self.chain, carried.progress));
         }
     }
 
@@ -160,7 +166,7 @@ impl ChainLoop {
     }
 
     /// Only this writes these columns. A tip can wait, since it only stands in until the first
-    /// pass after an unlock. The loop writes the last one when it ends.
+    /// pass after an unlock. The loop writes the last one when it ends, unless a lock ended it.
     async fn persist_progress(
         &self,
         inner: &Inner,
@@ -194,6 +200,26 @@ impl ChainLoop {
                 "could not record how far a chain is synced"
             ),
         }
+    }
+}
+
+/// One commit for every loop that a lock ended, since each costs an fsync.
+pub(crate) async fn write_last_progress(inner: &Inner, wallet_id: i64) {
+    let last_progress = take(&mut *inner.chains.last_progress.lock());
+    if last_progress.is_empty() {
+        return;
+    }
+    let writing = inner.store.transact(move |writer| {
+        last_progress
+            .into_iter()
+            .try_for_each(|(chain, patch)| writer.set_chain_state(wallet_id, chain, patch))
+    });
+    if let Err(error) = writing.await {
+        tracing::warn!(
+            target: TARGET,
+            %error,
+            "could not record how far a chain is synced"
+        );
     }
 }
 
@@ -245,9 +271,8 @@ async fn announce_confirmations(
     if prior_tip == Some(tip) {
         return;
     }
-    let filter = TxFilter { chain: Some(chain), ..TxFilter::new(wallet_id) };
-    let page = match inner.store.list_txs(filter).await {
-        Ok(page) => page,
+    let mined = match inner.store.newest_mined(wallet_id, chain).await {
+        Ok(mined) => mined,
         Err(error) => {
             tracing::debug!(
                 target: TARGET,
@@ -259,15 +284,14 @@ async fn announce_confirmations(
         }
     };
     let ceiling = inner.table.spec(chain).settled_confirmations + 1;
-    let is_announceable = |height: Option<u64>, at: u64| {
-        let depth = confirmations(height, at);
+    let is_announceable = |height: u64, at: u64| {
+        let depth = confirmations(Some(height), at);
         depth > 0 && depth <= ceiling
     };
-    for row in page.rows {
-        let is_announceable_before =
-            prior_tip.is_some_and(|prior| is_announceable(row.height, prior));
-        if is_announceable_before || is_announceable(row.height, tip) {
-            inner.events.publish(WalletEvent::TxConfirmed(TxId::new(chain, row.txid)));
+    for MinedTx { txid, height } in mined {
+        let is_announceable_before = prior_tip.is_some_and(|prior| is_announceable(height, prior));
+        if is_announceable_before || is_announceable(height, tip) {
+            inner.events.publish(WalletEvent::TxConfirmed(TxId::new(chain, txid)));
         }
     }
 }

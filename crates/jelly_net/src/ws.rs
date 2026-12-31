@@ -52,13 +52,13 @@ pub trait WsSockets: Send + Sync + fmt::Debug {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsSubscription {
-    method: String,
+    method: &'static str,
     params: serde_json::Value,
 }
 
 impl WsSubscription {
-    pub fn new(method: impl Into<String>, params: serde_json::Value) -> Self {
-        Self { method: method.into(), params }
+    pub const fn new(method: &'static str, params: serde_json::Value) -> Self {
+        Self { method, params }
     }
 }
 
@@ -132,14 +132,14 @@ impl WsClient {
             _ => guard.insert(WatchState {
                 connection: Arc::clone(&connection),
                 registered: Vec::with_capacity(subscriptions.len()),
-                seen: *connection.notices().borrow(),
+                seen: *connection.inner.notices.borrow(),
                 last_wake_millis,
                 is_fresh: true,
             }),
         };
         for subscription in subscriptions {
             if !state.registered.contains(subscription) {
-                connection.call(&subscription.method, &subscription.params).await?;
+                connection.call(subscription.method, &subscription.params).await?;
                 state.registered.push(subscription.clone());
                 state.is_fresh = true;
             }
@@ -183,7 +183,7 @@ impl WsClient {
                 continue;
             }
             state.is_fresh = false;
-            state.seen = *connection.notices().borrow();
+            state.seen = *connection.inner.notices.borrow();
             state.last_wake_millis = self.clock.elapsed_millis();
             return if connection.is_live() { Ok(()) } else { Err(closed(self.label())) };
         }
@@ -221,12 +221,9 @@ impl Pool<WsClient> {
         loop {
             let current = subscriptions();
             let registered = self
-                .call(operation, rotate_on_any_failure, |client| {
-                    let current = current.clone();
-                    async move {
-                        client.register(&current).await?;
-                        Ok(client)
-                    }
+                .call(operation, rotate_on_any_failure, async |client: Arc<WsClient>| {
+                    client.register(&current).await?;
+                    Ok(client)
                 })
                 .await;
             if let Ok(client) = registered

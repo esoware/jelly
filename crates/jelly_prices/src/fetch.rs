@@ -82,7 +82,8 @@ impl RestingFetch {
         let remaining = rest.lock().remaining(self.clock.as_ref());
         if !remaining.is_zero() {
             let retry_after = Some(RetryAfter::After(remaining));
-            return Err(NetError::RateLimited { endpoint: label(), retry_after }.into());
+            let resting = NetError::RateLimited { endpoint: label(), retry_after, message: None };
+            return Err(resting.into());
         }
         let answer = request.await;
         if let Err(error) = &answer

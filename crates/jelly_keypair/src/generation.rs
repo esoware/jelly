@@ -1,6 +1,6 @@
 use jelly_core::{KeyError, KeyKind, KeyMaterial, random_bytes};
 
-use crate::ed25519::Ed25519Key;
+use crate::ed25519::ed25519_seed_material;
 use crate::monero_spend::monero_spend_material;
 use crate::secp256k1::Secp256k1Key;
 
@@ -15,7 +15,7 @@ pub fn generate_key(kind: KeyKind) -> Result<KeyMaterial, KeyError> {
         },
         KeyKind::Ed25519Seed => {
             let seed = random_bytes::<32>()?;
-            Ok(Ed25519Key::from_seed_bytes(&seed).key_material())
+            Ok(ed25519_seed_material(&seed))
         }
         KeyKind::MoneroSpend => {
             let entropy = random_bytes::<32>()?;

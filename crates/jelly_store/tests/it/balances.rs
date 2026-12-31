@@ -1,12 +1,25 @@
 use std::collections::BTreeMap;
 
 use jelly_core::{Amount, AssetId, BalanceUpdate, ChainId, CustomToken, HeldReason, TokenId};
-use jelly_store::{AssetBalance, Store, StoreError, SyncBatch};
+use jelly_store::{AssetBalance, Store, StoreError};
 
 use crate::common;
 
-async fn write(store: &Store, balances: Vec<BalanceUpdate>) -> Result<(), StoreError> {
-    store.apply_sync_batch(SyncBatch { balances, ..SyncBatch::default() }).await.map(drop)
+/// Answers with the balances it changed.
+async fn write(
+    store: &Store,
+    balances: Vec<BalanceUpdate>,
+) -> Result<Vec<BalanceUpdate>, StoreError> {
+    let writing = store.transact(move |writer| {
+        let mut changed = Vec::new();
+        for update in balances {
+            if writer.put_balance(&update)? {
+                changed.push(update);
+            }
+        }
+        Ok(changed)
+    });
+    writing.await
 }
 
 const fn total(amount: Amount) -> AssetBalance {
@@ -72,8 +85,7 @@ async fn a_write_answers_with_the_balances_it_changed() {
         (vec![&native], Vec::new()),
     ] {
         let balances = stated.into_iter().cloned().collect();
-        let batch = SyncBatch { balances, ..SyncBatch::default() };
-        let written = harness.store.apply_sync_batch(batch).await.unwrap().balances;
+        let written = write(&harness.store, balances).await.unwrap();
         assert_eq!(written.iter().collect::<Vec<_>>(), changed);
         let rows = harness.store.list_balances(wallet.id).await.unwrap();
         assert!(changed.iter().all(|update| rows.contains(update)), "{rows:?}");

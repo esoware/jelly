@@ -40,7 +40,7 @@ pub struct HistogramBucket {
 
 impl<'de> Deserialize<'de> for HistogramBucket {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (rate, vsize) = <(Box<RawValue>, u64)>::deserialize(deserializer)?;
+        let (rate, vsize) = <(&RawValue, u64)>::deserialize(deserializer)?;
         let Some(fee_rate) = read_sat_per_vb(rate.get()) else {
             return Err(D::Error::custom("a histogram bucket has an unreadable fee rate"));
         };

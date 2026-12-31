@@ -337,7 +337,8 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
 /// For receipts too, since `PublicNode` refuses those with HTTP 403.
 ///
 /// A host that won't serve logs, or only fewer blocks of them, is skipped without a penalty, so it
-/// stays up for the balance reads that follow. OP Labs and `QuickNode` complain with HTTP 413.
+/// stays up for the balance reads that follow. OP Labs and `QuickNode` complain with HTTP 413, and
+/// Sentio with HTTP 429.
 pub(crate) fn classify_logs(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { ref message, .. }
@@ -345,6 +346,7 @@ pub(crate) fn classify_logs(error: &NetError) -> Outcome {
         {
             Outcome::Skip
         }
+        NetError::RateLimited { .. } if caps_log_blocks(error) => Outcome::Skip,
         NetError::TooLarge { .. } | NetError::Status { status: 403 | 413, .. } => Outcome::Skip,
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
@@ -424,12 +426,18 @@ fn serves_no_logs(lowercase: &str) -> bool {
         || lowercase.contains("eth_getlogs in batch triggered rate limit")
 }
 
-/// Whether the host would refuse any other log or receipt read too.
+/// Sentio's answer to a log query over more than 100 blocks, however idle the caller was.
+fn caps_log_blocks(error: &NetError) -> bool {
+    matches!(error, NetError::RateLimited { retry_after: None, message: Some(message), .. }
+        if message.contains("eth_getLogs is limited to"))
+}
+
+/// Whether the host would refuse the next log or receipt read too.
 pub(crate) fn is_outright_refusal(error: &NetError) -> bool {
     if let NetError::Rpc { message, .. } = error {
         return serves_no_logs(&message.to_ascii_lowercase());
     }
-    matches!(error, NetError::Status { status: 403, .. })
+    matches!(error, NetError::Status { status: 403, .. }) || caps_log_blocks(error)
 }
 
 /// Gateways such as Pocket Network's can route to a backend far behind the tip, whose
@@ -460,6 +468,7 @@ const GETH_REVERT_CODE: i64 = 3;
 #[cfg(test)]
 mod tests {
     use jelly_core::test_util::endpoint;
+    use jelly_net::RetryAfter;
 
     use super::*;
 
@@ -593,6 +602,32 @@ mod tests {
     }
 
     #[test]
+    fn a_429_that_refuses_the_log_window_is_told_apart_from_a_rate_limit() {
+        for (message, retry_after, outcome) in [
+            ("public eth_getLogs is limited to 100 blocks", None, Outcome::Skip),
+            (
+                "public eth_getLogs is limited to 100 blocks",
+                Some(RetryAfter::AtUnixSecs(0)),
+                Outcome::Rotate,
+            ),
+            ("too many requests", None, Outcome::Rotate),
+        ] {
+            let refused = || NetError::RateLimited {
+                endpoint: endpoint(),
+                retry_after,
+                message: Some(message.to_owned()),
+            };
+            assert_eq!(classify_logs(&refused()), outcome, "{message}, {retry_after:?}");
+            assert_eq!(classify(&refused()), Outcome::Rotate, "{message}, {retry_after:?}");
+            // Without a cooldown it would be asked first for every window.
+            let is_skipped = outcome == Outcome::Skip;
+            assert_eq!(is_outright_refusal(&refused()), is_skipped, "{message}, {retry_after:?}");
+            let error = EvmError::from_net(Method::GetLogs, refused());
+            assert!(!error.is_window_too_wide(), "{error:?}");
+        }
+    }
+
+    #[test]
     fn a_range_complaint_is_recognized_in_every_wording_providers_use() {
         for message in [
             "eth_getLogs block range is too large, max 1000",
@@ -600,6 +635,7 @@ mod tests {
             "Log response size exceeded",
             "Log response size exceeded. You can make eth_getLogs requests with up to a 1000 blocks range",
             "Block range limit exceeded.",
+            "Invalid params: this endpoint caps ultra-dense token scans to a narrow window; narrow the block range",
         ] {
             assert!(is_range_complaint(message), "{message}");
         }

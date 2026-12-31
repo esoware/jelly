@@ -43,12 +43,13 @@ statements! {
             " FROM addresses WHERE wallet_id = ?1 AND (?2 IS NULL OR chain = ?2)",
         );
 
+    /// Several addresses can share one key.
+    COUNT_STANDALONE_KEYS =
+        "SELECT COUNT(DISTINCT vault_entry) FROM addresses WHERE wallet_id = ?1";
+
     SET_LABEL = concat!("UPDATE addresses SET label = ?2 WHERE id = ?1 RETURNING ", columns!());
 
     DELETE = "DELETE FROM addresses WHERE id = ?1";
-
-    /// Writes take the wallet and chain from the address row, never from the caller.
-    OWNER = "SELECT wallet_id, chain FROM addresses WHERE id = ?1";
 
     /// `AUTOINCREMENT` never reuses an id, so a row that is gone for an issued one was deleted.
     IS_DELETED =
@@ -79,12 +80,6 @@ pub struct NewAddress {
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct AddressOwner {
-    pub(crate) wallet_id: i64,
-    pub(crate) chain: ChainId,
-}
-
 const CHAIN: Column = Column::new(ADDRESS, "chain");
 const SCRIPT_KIND: Column = Column::new(ADDRESS, "script_kind");
 const KEY_SOURCE: Column = Column::new(ADDRESS, "key_source");
@@ -108,8 +103,7 @@ fn map(row: &Row<'_>) -> Result<AddressRow, StoreError> {
 }
 
 fn map_source(row: &Row<'_>) -> Result<KeySource, StoreError> {
-    let discriminant: String = row.get(KEY_SOURCE.name())?;
-    match discriminant.as_str() {
+    match row.get_ref(KEY_SOURCE.name())?.as_str().map_err(rusqlite::Error::from)? {
         DERIVED => {
             let path: Option<String> = row.get(DERIVATION_PATH.name())?;
             Ok(KeySource::Derived {
@@ -152,6 +146,16 @@ impl Reader<'_> {
         });
         Ok(rows)
     }
+
+    pub(crate) fn count_standalone_keys(&self, wallet_id: i64) -> Result<u32, StoreError> {
+        sql::required(
+            self.connection,
+            COUNT_STANDALONE_KEYS,
+            params![wallet_id],
+            |row| row.get(0).map_err(StoreError::from),
+            "a count returned no row",
+        )
+    }
 }
 
 impl Writer<'_> {
@@ -189,16 +193,6 @@ impl Writer<'_> {
         )
         .referring_to(WALLET, *wallet_id)
         .constrained(ADDRESS)
-    }
-
-    pub(crate) fn address_owner(&self, address_id: i64) -> Result<AddressOwner, StoreError> {
-        sql::optional(self.connection, OWNER, params![address_id], |row| {
-            Ok(AddressOwner {
-                wallet_id: row.get("wallet_id")?,
-                chain: codec::wire(row, CHAIN, ChainId::parse)?,
-            })
-        })?
-        .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
     }
 
     /// False for an id never issued, so a write that names one is still refused.

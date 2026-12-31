@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid, block};
+use bitcoin::{OutPoint, Script, Transaction, Txid, block};
 use jelly_core::{
     Amount, AssetId, ChainSyncProgress, EndpointLabel, EventSink, TxDirection, TxOutcome, TxRecord,
     WalletEvent, confirmations,
@@ -92,8 +92,8 @@ impl Snapshot {
         watched: &[WatchedScript<'_>],
         tip: Tip,
     ) -> Result<Self, UtxoError> {
-        let scripts: Vec<ScriptBuf> =
-            watched.iter().map(|entry| entry.script.script_pubkey().to_owned()).collect();
+        let scripts: Vec<&Script> =
+            watched.iter().map(|entry| entry.script.script_pubkey()).collect();
         let known =
             |index: usize| watched[index].cursor.as_ref().map_or_default(SyncCursor::history);
         let mut refused: BTreeSet<usize> = BTreeSet::new();
@@ -125,8 +125,7 @@ impl Snapshot {
 
         // Unspents go before transactions, so a coin funded after the history read still
         // gets verified this pass.
-        let changed_scripts: Vec<ScriptBuf> =
-            changed.iter().map(|&index| watched[index].script.script_pubkey().to_owned()).collect();
+        let changed_scripts: Vec<&Script> = changed.iter().map(|&index| scripts[index]).collect();
         let mut unspents = BTreeMap::new();
         for (index, listed) in changed.into_iter().zip(client.unspents(&changed_scripts).await?) {
             match listed {

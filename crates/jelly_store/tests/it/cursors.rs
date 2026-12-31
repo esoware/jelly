@@ -1,5 +1,5 @@
 use jelly_core::{ChainId, CursorBytes, CursorScope, ReservationSlot, ScanAdvance, ScanStream};
-use jelly_store::{Store, StoreError, SyncBatch};
+use jelly_store::{Store, StoreError, Writer};
 
 use crate::common::{self, scan};
 
@@ -9,17 +9,9 @@ async fn advance(
     stream: ScanStream,
     value: &[u8],
 ) -> Result<(), StoreError> {
-    store
-        .apply_sync_batch(SyncBatch {
-            scans: vec![ScanAdvance {
-                scope: CursorScope::Address(address_id),
-                stream,
-                cursor: CursorBytes::copied(value),
-            }],
-            ..SyncBatch::default()
-        })
-        .await
-        .map(drop)
+    let scope = CursorScope::Address(address_id);
+    let advance = ScanAdvance { scope, stream, cursor: CursorBytes::copied(value) };
+    store.transact(move |writer| writer.put_scan(&advance)).await
 }
 
 async fn held(store: &Store, address_id: i64, slot: ReservationSlot) -> Option<Vec<u8>> {
@@ -133,15 +125,20 @@ async fn forgetting_reconstructible_scans_keeps_other_streams_addresses_and_rese
     for stream in protected {
         advance(&harness.store, address.id, stream, b"reconciliation").await.unwrap();
     }
-    harness.store.forget_reconstructible_scans(vec![address.id]).await.unwrap();
-    harness.store.forget_reconstructible_scans(vec![address.id]).await.unwrap();
+    let forget = async |address_ids: Vec<i64>| {
+        let forgetting =
+            move |writer: &Writer<'_>| writer.forget_reconstructible_scans(&address_ids);
+        harness.store.transact(forgetting).await.unwrap();
+    };
+    forget(vec![address.id]).await;
+    forget(vec![address.id]).await;
     for stream in protected {
         assert_eq!(
             scan(&harness.store, address.id, stream).await,
             Some(b"reconciliation".to_vec())
         );
     }
-    harness.store.forget_reconstructible_scans(Vec::new()).await.unwrap();
+    forget(Vec::new()).await;
 
     assert_eq!(scan(&harness.store, address.id, ScanStream::TronTransfers).await, None);
     assert_eq!(
@@ -180,16 +177,14 @@ async fn a_wallet_scoped_cursor_has_no_address_row_to_live_under() {
     let wallet = common::wallet(&harness.store, "wallet scope").await;
     common::address(&harness.store, wallet.id, ChainId::Monero, "4Wallet").await;
 
+    let advance = ScanAdvance {
+        scope: CursorScope::Wallet,
+        stream: ScanStream::MoneroScan,
+        cursor: CursorBytes::copied(b"scan"),
+    };
     let error = harness
         .store
-        .apply_sync_batch(SyncBatch {
-            scans: vec![ScanAdvance {
-                scope: CursorScope::Wallet,
-                stream: ScanStream::MoneroScan,
-                cursor: CursorBytes::copied(b"scan"),
-            }],
-            ..SyncBatch::default()
-        })
+        .transact(move |writer| writer.put_scan(&advance))
         .await
         .expect_err("nothing to file it under");
     assert!(matches!(error, StoreError::MissingReference { .. }), "{error:?}");

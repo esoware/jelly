@@ -26,6 +26,11 @@ statements! {
         "SELECT chain, contract, decimals, name, symbol, logo, color FROM custom_tokens \
          WHERE wallet_id = ?1 ORDER BY chain ASC, contract ASC";
 
+    /// Leaves out the labels, whose logos are images.
+    LIST_BARE =
+        "SELECT chain, contract, decimals FROM custom_tokens \
+         WHERE wallet_id = ?1 ORDER BY chain ASC, contract ASC";
+
     UPDATE =
         "UPDATE custom_tokens SET name = ?4, symbol = ?5, logo = ?6, color = ?7 \
          WHERE wallet_id = ?1 AND chain = ?2 AND contract = ?3";
@@ -60,12 +65,14 @@ const CONTRACT: Column = Column::new(TOKEN, "contract");
 const DECIMALS: Column = Column::new(TOKEN, "decimals");
 const ASSET: Column = Column::new(HIDDEN, "asset");
 
-fn map(row: &Row<'_>) -> Result<TokenRow, StoreError> {
+fn map_token(row: &Row<'_>) -> Result<CustomToken, StoreError> {
     let chain = codec::wire(row, CHAIN, ChainId::parse)?;
     let decimals = codec::int(row, DECIMALS)?;
-    let contract: String = row.get(CONTRACT.name())?;
-    let token =
-        CustomToken::new(chain, &contract, decimals).ok_or_else(|| CONTRACT.decode_error())?;
+    codec::wire(row, CONTRACT, |contract| CustomToken::new(chain, contract, decimals))
+}
+
+fn map(row: &Row<'_>) -> Result<TokenRow, StoreError> {
+    let token = map_token(row)?;
     let logo = row
         .get::<_, Option<Vec<u8>>>("logo")?
         .zip(row.get("color")?)
@@ -77,8 +84,8 @@ fn map(row: &Row<'_>) -> Result<TokenRow, StoreError> {
 /// Files what the user added under the token that this version lists itself, which would otherwise
 /// show and count twice.
 pub(crate) fn adopt_listed(connection: &Connection) -> Result<(), StoreError> {
-    let sql = "SELECT chain, contract, decimals, name, symbol, logo, color FROM custom_tokens";
-    for TokenRow { token, .. } in sql::all(connection, sql, [], map)? {
+    let sql = "SELECT chain, contract, decimals FROM custom_tokens";
+    for token in sql::all(connection, sql, [], map_token)? {
         let Some(listed) = TokenId::at(token.chain(), token.contract()) else { continue };
         let [added, listed] =
             [token.into(), listed.into()].map(|token| AssetId::Token(token).key());
@@ -97,6 +104,10 @@ pub(crate) fn adopt_listed(connection: &Connection) -> Result<(), StoreError> {
 impl Reader<'_> {
     pub(crate) fn list_tokens(&self, wallet_id: i64) -> Result<Vec<TokenRow>, StoreError> {
         sql::all(self.connection, LIST, params![wallet_id], map)
+    }
+
+    pub(crate) fn list_bare_tokens(&self, wallet_id: i64) -> Result<Vec<CustomToken>, StoreError> {
+        sql::all(self.connection, LIST_BARE, params![wallet_id], map_token)
     }
 
     pub(crate) fn hidden_tokens(&self, wallet_id: i64) -> Result<BTreeSet<Token>, StoreError> {

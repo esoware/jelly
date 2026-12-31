@@ -4,9 +4,7 @@ use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, CustomToken, TokenId, TokenLogo, TxDirection, TxId,
     TxOutcome, TxRecord, TxRetraction,
 };
-use jelly_store::{
-    StoreError, SyncBatch, TokenLabel, TokenRow, TxFilter, TxGroupFilter, TxPage, TxWrite,
-};
+use jelly_store::{StoreError, TokenLabel, TokenRow, TxFilter, TxGroupFilter, TxPage, TxWrite};
 
 use crate::common::{self, Harness, group_filter};
 
@@ -43,8 +41,10 @@ fn record(asset: AssetId, address_id: i64, txid: &str, amount: u128) -> TxRecord
 }
 
 async fn write(harness: &Harness, txs: Vec<TxRecord>) -> Vec<TxWrite> {
-    let batch = SyncBatch { txs, ..SyncBatch::default() };
-    harness.store.apply_sync_batch(batch).await.expect("the batch is written").txs
+    let writing = harness
+        .store
+        .transact(move |writer| txs.iter().map(|record| writer.put_tx(record)).collect());
+    writing.await.expect("the batch is written")
 }
 
 fn txids(page: &TxPage) -> Vec<&str> {
@@ -61,7 +61,9 @@ async fn a_token_survives_the_round_trip_and_belongs_to_one_wallet() {
     added.label.logo = Some(logo);
     harness.store.insert_token(wallet.id, added.clone()).await.unwrap();
     assert_eq!(harness.store.list_tokens(wallet.id).await.unwrap(), [added]);
+    assert_eq!(harness.store.list_bare_tokens(wallet.id).await.unwrap(), [ape()]);
     assert!(harness.store.list_tokens(other.id).await.unwrap().is_empty());
+    assert!(harness.store.list_bare_tokens(other.id).await.unwrap().is_empty());
 
     let edited = label("APE2");
     harness.store.update_token(wallet.id, ape(), edited.clone()).await.unwrap();
@@ -112,11 +114,13 @@ async fn a_hidden_token_leaves_totals_and_activity_but_not_what_asks_for_it() {
     let token = TokenId::UsdtErc20.into();
     let usdt = AssetId::Token(token);
     let balances = [NATIVE, usdt]
-        .map(|asset| BalanceUpdate::new(address.id, asset, Amount::from_base_units(9)))
-        .into();
+        .map(|asset| BalanceUpdate::new(address.id, asset, Amount::from_base_units(9)));
     let txs = vec![record(NATIVE, address.id, "0x01", 5), record(usdt, address.id, "0x02", 5)];
-    let batch = SyncBatch { txs, balances, ..SyncBatch::default() };
-    harness.store.apply_sync_batch(batch).await.unwrap();
+    write(&harness, txs).await;
+    let writing = harness.store.transact(move |writer| {
+        balances.iter().try_for_each(|update| writer.put_balance(update).map(drop))
+    });
+    writing.await.unwrap();
 
     harness.store.set_token_hidden(wallet.id, token, true).await.unwrap();
     harness.store.set_token_hidden(wallet.id, token, true).await.unwrap();

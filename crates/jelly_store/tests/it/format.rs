@@ -3,7 +3,7 @@ use jelly_core::{
     KeySource, ReservationSlot, ScanAdvance, ScanStream, ScriptKind, SpkiPin, TokenId, TxDetection,
     TxDirection, TxId, TxOutcome, TxRecord,
 };
-use jelly_store::{NewAddress, PinRow, SyncBatch};
+use jelly_store::{NewAddress, PinRow};
 use rusqlite::{Connection, types::FromSql};
 
 use crate::common;
@@ -28,19 +28,12 @@ async fn money_is_sixteen_big_endian_bytes_and_nothing_else() {
     .fee(Amount::from_base_units(1))
     .rent(Amount::from_base_units(2))
     .build();
-    harness
-        .store
-        .apply_sync_batch(SyncBatch {
-            txs: vec![record],
-            balances: vec![BalanceUpdate::new(
-                address.id,
-                AssetId::Native(ChainId::Bitcoin),
-                Amount::MAX,
-            )],
-            ..SyncBatch::default()
-        })
-        .await
-        .unwrap();
+    let balance = BalanceUpdate::new(address.id, AssetId::Native(ChainId::Bitcoin), Amount::MAX);
+    let writing = harness.store.transact(move |writer| {
+        writer.put_tx(&record)?;
+        writer.put_balance(&balance)
+    });
+    writing.await.unwrap();
 
     let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
@@ -80,19 +73,16 @@ async fn every_vocabulary_is_stored_as_the_string_the_workspace_speaks() {
     .outcome(TxOutcome::Unknown)
     .detection(TxDetection::BalanceDelta)
     .build();
-    harness
-        .store
-        .apply_sync_batch(SyncBatch {
-            txs: vec![record],
-            scans: vec![ScanAdvance {
-                scope: CursorScope::Address(address.id),
-                stream: ScanStream::EvmLogScan,
-                cursor: CursorBytes::copied(b"scan"),
-            }],
-            ..SyncBatch::default()
-        })
-        .await
-        .unwrap();
+    let advance = ScanAdvance {
+        scope: CursorScope::Address(address.id),
+        stream: ScanStream::EvmLogScan,
+        cursor: CursorBytes::copied(b"scan"),
+    };
+    let writing = harness.store.transact(move |writer| {
+        writer.put_tx(&record)?;
+        writer.put_scan(&advance)
+    });
+    writing.await.unwrap();
     harness
         .store
         .reserve(
@@ -152,17 +142,13 @@ async fn the_ordering_column_follows_the_timestamp_the_row_carries() {
     let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qorder").await;
     let created_at = harness.clock.now_secs().unwrap();
 
-    harness
-        .store
-        .apply_sync_batch(SyncBatch {
-            txs: vec![
-                common::record(address.id, "mined", Some(1_700_000_000)),
-                common::record(address.id, "seen", None),
-            ],
-            ..SyncBatch::default()
-        })
-        .await
-        .unwrap();
+    let mined = common::record(address.id, "mined", Some(1_700_000_000));
+    let seen = common::record(address.id, "seen", None);
+    let writing = harness.store.transact(move |writer| {
+        writer.put_tx(&mined)?;
+        writer.put_tx(&seen)
+    });
+    writing.await.unwrap();
 
     let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();

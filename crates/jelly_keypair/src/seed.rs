@@ -4,10 +4,9 @@ use jelly_core::{AccountKeyFormat, KeyError, KeyKind, KeyMaterial};
 use secrecy::{ExposeSecret as _, SecretBox};
 
 use crate::bip32::Bip32Node;
-use crate::ed25519::Ed25519Key;
+use crate::ed25519::ed25519_seed_material;
 use crate::monero_spend::monero_spend_material;
 use crate::path::Bip32Path;
-use crate::secp256k1::Secp256k1Key;
 use crate::slip10::Slip10Node;
 
 /// Deliberately not `Clone`. Built on the heap so the seed never passes through the stack.
@@ -44,24 +43,18 @@ impl Seed {
         path: &Bip32Path,
         format: AccountKeyFormat,
     ) -> Result<String, KeyError> {
-        let account = self.bip32_at(path)?;
+        let master = self.with_bytes(|bytes| Bip32Node::from_seed_bytes(bytes))?;
         Ok(match format {
-            AccountKeyFormat::Xpub { version } => account.to_xpub_string_under(version),
+            AccountKeyFormat::Xpub { version } => {
+                master.derive(path)?.to_xpub_string_under(version)
+            }
             AccountKeyFormat::TaprootDescriptor => {
-                let master = self.with_bytes(|bytes| Bip32Node::from_seed_bytes(bytes))?;
-                let origin = format!("[{}/{path}]", master.fingerprint());
-                let descriptor = format!("tr({origin}{}/<0;1>/*)", account.to_xpub_string());
+                let fingerprint = master.fingerprint();
+                let xpub = master.derive(path)?.to_xpub_string();
+                let descriptor = format!("tr([{fingerprint}/{path}]{xpub}/<0;1>/*)");
                 format!("{descriptor}#{}", descriptor_checksum(&descriptor))
             }
         })
-    }
-
-    pub fn secp256k1_at(&self, path: &Bip32Path) -> Result<Secp256k1Key, KeyError> {
-        self.bip32_at(path)?.to_secp256k1_key()
-    }
-
-    pub fn ed25519_at(&self, path: &Bip32Path) -> Result<Ed25519Key, KeyError> {
-        Ok(self.slip10_at(path)?.to_ed25519_key())
     }
 
     /// Accepts any path the curve can walk, so keys another wallet made on an unusual path
@@ -72,8 +65,8 @@ impl Seed {
         path: &Bip32Path,
     ) -> Result<KeyMaterial, KeyError> {
         match kind {
-            KeyKind::Secp256k1 => Ok(self.secp256k1_at(path)?.key_material()),
-            KeyKind::Ed25519Seed => Ok(self.ed25519_at(path)?.key_material()),
+            KeyKind::Secp256k1 => Ok(self.bip32_at(path)?.key_material()),
+            KeyKind::Ed25519Seed => Ok(self.slip10_at(path)?.with_key_bytes(ed25519_seed_material)),
             KeyKind::MoneroSpend => Ok(self.slip10_at(path)?.with_key_bytes(monero_spend_material)),
         }
     }

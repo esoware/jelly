@@ -13,11 +13,10 @@ use tokio::task::spawn_blocking;
 
 use crate::address::{AddressRow, NewAddress};
 use crate::balance::AssetBalance;
-use crate::batch::{SyncBatch, SyncWrites};
 use crate::contact::{ContactEdit, ContactRow, NewContact};
 use crate::db::{self, ReadPool, Recovered};
 use crate::error::StoreError;
-use crate::history::{TxFilter, TxGroupFilter, TxGroupPage, TxPage, TxRow};
+use crate::history::{MinedTx, TxFilter, TxGroupFilter, TxGroupPage, TxPage, TxRow};
 use crate::pin::PinRow;
 use crate::token::{TokenLabel, TokenRow};
 use crate::wallet::{ChainStatePatch, ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};
@@ -67,12 +66,16 @@ forward! { read =>
     fn get_address(address_id: i64) -> AddressRow = |reader| reader.get_address(address_id);
     fn list_addresses(wallet_id: i64, chain: Option<ChainId>) -> Vec<AddressRow> =
         |reader| reader.list_addresses(wallet_id, chain);
+    fn count_standalone_keys(wallet_id: i64) -> u32 =
+        |reader| reader.count_standalone_keys(wallet_id);
 
     fn get_contact(wallet_id: i64, contact_id: i64) -> ContactRow =
         |reader| reader.get_contact(wallet_id, contact_id);
     fn list_contacts(wallet_id: i64) -> Vec<ContactRow> = |reader| reader.list_contacts(wallet_id);
 
     fn list_tokens(wallet_id: i64) -> Vec<TokenRow> = |reader| reader.list_tokens(wallet_id);
+    fn list_bare_tokens(wallet_id: i64) -> Vec<CustomToken> =
+        |reader| reader.list_bare_tokens(wallet_id);
     fn hidden_tokens(wallet_id: i64) -> BTreeSet<Token> =
         |reader| reader.hidden_tokens(wallet_id);
 
@@ -83,6 +86,8 @@ forward! { read =>
 
     fn list_txs(filter: TxFilter) -> TxPage = |reader| reader.list_txs(filter);
     fn pending_sends(wallet_id: i64) -> Vec<TxRow> = |reader| reader.pending_sends(wallet_id);
+    fn newest_mined(wallet_id: i64, chain: ChainId) -> Vec<MinedTx> =
+        |reader| reader.newest_mined(wallet_id, chain);
     fn list_tx_groups(filter: TxGroupFilter) -> TxGroupPage =
         |reader| reader.list_tx_groups(filter);
 
@@ -130,8 +135,6 @@ forward! { transact =>
     fn reserve_all(reservations: Vec<HeldReservation>) -> () = |writer| {
         reservations.iter().try_for_each(|row| writer.reserve(row.scope, row.slot, &row.payload))
     };
-    fn forget_reconstructible_scans(address_ids: Vec<i64>) -> () =
-        |writer| writer.forget_reconstructible_scans(&address_ids);
 
     fn add_endpoint(chain: ChainId, url: String) -> () = |writer| writer.add_endpoint(chain, &url);
     fn set_endpoint_enabled(chain: ChainId, url: String, is_enabled: bool) -> () =
@@ -144,9 +147,6 @@ forward! { transact =>
         |writer| writer.delete_endpoint_health(chain, &url);
 
     fn put_pin(row: PinRow) -> () = |writer| writer.put_pin(&row);
-
-    fn apply_sync_batch(batch: SyncBatch) -> SyncWrites =
-        |writer| writer.apply_sync_batch(&batch);
 }
 
 impl Store {
@@ -241,9 +241,9 @@ mod tests {
 
     use super::Store;
     use crate::address::NewAddress;
-    use crate::batch::SyncBatch;
     use crate::error::StoreError;
     use crate::history::TxFilter;
+    use crate::tx::TxWrite;
     use crate::wallet::{ChainStatePatch, NewWallet};
 
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -347,20 +347,28 @@ mod tests {
             let amount = Amount::from_base_units(1);
             TxRecord::builder(native, address.id, txid, TxDirection::Incoming, amount).build()
         };
-        let batch = SyncBatch {
-            txs: (0..500).map(received).collect(),
-            balances: vec![BalanceUpdate::new(address.id, native, Amount::from_base_units(500))],
-            scans: vec![ScanAdvance {
-                scope,
-                stream: ScanStream::BitcoinElectrumStatus,
-                cursor: CursorBytes::copied(b"past them"),
-            }],
+        let records: Vec<TxRecord> = (0..500).map(received).collect();
+        let balance = BalanceUpdate::new(address.id, native, Amount::from_base_units(500));
+        let advance = ScanAdvance {
+            scope,
+            stream: ScanStream::BitcoinElectrumStatus,
+            cursor: CursorBytes::copied(b"past them"),
+        };
+        let write = || {
+            let (records, balance, advance) = (records.clone(), balance.clone(), advance.clone());
+            store.transact(move |writer| {
+                let written: Vec<TxWrite> =
+                    records.iter().map(|record| writer.put_tx(record)).collect::<Result<_, _>>()?;
+                writer.put_balance(&balance)?;
+                writer.put_scan(&advance)?;
+                Ok(written)
+            })
         };
         let signed = || CursorBytes::new(vec![7; 1 << 16]);
 
         // SQLite rounds the limit up to the pages the file has.
         limit_pages(&store, 1).await;
-        assert_is_full(store.apply_sync_batch(batch.clone()).await.unwrap_err());
+        assert_is_full(write().await.unwrap_err());
         assert_is_full(
             store.reserve(scope, ReservationSlot::EvmNonces, signed()).await.unwrap_err(),
         );
@@ -370,7 +378,7 @@ mod tests {
         assert!(store.load_scans(vec![scope], streams).await.unwrap().is_empty());
 
         limit_pages(&store, 4_294_967_294).await;
-        assert_eq!(store.apply_sync_batch(batch).await.unwrap().txs.len(), 500);
+        assert_eq!(write().await.unwrap().len(), 500);
         store.reserve(scope, ReservationSlot::EvmNonces, signed()).await.unwrap();
     }
 }

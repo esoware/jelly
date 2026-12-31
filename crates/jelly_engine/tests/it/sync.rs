@@ -352,6 +352,22 @@ async fn the_synced_height_survives_a_lock() {
 }
 
 #[tokio::test]
+async fn a_tip_that_waits_for_its_write_survives_a_lock() {
+    let harness = harness().await;
+    let (wallet_id, _) = watching(&harness).await;
+    record_first_row(&harness).await;
+    let state = harness.builder.state(CHAIN);
+    state.tip.store(TIP + 1, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+
+    harness.engine.lock_wallet().await;
+    state.should_hang_sync.store(true, Ordering::SeqCst);
+    harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
+
+    assert_eq!(test_util::tip_height(&harness.engine, CHAIN), Some(TIP + 1));
+}
+
+#[tokio::test]
 async fn a_pass_that_finds_only_a_new_block_writes_at_most_once_a_minute() {
     let harness = harness().await;
     watching(&harness).await;

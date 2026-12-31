@@ -175,10 +175,9 @@ impl Pacer {
 
     /// Leaves a cooldown running, since the request went out before it began.
     pub(crate) fn record_success(&self, url: &str, started_millis: u64) {
-        let now_millis = self.clock.elapsed_millis();
-        let mut lanes = self.lanes.lock();
-        let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
-        if started_millis >= lane.last_failure_millis {
+        if let Some(lane) = self.lanes.lock().get_mut(url)
+            && started_millis >= lane.last_failure_millis
+        {
             lane.consecutive_failures = 0;
         }
     }
@@ -197,11 +196,11 @@ impl Pacer {
         started_millis: u64,
         retry_after: Option<RetryAfter>,
     ) -> bool {
-        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
+        let mut wait = retry_after
+            .map_or_default(|value| value.resolve(self.clock.now_secs().unwrap_or_default()));
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
-        let mut wait = retry_after.map_or_default(|value| value.resolve(now_unix_secs));
         let is_counted = started_millis >= lane.last_failure_millis;
         if is_counted {
             lane.consecutive_failures += 1;

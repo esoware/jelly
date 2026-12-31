@@ -16,7 +16,8 @@ statements! {
         "INSERT INTO scan_cursors (address_id, namespace, cursor, updated_at) \
          VALUES (?1, ?2, ?3, ?4) \
          ON CONFLICT (address_id, namespace) DO UPDATE SET \
-           cursor = excluded.cursor, updated_at = excluded.updated_at";
+           cursor = excluded.cursor, updated_at = excluded.updated_at \
+         WHERE cursor <> excluded.cursor";
 
     /// JSON array parameters let one cached statement take any number of ids.
     LIST =
@@ -77,12 +78,12 @@ impl Reader<'_> {
 }
 
 impl Writer<'_> {
-    pub(crate) fn put_scan(&self, advance: &ScanAdvance) -> Result<(), StoreError> {
+    pub fn put_scan(&self, advance: &ScanAdvance) -> Result<(), StoreError> {
         self.put_cursor(advance.scope, advance.stream.as_str(), &advance.cursor)
     }
 
-    /// Bypasses [`crate::SyncBatch`] because a reservation must commit before the signed
-    /// bytes leave the process.
+    /// Never rides with sync results, because a reservation must commit before the signed bytes
+    /// leave the process.
     pub(crate) fn reserve(
         &self,
         scope: CursorScope,
@@ -111,10 +112,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    pub(crate) fn forget_reconstructible_scans(
-        &self,
-        address_ids: &[i64],
-    ) -> Result<(), StoreError> {
+    pub fn forget_reconstructible_scans(&self, address_ids: &[i64]) -> Result<(), StoreError> {
         let names = ScanStream::ALL
             .into_iter()
             .filter(|stream| stream.is_reconstructible())

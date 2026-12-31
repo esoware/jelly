@@ -4,7 +4,7 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bitcoin::{ScriptBuf, Transaction, Txid};
+use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use jelly_core::{
     EndpointLabel, FailureKind, FeeRate, RejectionKind, RetryPolicy, Undelivered,
     is_too_young_to_lag,
@@ -122,8 +122,9 @@ impl UtxoClient {
 
     /// Whether each script has a history. A server refuses only one that is too long for it.
     pub(super) async fn used(&self, scripts: &[ScriptBuf]) -> Result<Vec<bool>, UtxoError> {
+        let scripts: Vec<&Script> = scripts.iter().map(ScriptBuf::as_script).collect();
         self.call("address history", async |client| {
-            let histories = client.histories(scripts).await?.into_iter();
+            let histories = client.histories(&scripts).await?.into_iter();
             Ok(histories.map(|history| !history.is_ok_and(|entries| entries.is_empty())).collect())
         })
         .await

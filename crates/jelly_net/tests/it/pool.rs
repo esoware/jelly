@@ -405,8 +405,7 @@ async fn broadcast_after(
 
 #[tokio::test(start_paused = true)]
 async fn a_broadcast_an_endpoint_turned_away_unread_goes_to_the_next() {
-    let (sent, sends) =
-        broadcast_after(|endpoint| NetError::RateLimited { endpoint, retry_after: None }).await;
+    let (sent, sends) = broadcast_after(|endpoint| NetError::rate_limited(&endpoint)).await;
     assert_eq!(sent.expect("the second endpoint takes it"), ENDPOINT_B);
     assert_eq!(sends, 2);
 }

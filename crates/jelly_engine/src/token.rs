@@ -170,12 +170,11 @@ impl WalletEngine {
     pub(crate) async fn show_tokens(&self, session: &Arc<Session>) -> Result<(), CoreError> {
         let wallet_id = session.wallet_id();
         let _latest = self.inner.chains.showing.lock().await;
-        let rows = self.inner.store.list_tokens(wallet_id).await?;
+        let tokens = self.inner.store.list_bare_tokens(wallet_id).await?;
         let hidden = self.inner.store.hidden_tokens(wallet_id).await?;
         let chains = enabled_chains(&self.inner.store.list_chain_states(wallet_id).await?);
-        let shown = rows
+        let shown = tokens
             .into_iter()
-            .map(|row| row.token)
             .filter(|token| chains.contains(&token.chain()))
             .filter(|token| !hidden.contains(&(*token).into()))
             .collect();
