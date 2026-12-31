@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use jelly_core::CursorBytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,12 +49,12 @@ impl Cursor {
     /// A server that reported a ledger far above the real one never listed what this calls read. One
     /// that is hours behind proves nothing.
     pub(crate) fn is_disproved_by(&self, tip: u32) -> bool {
-        let (next_ledger, last_ledger) = self.range(tip);
-        next_ledger.max(last_ledger).saturating_sub(tip) > LEDGERS_PER_DAY
+        let range = self.range(tip);
+        range.start().max(range.end()).saturating_sub(tip) > LEDGERS_PER_DAY
     }
 
-    pub(crate) fn range(&self, tip: u32) -> (u32, u32) {
-        (self.next_ledger.unwrap_or(FIRST_MAINNET_LEDGER), self.last_ledger.unwrap_or(tip))
+    pub(crate) fn range(&self, tip: u32) -> RangeInclusive<u32> {
+        self.next_ledger.unwrap_or(FIRST_MAINNET_LEDGER)..=self.last_ledger.unwrap_or(tip)
     }
 
     pub(crate) const fn marker(&self) -> Option<&Value> {
@@ -79,7 +81,7 @@ impl Cursor {
         reached_ledger: Option<u32>,
         tip: u32,
     ) -> Result<(), XrpError> {
-        let (first_ledger, last_ledger) = self.range(tip);
+        let (first_ledger, last_ledger) = self.range(tip).into_inner();
         if reached_ledger.is_some_and(|reached| !(first_ledger..=last_ledger).contains(&reached)) {
             return Err(XrpError::Protocol);
         }
@@ -122,7 +124,7 @@ mod tests {
     fn a_cursor_round_trips_and_one_of_another_or_no_version_is_refused() {
         let bytes = br#"{"version":2,"next_ledger":32570,"last_ledger":90000000,"marker":{"ledger":80000000,"seq":3}}"#;
         let cursor = Cursor::decode(bytes).unwrap();
-        assert_eq!(cursor.range(90_000_009), (32_570, 90_000_000));
+        assert_eq!(cursor.range(90_000_009), 32_570..=90_000_000);
         assert_eq!(cursor.marker(), Some(&json!({"ledger":80_000_000,"seq":3})));
         assert!(cursor.encode().with_bytes(|encoded| encoded == bytes));
         let mut wire: Value = serde_json::from_slice(bytes).unwrap();
@@ -135,14 +137,14 @@ mod tests {
     #[test]
     fn a_walk_keeps_its_first_tip_and_resumes_from_the_ledger_a_marked_page_reached() {
         let mut cursor = Cursor::default();
-        assert_eq!(cursor.range(90_000_000), (FIRST_MAINNET_LEDGER, 90_000_000));
+        assert_eq!(cursor.range(90_000_000), FIRST_MAINNET_LEDGER..=90_000_000);
         cursor.mark_read(Some(json!("next")), Some(50_000_000), 90_000_000).unwrap();
-        assert_eq!(cursor.range(90_000_009), (50_000_000, 90_000_000));
+        assert_eq!(cursor.range(90_000_009), 50_000_000..=90_000_000);
         assert_eq!(cursor.marker(), None);
         cursor.mark_read(None, Some(90_000_000), 90_000_009).unwrap();
         assert!(cursor.has_read_through(90_000_000));
         assert!(!cursor.has_read_through(90_000_001));
-        assert_eq!(cursor.range(90_000_009), (90_000_001, 90_000_009));
+        assert_eq!(cursor.range(90_000_009), 90_000_001..=90_000_009);
     }
 
     #[test]
@@ -198,7 +200,7 @@ mod tests {
     impl Page {
         /// Rows from `first` to `last`, in the ledgers the marker doesn't rule out.
         fn read(&self, history: &[Row], cursor: &Cursor, tip: u32) -> (Vec<Row>, Option<Value>) {
-            let (first, last) = cursor.range(tip);
+            let (first, last) = cursor.range(tip).into_inner();
             let held = history.iter().filter(|row| (first..=last).contains(&row.ledger));
             let mut rows: Vec<Row> = match cursor.marker() {
                 None => held.copied().collect(),

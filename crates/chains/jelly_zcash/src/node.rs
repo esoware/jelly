@@ -175,8 +175,8 @@ pub(crate) async fn read(
     route: Route<'_>,
     timeout: Option<Duration>,
 ) -> Result<Value, NetError> {
-    let (path, query) = route.path_and_query();
-    fetch(endpoint, &path, &query, HttpRequest::get().with_timeout(timeout)).await
+    let target = route.target();
+    fetch(endpoint, &target.path, &target.query, HttpRequest::get().with_timeout(timeout)).await
 }
 
 async fn fetch(

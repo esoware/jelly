@@ -238,9 +238,9 @@ impl NativeRow {
         if !is_failed {
             let mut steps: Vec<_> =
                 self.internal_transactions.iter().filter_map(InternalRow::transfer).collect();
-            steps.sort_by_key(|(.., sun)| Reverse(*sun));
-            for (from, to, sun) in steps {
-                moved.add(watched, from, to, sun)?;
+            steps.sort_by_key(|step| Reverse(step.amount_sun));
+            for InternalTransfer { from, to, amount_sun } in steps {
+                moved.add(watched, from, to, amount_sun)?;
             }
         }
         let has_own_fee = is_sender && self.token_transfer(tokens).is_none();
@@ -385,20 +385,26 @@ struct CallValue {
     trx_sun: Option<u128>,
 }
 
+struct InternalTransfer {
+    from: Option<String>,
+    to: Option<String>,
+    amount_sun: u128,
+}
+
 impl InternalRow {
-    fn transfer(&self) -> Option<(Option<String>, Option<String>, u128)> {
+    fn transfer(&self) -> Option<InternalTransfer> {
         if self.data.rejected || !is_payment(self.data.note.as_deref()) {
             return None;
         }
-        let sun = self.data.call_value.trx_sun.filter(|sun| *sun > 0)?;
+        let amount_sun = self.data.call_value.trx_sun.filter(|sun| *sun > 0)?;
         let from = self.from_address.as_deref().and_then(canonical);
         let to = self.to_address.as_deref().and_then(canonical);
-        Some((from, to, sun))
+        Some(InternalTransfer { from, to, amount_sun })
     }
 
     pub(crate) fn pays(&self, watched: &str) -> bool {
-        self.transfer().is_some_and(|(from, to, _)| {
-            from.as_deref() == Some(watched) || to.as_deref() == Some(watched)
+        self.transfer().is_some_and(|transfer| {
+            [transfer.from, transfer.to].iter().any(|party| party.as_deref() == Some(watched))
         })
     }
 }

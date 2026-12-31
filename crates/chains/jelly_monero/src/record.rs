@@ -285,6 +285,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::PUBLIC_SPEND;
+    use crate::subaddress::Lookahead;
 
     const FUNDING_IMAGE: [u8; 32] = [0x5e; 32];
 
@@ -312,7 +313,7 @@ mod tests {
     fn bug_an_output_worth_nothing_is_no_payment() {
         let row = WatchedAddressBuilder::new(7, ChainId::Monero, "4AAA").subaddress(0, 0).build();
         let watched = Watched::from([row].as_slice());
-        let mut state = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
+        let mut state = ScanState::new(PUBLIC_SPEND, 0, Lookahead::new(1, 1));
         let block = Scanned {
             block: BlockRef { height: 200, hash: [1; 32] },
             timestamp_secs: 0,
@@ -336,7 +337,7 @@ mod tests {
                 })
                 .as_slice(),
         );
-        let mut state = ScanState::new(PUBLIC_SPEND, 0, (1, 2));
+        let mut state = ScanState::new(PUBLIC_SPEND, 0, Lookahead::new(1, 2));
         state.record_output(output([0xaa; 32], 0, 10_000, 0));
 
         // wallet2 can open the exported seed words and pay several addresses in one transaction.

@@ -11,7 +11,7 @@ use crate::frame::{ByteCount, Reader, write_text};
 use crate::params::{SCAN_STREAM, SENDS_SLOT};
 use crate::pending::InFlight;
 use crate::state::{BlockRef, OwnedOutput, ScanState, Sends, Spend};
-use crate::subaddress::Subaddress;
+use crate::subaddress::{Lookahead, Subaddress};
 
 const TARGET: &str = "jelly::monero::cursor";
 
@@ -92,7 +92,7 @@ fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
     encoded.extend_from_slice(&state.restore_height().to_le_bytes());
     encoded.extend_from_slice(&state.next_height().to_le_bytes());
     encoded.extend_from_slice(&state.tip_height().to_le_bytes());
-    let (major, minor) = state.lookahead();
+    let Lookahead { major, minor } = state.lookahead();
     encoded.extend_from_slice(&major.to_le_bytes());
     encoded.extend_from_slice(&minor.to_le_bytes());
     encoded.extend_from_slice(&0u64.to_le_bytes());
@@ -227,7 +227,7 @@ fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroE
     let restore_height = reader.u64()?;
     let next_height = reader.u64()?;
     let tip_height = reader.u64()?;
-    let lookahead = (reader.u32()?, reader.u32()?);
+    let lookahead = Lookahead { major: reader.u32()?, minor: reader.u32()? };
     reader.u64()?;
 
     let mut state = ScanState::new(public_spend, restore_height, lookahead);
@@ -425,7 +425,7 @@ impl Blobs {
         &self,
         public_spend: [u8; 32],
         restore_height: u64,
-        lookahead: (u32, u32),
+        lookahead: Lookahead,
     ) -> Result<ScanState, MoneroError> {
         let mut state = self.restore_scan(public_spend, restore_height, lookahead).await?;
         let held = self
@@ -443,7 +443,7 @@ impl Blobs {
         &self,
         public_spend: [u8; 32],
         restore_height: u64,
-        lookahead: (u32, u32),
+        lookahead: Lookahead,
     ) -> Result<ScanState, MoneroError> {
         let fresh = || ScanState::new(public_spend, restore_height, lookahead);
         let stored = self
@@ -465,7 +465,7 @@ impl Blobs {
             }
         };
         state.set_restore_height(restore_height);
-        let (major, minor) = lookahead;
+        let Lookahead { major, minor } = lookahead;
         let last_in_window = Subaddress::new(major.saturating_sub(1), minor.saturating_sub(1));
         if state.widen(last_in_window, 1) {
             state.read_again();
@@ -509,7 +509,7 @@ mod tests {
     use crate::fixtures::{PUBLIC_SPEND, in_flight, recorded_account, recorded_outputs};
 
     fn state() -> ScanState {
-        let mut state = ScanState::new(PUBLIC_SPEND, 2_400_000, (3, 7));
+        let mut state = ScanState::new(PUBLIC_SPEND, 2_400_000, Lookahead::new(3, 7));
         state.advance_to(2_400_500);
         state.set_tip_height(2_400_499);
         state.note_unmined([0xef; 32], 9, 2_400_498);
@@ -606,7 +606,7 @@ mod tests {
             (state.restore_height(), state.next_height(), state.tip_height()),
             (2, 301, 300)
         );
-        assert_eq!(state.lookahead(), (10, 200));
+        assert_eq!(state.lookahead(), Lookahead::new(10, 200));
         assert_eq!(
             state.recent_blocks().copied().collect::<Vec<_>>(),
             [(299, 0xa1), (300, 0xa2)].map(|(height, byte)| BlockRef { height, hash: [byte; 32] })
@@ -688,7 +688,7 @@ mod tests {
         assert_eq!(restored.restore_height(), state.restore_height());
         assert_eq!(restored.next_height(), state.next_height());
         assert_eq!(restored.tip_height(), state.tip_height());
-        assert_eq!(restored.lookahead(), (3, 7));
+        assert_eq!(restored.lookahead(), Lookahead::new(3, 7));
         assert_eq!(restored.recent_blocks().count(), 2);
         assert_eq!(restored.unmined(), &BTreeMap::from([(([0xef; 32], 9), 2_400_498)]));
         assert_eq!(encode_scan(&restored).expect("it serializes"), blob);
@@ -773,7 +773,8 @@ mod tests {
         for case in stored_cases(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stored")) {
             let cursors = Arc::new(MemoryCursorStore::new());
             case.restore(&*cursors).await;
-            let state = Blobs::new(cursors).restore(public_spend, 5, (2, 2)).await.unwrap();
+            let state =
+                Blobs::new(cursors).restore(public_spend, 5, Lookahead::new(2, 2)).await.unwrap();
             let senders: Vec<_> = state.sends().senders().values().copied().collect();
             let expected: &[_] =
                 if case.name == "displaced" { &[Subaddress::PRIMARY] } else { &[] };
@@ -829,7 +830,7 @@ mod tests {
 
     #[test]
     fn an_empty_state_round_trips_through_both_blobs() {
-        let state = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
+        let state = ScanState::new(PUBLIC_SPEND, 0, Lookahead::new(1, 1));
         let blob = encode_scan(&state).expect("it serializes");
         let restored = decode_scan(&blob, PUBLIC_SPEND).expect("it restores");
         assert_eq!(restored.outputs().len(), 0);
@@ -844,7 +845,7 @@ mod tests {
 
     #[test]
     fn a_ring_out_of_order_or_named_twice_is_refused() {
-        let mut state = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
+        let mut state = ScanState::new(PUBLIC_SPEND, 0, Lookahead::new(1, 1));
         state.sends_mut().remember_rings(BTreeMap::from([([1; 32], vec![4, 9])]));
         let blob = encode_sends(PUBLIC_SPEND, state.sends()).expect("it serializes");
         let mut swapped = blob;

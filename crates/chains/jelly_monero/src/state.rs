@@ -9,7 +9,7 @@ use monero_wallet::transaction::Timelock;
 use crate::balance::MoneroBalance;
 use crate::params::{LOCK_WINDOW, REORG_WINDOW, RETURNED_TX_BLOCKS};
 use crate::pending::InFlight;
-use crate::subaddress::Subaddress;
+use crate::subaddress::{Lookahead, Subaddress};
 use crate::watched::Watched;
 
 /// An unreadable clock reads as the epoch, so a time-locked output stays locked.
@@ -153,11 +153,11 @@ const fn is_unlocked_at(output_height: u64, tip: u64) -> bool {
     tip.saturating_add(1) >= output_height.saturating_add(LOCK_WINDOW)
 }
 
-pub(crate) fn followed(window: (u32, u32), used: Subaddress, step: (u32, u32)) -> (u32, u32) {
-    (
-        window.0.max(used.major.saturating_add(step.0)),
-        window.1.max(used.minor.saturating_add(step.1)),
-    )
+pub(crate) fn followed(window: Lookahead, used: Subaddress, step: Lookahead) -> Lookahead {
+    Lookahead {
+        major: window.major.max(used.major.saturating_add(step.major)),
+        minor: window.minor.max(used.minor.saturating_add(step.minor)),
+    }
 }
 
 const fn widened(current: u32, wanted: u32, step: u32) -> u32 {
@@ -290,8 +290,7 @@ pub(crate) struct ScanState {
     restore_height: u64,
     next_height: u64,
     node_tip_height: u64,
-    lookahead_major: u32,
-    lookahead_minor: u32,
+    lookahead: Lookahead,
     outputs: Vec<OwnedOutput>,
     /// Only the output that counts, where several share one key.
     by_key_image: HashMap<[u8; 32], usize>,
@@ -325,14 +324,13 @@ impl fmt::Debug for ScanState {
 }
 
 impl ScanState {
-    pub(crate) fn new(public_spend: [u8; 32], restore_height: u64, lookahead: (u32, u32)) -> Self {
+    pub(crate) fn new(public_spend: [u8; 32], restore_height: u64, lookahead: Lookahead) -> Self {
         Self {
             public_spend,
             restore_height,
             next_height: restore_height,
             node_tip_height: 0,
-            lookahead_major: lookahead.0,
-            lookahead_minor: lookahead.1,
+            lookahead,
             outputs: Vec::new(),
             by_key_image: HashMap::new(),
             by_subaddress: BTreeMap::new(),
@@ -378,12 +376,12 @@ impl ScanState {
         self.restore_height <= from && to < self.next_height
     }
 
-    pub(crate) const fn lookahead(&self) -> (u32, u32) {
-        (self.lookahead_major, self.lookahead_minor)
+    pub(crate) const fn lookahead(&self) -> Lookahead {
+        self.lookahead
     }
 
     /// Follows payments past the lookahead, as wallet2 does.
-    pub(crate) fn window(&self, step: (u32, u32)) -> (u32, u32) {
+    pub(crate) fn window(&self, step: Lookahead) -> Lookahead {
         self.outputs
             .iter()
             .fold(self.lookahead(), |window, output| followed(window, output.subaddress(), step))
@@ -437,13 +435,13 @@ impl ScanState {
     /// Only growth makes the scanned blocks worth reading again, because an index inside the
     /// window was visible to every one of them.
     pub(crate) const fn widen(&mut self, wanted: Subaddress, step: u32) -> bool {
-        let has_major_grown = wanted.major >= self.lookahead_major;
+        let has_major_grown = wanted.major >= self.lookahead.major;
         if has_major_grown {
-            self.lookahead_major = widened(self.lookahead_major, wanted.major, step);
+            self.lookahead.major = widened(self.lookahead.major, wanted.major, step);
         }
-        let has_minor_grown = wanted.minor >= self.lookahead_minor;
+        let has_minor_grown = wanted.minor >= self.lookahead.minor;
         if has_minor_grown {
-            self.lookahead_minor = widened(self.lookahead_minor, wanted.minor, step);
+            self.lookahead.minor = widened(self.lookahead.minor, wanted.minor, step);
         }
         has_major_grown || has_minor_grown
     }
@@ -920,7 +918,7 @@ mod tests {
     use crate::fixtures::{PUBLIC_SPEND, in_flight, recorded_outputs};
 
     fn state() -> ScanState {
-        ScanState::new(PUBLIC_SPEND, 100, (4, 4))
+        ScanState::new(PUBLIC_SPEND, 100, Lookahead::new(4, 4))
     }
 
     #[test]
@@ -943,7 +941,7 @@ mod tests {
         );
 
         state.reset_scan();
-        let committed = ScanState::new(PUBLIC_SPEND, 100, (4, 4));
+        let committed = ScanState::new(PUBLIC_SPEND, 100, Lookahead::new(4, 4));
         state.replace_scan(committed);
         assert_eq!(state.sends().rings().len(), 2, "a rescan does not unsee a ring");
         for owned in recorded_outputs() {
@@ -1101,7 +1099,8 @@ mod tests {
             let blobs = Blobs::new(Arc::new(MemoryCursorStore::new()));
             let state = Mutex::new(state);
             blobs.write_scan(&state).await.expect("it is stored");
-            let restored = blobs.restore_scan(PUBLIC_SPEND, 100, (4, 4)).await.expect("a scan");
+            let restored =
+                blobs.restore_scan(PUBLIC_SPEND, 100, Lookahead::new(4, 4)).await.expect("a scan");
             assert_eq!(restored.outputs().len(), 2);
             for state in [&state.into_inner(), &restored] {
                 let balance = state.account_balance(0, 1_000, 0);
@@ -1127,13 +1126,13 @@ mod tests {
     /// `tests/unit_tests/subaddress.cpp`.
     #[test]
     fn the_window_reaches_as_far_past_a_used_subaddress_as_wallet2s() {
-        const STEP: (u32, u32) = (50, 200);
+        const STEP: Lookahead = Lookahead::new(50, 200);
         let window = followed(STEP, Subaddress::PRIMARY, STEP);
         assert_eq!(window, STEP);
         let window = followed(window, Subaddress::new(0, 150), STEP);
-        assert_eq!(window, (50, 350));
+        assert_eq!(window, Lookahead::new(50, 350));
         assert_eq!(followed(window, Subaddress::new(0, 149), STEP), window);
-        assert_eq!(followed(window, Subaddress::new(40, 0), STEP), (90, 350));
+        assert_eq!(followed(window, Subaddress::new(40, 0), STEP), Lookahead::new(90, 350));
     }
 
     #[test]
@@ -1141,7 +1140,7 @@ mod tests {
         let mut state = state();
         assert!(!state.widen(Subaddress::PRIMARY, 10), "already inside the window");
         assert!(state.widen(Subaddress::new(4, 0), 10));
-        assert_eq!(state.lookahead(), (14, 4));
+        assert_eq!(state.lookahead(), Lookahead::new(14, 4));
         assert!(!state.widen(Subaddress::new(13, 3), 10), "the step covered a whole run at once");
         assert!(!state.widen(Subaddress::new(2, 2), 10), "already covered");
     }

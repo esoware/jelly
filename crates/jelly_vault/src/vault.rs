@@ -21,6 +21,25 @@ use crate::vault_file::VaultFile;
 
 const TARGET: &str = "jelly::vault";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VaultPart {
+    Keys,
+    /// It changes with every block, so it has a file of its own.
+    MoneroScan,
+}
+
+impl VaultPart {
+    const fn of(kind: BlobKind) -> Self {
+        match kind {
+            BlobKind::MoneroScanState => Self::MoneroScan,
+            BlobKind::SeedEntropy
+            | BlobKind::SeedPassphrase
+            | BlobKind::PassphraseVerifier
+            | BlobKind::PrivateKey => Self::Keys,
+        }
+    }
+}
+
 /// Methods that touch the file block. Async callers run them in `spawn_blocking`.
 #[derive(Debug, Clone)]
 pub struct Vault {
@@ -184,7 +203,7 @@ impl Vault {
             .map(|blob| Ok((EntryId::generate()?, blob)))
             .collect::<Result<_, VaultError>>()?;
         let session = UnlockedVault { handle: self.clone(), keys, entries };
-        disk::create(&self.path, &session.seal(false)?)?;
+        disk::create(&self.path, &session.seal(VaultPart::Keys)?)?;
         Ok(session)
     }
 
@@ -274,7 +293,7 @@ impl UnlockedVault {
         let id = EntryId::generate()?;
         let kind = blob.kind();
         self.entries.insert(id, blob);
-        self.persist(kind).inspect_err(|_| {
+        self.persist(VaultPart::of(kind)).inspect_err(|_| {
             self.entries.remove(&id);
         })?;
         Ok(id)
@@ -287,7 +306,7 @@ impl UnlockedVault {
             return Ok(());
         }
         let previous = mem::replace(slot, blob);
-        self.persist(previous.kind()).inspect_err(|_| {
+        self.persist(VaultPart::of(previous.kind())).inspect_err(|_| {
             self.entries.insert(id, previous);
         })
     }
@@ -295,7 +314,7 @@ impl UnlockedVault {
     /// Earlier copies of the file still hold the entry.
     pub fn remove(&mut self, id: EntryId) -> Result<(), VaultError> {
         let removed = self.entries.remove(&id).ok_or(VaultError::EntryNotFound(id))?;
-        self.persist(removed.kind()).inspect_err(|_| {
+        self.persist(VaultPart::of(removed.kind())).inspect_err(|_| {
             self.entries.insert(id, removed);
         })?;
         tracing::warn!(target: TARGET, entry = %id, "vault entry destroyed");
@@ -314,9 +333,9 @@ impl UnlockedVault {
         let keys = SessionKeys::derive(&master, new, &self.handle.wallet_id, kdf_params)?;
         drop(master);
         let previous = mem::replace(&mut self.keys, keys);
-        self.persist(BlobKind::SeedEntropy).inspect_err(|_| self.keys = previous)?;
+        self.persist(VaultPart::Keys).inspect_err(|_| self.keys = previous)?;
         if self.find(BlobKind::MoneroScanState).is_some()
-            && let Err(error) = self.persist(BlobKind::MoneroScanState)
+            && let Err(error) = self.persist(VaultPart::MoneroScan)
         {
             tracing::warn!(target: TARGET, %error, "the next pass has to write the scan state again");
         }
@@ -324,12 +343,12 @@ impl UnlockedVault {
         Ok(())
     }
 
-    /// Monero's scan changes with every block, so it has a file of its own.
-    fn persist(&self, kind: BlobKind) -> Result<(), VaultError> {
-        let is_state = kind == BlobKind::MoneroScanState;
-        let path = if is_state { self.handle.state_path() } else { self.handle.path.clone() };
-        disk::replace_file(&path, &self.seal(is_state)?)
-            .map_err(|error| VaultError::io(path, error))
+    fn persist(&self, part: VaultPart) -> Result<(), VaultError> {
+        let path = match part {
+            VaultPart::Keys => self.handle.path.clone(),
+            VaultPart::MoneroScan => self.handle.state_path(),
+        };
+        disk::replace_file(&path, &self.seal(part)?).map_err(|error| VaultError::io(path, error))
     }
 
     /// 0.5.0 kept the scan in the vault file, so it moves out before that is written again.
@@ -343,16 +362,16 @@ impl UnlockedVault {
             self.entries.retain(|_, blob| blob.kind() != BlobKind::MoneroScanState);
             self.entries.extend(state);
         } else if self.find(BlobKind::MoneroScanState).is_some() {
-            self.persist(BlobKind::MoneroScanState)?;
+            self.persist(VaultPart::MoneroScan)?;
         }
         Ok(())
     }
 
-    fn seal(&self, is_state: bool) -> Result<Vec<u8>, VaultError> {
+    fn seal(&self, part: VaultPart) -> Result<Vec<u8>, VaultError> {
         let entries = self
             .entries
             .iter()
-            .filter(|(_, blob)| (blob.kind() == BlobKind::MoneroScanState) == is_state)
+            .filter(|(_, blob)| VaultPart::of(blob.kind()) == part)
             .map(|(id, blob)| (*id, blob.duplicate()))
             .collect();
         let plaintext = payload::encode(&entries)?;

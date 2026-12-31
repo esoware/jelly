@@ -27,13 +27,12 @@ pub(crate) fn encode(key: &[u8; 32], version: u8, suffix: &[u8]) -> Zeroizing<St
 
 pub fn wif_version(input: &str) -> Option<u8> {
     let raw = decode_payload(input)?;
-    let (version, _, _) = split(&raw)?;
-    Some(version)
+    split(&raw).map(|parts| parts.version)
 }
 
 pub fn wif_decode(input: &str) -> Result<Wif, KeyError> {
     let raw = decode_payload(input).ok_or(KeyError::UnknownFormat)?;
-    let (version, key, is_compressed) = split(&raw).ok_or(KeyError::UnknownFormat)?;
+    let Parts { version, key, is_compressed } = split(&raw).ok_or(KeyError::UnknownFormat)?;
     Ok(Wif { version, key: Secp256k1Key::from_secret_bytes(key)?, is_compressed })
 }
 
@@ -43,12 +42,18 @@ fn decode_payload(input: &str) -> Option<Zeroizing<Vec<u8>>> {
     base58::decode_check(text).ok().map(Zeroizing::new)
 }
 
-fn split(raw: &[u8]) -> Option<(u8, &[u8; 32], bool)> {
+struct Parts<'a> {
+    version: u8,
+    key: &'a [u8; 32],
+    is_compressed: bool,
+}
+
+fn split(raw: &[u8]) -> Option<Parts<'_>> {
     let (&version, rest) = raw.split_first()?;
     let (key, suffix) = rest.split_first_chunk::<32>()?;
     match suffix {
-        [] => Some((version, key, false)),
-        [COMPRESSED_SUFFIX] => Some((version, key, true)),
+        [] => Some(Parts { version, key, is_compressed: false }),
+        [COMPRESSED_SUFFIX] => Some(Parts { version, key, is_compressed: true }),
         _ => None,
     }
 }

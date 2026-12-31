@@ -3,7 +3,7 @@ use jelly_core::{
 };
 
 use crate::address::{TonDestination, non_bounceable};
-use crate::client::{Account, AccountState, TonClient, UNREASONABLE_FEE};
+use crate::client::{Account, AccountState, Sequence, TonClient, UNREASONABLE_FEE};
 use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
 use crate::error::TonError;
 use crate::history::JettonWallet;
@@ -125,7 +125,8 @@ pub(crate) async fn resolve(
     if !is_usable(tip, &account) {
         return Err(TonError::Invalid("The TON node is not up to date. Try again shortly."));
     }
-    let (seqno, is_deploy) = account.sequence(&source.pubkey, source.version)?;
+    let Sequence { next_seqno: seqno, is_deploy } =
+        account.sequence(&source.pubkey, source.version)?;
     let expires_at_unix_secs = request.expires_at_unix_secs.unwrap_or(i64::MAX);
     if expires_at_unix_secs <= now_unix_secs {
         return Err(TonError::Invalid(

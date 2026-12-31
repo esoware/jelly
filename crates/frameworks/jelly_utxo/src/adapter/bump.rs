@@ -10,7 +10,7 @@ use crate::adapter::UtxoAdapter;
 use crate::adapter::child_paying::ChildPaying;
 use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
-use crate::adapter::replacing::Replacing;
+use crate::adapter::replacing::{BumpGoal, Replacing};
 use crate::adapter::watched::Watched;
 use crate::adapter::{quote, send};
 use crate::build::BuiltTx;
@@ -83,7 +83,7 @@ impl UtxoAdapter {
         Ok(original)
     }
 
-    async fn resolve_bump(&self, txid: &TxId, is_cancel: bool) -> Result<ResolvedBump, UtxoError> {
+    async fn resolve_bump(&self, txid: &TxId, goal: BumpGoal) -> Result<ResolvedBump, UtxoError> {
         let method =
             self.params.bump_method.ok_or(UtxoError::NoBumpMethod { chain: self.params.chain })?;
         let watched = self.watch_set();
@@ -98,7 +98,7 @@ impl UtxoAdapter {
                     original,
                     eviction,
                     ancestors.unwrap_or_default(),
-                    is_cancel,
+                    goal,
                 )?)
             }
             BumpMethod::ChildPaysForParent => {
@@ -134,9 +134,9 @@ impl UtxoAdapter {
         &self,
         txid: &TxId,
         fee: &FeeSelection,
-        is_cancel: bool,
+        goal: BumpGoal,
     ) -> Result<FeeQuote, UtxoError> {
-        let resolved = self.resolve_bump(txid, is_cancel).await?;
+        let resolved = self.resolve_bump(txid, goal).await?;
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
         let built = resolved.build(&self.params, rate)?;
         let levels = quote::level_fees(&self.params, &resolved.fee_context, |level_rate| {
@@ -154,9 +154,9 @@ impl UtxoAdapter {
         &self,
         txid: &TxId,
         fee: &FeeSelection,
-        is_cancel: bool,
+        goal: BumpGoal,
     ) -> Result<UnsignedTx, UtxoError> {
-        let resolved = self.resolve_bump(txid, is_cancel).await?;
+        let resolved = self.resolve_bump(txid, goal).await?;
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
         let built = resolved.build(&self.params, rate)?;
         let mut unsigned = self.unsigned(&built, &resolved.fee_context, resolved.evicted)?;
@@ -204,13 +204,13 @@ impl UtxoAdapter {
 #[async_trait]
 impl FeeBump for UtxoAdapter {
     async fn quote_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
-        self.quote_bump_at(txid, fee, false)
+        self.quote_bump_at(txid, fee, BumpGoal::SpeedUp)
             .await
             .map_err(|error| error.into_chain_error(self.params.chain))
     }
 
     async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
-        self.prepare_bump(txid, fee, false)
+        self.prepare_bump(txid, fee, BumpGoal::SpeedUp)
             .await
             .map_err(|error| error.into_chain_error(self.params.chain))
     }
@@ -219,7 +219,7 @@ impl FeeBump for UtxoAdapter {
 #[async_trait]
 impl TxCancel for UtxoAdapter {
     async fn quote_cancel(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
-        self.quote_bump_at(txid, fee, true)
+        self.quote_bump_at(txid, fee, BumpGoal::Cancel)
             .await
             .map_err(|error| error.into_chain_error(self.params.chain))
     }
@@ -229,7 +229,7 @@ impl TxCancel for UtxoAdapter {
         txid: &TxId,
         fee: &FeeSelection,
     ) -> Result<UnsignedTx, ChainError> {
-        self.prepare_bump(txid, fee, true)
+        self.prepare_bump(txid, fee, BumpGoal::Cancel)
             .await
             .map_err(|error| error.into_chain_error(self.params.chain))
     }

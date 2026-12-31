@@ -641,12 +641,12 @@ async fn emit(
     let mut moved = Vec::new();
     for entry in watched {
         // No public endpoint lists the token accounts of an owner.
-        for (account, mint) in record::opened_token_accounts(transaction, &entry.address) {
-            let token = inputs.tokens.iter().find(|token| token.mint().to_string() == mint);
+        for opened in record::opened_token_accounts(transaction, &entry.address) {
+            let token = inputs.tokens.iter().find(|token| token.mint().to_string() == opened.mint);
             if let Some(token) = token
-                && token.account_of(&entry.owner).to_string() != account
+                && token.account_of(&entry.owner).to_string() != opened.account
             {
-                inputs.states.add_other_account(entry.address_id, *token, account);
+                inputs.states.add_other_account(entry.address_id, *token, opened.account);
             }
         }
         let records = record::of_transaction(

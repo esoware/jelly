@@ -241,6 +241,7 @@ async fn resend(pass: &Pass<'_>, send: &InFlight, via: NodeChoice<'_>) -> bool {
 mod tests {
     use super::*;
     use crate::fixtures::{PUBLIC_SPEND, in_flight};
+    use crate::subaddress::Lookahead;
 
     #[test]
     fn a_debug_line_names_the_txid_and_carries_no_key_image_or_signed_byte() {
@@ -265,7 +266,7 @@ mod tests {
 
     #[test]
     fn a_send_with_nothing_observed_is_not_settled() {
-        let state = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
+        let state = ScanState::new(PUBLIC_SPEND, 0, Lookahead::new(1, 1));
         assert_eq!(in_flight([0xaa; 32], vec![[1; 32]]).settled(&state), None);
     }
 }

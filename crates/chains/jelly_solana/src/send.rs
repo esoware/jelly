@@ -98,7 +98,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         .map(|token| RentQuote::new(token.account_bytes(), optional.token_account_rent_lamports));
 
     let probe = probe_amount(request, route.leg, reads.lamports, reads.available.spendable);
-    let (units, has_failed_simulation) = compute_units(inputs.client, &route, probe).await?;
+    let Simulated { units, has_failed } = compute_units(inputs.client, &route, probe).await?;
     let market = FeeLevel::ALL.map(|level| {
         Pricing::sampled(
             &optional.fee_samples,
@@ -123,7 +123,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         amount,
         should_send_max: request.amount == SendAmount::Max,
         units,
-        has_failed_simulation,
+        has_failed_simulation: has_failed,
         pricing,
         market,
         blockhash: reads.blockhash.blockhash,
@@ -169,20 +169,27 @@ fn sender(inputs: &Inputs<'_>, address_id: i64) -> Result<Pubkey, SolanaError> {
         .ok_or(SolanaError::NotWatched { address_id })
 }
 
-/// With whether the test run failed. The review only warns of it, since the node may not have seen
-/// money that just arrived.
+struct Simulated {
+    units: ComputeUnits,
+    /// The review only warns of it, since the node may not have seen money that just arrived.
+    has_failed: bool,
+}
+
 async fn compute_units(
     client: &SolanaClient,
     route: &Route,
     probe: u64,
-) -> Result<(ComputeUnits, bool), SolanaError> {
+) -> Result<Simulated, SolanaError> {
     let compiled = ComputeUnits::compiled(route.shape(), route.memo.as_deref());
     // The simulation replaces the blockhash, so the probe carries none.
     let message = route.compile(probe, ComputeUnits::MAX, 0, Hash::default());
     match client.simulate(&message).await {
-        Ok(None) => Ok((compiled, true)),
-        Ok(Some(0)) => Ok((compiled, false)),
-        Ok(Some(consumed)) => Ok((ComputeUnits::measured(consumed).unwrap_or(compiled), false)),
+        Ok(None) => Ok(Simulated { units: compiled, has_failed: true }),
+        Ok(Some(0)) => Ok(Simulated { units: compiled, has_failed: false }),
+        Ok(Some(consumed)) => {
+            let units = ComputeUnits::measured(consumed).unwrap_or(compiled);
+            Ok(Simulated { units, has_failed: false })
+        }
         Err(refused @ SolanaError::PayerNotAWallet) => Err(refused),
         Err(error) => {
             tracing::warn!(
@@ -191,7 +198,7 @@ async fn compute_units(
                 "a compute unit measurement failed; the compiled limit is used and the \
                  preview says so"
             );
-            Ok((compiled, false))
+            Ok(Simulated { units: compiled, has_failed: false })
         }
     }
 }

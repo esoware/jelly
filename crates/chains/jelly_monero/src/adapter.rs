@@ -112,13 +112,8 @@ impl MoneroAdapter {
         restore_height: u64,
     ) -> Result<Self, ChainError> {
         let blobs = Blobs::new(cursors);
-        let state = blobs
-            .restore(
-                account.public_spend(),
-                restore_height,
-                (config.lookahead_major, config.lookahead_minor),
-            )
-            .await?;
+        let state =
+            blobs.restore(account.public_spend(), restore_height, config.lookahead()).await?;
         let carried = AsyncMutex::new(Carried::new(&config));
         Ok(Self {
             node,

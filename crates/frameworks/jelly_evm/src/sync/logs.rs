@@ -110,13 +110,18 @@ fn filters(
     filters
 }
 
+pub(super) struct LogWalk {
+    pub(super) window: WindowSize,
+    pub(super) is_behind: bool,
+}
+
 pub(super) async fn log_history(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
     cursors: &mut BTreeMap<i64, ScanCursor>,
     tip: u64,
     mut size: WindowSize,
-) -> (WindowSize, bool) {
+) -> LogWalk {
     let params = inputs.params;
     let floor = inputs.tokens.first_block(params);
     let native = params.has_native_transfer_logs.then(|| params.native());
@@ -235,7 +240,7 @@ pub(super) async fn log_history(
             size = size.grow();
         }
     }
-    (size, is_behind)
+    LogWalk { window: size, is_behind }
 }
 
 async fn emit(

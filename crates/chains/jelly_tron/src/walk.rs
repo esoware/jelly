@@ -5,6 +5,7 @@ use jelly_core::{Deadline, EventSink, TxId, TxOutcome, TxRecordBuilder, WalletEv
 use jelly_net::NetError;
 use serde::de::DeserializeOwned;
 
+use crate::client::Listing;
 use crate::config::CHAIN;
 use crate::cursor::{INDEXER_LAG_MILLIS, Inclusion, Stream, StreamCursor};
 use crate::error::TronError;
@@ -63,6 +64,17 @@ pub(crate) async fn run(
         }
     }
     walk.gate.reconcile(&walk.explained);
+}
+
+struct PageEnd {
+    next_millis: Option<i64>,
+    is_last: bool,
+}
+
+struct RowHeight {
+    height: Option<u64>,
+    /// It is only about where the row's time puts it.
+    is_stand_in: bool,
 }
 
 struct AddressWalk<'a> {
@@ -205,7 +217,7 @@ impl AddressWalk<'_> {
     ) -> Result<Option<i64>, TronError> {
         // Past each row, so a page whose lookups outlast a pass is finished by the next ones.
         let tip_millis = self.head.block.timestamp_millis;
-        let (next_millis, is_last) = match stream {
+        let PageEnd { next_millis, is_last } = match stream {
             Stream::Native => {
                 let (rows, end) = self.list::<NativeRow>(stream, order, cursor).await?;
                 for row in &rows {
@@ -243,9 +255,10 @@ impl AddressWalk<'_> {
         stream: Stream,
         order: Order,
         cursor: &StreamCursor,
-    ) -> Result<(Vec<T>, (Option<i64>, bool)), TronError> {
+    ) -> Result<(Vec<T>, PageEnd), TronError> {
         let client = self.inputs.client;
-        let (rows, is_last) = client.history::<T>(stream, &self.entry.address, order).await?;
+        let Listing { rows, is_last } =
+            client.history::<T>(stream, &self.entry.address, order).await?;
         let reported = self.gate.reported.entry(stream).or_default();
         for row in &rows {
             let has_moved = cursor.unsettled.iter().any(|held| {
@@ -258,7 +271,7 @@ impl AddressWalk<'_> {
         }
         let next_millis =
             rows.last().and_then(Row::timestamp_millis).map(|last| last.saturating_add(1));
-        Ok((rows, (next_millis, is_last)))
+        Ok((rows, PageEnd { next_millis, is_last }))
     }
 
     async fn report<T: Recorded + Sync>(
@@ -313,7 +326,7 @@ impl AddressWalk<'_> {
         records: Vec<TxRecordBuilder>,
     ) -> Result<(), TronError> {
         let tip = self.head.block;
-        let (height, is_stand_in) = self.height(row).await?;
+        let RowHeight { height, is_stand_in } = self.height(row).await?;
         let recent_millis = tip.timestamp_millis.saturating_sub(INDEXER_LAG_MILLIS);
         let is_recent = row.timestamp_millis().is_none_or(|millis| millis >= recent_millis);
         if let Some(height) = height
@@ -343,16 +356,17 @@ impl AddressWalk<'_> {
         Ok(())
     }
 
-    /// And whether it is only about where the row's time puts it.
-    async fn height<T: Recorded + Sync>(&self, row: &T) -> Result<(Option<u64>, bool), TronError> {
+    async fn height<T: Recorded + Sync>(&self, row: &T) -> Result<RowHeight, TronError> {
         if let Some(height) = row.height().or_else(|| self.heights.get(row.txid()).copied()) {
-            return Ok((Some(height), false));
+            return Ok(RowHeight { height: Some(height), is_stand_in: false });
         }
-        let Some(mined_millis) = row.timestamp_millis() else { return Ok((None, false)) };
+        let Some(mined_millis) = row.timestamp_millis() else {
+            return Ok(RowHeight { height: None, is_stand_in: false });
+        };
         let tip = self.head.block;
         let age_millis = tip.timestamp_millis.saturating_sub(mined_millis);
         let blocks = u64::try_from(age_millis / BLOCK_MILLIS).unwrap_or_default();
-        let near = (Some(tip.number.saturating_sub(blocks)), true);
+        let near = RowHeight { height: Some(tip.number.saturating_sub(blocks)), is_stand_in: true };
         // A row that old is listed for good, and a receipt takes up to three requests.
         if age_millis > INDEXER_LAG_MILLIS {
             return Ok(near);
@@ -360,7 +374,7 @@ impl AddressWalk<'_> {
         self.ensure_time()?;
         match self.inputs.client.receipt(row.txid(), mined_millis, self.head).await {
             Err(TronError::Net(NetError::TooLarge { .. })) => Ok(near),
-            receipt => Ok((receipt?.row.height(), false)),
+            receipt => Ok(RowHeight { height: receipt?.row.height(), is_stand_in: false }),
         }
     }
 }

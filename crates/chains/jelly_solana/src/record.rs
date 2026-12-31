@@ -76,16 +76,25 @@ pub(crate) fn of_transaction(
     records
 }
 
-/// The token accounts a transaction opened for `owner`, with their mints.
+pub(crate) struct OpenedTokenAccount<'a> {
+    pub(crate) account: &'a str,
+    pub(crate) mint: &'a str,
+}
+
 pub(crate) fn opened_token_accounts<'a>(
     tx: &'a TransactionRow,
     owner: &'a str,
-) -> impl Iterator<Item = (&'a str, &'a str)> {
+) -> impl Iterator<Item = OpenedTokenAccount<'a>> {
     token_bodies(tx)
         .filter(|body| body.kind.starts_with("initializeAccount"))
         .filter_map(|body| body.info.as_ref())
         .filter(move |info| info.owner.as_deref() == Some(owner))
-        .filter_map(|info| Some((info.account.as_deref()?, info.mint.as_deref()?)))
+        .filter_map(|info| {
+            Some(OpenedTokenAccount {
+                account: info.account.as_deref()?,
+                mint: info.mint.as_deref()?,
+            })
+        })
 }
 
 impl Seen<'_> {
