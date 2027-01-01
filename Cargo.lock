@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "jelly"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "jelly",
@@ -3821,7 +3821,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_arbitrum"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
@@ -3830,7 +3830,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_avalanche"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_base"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_bitcoin"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hex",
  "jelly_core",
@@ -3860,7 +3860,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_bitcoin_cash"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bitcoin",
  "hex",
@@ -3874,7 +3874,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_bsc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
@@ -3883,7 +3883,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_chains"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -3926,7 +3926,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "getrandom 0.4.4",
@@ -3946,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_dogecoin"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jelly_core",
  "jelly_keypair",
@@ -3956,7 +3956,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_electrum"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -3974,7 +3974,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4007,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_ethereum"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
@@ -4018,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_evm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alloy",
  "async-trait",
@@ -4044,7 +4044,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_keypair"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes",
  "bitcoin",
@@ -4070,7 +4070,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_litecoin"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jelly_core",
  "jelly_keypair",
@@ -4080,7 +4080,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_mnemonic"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bip39",
  "bitcoin",
@@ -4099,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_monero"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "crc32fast",
@@ -4126,7 +4126,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_net"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4154,7 +4154,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_optimism"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
@@ -4163,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_polygon"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
@@ -4172,7 +4172,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_prices"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "jelly_core",
@@ -4188,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_solana"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4227,7 +4227,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_store"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hex",
  "jelly_core",
@@ -4242,7 +4242,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_tokens"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "image",
@@ -4260,7 +4260,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_ton"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4286,7 +4286,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_tron"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -4311,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_utxo"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -4337,7 +4337,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_vault"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -4363,7 +4363,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_win32"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "raw-window-handle",
  "thiserror 2.0.27",
@@ -4375,7 +4375,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_xrp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -4397,7 +4397,7 @@ dependencies = [
 
 [[package]]
 name = "jelly_zcash"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bitcoin",
