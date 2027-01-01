@@ -47,7 +47,7 @@ export const SECONDS_PER_DAY = 86_400
 
 export const MONTH_DAY_FORMAT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" })
 
-const DAY_YEAR_FORMAT = new Intl.DateTimeFormat("en-US", {
+export const DAY_YEAR_FORMAT = new Intl.DateTimeFormat("en-US", {
     month: "short",
     day: "numeric",
     year: "numeric",

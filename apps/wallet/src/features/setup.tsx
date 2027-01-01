@@ -13,13 +13,14 @@ import type {
 import { ipc } from "@/ipc/client.ts"
 import { chainName } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { MS_PER_SECOND, phraseWords } from "@/lib/format.ts"
+import { phraseWords, unixSecondsOf } from "@/lib/format.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { useActiveWallet, walletKeys, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Checkbox } from "@/ui/checkbox.tsx"
 import { ColorPicker } from "@/ui/color-picker.tsx"
+import { DatePicker } from "@/ui/date-picker.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
@@ -69,7 +70,7 @@ interface WalletFormState {
     confirmPassphrase: string
     words: PhraseLength
     phrase: string
-    firstMoneroPayment: string
+    firstMoneroPayment: Date | null
 }
 
 type WalletFormErrors = Partial<
@@ -86,7 +87,7 @@ const EMPTY_WALLET_FORM: WalletFormState = {
     confirmPassphrase: "",
     words: "twelve",
     phrase: "",
-    firstMoneroPayment: "",
+    firstMoneroPayment: null,
 }
 
 const NO_ERRORS: WalletFormErrors = {}
@@ -210,11 +211,10 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
                     label="First Monero payment"
                     hint="Jelly then scans Monero from about that day. Leave blank if you are not sure, since a later date hides older payments."
                 >
-                    <Input
-                        type="date"
+                    <DatePicker
                         value={form.firstMoneroPayment}
-                        onChange={(e) => {
-                            onChange({ firstMoneroPayment: e.target.value })
+                        onValueChange={(firstMoneroPayment) => {
+                            onChange({ firstMoneroPayment })
                         }}
                     />
                 </Field>
@@ -380,8 +380,8 @@ function SetupForm({ onCreated }: SetupFormProps) {
 
     useSecretScreen(flow === "restore")
 
-    const saveRestoreDate = useIpcMutation<null, string>({
-        mutationFn: (date) => ipc.setRestoreDate("monero", Date.parse(date) / MS_PER_SECOND),
+    const saveRestoreDate = useIpcMutation<null, Date>({
+        mutationFn: (date) => ipc.setRestoreDate("monero", unixSecondsOf(date.getTime())),
         errorTitle: "Could not save the date of your first Monero payment",
         invalidates: [walletKeys.root],
     })
@@ -405,7 +405,7 @@ function SetupForm({ onCreated }: SetupFormProps) {
             phraseWords(form.phrase).join(" "),
             toPassphraseInput(form),
         )
-        if (form.firstMoneroPayment !== "") {
+        if (form.firstMoneroPayment !== null) {
             saveRestoreDate.mutate(form.firstMoneroPayment)
         }
         if (otherChain !== null) {

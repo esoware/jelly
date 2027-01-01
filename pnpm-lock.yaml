@@ -242,6 +242,9 @@ importers:
       '@base-ui/react':
         specifier: 1.10.0
         version: 1.10.0(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@internationalized/date':
+        specifier: 3.12.4
+        version: 3.12.4
       '@jelly/branding':
         specifier: workspace:*
         version: link:../../packages/branding

@@ -58,6 +58,14 @@ export function IconArrowsRepeatRightLeft(props: ComponentProps<"svg">) {
     )
 }
 
+export function IconCalendar(props: ComponentProps<"svg">) {
+    return (
+        <svg width={24} height={24} viewBox="0 0 24 24" fill="none" {...props}>
+            <path d="M8 2C8.55228 2 9 2.44772 9 3V4H15V3C15 2.44772 15.4477 2 16 2C16.5523 2 17 2.44772 17 3V4H17.75C19.5449 4 21 5.45507 21 7.25V17.75C21 19.5449 19.5449 21 17.75 21H6.25C4.45507 21 3 19.5449 3 17.75V7.25C3 5.45507 4.45507 4 6.25 4H7V3C7 2.44772 7.44772 2 8 2ZM5 9H19V7.25C19 6.55964 18.4404 6 17.75 6H6.25C5.55964 6 5 6.55964 5 7.25V9ZM5 11V17.75C5 18.4404 5.55964 19 6.25 19H17.75C18.4404 19 19 18.4404 19 17.75V11H5Z" fill="currentColor" fillRule="evenodd" clipRule="evenodd" />
+        </svg>
+    )
+}
+
 export function IconCheckmark2Medium(props: ComponentProps<"svg">) {
     return (
         <svg width={24} height={24} viewBox="0 0 24 24" fill="none" {...props}>
