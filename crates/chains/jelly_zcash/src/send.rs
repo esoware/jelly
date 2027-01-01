@@ -18,8 +18,8 @@ use crate::zat::add;
 const CHOOSE_SOURCE: &str = "Choose a Zcash source address.";
 
 #[derive(Debug)]
-struct Selection {
-    inputs: Vec<Utxo>,
+struct Selection<'a> {
+    inputs: Vec<&'a Utxo>,
     amount_zat: u64,
     change_zat: u64,
     fee_zat: u64,
@@ -64,22 +64,22 @@ pub(crate) async fn resolve(
         return Err(ZcashError::Invalid(CHOOSE_SOURCE));
     }
     let to = ENTRY.validate_address(&request.to)?.into_value();
-    let tip = client.signing_tip(clock).await?;
+    let tip = client.recent_signing_tip(clock).await?;
     let target_height = tip.height.checked_add(1).ok_or(ZcashError::Protocol)?;
-    let mut coins = Vec::new();
+    let mut listed = Vec::new();
     let mut unconfirmed_zat = 0;
     for source in &sources {
-        let held = client.coins(&source.address, states).await?;
-        coins.extend(held.listed);
+        let held = client.coins(source, &tip, states, clock).await?;
+        listed.extend(held.listed);
         unconfirmed_zat = add(unconfirmed_zat, held.unconfirmed_zat)?;
     }
     let marginal_zat = marginal_fee(target_height);
     // A payment dies with an unconfirmed coin it spends, so settled ones go first.
-    coins.sort_by_key(|(confirmations, coin)| {
+    listed.sort_by_key(|(confirmations, coin)| {
         let depth = SPEC.settled_confirmations.min(*confirmations);
         (coin.value_zat <= marginal_zat, Reverse(depth), Reverse(coin.value_zat))
     });
-    let mut coins: Vec<Utxo> = coins.into_iter().map(|(_, coin)| coin).collect();
+    let mut coins: Vec<&Utxo> = listed.iter().map(|(_, coin)| coin).collect();
     let mut selected = select(&coins, request.amount, target_height, chosen_zat);
     let mut unspendable_zat = 0;
     // Looking up a coin takes seconds, so only the chosen ones are, unless one can't be spent.
@@ -132,7 +132,7 @@ pub(crate) async fn resolve(
         to,
         target_height,
         expiry_height: expiry_at(target_height)?,
-        inputs: selection.inputs,
+        inputs: selection.inputs.into_iter().cloned().collect(),
         amount_zat: selection.amount_zat,
         change_zat: selection.change_zat,
         fee_zat: selection.fee_zat,
@@ -154,12 +154,12 @@ fn sources(watched: &[Watched], address_ids: &[i64]) -> Result<Vec<Source>, Zcas
     Ok(sources)
 }
 
-fn select(
-    coins: &[Utxo],
+fn select<'a>(
+    coins: &[&'a Utxo],
     amount: SendAmount,
     target_height: u32,
     chosen_zat: Option<u64>,
-) -> Result<Selection, ZcashError> {
+) -> Result<Selection<'a>, ZcashError> {
     let wanted_zat = match amount {
         SendAmount::Exact { value } => Some(
             u64::try_from(value.base_units())
@@ -196,7 +196,7 @@ fn select(
             ));
         }
         total_zat = add(total_zat, coin.value_zat)?;
-        inputs.push(coin.clone());
+        inputs.push(*coin);
         if let Some(wanted_zat) = wanted_zat {
             let fee_zat = conventional_fee(target_height, inputs.len());
             if total_zat >= wanted_zat + chosen_zat.map_or(fee_zat, |chosen| chosen.max(fee_zat)) {

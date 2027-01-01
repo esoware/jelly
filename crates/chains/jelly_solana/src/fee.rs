@@ -79,19 +79,21 @@ impl Pricing {
         Self { micro_lamports_per_unit, ..self }
     }
 
-    /// The ceiling exists because the samples are the one fee input a remote host chooses.
+    /// In [`FeeLevel::ALL`] order. The ceiling exists because the samples are the one fee input a
+    /// remote host chooses.
     pub(crate) fn sampled(
         samples: &[PrioritizationFee],
-        level: FeeLevel,
         compute_unit_limit: u32,
         ceiling_lamports: u64,
-    ) -> Self {
+    ) -> [Self; 3] {
         let mut values: Vec<u64> = samples.iter().map(|entry| entry.prioritization_fee).collect();
         values.sort_unstable();
-        let wanted =
-            percentile(&values, level_percentile(level)).max(MIN_LEVEL_MICRO_LAMPORTS_PER_UNIT);
-        let highest = price_within(ceiling_lamports, compute_unit_limit).unwrap_or(wanted);
-        Self { micro_lamports_per_unit: wanted.min(highest), is_capped: wanted > highest }
+        let highest = price_within(ceiling_lamports, compute_unit_limit).unwrap_or(u64::MAX);
+        FeeLevel::ALL.map(|level| {
+            let wanted =
+                percentile(&values, level_percentile(level)).max(MIN_LEVEL_MICRO_LAMPORTS_PER_UNIT);
+            Self { micro_lamports_per_unit: wanted.min(highest), is_capped: wanted > highest }
+        })
     }
 
     pub(crate) fn fee(self, units: ComputeUnits) -> Result<u64, SolanaError> {
@@ -123,14 +125,11 @@ impl ComputeUnits {
 
     /// `consumed` must be above zero. The margin covers state that changes before inclusion,
     /// since running out of compute units still charges the fee.
-    pub(crate) fn measured(consumed: u64) -> Result<Self, SolanaError> {
-        let widened = consumed
-            .checked_mul(1_000 + COMPUTE_UNIT_MARGIN_PERMILLE)
-            .ok_or(SolanaError::Overflow { what: "a compute unit measurement" })?
-            .div_ceil(1_000);
+    pub(crate) fn measured(consumed: u64) -> Option<Self> {
+        let widened = consumed.checked_mul(1_000 + COMPUTE_UNIT_MARGIN_PERMILLE)?.div_ceil(1_000);
         let limit = u32::try_from(widened.min(u64::from(MAX_COMPUTE_UNIT_LIMIT)))
             .expect("the cap is a u32");
-        Ok(Self::new(limit, UnitSource::Simulated))
+        Some(Self::new(limit, UnitSource::Simulated))
     }
 
     /// Each is a ceiling over what the shape consumes on mainnet. A memo of 921 bytes takes 324,683
@@ -193,17 +192,19 @@ mod tests {
         let busy = samples(&[
             0, 0, 0, 0, 0, 350_000, 5_000_000, 400_000, 1_000_000, 900_000, 600_000, 700_000,
         ]);
-        let price = |level| Pricing::sampled(&busy, level, 1_000, u64::MAX).micro_lamports_per_unit;
+        let priced =
+            |samples: &[_], level: FeeLevel| level.pick(Pricing::sampled(samples, 1_000, u64::MAX));
+        let price = |level| priced(&busy, level).micro_lamports_per_unit;
         assert_eq!(price(FeeLevel::Slow), 350_000, "the median");
         assert_eq!(price(FeeLevel::Normal), 700_000, "the seventy-fifth percentile");
         assert_eq!(price(FeeLevel::Fast), 1_000_000, "the ninetieth percentile");
 
         for level in FeeLevel::ALL {
-            let quiet = Pricing::sampled(&samples(&[0; 20]), level, 1_000, u64::MAX);
+            let quiet = priced(&samples(&[0; 20]), level);
             assert_eq!(quiet.micro_lamports_per_unit, MIN_LEVEL_MICRO_LAMPORTS_PER_UNIT, "{level}");
             assert!(!quiet.is_capped);
             assert_eq!(
-                Pricing::sampled(&[], level, 1_000, u64::MAX).micro_lamports_per_unit,
+                priced(&[], level).micro_lamports_per_unit,
                 MIN_LEVEL_MICRO_LAMPORTS_PER_UNIT,
                 "an empty sample is not an error"
             );
@@ -213,10 +214,10 @@ mod tests {
     #[test]
     fn a_price_above_the_ceiling_is_lowered_and_says_so() {
         let one = samples(&[1_000_000]);
-        let capped = Pricing::sampled(&one, FeeLevel::Normal, 1_000, 50);
+        let capped = FeeLevel::Normal.pick(Pricing::sampled(&one, 1_000, 50));
         assert_eq!(capped.micro_lamports_per_unit, 50_000);
         assert!(capped.is_capped);
-        assert!(!Pricing::sampled(&one, FeeLevel::Normal, 1_000, 1_000).is_capped);
+        assert!(!FeeLevel::Normal.pick(Pricing::sampled(&one, 1_000, 1_000)).is_capped);
     }
 
     #[test]

@@ -139,19 +139,20 @@ fn warnings(
 
     let held = HeldCoins { with_tokens: Amount::ZERO, ..quote.left_out.held }.notes(params.chain);
     warnings.extend(held.into_iter().map(|note| TxWarning::new(TxWarningKind::Note, note)));
-    let overflow = params.chain.format_amount(quote.left_out.overflow);
     match quote.left_out.overflow_count {
         0 => {}
         1 => warnings.push(TxWarning::new(
             TxWarningKind::Note,
             format!(
-                "One transaction can't spend every coin, so this leaves out 1 coin holding {overflow}. Send the maximum again to move it."
+                "One transaction can't spend every coin, so this leaves out 1 coin holding {}. Send the maximum again to move it.",
+                params.chain.format_amount(quote.left_out.overflow)
             ),
         )),
         count => warnings.push(TxWarning::new(
             TxWarningKind::Note,
             format!(
-                "One transaction can't spend every coin, so this leaves out {count} coins holding {overflow}. Send the maximum again to move them."
+                "One transaction can't spend every coin, so this leaves out {count} coins holding {}. Send the maximum again to move them.",
+                params.chain.format_amount(quote.left_out.overflow)
             ),
         )),
     }
@@ -263,12 +264,12 @@ fn rate_warning(
     if is_child {
         return None;
     }
-    let rate = params.format_rate(decoded.rate);
     if decoded.rate.sat_per_kwu() < quote.slow_market.sat_per_kwu() / LOW_RATE_DIVISOR {
         return Some(TxWarning::new(
             TxWarningKind::Caution,
             format!(
-                "The {rate} fee rate is under half the network's slow rate of {}. Confirmation may take a long time.",
+                "The {} fee rate is under half the network's slow rate of {}. Confirmation may take a long time.",
+                params.format_rate(decoded.rate),
                 params.format_rate(quote.slow_market)
             ),
         ));
@@ -277,7 +278,8 @@ fn rate_warning(
         return Some(TxWarning::new(
             TxWarningKind::HighFee,
             format!(
-                "The {rate} fee rate is far above the fast rate of {}. Check the fee before signing.",
+                "The {} fee rate is far above the fast rate of {}. Check the fee before signing.",
+                params.format_rate(decoded.rate),
                 params.format_rate(quote.fast)
             ),
         ));

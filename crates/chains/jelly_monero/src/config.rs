@@ -3,6 +3,9 @@ use std::time::Duration;
 use crate::params::MEMPOOL_BLOCKS;
 use crate::subaddress::Lookahead;
 
+/// The default `batch_blocks`.
+pub(crate) const BATCH_BLOCKS: usize = 100;
+
 /// Defaults suit public remote nodes, which rate-limit wide block ranges.
 #[derive(Debug, Clone)]
 pub struct MoneroConfig {
@@ -24,7 +27,7 @@ pub struct MoneroConfig {
 impl Default for MoneroConfig {
     fn default() -> Self {
         Self {
-            batch_blocks: 100,
+            batch_blocks: BATCH_BLOCKS as u64,
             max_batch_blocks: 1_000,
             blocks_per_pass: 20_000,
             checkpoint_interval: Duration::from_secs(30),

@@ -16,7 +16,7 @@ impl Default for EvmConfig {
         Self {
             min_log_window_blocks: 32,
             max_forward_windows: 8,
-            max_backfill_windows: 4,
+            max_backfill_windows: 8,
             history_sweep: Duration::from_secs(600),
         }
     }

@@ -1,6 +1,6 @@
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import type { ReactNode } from "react"
 
 import { SearchInput } from "@/features/wallet/contacts.tsx"
@@ -26,12 +26,14 @@ import {
     DIRECTION_TITLES,
     TX_DIRECTIONS,
     UNSEEN_LABEL,
+    hasNotRun,
     isBalanceChange,
     isPendingSend,
     isTxDirection,
     outcomeLabel,
     partyName,
     txListEntries,
+    txProgress,
     txTitle,
 } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
@@ -72,12 +74,27 @@ interface TxStream {
 }
 
 const REFRESH_MS = 60_000
+const SEARCH_GC_MS = 60_000
+
+function isSettled(row: TxEntry): boolean {
+    return (
+        (hasNotRun(row) && !row.isUnseen) ||
+        isBalanceChange(row) ||
+        txProgress(assetChain(row.asset), row.confirmations) === "confirmed"
+    )
+}
 
 function useTxStream(chain: ChainId | null, filter: TxFilter, search: string): TxStream {
     const query = useInfiniteQuery({
         ...txQueries.stream(txPageQuery({ chain, ...filter, search: search || null })),
+        gcTime: search === "" ? Number.POSITIVE_INFINITY : SEARCH_GC_MS,
         placeholderData: keepPreviousData,
-        refetchInterval: REFRESH_MS,
+        refetchInterval: ({ state }) => {
+            const isFinal =
+                state.error === null &&
+                state.data?.pages.every((page) => page.rows.every((row) => isSettled(row))) === true
+            return isFinal ? false : REFRESH_MS
+        },
         select: (data) => data.pages.flatMap((page) => page.rows),
     })
 
@@ -239,11 +256,7 @@ function FilterMenu({ chain, addresses, filter, onFilterChange }: FilterMenuProp
                             value={filter.addressId === null ? ANY : String(filter.addressId)}
                             choices={addressChoices}
                             onValueChange={(next) => {
-                                update({
-                                    addressId:
-                                        addresses.find((row) => String(row.id) === next)?.id ??
-                                        null,
-                                })
+                                update({ addressId: next === ANY ? null : Number(next) })
                             }}
                         />
                     ) : null}
@@ -288,7 +301,7 @@ const DIRECTION_GLYPHS: Record<TxDirection, IconName> = {
 interface TxRowProps {
     row: TxEntry
     shouldShowChain: boolean
-    onOpen: () => void
+    onOpen: (row: TxEntry) => void
 }
 
 function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
@@ -297,7 +310,12 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
     const name = partyName(row.party)
     const formatTime = isPendingSend(row) ? formatTimestamp : formatClock
     return (
-        <Row render={<button type="button" />} onClick={onOpen}>
+        <Row
+            render={<button type="button" />}
+            onClick={() => {
+                onOpen(row)
+            }}
+        >
             <span className="relative shrink-0">
                 <span
                     data-direction={row.direction}
@@ -376,13 +394,14 @@ interface TxDayListProps {
 function TxDayList({ rows, scrollElement, shouldShowChain, onOpen }: TxDayListProps) {
     const todayMs = useSyncExternalStore(subscribeToClock, () => startOfDayMs(new Date()))
     const entries = useMemo(() => txListEntries(rows, new Date(todayMs)), [rows, todayMs])
-    // oxlint-disable-next-line react/incompatible-library -- The compiler skips this component, so entries is memoized by hand.
+    const itemKey = useCallback((index: number) => entries[index]?.key ?? index, [entries])
+    // oxlint-disable-next-line react/incompatible-library -- The compiler skips this component, so entries and itemKey are memoized by hand.
     const virtualizer = useVirtualizer({
         count: entries.length,
         getScrollElement: () => scrollElement,
         estimateSize: (index) =>
             entries[index]?.kind === "day" ? HEADING_HEIGHT_PX : ROW_HEIGHT_PX,
-        getItemKey: (index) => entries[index]?.key ?? index,
+        getItemKey: itemKey,
         overscan: OVERSCAN,
     })
     const items = virtualizer.getVirtualItems()
@@ -412,9 +431,7 @@ function TxDayList({ rows, scrollElement, shouldShowChain, onOpen }: TxDayListPr
                                 <TxRow
                                     row={entry.row}
                                     shouldShowChain={shouldShowChain}
-                                    onOpen={() => {
-                                        onOpen(entry.row)
-                                    }}
+                                    onOpen={onOpen}
                                 />
                             )}
                         </div>
@@ -442,6 +459,7 @@ export function ActivityList({
     emptyAction,
 }: ActivityListProps) {
     const detail = useDialogPayload<TxEntry>()
+    const { show: handleOpen } = detail
     const term = useSettled(search.trim(), SEARCH_DELAY_MS)
     const feed = useTxStream(chain, filter, term)
     const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
@@ -501,9 +519,7 @@ export function ActivityList({
                         rows={feed.rows}
                         scrollElement={scrollArea}
                         shouldShowChain={chain === null}
-                        onOpen={(row) => {
-                            detail.show(row)
-                        }}
+                        onOpen={handleOpen}
                     />
                     <div
                         ref={sentinelRef}

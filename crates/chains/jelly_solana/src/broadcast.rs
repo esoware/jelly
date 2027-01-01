@@ -3,6 +3,7 @@ use jelly_net::{NetError, unparsed};
 
 use crate::client::SolanaClient;
 use crate::error::{INVALID_PARAMS, PREFLIGHT_FAILED, SIGNATURE_VERIFY_FAILED, SolanaError};
+use crate::pending::Tracked;
 use crate::rpc::{Envelope, Preflight, TransactionFailure};
 
 wire_enum! {
@@ -180,13 +181,12 @@ pub(crate) enum Delivery {
 
 pub(crate) async fn deliver(
     client: &SolanaClient,
-    raw: &[u8],
-    signature: &str,
+    send: &Tracked,
     attempt: Attempt,
 ) -> Result<Delivery, SolanaError> {
-    match client.send_transaction(raw, attempt).await? {
-        BroadcastReply::Accepted { endpoint, signature: echoed } => {
-            if echoed == signature {
+    match client.send_transaction(&send.raw, attempt).await? {
+        BroadcastReply::Accepted { endpoint, signature } => {
+            if signature == send.signature {
                 Ok(Delivery::Accepted)
             } else {
                 Err(SolanaError::SignatureEcho { endpoint })

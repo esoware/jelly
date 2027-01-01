@@ -33,10 +33,11 @@ function isSameData(a: unknown, b: unknown): boolean {
         return false
     }
     const aEntries = Object.entries(a)
-    const bValues = new Map(Object.entries(b))
     return (
-        aEntries.length === bValues.size &&
-        aEntries.every(([key, value]) => bValues.has(key) && isSameData(value, bValues.get(key)))
+        aEntries.length === Object.keys(b).length &&
+        aEntries.every(
+            ([key, value]) => Object.hasOwn(b, key) && isSameData(value, Reflect.get(b, key)),
+        )
     )
 }
 
@@ -88,13 +89,14 @@ export function useMorph<S, P>(
         }
     }, [isMorphing])
 
+    const isSettled = useMemo(() => isSameData(morph.source, source), [morph.source, source])
     const target = useMemo(() => draw(source), [draw, source])
     const play = useMemo(
         () => (morph.from === null ? null : blend(morph.from, target)),
         [blend, morph.from, target],
     )
 
-    if (!isSameData(morph.source, source)) {
+    if (!isSettled) {
         const previous = draw(morph.source)
         const shown =
             morph.from === null ? previous : blend(morph.from, previous)(easedProgress(morph))

@@ -207,9 +207,9 @@ impl SessionCipher {
         &self,
         nonce: &[u8; NONCE_LEN],
         aad: &[u8],
-        ciphertext: &[u8],
+        ciphertext: Vec<u8>,
     ) -> Option<Zeroizing<Vec<u8>>> {
-        let mut plaintext = Zeroizing::new(ciphertext.to_vec());
+        let mut plaintext = Zeroizing::new(ciphertext);
         self.0.decrypt_in_place(&XNonce::from(*nonce), aad, &mut *plaintext).ok()?;
         Some(plaintext)
     }
@@ -271,10 +271,11 @@ mod tests {
         let nonce = [4u8; NONCE_LEN];
         let sealed = cipher.seal(&nonce, b"wallet-a", buffer(b"payload"));
         assert_eq!(sealed.len(), b"payload".len() + TAG_LEN);
-        assert_eq!(cipher.open(&nonce, b"wallet-a", &sealed).unwrap().as_slice(), b"payload");
-        assert!(cipher.open(&nonce, b"wallet-b", &sealed).is_none());
-        assert!(cipher.open(&[5u8; NONCE_LEN], b"wallet-a", &sealed).is_none());
-        assert!(SessionCipher::new(&[9u8; KEY_LEN]).open(&nonce, b"wallet-a", &sealed).is_none());
+        let opened = cipher.open(&nonce, b"wallet-a", sealed.clone()).unwrap();
+        assert_eq!(opened.as_slice(), b"payload");
+        assert!(cipher.open(&nonce, b"wallet-b", sealed.clone()).is_none());
+        assert!(cipher.open(&[5u8; NONCE_LEN], b"wallet-a", sealed.clone()).is_none());
+        assert!(SessionCipher::new(&[9u8; KEY_LEN]).open(&nonce, b"wallet-a", sealed).is_none());
     }
 
     #[test]

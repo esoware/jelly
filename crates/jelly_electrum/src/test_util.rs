@@ -167,7 +167,7 @@ impl FakeElectrum {
     }
 
     pub fn calls_to(&self, method: Method) -> Vec<Call> {
-        self.calls().into_iter().filter(|call| call.method == method).collect()
+        self.state.calls.lock().iter().filter(|call| call.method == method).cloned().collect()
     }
 
     pub fn has_been_called(&self, method: Method) -> bool {
@@ -400,7 +400,7 @@ async fn serve(state: Weak<State>, stream: DuplexStream) {
         replies.extend(fake.take_notifications());
         drop(fake);
         for text in replies {
-            if stream.write_all(&encode_line(&text)).await.is_err() || stream.flush().await.is_err()
+            if stream.write_all(&encode_line(text)).await.is_err() || stream.flush().await.is_err()
             {
                 return;
             }

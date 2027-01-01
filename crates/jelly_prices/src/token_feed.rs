@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use jelly_core::{Clock, CustomToken};
 use tokio::sync::watch;
-use tokio::time::sleep;
 
 use crate::feed::{PassOutcome, PassReport, PriceFeed};
 use crate::fetch::Fetch;
@@ -16,24 +15,27 @@ const TARGET: &str = "jelly::prices::tokens";
 #[derive(Debug)]
 pub(crate) struct TokenPoller {
     feed: PriceFeed,
-    tokens: watch::Receiver<BTreeSet<CustomToken>>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
+    network_returned: watch::Receiver<()>,
     schedule: Schedule,
 }
 
 impl TokenPoller {
     pub(crate) fn new(
         feed: PriceFeed,
-        tokens: watch::Receiver<BTreeSet<CustomToken>>,
         fetch: Arc<dyn Fetch>,
         clock: Arc<dyn Clock>,
+        network_returned: watch::Receiver<()>,
     ) -> Self {
-        Self { feed, tokens, fetch, clock, schedule: Schedule::default() }
+        Self { feed, fetch, clock, network_returned, schedule: Schedule::default() }
     }
 
-    pub(crate) async fn run(mut self, mut enabled: watch::Receiver<bool>) {
-        let mut tokens = self.tokens.clone();
+    pub(crate) async fn run(
+        mut self,
+        mut tokens: watch::Receiver<BTreeSet<CustomToken>>,
+        mut enabled: watch::Receiver<bool>,
+    ) {
         loop {
             if !*enabled.borrow_and_update() {
                 self.feed.keep_tokens(&BTreeSet::new());
@@ -41,17 +43,20 @@ impl TokenPoller {
                     return;
                 }
             }
-            let in_use = tokens.borrow_and_update().clone();
-            self.feed.keep_tokens(&in_use);
-            let requests = TokenQuoteRequest::for_tokens(&in_use);
+            let requests = {
+                let in_use = tokens.borrow_and_update();
+                self.feed.keep_tokens(&in_use);
+                TokenQuoteRequest::for_tokens(&in_use)
+            };
             // Cuts a pass short, since its next request could name a token no longer in use.
             let is_running = tokio::select! {
                 biased;
                 is_running = wait_until_disabled(&mut enabled) => is_running,
                 changed = tokens.changed() => changed.is_ok(),
                 () = async {
+                    self.network_returned.mark_unchanged();
                     let report = self.poll_once(&requests).await;
-                    sleep(self.schedule.next_delay(report)).await;
+                    self.schedule.rest(report, &mut self.network_returned).await;
                 }, if !requests.is_empty() => true,
             };
             if !is_running {
@@ -104,7 +109,7 @@ mod tests {
     use jelly_core::{AssetId, ChainId, FiatCurrency, test_util::FakeClock};
     use parking_lot::Mutex;
     use tokio::sync::Notify;
-    use tokio::time::advance;
+    use tokio::time::{advance, sleep};
 
     use super::*;
     use crate::candle::CandleRequest;
@@ -191,7 +196,9 @@ mod tests {
         let (prices, loops) = Prices::new(
             FiatCurrency::Usd,
             is_enabled,
+            None,
             in_use,
+            watch::channel(true).1,
             Arc::<TokenFetch>::clone(&fetch),
             clock,
         );
@@ -315,6 +322,19 @@ mod tests {
         advance(resting_for).await;
         settle().await;
         assert_eq!((fetch.asked(), prices.snapshot().len()), (3, 2), "the wait expired");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_returning_network_does_not_shorten_the_wait_a_provider_asked_for() {
+        let (prices, tokens, fetch) = started(true);
+        *fetch.retry_after.lock() = Some(Duration::from_mins(10));
+        tokens.send_replace([token(1)].into());
+        settle().await;
+        assert_eq!(fetch.asked(), 1);
+
+        prices.network_returned();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(fetch.asked(), 1, "the wait was not honored");
     }
 
     #[tokio::test(start_paused = true)]

@@ -72,10 +72,7 @@ impl MoneroAccount {
         .to_string()
     }
 
-    pub(crate) fn signing_key(
-        &self,
-        key: &Zeroizing<[u8; 32]>,
-    ) -> Result<Zeroizing<Scalar>, MoneroError> {
+    pub(crate) fn signing_key(&self, key: &[u8; 32]) -> Result<Zeroizing<Scalar>, MoneroError> {
         let spend = Zeroizing::new(Scalar::read(&mut key.as_slice()).map_err(|_| {
             MoneroError::Key { what: "the spend key is not a reduced ed25519 scalar" }
         })?);

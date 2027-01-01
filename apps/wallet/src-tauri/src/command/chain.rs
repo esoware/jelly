@@ -16,6 +16,15 @@ pub(crate) async fn sync_now(
     with_engine(&state, async move |engine| engine.sync_now(chain).await).await
 }
 
+/// Wakes only the sync and price loops that wait out a failure.
+#[tauri::command]
+pub(crate) async fn network_returned(state: State<'_, AppState>) -> Result<(), IpcError> {
+    if let Some(services) = state.services_now() {
+        services.network_returned();
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn list_enabled_chains(
     state: State<'_, AppState>,

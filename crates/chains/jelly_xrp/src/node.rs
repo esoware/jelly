@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use jelly_core::Clock;
 use jelly_net::{BestAnswer, HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
 use parking_lot::Mutex;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::RIPPLE_EPOCH_UNIX_SECONDS;
@@ -22,7 +23,7 @@ pub trait XrpNode: Send + Sync + fmt::Debug {
     /// Returns the JSON-RPC `result`, with `actNotFound` and `txnNotFound` as `Ok`. An
     /// `account_tx` result lists the range to its end, and names a later `ledger_index_min` when no
     /// server keeps the start.
-    async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError>;
+    async fn call(&self, method: Method, params: &Value) -> Result<Value, XrpError>;
     /// Submits once. With `should_fail_hard`, a server drops a transaction it can't apply instead of
     /// passing it on.
     async fn broadcast(&self, blob: &str, should_fail_hard: bool) -> Result<Value, XrpError>;
@@ -86,20 +87,24 @@ impl NewestLedger {
     }
 
     fn is_ahead_of(&self, seq: u64, close_time: i64) -> bool {
-        let (newest_seq, newest_close_time) = *self.0.lock();
-        seq < newest_seq && close_time <= newest_close_time
+        is_older((seq, close_time), *self.0.lock())
     }
 
     /// Keeps no close time ahead of the clock, since no later ledger could correct it.
     pub(crate) fn admit(&self, seq: u64, close_time: i64, now_unix_secs: i64) -> bool {
-        if self.is_ahead_of(seq, close_time) {
+        let mut newest = self.0.lock();
+        if is_older((seq, close_time), *newest) {
             return false;
         }
         if !is_ahead_of_clock(close_time, now_unix_secs) {
-            *self.0.lock() = (seq, close_time);
+            *newest = (seq, close_time);
         }
         true
     }
+}
+
+const fn is_older((seq, close_time): (u64, i64), newest: (u64, i64)) -> bool {
+    seq < newest.0 && close_time <= newest.1
 }
 
 fn validated_seq(result: &Value) -> u64 {
@@ -126,13 +131,20 @@ fn lists_to_the_end(params: &Value, result: &Value) -> bool {
     result["validated"] == true && result["ledger_index_max"] == params["ledger_index_max"]
 }
 
+#[derive(Debug, Serialize)]
+struct RequestBody<'a> {
+    method: Method,
+    params: [&'a Value; 1],
+}
+
 pub(crate) async fn request(
     endpoint: &HttpEndpoint,
     method: Method,
     params: &Value,
     timeout: Duration,
 ) -> Result<Value, NetError> {
-    let document = json!({"method": method.as_str(), "params": [params]}).to_string();
+    let document = serde_json::to_string(&RequestBody { method, params: [params] })
+        .expect("a request serializes");
     let request = HttpRequest::post_json(&document).with_timeout(timeout);
     let body = endpoint.send("", request.with_max_bytes(MAX_RESPONSE_BYTES)).await?.into_body()?;
     let response: Value = serde_json::from_str(&body)
@@ -198,14 +210,14 @@ fn answer(method: Method, mut response: Value) -> Result<Value, &'static str> {
 
 #[async_trait]
 impl XrpNode for PooledNode {
-    async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
+    async fn call(&self, method: Method, params: &Value) -> Result<Value, XrpError> {
         let best = BestAnswer::default();
         let classify = if method == Method::AccountTx { classify_history } else { classify };
         let answered = self
             .pool
             .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
-                let result = request(&endpoint, method, &params, REQUEST_TIMEOUT).await?;
-                match self.inconclusive_rank(method, &params, &result) {
+                let result = request(&endpoint, method, params, REQUEST_TIMEOUT).await?;
+                match self.inconclusive_rank(method, params, &result) {
                     Some(rank) => Err(best.set_aside(endpoint.label(), rank, result)),
                     None => Ok(result),
                 }
@@ -472,7 +484,7 @@ mod tests {
             let (first, second) = (answering(&wrong).await, answering(right).await);
             let node = node(&[&first, &second], Arc::new(FakeClock::default()));
             for _ in 0..2 {
-                assert_eq!(node.call(method, params.clone()).await.unwrap(), *right, "{method}");
+                assert_eq!(node.call(method, params).await.unwrap(), *right, "{method}");
             }
             let asked = (first.requests().len(), second.requests().len());
             assert_eq!(asked, (1, 2), "{method}: the first loses its place, after {wrong}");
@@ -496,9 +508,9 @@ mod tests {
         let recent = following(&tip, 512, "tesSUCCESS").await;
         let whole = following(&tip, TIP, "tesSUCCESS").await;
         let node = node(&[&recent, &whole], Arc::new(FakeClock::default()));
-        node.call(Method::AccountInfo, history_params()).await.expect("the first one answers");
+        node.call(Method::AccountInfo, &history_params()).await.expect("the first one answers");
         for _ in 0..2 {
-            node.call(Method::AccountTx, history_params()).await.expect("the second one has it");
+            node.call(Method::AccountTx, &history_params()).await.expect("the second one has it");
         }
         assert_eq!(
             (recent.requests().len(), whole.requests().len()),

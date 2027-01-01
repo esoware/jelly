@@ -1,11 +1,10 @@
 import type { AssetId, ChainId, Token, TokenRecord, WalletTokens } from "@/ipc/bindings.gen.ts"
 import {
-    assetContract,
     assetKey,
     assetName,
     assetSymbol,
     nativeAsset,
-    shippedAssets,
+    shippedTokens,
     tokenKey,
 } from "@/lib/chain.ts"
 
@@ -38,12 +37,7 @@ export function tokenEntries(chain: ChainId, tokens: WalletTokens): TokenEntry[]
         }
     }
 
-    const listed = shippedAssets(chain).flatMap((asset) => {
-        const contract = assetContract(asset)
-        return asset.kind === "token" && contract !== null
-            ? [entry(asset.value, contract, null)]
-            : []
-    })
+    const listed = shippedTokens(chain).map(({ token, contract }) => entry(token, contract, null))
     const custom = tokens.custom
         .filter(({ token }) => token.chain === chain)
         .map((record) => entry(record.token, record.token.contract, record))

@@ -1,4 +1,4 @@
-import { hashKey, keepPreviousData, useQuery } from "@tanstack/react-query"
+import { hashKey, useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import type { ReactNode } from "react"
 
@@ -9,15 +9,15 @@ import {
     withEstimatedGas,
 } from "@/features/wallet/fee-form.ts"
 import type { FeeForm } from "@/features/wallet/fee-form.ts"
-import type { ChainId, FeeLevel, FeeQuote, FeeSelection } from "@/ipc/bindings.gen.ts"
+import type { ChainId, CustomFee, FeeLevel, FeeQuote, FeeSelection } from "@/ipc/bindings.gen.ts"
 import { hasCode } from "@/ipc/client.ts"
 import { chainMeta, nativeAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import type { Parsed } from "@/lib/format.ts"
 import { txQueries } from "@/query/tx.ts"
 import type { QuoteTarget } from "@/query/tx.ts"
 import { Button } from "@/ui/button.tsx"
-import { FormDialog } from "@/ui/dialog.tsx"
+import { FormDialog, useDialogPayload } from "@/ui/dialog.tsx"
+import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
@@ -59,7 +59,16 @@ export function useFeeQuote(
     const isSettled = useSettled(hash, QUOTE_DELAY_MS) === hash
     const result = useQuery({
         ...options,
-        placeholderData: keepPreviousData,
+        placeholderData: (previous, previousQuery) => {
+            if (previous === undefined || previousQuery === undefined || fee?.kind !== "level") {
+                return previous
+            }
+            const isSameLevel = hashKey([previousQuery.queryKey.at(-1)]) === hashKey([fee])
+            const picked = previous.levels.find((row) => row.level === fee.level)
+            return isSameLevel || picked === undefined
+                ? previous
+                : { ...previous, fee: picked.fee, custom: null }
+        },
         enabled: isEnabled && isSettled,
     })
     const isQuotable = fee !== null && canQuote(target)
@@ -305,37 +314,33 @@ function FeeReadout({ title, chain, state, problem = null, control }: FeeReadout
     )
 }
 
-function customOf(form: FeeForm | null): Parsed<FeeSelection> | null {
-    return form === null ? null : buildCustomFee(form)
-}
-
-interface FeeDialogProps {
-    open: boolean
-    onOpenChange: (open: boolean) => void
+interface FeeDialogProps extends DialogStateProps {
     chain: ChainId
+    customFee: CustomFee
     target: QuoteTarget
-    fee: FeeSelection
+    openedFee: FeeSelection
     levelCustom: FeeSelection | null
     onApply: (fee: FeeSelection) => void
 }
 
 function FeeDialog({
-    open,
-    onOpenChange,
     chain,
+    customFee,
     target,
-    fee,
+    openedFee,
     levelCustom,
     onApply,
+    ...dialog
 }: FeeDialogProps) {
     const [editedForm, setEditedForm] = useState(() =>
-        fee.kind === "level" ? null : feeForm(chain, fee),
+        openedFee.kind === "level" ? null : feeForm(chain, customFee, openedFee),
     )
-    const seedForm = feeForm(chain, levelCustom === null ? null : withEstimatedGas(levelCustom))
-    const form = editedForm ?? seedForm
-    const draft = customOf(form)
-    const draftFee = draft?.isOk === true ? draft.value : null
-    const draftQuote = useFeeQuote(target, draftFee, open)
+    const form =
+        editedForm ??
+        feeForm(chain, customFee, levelCustom === null ? null : withEstimatedGas(levelCustom))
+    const draft = buildCustomFee(form)
+    const draftFee = draft.isOk ? draft.value : null
+    const draftQuote = useFeeQuote(target, draftFee, dialog.open)
     const draftEstimate = draftQuote.estimate
     const isDraftChecked =
         draftQuote.isCurrent &&
@@ -344,8 +349,7 @@ function FeeDialog({
 
     return (
         <FormDialog
-            open={open}
-            onOpenChange={onOpenChange}
+            {...dialog}
             title="Custom fee"
             submitLabel="Apply"
             isSubmitDisabled={draftFee === null || (canQuote(target) && !isDraftChecked)}
@@ -356,16 +360,14 @@ function FeeDialog({
                 }
             }}
         >
-            {form === null ? null : (
-                <div className="grid grid-cols-2 gap-x-3 gap-y-2">
-                    <FeeFields chain={chain} form={form} onFormChange={setEditedForm} />
-                </div>
-            )}
+            <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+                <FeeFields chain={chain} form={form} onFormChange={setEditedForm} />
+            </div>
             <FeeReadout
                 title="Total fee"
                 chain={chain}
                 state={draftQuote}
-                problem={draft === null || draft.isOk ? null : draft.error}
+                problem={draft.isOk ? null : draft.error}
             />
         </FormDialog>
     )
@@ -443,14 +445,9 @@ interface FeeSectionProps {
 }
 
 export function FeeSection({ chain, target, fee, quote, onFeeChange }: FeeSectionProps) {
-    const [openCount, setOpenCount] = useState(0)
-    const [isEditing, setIsEditing] = useState(false)
+    const dialog = useDialogPayload<FeeSelection>()
+    const { show: showDialog } = dialog
     const { feeLevels, customFee } = chainMeta(chain)
-
-    function handleEdit(): void {
-        setOpenCount((count) => count + 1)
-        setIsEditing(true)
-    }
 
     return (
         <>
@@ -465,23 +462,25 @@ export function FeeSection({ chain, target, fee, quote, onFeeChange }: FeeSectio
                             fee={fee}
                             quote={quote}
                             onFeeChange={onFeeChange}
-                            onEdit={handleEdit}
+                            onEdit={() => {
+                                showDialog(fee)
+                            }}
                         />
                     )
                 }
             />
-            {customFee === null ? null : (
+            {customFee === null || dialog.payload === null ? null : (
                 <FeeDialog
-                    key={openCount}
-                    open={isEditing}
-                    onOpenChange={setIsEditing}
+                    key={dialog.key}
+                    {...dialog.props}
                     chain={chain}
+                    customFee={customFee}
                     target={target}
-                    fee={fee}
+                    openedFee={dialog.payload}
                     levelCustom={fee.kind === "level" ? (quoteOf(quote)?.custom ?? null) : null}
                     onApply={(next) => {
                         onFeeChange(next)
-                        setIsEditing(false)
+                        dialog.props.onOpenChange(false)
                     }}
                 />
             )}

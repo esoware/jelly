@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
@@ -45,7 +46,8 @@ impl Inbound {
 #[derive(Debug)]
 pub(crate) struct Events {
     sender: mpsc::Sender<Inbound>,
-    outbound: broadcast::Sender<WalletEvent>,
+    /// The channel allocates every slot up front, so each holds a pointer.
+    outbound: broadcast::Sender<Arc<WalletEvent>>,
     losses: AtomicU64,
 }
 
@@ -93,10 +95,10 @@ impl Events {
     }
 
     pub(crate) fn publish(&self, event: WalletEvent) {
-        let _ = self.outbound.send(event);
+        let _ = self.outbound.send(Arc::new(event));
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<WalletEvent> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<WalletEvent>> {
         self.outbound.subscribe()
     }
 }

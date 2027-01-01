@@ -9,7 +9,7 @@ use jelly_core::{ChainId, FailureKind, ProxySetting, Transport, test_util::FakeC
 use jelly_net::{
     HttpClient, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError, Outcome,
     RetryAfter, UrlRejection,
-    test_util::{LoopbackHttp, http_pool, read_head},
+    test_util::{LoopbackHttp, direct_network, http_pool, read_head},
 };
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt as _;
@@ -133,6 +133,40 @@ async fn a_connection_the_server_gave_up_on_is_replaced() {
 }
 
 #[tokio::test]
+async fn a_rebuild_starts_on_new_connections() {
+    let connections = Arc::new(AtomicU32::new(0));
+    let (address, server) = loopback_server({
+        let connections = Arc::clone(&connections);
+        move |mut stream| {
+            connections.fetch_add(1, Ordering::SeqCst);
+            async move {
+                while read_head(&mut stream).await.is_ok() {
+                    let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                    if stream.write_all(answer).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("a loopback server");
+    let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
+    let network = direct_network(&[]);
+    let ask = async || {
+        let http = network.http();
+        http.send(&endpoint, "", HttpRequest::get()).await.expect("the server answers");
+        connections.load(Ordering::SeqCst)
+    };
+
+    assert_eq!(ask().await, 1);
+    assert_eq!(ask().await, 1, "the connection was reused");
+    network.with_proxy(None).await.expect("a route");
+    assert_eq!(ask().await, 2, "a connection from before a sleep can be dead");
+    server.abort();
+}
+
+#[tokio::test]
 async fn bug_a_connection_cut_in_the_middle_of_an_answer_is_dropped_and_not_unreadable() {
     let (address, server) = loopback_server(async |mut stream| {
         read_head(&mut stream).await?;
@@ -177,6 +211,24 @@ async fn a_json_rpc_error_keeps_its_code_and_message_under_any_http_status() {
                 matches!(refused, NetError::Status { status: 502, .. }),
                 "{body}, batched {batched}: {refused}"
             );
+        }
+    }
+}
+
+/// Sentio's answer to a log query that is too wide, and JSON-RPC's to a caller that asks too often.
+#[tokio::test]
+async fn a_429_keeps_the_reason_its_body_gives() {
+    for (body, reason) in [
+        (r#"{"code":8,"message":"up to 100 blocks","details":[]}"#, Some("up to 100 blocks")),
+        (r#"{"id":1,"error":{"code":-32097,"message":"slow down"}}"#, Some("slow down")),
+        ("<html>slow down</html>", None),
+        ("", None),
+    ] {
+        for (refused, batched) in answers("429 Too Many Requests", body).await {
+            assert_eq!(refused.kind(), FailureKind::RateLimited, "{body}, batched {batched}");
+            assert!(refused.to_string().ends_with("rate limited"), "{refused}");
+            let NetError::RateLimited { message, .. } = refused else { panic!("{refused}") };
+            assert_eq!(message.as_deref(), reason, "{body}, batched {batched}");
         }
     }
 }
@@ -230,6 +282,24 @@ async fn a_request_without_its_own_cap_still_refuses_an_endless_body() {
         "{:?}",
         sent.map(|response| response.status())
     );
+}
+
+#[tokio::test]
+async fn a_body_that_says_it_is_over_the_cap_is_refused_before_it_arrives() {
+    let (address, server) = loopback_server(async |mut stream| {
+        read_head(&mut stream).await?;
+        stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n").await?;
+        pending::<io::Result<()>>().await
+    })
+    .await
+    .expect("a loopback server");
+    let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
+    let http = HttpClient::new(None).expect("the client builds");
+
+    let sent = http.send(&endpoint, "", HttpRequest::get().with_max_bytes(10)).await;
+    server.abort();
+
+    assert!(matches!(sent, Err(NetError::TooLarge { max_bytes: 10, .. })), "{sent:?}");
 }
 
 const DECODED_BYTES: usize = 16_384;

@@ -63,16 +63,23 @@ impl Request {
             spendable.retain(is_own);
             return spendable;
         };
-        let (mut own, mut others): (Vec<_>, Vec<_>) = spendable.iter().copied().partition(is_own);
         let mut chosen: Vec<&OwnedOutput> = Vec::new();
-        while chosen.len() < spendable.len().min(max_inputs) {
-            let left = if own.is_empty() { &mut others } else { &mut own };
-            // Rings around two outputs of one time are the plainest sign of a real spend.
-            let next = left.iter().position(|coin| {
-                chosen.iter().all(|known| known.height().abs_diff(coin.height()) >= 10)
-            });
-            chosen.push(left.remove(next.unwrap_or(0)));
+        for should_be_own in [true, false] {
+            let mut close = Vec::new();
+            for coin in spendable.iter().copied().filter(|coin| is_own(coin) == should_be_own) {
+                if chosen.len() >= max_inputs {
+                    break;
+                }
+                // Rings around two outputs of one time are the plainest sign of a real spend.
+                if chosen.iter().all(|known| known.height().abs_diff(coin.height()) >= 10) {
+                    chosen.push(coin);
+                } else {
+                    close.push(coin);
+                }
+            }
+            chosen.append(&mut close);
         }
+        chosen.truncate(max_inputs);
         let held: u128 = chosen.iter().map(|coin| u128::from(coin.amount())).sum();
         let fee = fee::estimate_fee(rate, chosen.len()).base_units();
         let needed = u128::from(target_piconero) + fee;
@@ -178,7 +185,7 @@ async fn assemble(
         }
         let input_sum = u64::try_from(total_of(&plan.candidates, wanted))
             .map_err(|_| MoneroError::AmountTooLarge)?;
-        match resolve_sweep(&inputs[..wanted], plan, input_sum, &change, &outgoing_view_key) {
+        match resolve_sweep(&inputs, plan, input_sum, &change, &outgoing_view_key) {
             Ok(signable) => {
                 let fee = signable.necessary_fee();
                 let sent = plan.target_piconero.unwrap_or(input_sum - fee);

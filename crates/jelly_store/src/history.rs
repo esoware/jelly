@@ -1,7 +1,9 @@
+use std::cmp::Reverse;
+
 use hex::FromHex as _;
 use jelly_core::{Amount, AssetId, ChainId, TxCall, TxDetection, TxDirection, TxOutcome};
 use rusqlite::{Row, ToSql, params, params_from_iter};
-use serde_json::json;
+use serde_json::Value;
 
 use crate::codec::{self, Column};
 use crate::error::StoreError;
@@ -37,17 +39,18 @@ macro_rules! is_pending_send {
 
 /// Only one of a payment and its replacement confirms, so until one has, the newest stands for
 /// both.
+///
+/// The planner would otherwise walk the whole chain or wallet once for every row in the subqueries
+/// here and below.
 macro_rules! is_superseded {
     () => {
         "(t.height IS NULL AND t.outcome IN ('success','unknown') \
-           AND EXISTS (SELECT 1 FROM txs r INDEXED BY idx_txs_chain_txid \
+           AND EXISTS (SELECT 1 FROM txs r INDEXED BY idx_txs_replaced \
              WHERE r.chain = t.chain AND r.wallet_id = t.wallet_id AND r.replaced_txid = t.txid \
                AND r.outcome <> 'replaced'))"
     };
 }
 
-/// The planner would otherwise read `idx_txs_wallet_time` here, which walks the whole wallet once
-/// for every row.
 macro_rules! group_direction {
     () => {
         "CASE \
@@ -62,6 +65,18 @@ macro_rules! group_direction {
              THEN 'outgoing' \
            ELSE 'self' \
          END"
+    };
+}
+
+macro_rules! is_group_pending {
+    () => {
+        concat!(
+            "EXISTS (SELECT 1 FROM txs p INDEXED BY idx_txs_chain_txid \
+               WHERE p.chain = t.chain AND p.txid = t.txid AND p.wallet_id = t.wallet_id \
+                 AND p.asset = t.asset AND ",
+            is_pending_send!(),
+            ")"
+        )
     };
 }
 
@@ -118,15 +133,18 @@ macro_rules! is_party_match {
     };
 }
 
-statements! {
-    /// Filtering switched-off chains and hidden tokens here, before `LIMIT`, keeps their rows from
-    /// taking a page's slots.
-    LIST =
+/// Filtering switched-off chains and hidden tokens here, before `LIMIT`, keeps their rows from
+/// taking a page's slots.
+macro_rules! list {
+    ($rows:expr, $is_pending:expr, $page:literal) => {
         concat!(
             "SELECT t.id AS id, t.sort_time AS sort_time, ",
+            $is_pending,
+            " AS is_pending, ",
             columns!(),
-            " FROM txs t \
-             WHERE t.wallet_id = ?1 \
+            " FROM ",
+            $rows,
+            " AND t.wallet_id = ?1 \
                AND (?2 IS NULL OR t.chain = ?2) \
                AND (?2 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM wallet_chain_state c \
                  WHERE c.wallet_id = t.wallet_id AND c.chain = t.chain AND c.enabled = 0)) \
@@ -145,24 +163,25 @@ statements! {
                  OR instr(lower(t.counterparty), ?7) > 0 \
                  OR ",
             is_party_match!("t", "?8"),
-            ") \
-               AND ",
-            is_pending_send!(),
-            " = ?9 \
-               AND (t.sort_time, t.id) < (?10, ?11) \
-             ORDER BY t.sort_time DESC, t.id DESC \
-             LIMIT ?12",
-        );
+            ")",
+            $page,
+        )
+    };
+}
 
-    /// The lead row is the earliest, so a group keeps its place as later rows arrive.
-    GROUP_LIST =
+/// The lead row is the earliest, so a group keeps its place as later rows arrive.
+macro_rules! group_list {
+    ($rows:expr, $is_pending:expr, $page:literal) => {
         concat!(
             "SELECT t.id AS id, t.chain AS chain, t.asset AS asset, t.txid AS txid, \
                t.sort_time AS sort_time, ",
+            $is_pending,
+            " AS is_pending, ",
             group_direction!(),
             " AS direction \
-             FROM txs t \
-             WHERE t.wallet_id = ?1 \
+             FROM ",
+            $rows,
+            " AND t.wallet_id = ?1 \
                AND (?2 IS NULL OR t.chain = ?2) \
                AND (?2 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM wallet_chain_state c \
                  WHERE c.wallet_id = t.wallet_id AND c.chain = t.chain AND c.enabled = 0)) \
@@ -187,15 +206,75 @@ statements! {
                      AND m.asset = t.asset AND (instr(lower(m.counterparty), ?6) > 0 \
                        OR ",
             is_party_match!("m", "?7"),
-            "))) \
-               AND EXISTS (SELECT 1 FROM txs p INDEXED BY idx_txs_chain_txid \
-                 WHERE p.chain = t.chain AND p.txid = t.txid AND p.wallet_id = t.wallet_id \
-                   AND p.asset = t.asset AND ",
+            ")))",
+            $page,
+        )
+    };
+}
+
+macro_rules! settled_list {
+    ($chain:literal) => {
+        list!(
+            concat!("txs t WHERE ", $chain, "NOT ", is_pending_send!()),
+            "0",
+            " AND (t.sort_time, t.id) < (?9, ?10) \
+              ORDER BY t.sort_time DESC, t.id DESC \
+              LIMIT ?11"
+        )
+    };
+}
+
+macro_rules! settled_group_list {
+    ($chain:literal) => {
+        group_list!(
+            concat!("txs t WHERE ", $chain, "NOT ", is_group_pending!()),
+            "0",
+            " AND (t.sort_time, t.id) < (?8, ?9) \
+              ORDER BY t.sort_time DESC, t.id DESC \
+              LIMIT ?10"
+        )
+    };
+}
+
+// The statements for pending sends and for one transaction are sorted in Rust, since no index that
+// finds their rows supplies the order.
+statements! {
+    LIST = settled_list!("");
+
+    /// `SQLite` can't seek an index on a chain that may be null.
+    LIST_CHAIN = settled_list!("t.chain = ?2 AND ");
+
+    LIST_PENDING = list!(concat!("txs t WHERE ", is_pending_send!()), "1", "");
+
+    /// An index finds the rows of one transaction, and they are too few to page.
+    LIST_TX =
+        list!(
+            "txs t INDEXED BY idx_txs_chain_txid WHERE t.chain = ?2 AND t.txid = ?5",
             is_pending_send!(),
-            ") = ?8 \
-               AND (t.sort_time, t.id) < (?9, ?10) \
-             ORDER BY t.sort_time DESC, t.id DESC \
-             LIMIT ?11",
+            ""
+        );
+
+    GROUP_LIST = settled_group_list!("");
+
+    GROUP_LIST_CHAIN = settled_group_list!("t.chain = ?2 AND ");
+
+    GROUP_LIST_PENDING =
+        group_list!(
+            concat!(
+                "txs t INDEXED BY idx_txs_chain_txid WHERE (t.chain, t.txid, t.asset) IN \
+                   (SELECT chain, txid, asset FROM txs WHERE wallet_id = ?1 AND ",
+                is_pending_send!(),
+                ")"
+            ),
+            "1",
+            ""
+        );
+
+    GROUP_LIST_TX =
+        group_list!(
+            "txs t INDEXED BY idx_txs_chain_txid WHERE t.chain = ?2 AND t.txid = ?4",
+            is_group_pending!(),
+            ""
         );
 
     MEMBERS =
@@ -209,6 +288,14 @@ statements! {
              WHERE t.chain = ?1 AND t.txid = ?2 AND t.wallet_id = ?3 AND t.asset = ?4 \
              ORDER BY t.id ASC",
         );
+
+    MINED =
+        "SELECT t.txid AS txid, t.height AS height FROM txs t \
+         WHERE t.wallet_id = ?1 AND t.chain = ?2 AND t.height IS NOT NULL \
+           AND NOT EXISTS (SELECT 1 FROM hidden_assets h \
+             WHERE h.wallet_id = t.wallet_id AND h.asset = t.asset) \
+         ORDER BY t.sort_time DESC, t.id DESC \
+         LIMIT ?3";
 }
 
 pub const TX_PAGE_SIZE: u32 = 50;
@@ -239,6 +326,13 @@ pub struct TxRow {
     /// The block time, or for an unmined row or a balance change the first-seen time. `None`
     /// only for a mined row with an unknown block time.
     pub timestamp_unix_secs: Option<i64>,
+}
+
+/// What one address's row says of a transaction in a block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinedTx {
+    pub txid: String,
+    pub height: u64,
 }
 
 /// Someone history can name as a counterparty, by address in its spelling.
@@ -326,7 +420,7 @@ pub struct TxPage {
 }
 
 /// `sort_time` is the transaction's timestamp, or when it was first stored if it has none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PageCursor {
     sort_time: i64,
     id: i64,
@@ -349,13 +443,14 @@ impl PageCursor {
     }
 
     pub fn token(self) -> String {
-        hex::encode([self.sort_time.to_be_bytes(), self.id.to_be_bytes()].concat())
+        format!("{:016x}{:016x}", self.sort_time, self.id)
     }
 }
 
+/// As stored, since it only finds its members, which decode the same columns.
 struct Lead {
-    chain: ChainId,
-    asset: AssetId,
+    chain: String,
+    asset: String,
     txid: String,
     direction: TxDirection,
 }
@@ -394,10 +489,14 @@ fn map(row: &Row<'_>) -> Result<TxRow, StoreError> {
     })
 }
 
+fn position(row: &Row<'_>) -> Result<PageCursor, StoreError> {
+    Ok(PageCursor::new(row.get("sort_time")?, row.get("id")?))
+}
+
 fn encoded(matches: Vec<PartyMatch>) -> String {
-    json_array(matches.into_iter().map(|party| {
+    json_array(matches.into_iter().map(|party| -> [Value; 4] {
         let PartyMatch { chain, address, reference, is_match } = party;
-        json!([chain.as_str(), address, reference, is_match])
+        [chain.as_str().into(), address.into(), reference.into(), is_match.into()]
     }))
 }
 
@@ -424,15 +523,29 @@ impl Reader<'_> {
             search.map(|text| text.to_ascii_lowercase()),
             encoded(party_matches),
         ];
-        let (rows, next_cursor) = self.page(LIST, filters, cursor, map)?;
+        if chain.is_some() && txid.is_some() && cursor.is_none() {
+            return Ok(TxPage { rows: self.unpaged(LIST_TX, filters, map)?, next_cursor: None });
+        }
+        let settled = if chain.is_some() { LIST_CHAIN } else { LIST };
+        let (rows, next_cursor) = self.page(LIST_PENDING, settled, filters, cursor, map)?;
         Ok(TxPage { rows, next_cursor })
     }
 
     /// What a first page without a filter starts with.
     pub(crate) fn pending_sends(&self, wallet_id: i64) -> Result<Vec<TxRow>, StoreError> {
-        let (any, start) = (None::<i64>, i64::MAX);
-        let filters = params![wallet_id, any, any, any, any, any, any, any, true, start, start, -1];
-        sql::all(self.connection, LIST, filters, map)
+        let any = None::<i64>;
+        self.unpaged(LIST_PENDING, params![wallet_id, any, any, any, any, any, any, any], map)
+    }
+
+    /// The newest, as many as a page has.
+    pub(crate) fn newest_mined(
+        &self,
+        wallet_id: i64,
+        chain: ChainId,
+    ) -> Result<Vec<MinedTx>, StoreError> {
+        sql::all(self.connection, MINED, params![wallet_id, chain.as_str(), TX_PAGE_SIZE], |row| {
+            Ok(MinedTx { txid: row.get("txid")?, height: codec::int(row, HEIGHT)? })
+        })
     }
 
     pub(crate) fn list_tx_groups(&self, filter: TxGroupFilter) -> Result<TxGroupPage, StoreError> {
@@ -455,21 +568,27 @@ impl Reader<'_> {
             search.map(|text| text.to_ascii_lowercase()),
             encoded(party_matches),
         ];
-        let (leads, next_cursor) = self.page(GROUP_LIST, filters, cursor, |row| {
+        let lead = |row: &Row<'_>| {
             Ok(Lead {
-                chain: codec::wire(row, CHAIN, ChainId::parse)?,
-                asset: codec::wire(row, ASSET, AssetId::parse_key)?,
+                chain: row.get("chain")?,
+                asset: row.get("asset")?,
                 txid: row.get("txid")?,
                 direction: codec::wire(row, DIRECTION, TxDirection::parse)?,
             })
-        })?;
+        };
+        let (leads, next_cursor) = if chain.is_some() && txid.is_some() && cursor.is_none() {
+            (self.unpaged(GROUP_LIST_TX, filters, lead)?, None)
+        } else {
+            let settled = if chain.is_some() { GROUP_LIST_CHAIN } else { GROUP_LIST };
+            self.page(GROUP_LIST_PENDING, settled, filters, cursor, lead)?
+        };
 
         let mut groups = Vec::with_capacity(leads.len());
         for lead in leads {
             let members = sql::all(
                 self.connection,
                 MEMBERS,
-                params![lead.chain.as_str(), lead.txid, wallet_id, lead.asset.key()],
+                params![lead.chain, lead.txid, wallet_id, lead.asset],
                 |row| {
                     Ok(TxMember {
                         row: map(row)?,
@@ -482,36 +601,47 @@ impl Reader<'_> {
         Ok(TxGroupPage { groups, next_cursor })
     }
 
-    /// `list` must select `sort_time` and `id`, and bind whether to list pending sends, the
-    /// position, and the limit after `filters`. The first page starts with every pending send, and
-    /// no other has one.
+    /// Pending sends first, then newest first.
+    fn unpaged<T>(
+        &self,
+        statement: &str,
+        filters: &[&dyn ToSql],
+        mut map: impl FnMut(&Row<'_>) -> Result<T, StoreError>,
+    ) -> Result<Vec<T>, StoreError> {
+        let mut found = sql::all(self.connection, statement, filters, |row| {
+            Ok((row.get::<_, bool>("is_pending")?, position(row)?, map(row)?))
+        })?;
+        found.sort_unstable_by_key(|&(is_pending, position, _)| Reverse((is_pending, position)));
+        Ok(found.into_iter().map(|(.., item)| item).collect())
+    }
+
+    /// `settled` binds the position and the limit after `filters`. The first page starts with every
+    /// pending send, and no other has one.
     fn page<T>(
         &self,
-        list: &str,
+        pending: &str,
+        settled: &str,
         filters: &[&dyn ToSql],
         cursor: Option<PageCursor>,
         mut map: impl FnMut(&Row<'_>) -> Result<T, StoreError>,
     ) -> Result<(Vec<T>, Option<PageCursor>), StoreError> {
-        let mut read = |is_pending: bool, position: PageCursor| {
-            // SQLite reads a negative limit as none.
-            let probe = if is_pending { -1 } else { i64::from(TX_PAGE_SIZE) + 1 };
-            let page = params![is_pending, position.sort_time, position.id, probe];
-            sql::all(self.connection, list, params_from_iter(filters.iter().chain(page)), |row| {
-                Ok((map(row)?, PageCursor::new(row.get("sort_time")?, row.get("id")?)))
-            })
-        };
-        let mut found = if cursor.is_none() { read(true, PageCursor::START)? } else { Vec::new() };
-        let mut rows = read(false, cursor.unwrap_or(PageCursor::START))?;
+        let mut found =
+            if cursor.is_none() { self.unpaged(pending, filters, &mut map)? } else { Vec::new() };
+        let from = cursor.unwrap_or(PageCursor::START);
+        let page = params![from.sort_time, from.id, TX_PAGE_SIZE + 1];
+        let page = params_from_iter(filters.iter().chain(page));
+        let mut rows =
+            sql::all(self.connection, settled, page, |row| Ok((position(row)?, map(row)?)))?;
 
         let wanted = TX_PAGE_SIZE as usize;
         let next_cursor = if rows.len() > wanted {
             rows.truncate(wanted);
-            rows.last().map(|&(_, position)| position)
+            rows.last().map(|&(position, _)| position)
         } else {
             None
         };
-        found.append(&mut rows);
-        Ok((found.into_iter().map(|(item, _)| item).collect(), next_cursor))
+        found.extend(rows.into_iter().map(|(_, item)| item));
+        Ok((found, next_cursor))
     }
 }
 

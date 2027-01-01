@@ -72,6 +72,7 @@ pub(crate) async fn run(
             }
         }
     }
+    let mut is_behind = false;
     let start = next_history.load(Ordering::Relaxed) % watched.len();
     let (left_out, reached) = watched.split_at(start);
     for (offset, entry) in reached.iter().chain(left_out).enumerate() {
@@ -82,10 +83,13 @@ pub(crate) async fn run(
         next_history.store(start + offset + 1, Ordering::Relaxed);
         let gate = gates.entry(entry.address_id).or_default();
         let has_own_send = reported_sends.contains(&entry.address_id);
-        walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;
+        is_behind |= walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;
         events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
     }
-    failure.map_or_else(|| Ok(progress(inputs, watched, tip)), Err)
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(ChainSyncProgress { is_behind, ..progress(inputs, watched, tip) })
 }
 
 fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: BlockRef) -> ChainSyncProgress {
@@ -119,7 +123,7 @@ async fn balances(
             .holding(HeldReason::Staked, Amount::from_base_units(staked)),
     ));
     let mut balances = vec![(TRX, trx_balance)];
-    for &token in inputs.tokens.all() {
+    for token in inputs.tokens.all() {
         if deadline.is_expired(inputs.clock) {
             break;
         }
@@ -190,11 +194,10 @@ struct Judged {
 async fn judge(client: &TronClient, entry: &Tracked, head: &Head) -> Result<Judged, TronError> {
     let tip = head.block;
     let mined_millis = entry.expiration_millis;
-    // Bytes that can't be read can't be told dead either.
-    let last_height = entry.header().map_or(u64::MAX, |header| pending::last_height(&header, &tip));
     // Until the last block it can be in solidifies, a node a few blocks behind can miss it, or a
-    // fork can put it there.
-    let is_over = pending::has_expired(&tip, mined_millis) && tip.has_settled(last_height);
+    // fork can put it there. Bytes that can't be read can't be told dead either.
+    let is_over = pending::has_expired(&tip, mined_millis)
+        && entry.header().is_ok_and(|header| tip.has_settled(pending::last_height(&header, &tip)));
     let receipt = if is_over {
         client.receipt_everywhere(&entry.txid, mined_millis, head).await?
     } else {

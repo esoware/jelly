@@ -15,7 +15,6 @@ import {
 import { CURRENCIES, fiatInputText } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
-import { useVisibleAssets } from "@/query/token.ts"
 import { useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/ui/collapsible.tsx"
@@ -71,6 +70,7 @@ interface SourceFieldsProps {
     sources: readonly AddressRecord[]
     fromError: string | undefined
     onSourcesChange: (addressIds: number[]) => void
+    assets: readonly AssetId[]
     asset: AssetId
     onAssetChange: (asset: AssetId) => void
     balanceFor: (addressId: number, asset: AssetId) => bigint | null
@@ -83,42 +83,33 @@ export function SourceFields({
     sources,
     fromError,
     onSourcesChange,
+    assets,
     asset,
     onAssetChange,
     balanceFor,
     totalFor,
 }: SourceFieldsProps) {
-    const assets = useVisibleAssets(chain)
     const first = sources.at(0) ?? null
-    let sourceLabel =
-        first === null ? (
-            <span className="truncate font-mono text-caption">Choose an address</span>
-        ) : (
+    const sourceIds = sources.map((row) => String(row.id))
+    let sourceLabel = <span className="truncate font-mono text-caption">Choose an address</span>
+    if (sources.length > 1) {
+        sourceLabel = (
             <AddressList
                 addresses={sources.map((row) => row.address)}
                 hasTooltip={false}
                 className="font-mono text-caption"
             />
         )
-    if (first !== null && sources.length === 1) {
+    } else if (first !== null) {
         sourceLabel = <AddressOption row={first} className="font-mono text-caption" />
     }
 
     return (
         <div className="flex gap-3">
-            <Field
-                label="From"
-                error={fromError}
-                hint={
-                    sources.length > 1
-                        ? "Spending from several addresses together shows publicly that they are yours."
-                        : undefined
-                }
-                className="min-w-0 flex-1"
-            >
+            <Field label="From" error={fromError} className="min-w-0 flex-1">
                 {chainMeta(chain).canPoolSources ? (
                     <MultiSelect
-                        values={sources.map((row) => String(row.id))}
+                        values={sourceIds}
                         onValuesChange={(next) => {
                             onSourcesChange(
                                 next.includes(ALL_ADDRESSES)
@@ -373,12 +364,14 @@ export function AmountField({
 
     let shown = input.text
     if (shouldSendMax || input.entry !== entry) {
-        const units =
-            amount === null
-                ? ""
-                : formatAmount(amount, assetDecimals(asset), { shouldGroup: false })
-        const fiat = amountFiat === null ? "" : fiatInputText(amountFiat, currency)
-        shown = entry === "fiat" ? fiat : units
+        if (entry === "fiat") {
+            shown = amountFiat === null ? "" : fiatInputText(amountFiat, currency)
+        } else {
+            shown =
+                amount === null
+                    ? ""
+                    : formatAmount(amount, assetDecimals(asset), { shouldGroup: false })
+        }
     }
     const previewAmount = shouldSendMax ? amount : (amount ?? ZERO_AMOUNT)
 

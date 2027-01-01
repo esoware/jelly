@@ -9,7 +9,8 @@ use jelly_core::{
 };
 use jelly_engine::{PassphraseInput, PendingChange, TxQuery, test_util};
 use jelly_keypair::test_util::TEST_PHRASE;
-use tokio::time::{pause, sleep, timeout};
+use tokio::task::yield_now;
+use tokio::time::{advance, pause, sleep, timeout};
 
 use crate::common::{
     Harness, OTHER_PASSWORD, PASSWORD, Step, add_synced_address, detected_so_far, harness,
@@ -541,6 +542,27 @@ async fn an_authorization_is_refused_after_its_adapter_is_rebuilt() {
 }
 
 #[tokio::test]
+async fn an_endpoint_edit_ends_only_a_review_on_its_own_chain() {
+    const OTHER: ChainId = ChainId::Litecoin;
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN, OTHER]);
+    harness.seed_wallet("spender").await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
+    let from = add_synced_address(&harness, CHAIN).await.id;
+    pause();
+    for (edited, is_sent) in [(OTHER, true), (CHAIN, false)] {
+        let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+        let builds = harness.builder.builds();
+        harness.engine.endpoints_changed(&[edited]);
+        // The rebuild holds off the send until the new adapters are in place.
+        harness.builder.builds_reach(builds + 1).await;
+        let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+        let is_rebuild = matches!(sent, Err(CoreError::RebuildRequired));
+        assert_eq!((sent.is_ok(), is_rebuild), (is_sent, !is_sent), "{edited:?}: {sent:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
     let (harness, from) = ready().await;
     let own = harness.engine.add_address(CHAIN, None, None).await.unwrap();
@@ -677,6 +699,70 @@ async fn bug_locking_does_not_wait_for_a_fee_quote_in_flight() {
         "a quote reserves nothing, so the wallet must lock at once, but it is still {:?}",
         harness.engine.lock_state_now()
     );
+}
+
+#[tokio::test]
+async fn neither_a_quote_nor_a_lock_waits_for_what_is_read_ahead() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_read_ahead.store(true, Ordering::SeqCst);
+    let quoted = timeout(Duration::from_secs(10), harness.engine.quote_fees(request(from))).await;
+    quoted.expect("the quote is there first").unwrap();
+    state.read_ahead_started.notified().await;
+
+    pause();
+    let locked = timeout(Duration::from_secs(5), harness.engine.lock_wallet()).await;
+    assert!(locked.is_ok(), "the wallet is still {:?}", harness.engine.lock_state_now());
+}
+
+#[tokio::test]
+async fn what_is_read_ahead_ends_when_a_rebuild_replaces_its_adapter() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_read_ahead.store(true, Ordering::SeqCst);
+    harness.engine.quote_fees(request(from)).await.unwrap();
+    state.read_ahead_started.notified().await;
+
+    let replaced = harness.builder.weak(CHAIN);
+    test_util::rebuild_adapters(&harness.engine).await.unwrap();
+    let ended = timeout(Duration::from_secs(10), async {
+        while replaced.upgrade().is_some() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(ended.await.is_ok(), "the old route or endpoint is still in use");
+}
+
+#[tokio::test]
+async fn a_quote_that_outlasts_its_adapter_reads_nothing_ahead() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_reads.store(true, Ordering::SeqCst);
+    let engine = harness.engine.clone();
+    let quoting = tokio::spawn(async move { engine.quote_fees(request(from)).await });
+    state.read_started.notified().await;
+    test_util::rebuild_adapters(&harness.engine).await.unwrap();
+
+    pause();
+    advance(Duration::from_secs(3600)).await;
+    quoting.await.unwrap().unwrap();
+    yield_now().await;
+    assert_eq!(state.read_aheads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn only_a_request_with_a_quote_is_read_ahead() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_fail_quote.store(true, Ordering::SeqCst);
+    harness.engine.quote_fees(request(from)).await.unwrap_err();
+    yield_now().await;
+    assert_eq!(state.read_aheads.load(Ordering::SeqCst), 0);
+
+    state.should_fail_quote.store(false, Ordering::SeqCst);
+    harness.engine.quote_fees(request(from)).await.unwrap();
+    state.read_ahead_started.notified().await;
+    assert_eq!(state.read_aheads.load(Ordering::SeqCst), 1);
 }
 
 /// The fake's build waits for the pass that is running, as on TON, XRP, and Zcash.

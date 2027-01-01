@@ -1,43 +1,45 @@
 use jelly_core::{AssetId, CustomToken, Token, TokenId};
 
+use crate::address;
 use crate::config::CHAIN;
 use crate::error::TronError;
 
 const LISTED: [TokenId; 2] = [TokenId::WbtcTrc20, TokenId::UsdtTrc20];
 
-/// A custom token's contract is spelled as the codec writes it, since the engine stores it that
-/// way.
 #[derive(Debug)]
 pub(crate) struct TokenTable {
-    tokens: Vec<Token>,
+    tokens: Vec<(address::Body, Token)>,
 }
 
 impl TokenTable {
     pub(crate) fn new(custom: &[CustomToken]) -> Self {
         let listed = LISTED.into_iter().map(Token::Listed);
-        Self { tokens: listed.chain(custom.iter().copied().map(Token::Custom)).collect() }
+        let tokens = listed.chain(custom.iter().copied().map(Token::Custom));
+        let with_contract = |token: Token| {
+            Some((address::Body::parse("token contract", token.contract()).ok()?, token))
+        };
+        Self { tokens: tokens.filter_map(with_contract).collect() }
     }
 
-    pub(crate) fn all(&self) -> &[Token] {
-        &self.tokens
+    pub(crate) fn all(&self) -> impl Iterator<Item = Token> {
+        self.tokens.iter().map(|(_, token)| *token)
     }
 
     pub(crate) fn custom_keys(&self) -> Vec<String> {
-        self.tokens
-            .iter()
+        self.all()
             .filter(|token| matches!(token, Token::Custom(_)))
-            .map(|token| AssetId::Token(*token).key())
+            .map(|token| AssetId::Token(token).key())
             .collect()
     }
 
-    pub(crate) fn at(&self, contract: &str) -> Option<Token> {
-        self.tokens.iter().copied().find(|token| token.contract() == contract)
+    pub(crate) fn at(&self, contract: &address::Body) -> Option<Token> {
+        self.tokens.iter().find(|(body, _)| body == contract).map(|(_, token)| *token)
     }
 
     pub(crate) fn of_asset(&self, asset: AssetId) -> Result<Option<Token>, TronError> {
         match asset {
             AssetId::Native(CHAIN) => Ok(None),
-            AssetId::Token(token) if self.tokens.contains(&token) => Ok(Some(token)),
+            AssetId::Token(token) if self.all().any(|held| held == token) => Ok(Some(token)),
             other @ (AssetId::Native(_) | AssetId::Token(_)) => {
                 Err(TronError::ForeignAsset { asset: other })
             }
@@ -50,15 +52,16 @@ mod tests {
     use jelly_core::ChainId;
 
     use super::*;
+    use crate::fixtures::body;
 
     const USDD: &str = "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz";
 
     #[test]
     fn the_token_table_is_total_over_the_assets_this_chain_serves() {
         let table = TokenTable::new(&[]);
-        for &token in table.all() {
+        for token in table.all() {
             assert_eq!(token.chain(), ChainId::Tron);
-            assert_eq!(table.at(token.contract()), Some(token));
+            assert_eq!(table.at(&body(token.contract())), Some(token));
             assert_eq!(table.of_asset(AssetId::Token(token)).expect("a tron token"), Some(token));
         }
         assert_eq!(table.of_asset(AssetId::Native(ChainId::Tron)).expect("native"), None);
@@ -70,14 +73,14 @@ mod tests {
             table.of_asset(AssetId::Native(ChainId::Ethereum)),
             Err(TronError::ForeignAsset { .. })
         ));
-        assert_eq!(table.at("TQLCsShbQNXMTVCjprY64qZmEA4rBarpQp"), None);
+        assert_eq!(table.at(&body("TQLCsShbQNXMTVCjprY64qZmEA4rBarpQp")), None);
     }
 
     #[test]
     fn a_token_the_user_added_is_served_only_at_the_decimals_it_was_added_with() {
         let added = CustomToken::new(ChainId::Tron, USDD, 18).unwrap();
         let table = TokenTable::new(&[added]);
-        assert_eq!(table.at(USDD), Some(Token::Custom(added)));
+        assert_eq!(table.at(&body(USDD)), Some(Token::Custom(added)));
         assert_eq!(table.custom_keys(), [AssetId::Token(added.into()).key()]);
         let rescaled = CustomToken::new(ChainId::Tron, USDD, 6).unwrap();
         table.of_asset(AssetId::Token(rescaled.into())).unwrap_err();

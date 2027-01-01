@@ -22,9 +22,9 @@ pub(super) fn resolve(
     let mut watched = Vec::with_capacity(addresses.len());
     for entry in addresses {
         params.check_chain(entry.chain())?;
-        let address = params.canonical(entry.address.value())?;
-        let script = params.spendable_script(&address)?;
-        watched.push(Watched { address_id: entry.id, address, script });
+        let parsed = params.codec.parse(entry.address.value())?;
+        let script = params.spendable_script(parsed.script)?;
+        watched.push(Watched { address_id: entry.id, address: parsed.canonical, script });
     }
     Ok(watched)
 }

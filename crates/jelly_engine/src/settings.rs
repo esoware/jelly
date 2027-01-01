@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jelly_core::{
-    AssetId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token, TokenId,
-    wire_enum,
+    AssetId, ChainId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token,
+    TokenId, wire_enum,
 };
 use jelly_vault::replace_file;
 use serde::{Deserialize, Serialize, Serializer};
@@ -215,12 +215,11 @@ impl Settings {
             return Ok(());
         }
         let path = self.path.clone();
-        let written = next.clone();
-        blocking(move || {
-            write(&path, &written).map_err(|error| CoreError::storage("the settings file", error))
+        *guard = blocking(move || {
+            write(&path, &next).map_err(|error| CoreError::storage("the settings file", error))?;
+            Ok::<_, CoreError>(next)
         })
         .await?;
-        *guard = next;
         Ok(())
     }
 }
@@ -243,13 +242,13 @@ impl WalletEngine {
 
     pub async fn set_etherscan_api_key(&self, key: Option<SecretText>) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.etherscan_api_key = key).await?;
-        self.endpoints_changed();
+        self.endpoints_changed(&ChainId::ALL);
         Ok(())
     }
 
     pub async fn set_trongrid_api_key(&self, key: Option<SecretText>) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.trongrid_api_key = key).await?;
-        self.endpoints_changed();
+        self.endpoints_changed(&ChainId::ALL);
         Ok(())
     }
 
@@ -267,7 +266,7 @@ impl WalletEngine {
 
     pub async fn set_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.proxy = proxy).await?;
-        self.endpoints_changed();
+        self.endpoints_changed(&ChainId::ALL);
         Ok(())
     }
 
@@ -294,7 +293,7 @@ fn auto_lock_duration(minutes: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, CustomToken};
+    use jelly_core::CustomToken;
 
     use super::*;
 

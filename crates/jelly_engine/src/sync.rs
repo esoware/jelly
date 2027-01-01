@@ -1,14 +1,16 @@
+use std::future::ready;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use jelly_core::{
-    Address, ChainAdapter, ChainError, ChainId, ChainSyncProgress, CoreError, KeyKind,
+    Address, ChainAdapter, ChainError, ChainId, ChainSyncProgress, CoreError, Deadline, KeyKind,
     Subaddresses, TxId, WalletEvent, WatchedAddress, confirmations, full_jitter,
 };
 use jelly_keypair::Ed25519Key;
-use jelly_store::{AddressRow, ChainStatePatch, TxFilter};
+use jelly_store::{AddressRow, ChainStatePatch, MinedTx};
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +23,16 @@ const TARGET: &str = "jelly::engine::sync";
 
 const SYNC_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+/// Each write costs an fsync, and a fast chain has a new tip on every pass.
+const TIP_WRITE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What a loop last stored of its progress.
+#[derive(Debug, Default)]
+struct Written {
+    progress: ChainStatePatch,
+    next_tip_due: Option<Deadline>,
+}
+
 /// Exactly one runs per chain per supervision token, so a pass never overlaps itself.
 #[derive(Debug)]
 pub(crate) struct ChainLoop {
@@ -28,18 +40,20 @@ pub(crate) struct ChainLoop {
     pub(crate) adapter: Arc<dyn ChainAdapter>,
     pub(crate) slot: Arc<ChainSlot>,
     pub(crate) supervision: CancellationToken,
+    pub(crate) network_returned: watch::Receiver<()>,
     pub(crate) poll: Duration,
 }
 
 impl ChainLoop {
-    pub(crate) async fn run(self, weak: Weak<Inner>) {
+    pub(crate) async fn run(mut self, weak: Weak<Inner>) {
         let mut failures: u32 = 0;
-        let mut stored = None;
+        let mut written = Written::default();
         while let Some(inner) = weak.upgrade() {
+            self.network_returned.mark_unchanged();
             let interrupted = self.slot.interrupt.notified();
             let pass = async {
                 let _turn = self.slot.turn.lock().await;
-                let pass = AssertUnwindSafe(self.pass(&inner, &mut stored)).catch_unwind();
+                let pass = AssertUnwindSafe(self.pass(&inner, &mut written)).catch_unwind();
                 tokio::select! {
                     biased;
                     () = interrupted => None,
@@ -55,7 +69,10 @@ impl ChainLoop {
             let Some(outcome) = outcome else {
                 continue;
             };
-            let has_synced = matches!(outcome, Ok(true));
+            let has_synced = matches!(outcome, Ok(Some(_)));
+            let is_behind = matches!(outcome, Ok(Some(progress)) if progress.is_behind);
+            // Adding an address kicks the loop.
+            let has_no_address = matches!(outcome, Ok(None));
             let wait = match outcome {
                 Ok(_) => {
                     failures = 0;
@@ -92,26 +109,29 @@ impl ChainLoop {
                 biased;
                 () = self.supervision.cancelled() => break,
                 () = self.slot.kicked() => {}
-                // An adapter with history left to read answers at once until its next sync.
+                Ok(()) = self.network_returned.changed(), if failures > 0 => {}
+                () = ready(()), if is_behind => {}
                 () = self.adapter.wait_activity(), if has_synced => {}
-                () = sleep(wait) => {}
+                () = sleep(wait), if !has_no_address => {}
             }
         }
     }
 
     /// Canceling the supervision token drops the pass at an await. Committed batches stay
     /// atomic, and uncommitted work resumes from the last cursor.
+    ///
+    /// `None` for a chain without an address.
     async fn pass(
         &self,
         inner: &Arc<Inner>,
-        stored: &mut Option<ChainStatePatch>,
-    ) -> Result<bool, CoreError> {
+        written: &mut Written,
+    ) -> Result<Option<ChainSyncProgress>, CoreError> {
         let chain = self.chain;
         let session = inner.session.current().ok_or(CoreError::Locked)?;
         let rows = inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         if rows.is_empty() {
             inner.chains.status.set_loading(chain, false);
-            return Ok(false);
+            return Ok(None);
         }
         inner.chains.status.expect_first_pass(chain);
         self.adapter.set_watch_set(&watch_set(&session, rows).await?).await?;
@@ -126,7 +146,7 @@ impl ChainLoop {
         })?;
         inner.events.stored_since(losses).await?;
         inner.chains.status.record_success(chain, progress, inner.clock.now_secs().ok());
-        persist_progress(inner, session.wallet_id(), progress, stored).await;
+        self.persist_progress(inner, session.wallet_id(), progress, written).await;
         if let Some(tip) = progress.tip_height {
             let prior_tip = self.slot.announce_tip(tip);
             announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
@@ -141,11 +161,42 @@ impl ChainLoop {
                 }
             }
         }
-        Ok(true)
+        Ok(Some(progress))
+    }
+
+    /// Only this writes these columns. A tip can wait, since it only stands in until the first
+    /// pass after an unlock.
+    async fn persist_progress(
+        &self,
+        inner: &Inner,
+        wallet_id: i64,
+        progress: ChainSyncProgress,
+        written: &mut Written,
+    ) {
+        let progress = ChainStatePatch {
+            synced_height: progress.tip_height.or(written.progress.synced_height),
+            is_history_complete: Some(progress.is_history_complete),
+            ..ChainStatePatch::default()
+        };
+        let is_due = progress.is_history_complete != written.progress.is_history_complete
+            || written.next_tip_due.is_none_or(|due| due.is_expired(inner.clock.as_ref()));
+        if !is_due || progress == written.progress {
+            return;
+        }
+        match inner.store.set_chain_state(wallet_id, self.chain, progress).await {
+            Ok(()) => {
+                let next_tip_due = Some(inner.clock.deadline_in(TIP_WRITE_INTERVAL));
+                *written = Written { progress, next_tip_due };
+            }
+            Err(error) => tracing::warn!(
+                target: TARGET,
+                %error,
+                "could not record how far a chain is synced"
+            ),
+        }
     }
 }
 
-/// Each ed25519 row's public key costs a SLIP-10 derivation or a vault read.
 async fn watch_set(
     session: &Arc<Session>,
     rows: Vec<AddressRow>,
@@ -189,9 +240,8 @@ async fn announce_confirmations(
     if prior_tip == Some(tip) {
         return;
     }
-    let filter = TxFilter { chain: Some(chain), ..TxFilter::new(wallet_id) };
-    let page = match inner.store.list_txs(filter).await {
-        Ok(page) => page,
+    let mined = match inner.store.newest_mined(wallet_id, chain).await {
+        Ok(mined) => mined,
         Err(error) => {
             tracing::debug!(
                 target: TARGET,
@@ -203,41 +253,15 @@ async fn announce_confirmations(
         }
     };
     let ceiling = inner.table.spec(chain).settled_confirmations + 1;
-    let is_announceable = |height: Option<u64>, at: u64| {
-        let depth = confirmations(height, at);
+    let is_announceable = |height: u64, at: u64| {
+        let depth = confirmations(Some(height), at);
         depth > 0 && depth <= ceiling
     };
-    for row in page.rows {
-        let is_announceable_before =
-            prior_tip.is_some_and(|prior| is_announceable(row.height, prior));
-        if is_announceable_before || is_announceable(row.height, tip) {
-            inner.events.publish(WalletEvent::TxConfirmed(TxId::new(chain, row.txid)));
+    for MinedTx { txid, height } in mined {
+        let is_announceable_before = prior_tip.is_some_and(|prior| is_announceable(height, prior));
+        if is_announceable_before || is_announceable(height, tip) {
+            inner.events.publish(WalletEvent::TxConfirmed(TxId::new(chain, txid)));
         }
-    }
-}
-
-/// Only this writes these columns, so a patch equal to the last one stored changes nothing.
-async fn persist_progress(
-    inner: &Inner,
-    wallet_id: i64,
-    progress: ChainSyncProgress,
-    stored: &mut Option<ChainStatePatch>,
-) {
-    let patch = ChainStatePatch {
-        synced_height: progress.tip_height,
-        is_history_complete: Some(progress.is_history_complete),
-        ..ChainStatePatch::default()
-    };
-    if *stored == Some(patch) {
-        return;
-    }
-    match inner.store.set_chain_state(wallet_id, progress.chain, patch).await {
-        Ok(()) => *stored = Some(patch),
-        Err(error) => tracing::warn!(
-            target: TARGET,
-            %error,
-            "could not record how far a chain is synced"
-        ),
     }
 }
 

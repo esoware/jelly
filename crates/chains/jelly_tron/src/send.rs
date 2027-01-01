@@ -34,11 +34,11 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) fn unsigned(&self, tokens: &TokenTable) -> Result<UnsignedTx, TronError> {
+    pub(crate) fn unsigned(self, tokens: &TokenTable) -> Result<UnsignedTx, TronError> {
         let facts = self.payload.facts(tokens)?;
         Ok(UnsignedTx {
-            preview: preview::of(self, &facts, tokens),
-            payload: TxPayload::new(self.payload.clone()),
+            preview: preview::of(&self, &facts, tokens),
+            payload: TxPayload::new(self.payload),
             replaces: None,
         })
     }

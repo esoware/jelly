@@ -65,7 +65,7 @@ impl UtxoPayload {
     pub(crate) fn assemble(
         params: &UtxoParams,
         tx: Transaction,
-        coins: &[Utxo],
+        coins: &[&Utxo],
         intent: Intent,
     ) -> Result<Self, UtxoError> {
         let inputs = coins

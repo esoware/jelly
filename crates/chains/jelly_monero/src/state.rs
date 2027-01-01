@@ -472,6 +472,16 @@ impl ScanState {
         }
     }
 
+    /// Skips blocks only while none was read, since they may spend an output already found.
+    pub(crate) fn start_at(&mut self, height: u64) {
+        let is_unread = self.next_height == self.restore_height
+            && self.outputs.is_empty()
+            && self.recent_blocks.is_empty();
+        if is_unread && height > self.restore_height {
+            self.set_restore_height(height);
+        }
+    }
+
     pub(crate) fn fork_in(&self, links: &[BlockLink]) -> Option<u64> {
         for link in links {
             if let Some(known) = self.hash_at(link.height) {
@@ -491,7 +501,8 @@ impl ScanState {
     }
 
     fn hash_at(&self, height: u64) -> Option<[u8; 32]> {
-        self.recent_blocks.iter().find(|block| block.height == height).map(|block| block.hash)
+        let position = self.recent_blocks.binary_search_by_key(&height, |block| block.height);
+        position.ok().map(|position| self.recent_blocks[position].hash)
     }
 
     /// A fork with nothing remembered under it may reach any depth.
@@ -575,7 +586,7 @@ impl ScanState {
         gone
     }
 
-    pub(crate) fn has_mined(&self, txid: &[u8; 32]) -> bool {
+    fn has_mined(&self, txid: &[u8; 32]) -> bool {
         self.outputs.iter().any(|output| {
             output.output.transaction() == *txid
                 || output.mined_spend().is_some_and(|spend| spend.txid == *txid)
@@ -772,12 +783,13 @@ impl ScanState {
     }
 
     pub(crate) fn account_balance(&self, major: u32, tip: u64, now_secs: u64) -> MoneroBalance {
-        let positions = self
-            .by_subaddress
-            .iter()
-            .filter(|(index, _)| index.major == major)
-            .flat_map(|(_, positions)| positions.iter().copied());
-        self.balance_of(positions, &self.sends.reserved_key_images(), tip, now_secs)
+        let reserved = self.sends.reserved_key_images();
+        self.balance_of(self.positions_in(major), &reserved, tip, now_secs)
+    }
+
+    fn positions_in(&self, major: u32) -> impl Iterator<Item = usize> {
+        let account = Subaddress::new(major, 0)..=Subaddress::new(major, u32::MAX);
+        self.by_subaddress.range(account).flat_map(|(_, positions)| positions).copied()
     }
 
     fn balance_of(
@@ -838,17 +850,7 @@ impl ScanState {
         tip: u64,
         now_secs: u64,
     ) -> Vec<&OwnedOutput> {
-        let reserved = self.sends.reserved_key_images();
-        let mut chosen: Vec<&OwnedOutput> = self
-            .by_subaddress
-            .iter()
-            .filter(|(index, _)| index.major == major)
-            .flat_map(|(_, positions)| positions.iter().copied())
-            .map(|position| &self.outputs[position])
-            .filter(|output| output.spend.is_none())
-            .filter(|output| output.is_unlocked(tip, now_secs))
-            .filter(|output| !reserved.contains(&output.key_image))
-            .collect();
+        let mut chosen: Vec<&OwnedOutput> = self.spendable_in(major, tip, now_secs).collect();
         chosen.sort_unstable_by(|a, b| {
             b.amount()
                 .cmp(&a.amount())
@@ -857,12 +859,25 @@ impl ScanState {
         chosen
     }
 
+    fn spendable_in(
+        &self,
+        major: u32,
+        tip: u64,
+        now_secs: u64,
+    ) -> impl Iterator<Item = &OwnedOutput> {
+        let reserved = self.sends.reserved_key_images();
+        self.positions_in(major)
+            .map(|position| &self.outputs[position])
+            .filter(|output| output.spend.is_none())
+            .filter(move |output| output.is_unlocked(tip, now_secs))
+            .filter(move |output| !reserved.contains(&output.key_image))
+    }
+
     pub(crate) fn has_unlocked_since(&self, major: u32, height: u64, now_secs: u64) -> bool {
         let tip = self.tip_height();
         height < tip
             && self
-                .spendable_outputs(major, tip, now_secs)
-                .iter()
+                .spendable_in(major, tip, now_secs)
                 .any(|output| !output.is_unlocked(height, now_secs))
     }
 
@@ -1099,8 +1114,9 @@ mod tests {
             let blobs = Blobs::new(Arc::new(MemoryCursorStore::new()));
             let state = Mutex::new(state);
             blobs.write_scan(&state).await.expect("it is stored");
-            let restored =
-                blobs.restore_scan(PUBLIC_SPEND, 100, Lookahead::new(4, 4)).await.expect("a scan");
+            let lookahead = Lookahead::new(4, 4);
+            let restored = blobs.restore_scan(PUBLIC_SPEND, 100, None, lookahead).await;
+            let restored = restored.expect("a scan").state;
             assert_eq!(restored.outputs().len(), 2);
             for state in [&state.into_inner(), &restored] {
                 let balance = state.account_balance(0, 1_000, 0);

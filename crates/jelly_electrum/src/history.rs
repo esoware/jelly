@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fmt::Write as _;
+use std::io::Write as _;
 
 use bitcoin::Txid;
 use bitcoin::hashes::{Hash as _, sha256};
@@ -27,11 +27,11 @@ pub(crate) fn status_of(listed: &[ListedTx]) -> Option<String> {
     if listed.is_empty() {
         return None;
     }
-    let mut preimage = String::new();
+    let mut engine = sha256::Hash::engine();
     for ListedTx { tx_hash, height } in listed {
-        let _ = write!(preimage, "{tx_hash}:{height}:");
+        let _ = write!(engine, "{tx_hash}:{height}:");
     }
-    Some(sha256::Hash::hash(preimage.as_bytes()).to_string())
+    Some(sha256::Hash::from_engine(engine).to_string())
 }
 
 /// `ElectrumX` can list a transaction that was just mined in its block and still in the mempool.

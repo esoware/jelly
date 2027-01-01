@@ -27,7 +27,7 @@ impl IdentityCheck<HttpEndpoint> for XrpIdentity {
             let params = json!({"index": OLD_LEDGER_HASHES, "ledger_index": "validated"});
             let entry = request(connection, Method::LedgerEntry, &params, IDENTITY_TIMEOUT).await?;
             let last_hash = entry["node"]["Hashes"].as_array().and_then(|hashes| hashes.last());
-            network_id = (last_hash == Some(&json!(OLD_LEDGER_HASH))).then_some(0);
+            network_id = last_hash.is_some_and(|hash| hash == OLD_LEDGER_HASH).then_some(0);
         }
         let network_id = network_id.ok_or_else(|| {
             NetError::protocol(connection.label(), "missing XRP network identity")

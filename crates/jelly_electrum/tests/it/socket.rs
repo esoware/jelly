@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::iter::repeat_n;
+use std::time::Duration;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::encode::serialize_hex;
@@ -11,10 +12,11 @@ use jelly_electrum::{
     test_util::{Answer, FakeElectrum, script_hash},
 };
 use jelly_net::NetError;
+use tokio::time::{sleep, timeout};
 
 use crate::common::{
-    FEE_HISTOGRAM, LISTUNSPENT, header_hex, histogram_buckets, quoted, raw, script, strings_at, tx,
-    vector,
+    BLOCK_HEADER, FEE_HISTOGRAM, LISTUNSPENT, borrowed, header_hex, histogram_buckets, quoted, raw,
+    script, strings_at, tx, vector,
 };
 
 fn histogram() -> Answer {
@@ -40,7 +42,8 @@ mod framing {
         fake.always(Method::FeeHistogram, histogram());
         let client = fake.client().await.expect("the fake negotiates");
 
-        let scripts = [script()];
+        let script = script();
+        let scripts = [script.as_script()];
         let (listed, buckets) = tokio::join!(client.unspents(&scripts), client.fee_histogram());
 
         let listed = listed.expect("the deferred answer still lands");
@@ -124,6 +127,46 @@ mod lifecycle {
     }
 
     #[tokio::test]
+    async fn a_server_hanging_up_on_the_tip_is_asked_exactly_once_more() {
+        let fake = FakeElectrum::new();
+        fake.on(Method::HeadersSubscribe, Answer::HangUp);
+        fake.always(Method::HeadersSubscribe, Answer::Result(raw(BLOCK_HEADER, "/tip")));
+        let client = fake.client().await.expect("the fake negotiates");
+        client.tip().await.expect("a tip from the second socket");
+        assert_eq!(fake.sockets_opened(), 2);
+
+        fake.always(Method::HeadersSubscribe, Answer::HangUp);
+        fake.forget_calls();
+        let error = client.tip().await.expect_err("the socket keeps closing");
+        assert!(matches!(error, ElectrumError::Closed { .. }), "{error}");
+        assert_eq!(fake.calls_to(Method::HeadersSubscribe).len(), 2);
+        assert_eq!(fake.sockets_opened(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_tip_is_waited_for_and_longer_on_a_second_socket() {
+        for (is_first_lost, answered_after_seconds, sockets) in [(false, 4, 1), (true, 12, 2)] {
+            let fake = FakeElectrum::new();
+            if is_first_lost {
+                fake.on(Method::HeadersSubscribe, Answer::Silence);
+            }
+            fake.on(Method::HeadersSubscribe, Answer::Deferred(raw(BLOCK_HEADER, "/tip")));
+            fake.always(Method::FeeHistogram, histogram());
+            let client = fake.client().await.expect("the fake negotiates");
+
+            // The fake sends the deferred answer after its next one.
+            let release = async {
+                sleep(Duration::from_secs(answered_after_seconds)).await;
+                client.fee_histogram().await
+            };
+            let (tip, released) = tokio::join!(client.tip(), release);
+            tip.expect("the server is only slow");
+            released.expect("a histogram");
+            assert_eq!(fake.sockets_opened(), sockets);
+        }
+    }
+
+    #[tokio::test]
     async fn a_broadcast_is_never_retried() {
         let fake = FakeElectrum::new();
         fake.always(Method::Broadcast, Answer::HangUp);
@@ -172,7 +215,7 @@ mod batching {
         fake.always(Method::ListUnspent, Answer::Each(vec![raw(LISTUNSPENT, "/result")]));
         let client = fake.client().await.expect("the fake negotiates");
         let error =
-            client.unspents(&[script(), script()]).await.expect_err("a short batch is refused");
+            client.unspents(&[&script(), &script()]).await.expect_err("a short batch is refused");
         assert!(
             matches!(error, ElectrumError::BatchLength { requested: 2, received: 1, .. }),
             "{error}"
@@ -218,7 +261,7 @@ mod batching {
         fake.on(Method::ListUnspent, Answer::Deferred("[]".to_owned()));
         fake.always(Method::ListUnspent, Answer::Result("[]".to_owned()));
         let client = fake.client().await.expect("the fake negotiates");
-        client.unspents(&two_batches()).await.expect("both batches are answered");
+        client.unspents(&borrowed(&two_batches())).await.expect("both batches are answered");
         assert_eq!(fake.sockets_opened(), 1);
     }
 
@@ -231,14 +274,42 @@ mod batching {
         fake.on(Method::ListUnspent, Answer::Unnamed { code: 4, message });
         fake.always(Method::ListUnspent, Answer::Result("[]".to_owned()));
         let client = fake.client().await.expect("the fake negotiates");
-        let unspents = client.unspents(&two_batches()).await.expect("one after the other");
+        let unspents =
+            client.unspents(&borrowed(&two_batches())).await.expect("one after the other");
         assert!(unspents.len() == 40 && unspents.iter().all(Result::is_ok), "{unspents:?}");
         assert_eq!(fake.sockets_opened(), 2);
 
         // A held answer never comes when nothing follows, so this shows that the second one waits.
         fake.on(Method::ListUnspent, Answer::Deferred("[]".to_owned()));
-        let error = client.unspents(&two_batches()).await.expect_err("the first is never answered");
+        let error = client
+            .unspents(&borrowed(&two_batches()))
+            .await
+            .expect_err("the first is never answered");
         assert!(matches!(error, ElectrumError::Timeout { .. }), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_calls_at_once_share_the_batches_a_server_is_asked_for() {
+        for (is_one_at_a_time, asked) in [(false, 40), (true, 20)] {
+            let fake = FakeElectrum::new();
+            let client = fake.client().await.expect("the fake negotiates");
+            if is_one_at_a_time {
+                fake.on(Method::FeeHistogram, Answer::HangUp);
+                fake.always(Method::FeeHistogram, histogram());
+                client.fee_histogram().await.expect("a histogram on the second socket");
+            }
+
+            fake.always(Method::ListUnspent, Answer::Silence);
+            let (scripts, txids) = (two_batches(), [tx().compute_txid()]);
+            let scripts = borrowed(&scripts);
+            let calls = async { tokio::join!(client.unspents(&scripts), client.txs(&txids)) };
+            timeout(Duration::from_secs(1), calls).await.expect_err("the first is never answered");
+            assert_eq!(fake.calls_to(Method::ListUnspent).len(), asked);
+            assert!(!fake.has_been_called(Method::GetTransaction), "one batch more has to wait");
+
+            fake.always(Method::GetTransaction, Answer::Result(quoted(&serialize_hex(&tx()))));
+            client.txs(&txids).await.expect("a call that was dropped holds nothing up");
+        }
     }
 
     #[tokio::test]
@@ -254,7 +325,8 @@ mod batching {
         fake.always(Method::GetHistory, Answer::Keyed(served.collect()));
         let client = fake.client().await.expect("the fake negotiates");
 
-        let histories = client.histories(&scripts).await.expect("the other addresses are served");
+        let histories =
+            client.histories(&borrowed(&scripts)).await.expect("the other addresses are served");
         for (index, history) in histories.iter().enumerate() {
             assert_eq!(history.is_err(), index == 7, "address {index}: {history:?}");
         }
@@ -267,7 +339,7 @@ mod batching {
         let message = "excessive resource usage".to_owned();
         fake.always(Method::GetHistory, Answer::Error { code: -101, message });
         let client = fake.client().await.expect("the fake negotiates");
-        let error = client.histories(&[script(), script()]).await.expect_err("nothing was read");
+        let error = client.histories(&[&script(), &script()]).await.expect_err("nothing was read");
         assert!(matches!(error, ElectrumError::Net(NetError::RateLimited { .. })), "{error}");
         assert_eq!(fake.calls_to(Method::GetHistory).len(), 2);
     }
@@ -277,7 +349,8 @@ mod batching {
         let fake = FakeElectrum::new();
         fake.always(Method::GetHistory, Answer::Each(repeat_n("[]".to_owned(), 20).collect()));
         let client = fake.client().await.expect("the fake negotiates");
-        let scripts = vec![script(); 40];
+        let script = script();
+        let scripts = vec![script.as_script(); 40];
         let histories = client
             .histories(&scripts)
             .await
@@ -382,7 +455,7 @@ mod pushes {
         fake.push_notification(Method::HeadersSubscribe, "[42]");
         assert_eq!(client.fee_histogram().await.expect("a histogram").len(), histogram_buckets());
 
-        assert_eq!(client.unspents(&[script()]).await.expect("unspents").len(), 1);
+        assert_eq!(client.unspents(&[&script()]).await.expect("unspents").len(), 1);
         assert_eq!(fake.sockets_opened(), 1, "a push is never worth a working socket");
     }
 }

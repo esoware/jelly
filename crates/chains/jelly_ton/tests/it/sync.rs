@@ -326,6 +326,57 @@ async fn jetton_balances_do_not_wait_for_a_long_wallet_history() {
 }
 
 #[tokio::test]
+async fn a_long_history_is_read_on_at_once_and_a_finished_or_refused_one_waits_for_the_poll() {
+    // A pass reads three pages, so this history of six takes two.
+    let long = async || {
+        let node = Node::new();
+        replay_usdt(&node, TokenId::UsdtJetton);
+        {
+            let mut state = node.state.lock();
+            let page = state.pages.pop_front().unwrap();
+            state.pages = page.as_array().unwrap().iter().map(|row| json!([row])).collect();
+        }
+        let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+        (node, adapter)
+    };
+
+    let (_, adapter) = long().await;
+    for is_read in [false, true, true] {
+        let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert_eq!(progress.is_history_complete, is_read);
+        assert_eq!(progress.is_behind, !is_read);
+    }
+
+    let (node, adapter) = long().await;
+    {
+        let mut state = node.state.lock();
+        state.oldest_lt = state.position["lt"].as_str().unwrap().parse().unwrap();
+    }
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
+    assert_eq!(node.count(Method::GetTransactions), 2, "a page and a refusal");
+}
+
+#[tokio::test]
+async fn a_pass_that_finds_nothing_new_leaves_the_stored_cursor_as_it_was() {
+    let node = Node::new();
+    replay_usdt(&node, TokenId::UsdtJetton);
+    // Over an hour after its last send, which nothing can come back from any more.
+    node.clock.set_unix_millis(1_723_490_000_000);
+    let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+    let mut stored = Vec::new();
+    for _ in 0..5 {
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        let scope = CursorScope::Address(1);
+        let cursor = node.cursors.load_scan(scope, ScanStream::TonTransactions).await.unwrap();
+        stored.push(cursor.unwrap().with_bytes(<[u8]>::to_vec));
+        node.clock.advance(Duration::from_secs(5));
+        node.state.lock().tip += 2;
+    }
+    let settled = &stored[1];
+    assert!(stored[2..].iter().all(|cursor| cursor == settled), "only the time has changed");
+}
+
+#[tokio::test]
 async fn missing_history_pages_are_errors_not_completed_scans() {
     let node = Node::new();
     {
@@ -508,6 +559,118 @@ async fn bug_a_node_behind_the_last_one_never_brings_an_old_balance_back() {
     adapter.sync(Deadline::NEVER, &events).await.unwrap();
     let read = events.drain();
     assert!(read.is_empty(), "this is from before a transaction the last pass read: {read:?}");
+}
+
+#[tokio::test]
+async fn a_node_behind_the_last_one_never_brings_an_old_jetton_balance_back() {
+    let node = Node::new();
+    let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+    let rows: Vec<Value> =
+        serde_json::from_str(include_str!("../fixtures/usdt_wallet.json")).unwrap();
+    let events = FakeEventSink::new();
+    for (tip, newest, balance, announced) in
+        [(100, 1, 10, &[10][..]), (110, 0, 42, &[42]), (105, 1, 10, &[])]
+    {
+        {
+            let mut state = node.state.lock();
+            state.tip = tip;
+            let jetton = state.jetton(TokenId::UsdtJetton);
+            jetton.status = String::from("active");
+            jetton.balance = balance;
+            jetton.position = rows[newest]["transaction_id"].clone();
+            jetton.pages = [json!(rows[newest..])].into();
+        }
+        adapter.sync(Deadline::NEVER, &events).await.unwrap();
+        assert_eq!(usdt_balances(&events), announced, "at block {tip}");
+    }
+}
+
+#[tokio::test]
+async fn a_slow_clock_does_not_let_a_node_behind_the_last_one_bring_an_old_balance_back() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let row: Value = serde_json::from_str(include_str!("../fixtures/settlement.json")).unwrap();
+    {
+        let mut state = node.state.lock();
+        state.lag_secs = -90;
+        state.position = row["transaction_id"].clone();
+        state.pages.push_back(json!([row]));
+    }
+    for _ in 0..2 {
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        node.clock.advance(Duration::from_secs(30));
+    }
+    {
+        // Its block is five seconds older than the first one with the transaction.
+        let mut state = node.state.lock();
+        state.lag_secs = -25;
+        state.tip -= 1;
+        state.position = json!({"lt":"0","hash":ZERO_HASH});
+        state.balance_nanogram = 1;
+    }
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    let read = events.drain();
+    assert!(read.is_empty(), "this is from before a transaction the last pass read: {read:?}");
+}
+
+#[tokio::test]
+async fn a_node_behind_the_last_one_is_refused_again_once_a_slow_clock_is_set_right() {
+    let row: Value = serde_json::from_str(include_str!("../fixtures/settlement.json")).unwrap();
+    for is_restarted in [false, true] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        {
+            let mut state = node.state.lock();
+            state.lag_secs = -90;
+            state.position = row["transaction_id"].clone();
+            state.pages.push_back(json!([row]));
+        }
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        let adapter = if is_restarted { node.adapter().await } else { adapter };
+        // The clock is set right, and five seconds pass.
+        node.clock.advance(Duration::from_secs(95));
+        node.state.lock().lag_secs = 0;
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        {
+            // Its block is ten seconds older than the first one with the transaction.
+            let mut state = node.state.lock();
+            state.lag_secs = 15;
+            state.tip -= 1;
+            state.position = json!({"lt":"0","hash":ZERO_HASH});
+            state.balance_nanogram = 1;
+        }
+        let events = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &events).await.unwrap();
+        let read = events.drain();
+        assert!(read.is_empty(), "restarted: {is_restarted}, {read:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_old_jetton_balance_is_refused_again_once_a_slow_clock_is_set_right() {
+    let node = Node::new();
+    let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+    let rows: Vec<Value> =
+        serde_json::from_str(include_str!("../fixtures/usdt_wallet.json")).unwrap();
+    let events = FakeEventSink::new();
+    for (passed_secs, lag_secs, tip, newest, balance, announced) in
+        [(0, -90, 100, 0, 42, &[42][..]), (95, 0, 101, 0, 42, &[42]), (0, 15, 99, 1, 10, &[])]
+    {
+        node.clock.advance(Duration::from_secs(passed_secs));
+        {
+            let mut state = node.state.lock();
+            state.lag_secs = lag_secs;
+            state.tip = tip;
+            let jetton = state.jetton(TokenId::UsdtJetton);
+            jetton.status = String::from("active");
+            jetton.balance = balance;
+            jetton.position = rows[newest]["transaction_id"].clone();
+            jetton.pages = [json!(rows[newest..])].into();
+        }
+        adapter.sync(Deadline::NEVER, &events).await.unwrap();
+        assert_eq!(usdt_balances(&events), announced, "at block {tip}");
+    }
 }
 
 #[tokio::test]

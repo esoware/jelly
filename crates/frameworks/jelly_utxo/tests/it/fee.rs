@@ -13,6 +13,7 @@ use jelly_utxo::{
     BumpMethod, FeeApi, RecommendedFees, UtxoError, UtxoParams,
     test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, kwu, units},
 };
+use tokio::time::sleep;
 
 use crate::common::{
     AUCTIONED, BITCOIN, BITCOIN_CASH, CHANGE_VOUT, DOGECOIN, FakeFeeApi, Harness, LITECOIN, Ledger,
@@ -559,6 +560,155 @@ async fn bug_a_slow_fee_read_still_serves_the_quotes_after_it() {
         harness.clock.advance(Duration::from_secs(1));
         quote_over(&harness, &wallet).await.unwrap();
         assert_eq!(api.calls.load(Ordering::SeqCst), 2, "{}", params.chain);
+    }
+}
+
+#[tokio::test]
+async fn a_fee_service_that_is_down_is_asked_less_and_less_often() {
+    for params in AUCTIONED {
+        let api = Arc::new(FakeFeeApi::silent());
+        let (harness, wallet) =
+            synced(Setup::with_fees(&params, Arc::clone(&api)), ScriptKind::P2wpkh, &[FUNDING_SAT])
+                .await;
+        harness.serve(Method::EstimateFee, "0.00015");
+        quote_over(&harness, &wallet).await.unwrap();
+        for (asked, pause_secs) in (1..).zip([60, 120, 240, 300, 300]) {
+            harness.clock.advance(Duration::from_secs(pause_secs - 30));
+            let quote = quote_over(&harness, &wallet).await.unwrap();
+            assert_eq!(quoted_rate(&quote), kwu(3_750), "the server prices it");
+            assert_eq!(api.calls(), asked, "{} before {pause_secs} seconds", params.chain);
+
+            harness.clock.advance(Duration::from_secs(30));
+            let quote = quote_over(&harness, &wallet).await.unwrap();
+            assert_eq!(quoted_rate(&quote), kwu(3_750), "the server prices it");
+            assert_eq!(api.calls(), asked + 1, "{} after {pause_secs} seconds", params.chain);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fee_service_that_is_back_prices_again_and_its_next_pause_is_the_first_one() {
+    let [estimate, service] = [kwu(3_750), recommended().half_hour];
+    for params in AUCTIONED {
+        let api = Arc::new(FakeFeeApi::silent());
+        let (harness, wallet) =
+            synced(Setup::with_fees(&params, Arc::clone(&api)), ScriptKind::P2wpkh, &[FUNDING_SAT])
+                .await;
+        harness.serve(Method::EstimateFee, "0.00015");
+        for (answer, rate, calls) in [
+            (None, estimate, 1),
+            (Some(recommended()), estimate, 1),
+            (Some(recommended()), service, 2),
+            (None, estimate, 3),
+            (None, estimate, 3),
+            (None, estimate, 4),
+        ] {
+            api.set_answer(answer);
+            let quote = quote_over(&harness, &wallet).await.unwrap();
+            assert_eq!((quoted_rate(&quote), api.calls()), (rate, calls), "{}", params.chain);
+            harness.clock.advance(Duration::from_secs(30));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fee_service_is_not_left_alone_while_the_server_names_no_price() {
+    for params in AUCTIONED {
+        let api = Arc::new(FakeFeeApi::silent());
+        let (harness, wallet) =
+            synced(Setup::with_fees(&params, Arc::clone(&api)), ScriptKind::P2wpkh, &[FUNDING_SAT])
+                .await;
+        harness.serve(Method::EstimateFee, "-1");
+        let refusal = Answer::Error { code: 1, message: "bitcoind is not reachable".to_owned() };
+        harness.chain.server.always(Method::FeeHistogram, refusal);
+        assert!(quote_over(&harness, &wallet).await.unwrap().levels.is_empty(), "{}", params.chain);
+
+        api.set_answer(Some(recommended()));
+        harness.clock.advance(Duration::from_secs(5));
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote), recommended().half_hour, "{}", params.chain);
+        assert_eq!(api.calls(), 2, "{}", params.chain);
+    }
+}
+
+#[tokio::test]
+async fn a_fee_service_is_not_left_alone_while_the_servers_histogram_is_empty() {
+    for params in AUCTIONED {
+        let api = Arc::new(FakeFeeApi::silent());
+        let (harness, wallet) =
+            synced(Setup::with_fees(&params, Arc::clone(&api)), ScriptKind::P2wpkh, &[FUNDING_SAT])
+                .await;
+        harness.serve(Method::EstimateFee, "-1");
+        harness.serve(Method::FeeHistogram, "[]");
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote), params.min_tx_fee, "{}", params.chain);
+
+        api.set_answer(Some(recommended()));
+        harness.clock.advance(Duration::from_secs(30));
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote), recommended().half_hour, "{}", params.chain);
+        assert_eq!(api.calls(), 2, "{}", params.chain);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_histogram_is_no_price_while_the_fee_service_is_left_alone() {
+    let [estimate, service] = [kwu(3_750), recommended().half_hour];
+    for params in AUCTIONED {
+        let api = Arc::new(FakeFeeApi::silent());
+        let (harness, wallet) =
+            synced(Setup::with_fees(&params, Arc::clone(&api)), ScriptKind::P2wpkh, &[FUNDING_SAT])
+                .await;
+        harness.serve(Method::EstimateFee, "0.00015");
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote), estimate, "{}", params.chain);
+
+        api.set_answer(Some(recommended()));
+        harness.serve(Method::EstimateFee, "-1");
+        harness.serve(Method::FeeHistogram, "[]");
+        for (wait_secs, rate, calls) in [(30, estimate, 1), (5, service, 2)] {
+            harness.clock.advance(Duration::from_secs(wait_secs));
+            let quote = quote_over(&harness, &wallet).await.unwrap();
+            assert_eq!((quoted_rate(&quote), api.calls()), (rate, calls), "{}", params.chain);
+        }
+    }
+}
+
+/// Fails like a host that accepts the connection and never answers.
+#[derive(Debug)]
+struct HungFeeApi {
+    clock: OnceLock<Arc<FakeClock>>,
+    inner: FakeFeeApi,
+}
+
+#[async_trait]
+impl FeeApi for HungFeeApi {
+    async fn recommended(&self) -> Result<RecommendedFees, UtxoError> {
+        let timeout = Duration::from_secs(10);
+        sleep(timeout).await;
+        self.clock.get().expect("a clock to move").advance(timeout);
+        self.inner.recommended().await
+    }
+}
+
+/// A server that fails too says that the computer may be offline.
+#[tokio::test(start_paused = true)]
+async fn a_fee_service_is_not_left_alone_after_the_server_failed_too() {
+    for params in AUCTIONED {
+        let api = Arc::new(HungFeeApi { clock: OnceLock::new(), inner: FakeFeeApi::silent() });
+        let setup = Setup { fees: Some(Arc::<HungFeeApi>::clone(&api)), ..Setup::on(&params) };
+        let (harness, wallet) = synced(setup, ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        api.clock.set(Arc::clone(&harness.clock)).expect("set once");
+        harness.serve(Method::EstimateFee, "0.00015");
+        let refusal = Answer::Error { code: 1, message: "bitcoind is not reachable".to_owned() };
+        harness.chain.server.always(Method::MempoolInfo, refusal);
+
+        for calls in [1, 2] {
+            let quote = quote_over(&harness, &wallet).await.unwrap();
+            assert_eq!(quoted_rate(&quote), kwu(3_750), "{}", params.chain);
+            assert_eq!(api.inner.calls(), calls, "{}", params.chain);
+            harness.clock.advance(Duration::from_secs(31));
+        }
     }
 }
 

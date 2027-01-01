@@ -1,6 +1,6 @@
 use bitcoin::CompressedPublicKey;
 use bitcoin::hashes::Hash as _;
-use jelly_core::{Address, AddressError, KeyError};
+use jelly_core::{AddressError, KeyError};
 use zcash_address::unified::{self, Container as _, Receiver};
 use zcash_address::{ConversionError, ParseError, ToAddress as _, TryFromAddress, ZcashAddress};
 use zcash_protocol::{consensus::NetworkType, value::Zatoshis};
@@ -19,16 +19,16 @@ use crate::config::CHAIN;
 const MAX_ADDRESS_LENGTH: usize = 1_024;
 
 /// Keeps the kind of address the user entered, which the review has to show.
-pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
-    Ok(Address::assume_canonical(CHAIN, parse(value)?.1.encode()))
+pub(crate) fn validate(value: &str) -> Result<String, AddressError> {
+    Ok(parse(value)?.1.encode())
 }
 
 pub(crate) fn script_pubkey(value: &str) -> Option<Vec<u8>> {
     Some(parse(value).ok()?.0.script().to_bytes())
 }
 
-pub(crate) fn address_of(script_pubkey: &[u8]) -> Option<String> {
-    let script = script::PubKey::parse(&Code(script_pubkey.to_vec())).ok()?;
+pub(crate) fn address_of(script_pubkey: &Code) -> Option<String> {
+    let script = script::PubKey::parse(script_pubkey).ok()?;
     TransparentAddress::from_script_pubkey(&script).map(encode)
 }
 
@@ -96,12 +96,12 @@ pub(crate) fn is_key_address(address: &str) -> bool {
 
 /// Blockbook lists a bare pay-to-pubkey output under its key's address, beside the
 /// key-hash outputs.
-pub(crate) fn is_pay_to_pubkey(output: &TxOut<Zatoshis>, address: &str) -> bool {
-    matches!(
-        output.script_kind(),
-        Some(solver::ScriptKind::PubKey { data })
-            if pubkey_address(data.as_slice()).is_ok_and(|owner| owner == address)
-    )
+pub(crate) fn listed_address(output: &TxOut<Zatoshis>) -> Option<String> {
+    let kind = output.script_kind()?;
+    if let solver::ScriptKind::PubKey { data } = &kind {
+        return pubkey_address(data.as_slice()).ok();
+    }
+    TransparentAddress::from_script_kind(&kind).map(encode)
 }
 
 fn encode(transparent: TransparentAddress) -> String {
@@ -156,14 +156,19 @@ mod tests {
     }
 
     #[test]
-    fn a_pay_to_pubkey_output_belongs_only_to_the_address_of_its_key() {
+    fn an_output_is_listed_only_under_the_address_of_its_key() {
         let owner = key(7);
         let address = key_address(7);
-        assert!(is_pay_to_pubkey(&pay_to_pubkey(&owner.public_compressed()), &address));
-        assert!(is_pay_to_pubkey(&pay_to_pubkey(&owner.public_uncompressed()), &address));
-        assert!(!is_pay_to_pubkey(&pay_to_pubkey(&key(9).public_compressed()), &address));
         let key_hash = TxOut::new(Zatoshis::from_u64(10_000).unwrap(), script(&address));
-        assert!(!is_pay_to_pubkey(&key_hash, &address));
+        for output in [
+            pay_to_pubkey(&owner.public_compressed()),
+            pay_to_pubkey(&owner.public_uncompressed()),
+            key_hash,
+        ] {
+            assert_eq!(listed_address(&output).as_ref(), Some(&address));
+        }
+        let other = listed_address(&pay_to_pubkey(&key(9).public_compressed()));
+        assert_eq!(other, Some(key_address(9)));
     }
 
     #[test]

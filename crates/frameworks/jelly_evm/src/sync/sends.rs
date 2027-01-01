@@ -168,9 +168,12 @@ pub(super) async fn poll_sends(
     }
     let in_flight = inputs.ledger.lock().watching();
     for entry in &in_flight {
-        let sent = inputs.ledger.lock().entry(entry.txid).cloned();
-        if let Some((address_id, sent)) = address_of(watched, entry.from).zip(sent) {
-            let record = record::of_sent(&sent, address_id, entry.txid);
+        let Some(address_id) = address_of(watched, entry.from) else { continue };
+        let record = {
+            let ledger = inputs.ledger.lock();
+            ledger.entry(entry.txid).map(|sent| record::of_sent(sent, address_id, entry.txid))
+        };
+        if let Some(record) = record {
             inputs.events.emit(WalletEvent::TxDetected(record)).await;
         }
     }

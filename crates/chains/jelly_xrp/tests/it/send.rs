@@ -260,6 +260,20 @@ async fn unvalidated_accounts_and_excessive_or_malformed_fees_are_refused() {
 }
 
 #[tokio::test]
+async fn an_unfunded_account_is_named_before_a_fee_the_server_got_wrong() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.sender.is_funded = false;
+        state.fee = String::from("-1");
+    }
+    assert_refused(
+        &node.adapter().await.quote_fee(&request()).await.unwrap_err(),
+        "Fund this XRP account before sending.",
+    );
+}
+
+#[tokio::test]
 async fn one_account_cannot_build_two_competing_payments() {
     let adapter = Node::new().adapter().await;
     let request = request();

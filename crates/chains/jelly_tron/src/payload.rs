@@ -45,7 +45,7 @@ impl TronPayload {
                 header: decoded.header,
             }),
             DecodedBody::Trigger { contract, calldata } => {
-                let token = tokens.at(&contract.to_string()).ok_or(TronError::Foreign {
+                let token = tokens.at(&contract).ok_or(TronError::Foreign {
                     detail: "a call to a contract this build does not carry",
                 })?;
                 let (recipient, amount) = abi::decode_transfer(&calldata)?;

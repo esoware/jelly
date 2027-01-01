@@ -3,29 +3,22 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query"
 import type { RegisteredRouter } from "@tanstack/react-router"
 
 import { events } from "@/ipc/bindings.gen.ts"
-import type { ChainId, LockState, StartupStatus, TxDetected } from "@/ipc/bindings.gen.ts"
-import { ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
-import { allChains, installCustomTokens } from "@/lib/chain.ts"
+import type { ChainId, DetectedTx, LockState, StartupStatus } from "@/ipc/bindings.gen.ts"
+import { attempt, hasCode, ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
+import { installCustomTokens } from "@/lib/chain.ts"
 import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { isHiddenAsset } from "@/lib/token.ts"
-import { describeIncomingTx } from "@/lib/tx.ts"
+import { describeIncomingTx, txKey } from "@/lib/tx.ts"
 import { addressKeys, addressQueries } from "@/query/address.ts"
 import { appQueries } from "@/query/app.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactQueries } from "@/query/contact.ts"
-import { endpointQueries } from "@/query/endpoint.ts"
-import { loadPrices, moneyKeys, moneyQueries } from "@/query/money.ts"
+import { loadPriceHistory, loadPrices, moneyKeys, moneyQueries } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { tokenQueries } from "@/query/token.ts"
 import { txKeys, txPageQuery, txQueries } from "@/query/tx.ts"
 import { ensureLockState, walletKeys, walletQueries } from "@/query/wallet.ts"
-import {
-    currentPrices,
-    recordStartupStatus,
-    resetPrices,
-    setPriceHistory,
-    setPrices,
-} from "@/store.ts"
+import { currentPrices, recordStartupStatus, resetQuotes, setPrices } from "@/store.ts"
 import { REDUCED_MOTION_ATTRIBUTE } from "@/ui/motion.ts"
 import { notify } from "@/ui/toast.tsx"
 
@@ -39,7 +32,6 @@ async function prefetchSession(client: QueryClient): Promise<void> {
         client.query(moneyQueries.totals()),
         client.query(chainQueries.loading()),
         client.query(chainQueries.stale()),
-        ...allChains().map((chain) => client.query(endpointQueries.list(chain))),
     ])
 
     let chains: readonly ChainId[] = []
@@ -56,6 +48,7 @@ async function prefetchSession(client: QueryClient): Promise<void> {
 }
 
 const INVALIDATE_DEBOUNCE_MS = 250
+const NETWORK_RETURN_DELAY_MS = 2000
 const KEPT_ON_LOCK_HASHES = new Set([
     hashKey(walletQueries.lockState().queryKey),
     hashKey(walletQueries.all().queryKey),
@@ -66,31 +59,43 @@ const KEPT_ON_LOCK_HASHES = new Set([
 
 const NEWS_CONFIRMATIONS = 1000
 
-function isNews({ timestampUnixSecs, confirmations }: TxDetected): boolean {
+const MAX_INCOMING_TOASTS = 3
+
+function isNews({ timestampUnixSecs, confirmations }: DetectedTx): boolean {
     return timestampUnixSecs === null
         ? confirmations < NEWS_CONFIRMATIONS
         : unixSecondsOf(Date.now()) - timestampUnixSecs < SECONDS_PER_DAY
 }
 
-async function announceIncoming(client: QueryClient, detected: TxDetected): Promise<void> {
-    const lock = client.getQueryData(walletQueries.lockState().queryKey)
-    if (lock?.kind !== "unlocked" || !isNews(detected)) {
+async function announceIncoming(
+    client: QueryClient,
+    chain: ChainId,
+    detected: readonly DetectedTx[],
+): Promise<void> {
+    const lockKey = walletQueries.lockState().queryKey
+    const lock = client.getQueryData(lockKey)
+    if (lock?.kind !== "unlocked") {
         return
     }
-    const query = txPageQuery({
-        chain: detected.txid.chain,
-        asset: detected.asset,
-        txid: detected.txid.value,
-    })
     try {
         const tokens = await client.query(tokenQueries.all())
-        if (isHiddenAsset(detected.asset, tokens)) {
+        const news = detected.filter((tx) => isNews(tx) && !isHiddenAsset(tx.asset, tokens))
+        const [txid, ...otherTxids] = new Set(news.map((tx) => tx.txid.value))
+        if (txid === undefined) {
             return
         }
-        const page = await client.query({ ...txQueries.page(query), staleTime: 0, retry: false })
-        const entry = page.rows.at(0)
-        const description = entry === undefined ? null : describeIncomingTx(entry, currentPrices())
-        if (description !== null) {
+        const query = txPageQuery({ chain, txid: otherTxids.length === 0 ? txid : null })
+        const page = await ipc.listTxs(query)
+        if (client.getQueryData(lockKey) !== lock) {
+            return
+        }
+        const newsKeys = new Set(news.map((tx) => txKey({ txid: tx.txid.value, asset: tx.asset })))
+        const prices = currentPrices()
+        const descriptions = page.rows
+            .filter((row) => newsKeys.has(txKey(row)))
+            .flatMap((row) => describeIncomingTx(row, prices) ?? [])
+            .slice(0, MAX_INCOMING_TOASTS)
+        for (const description of descriptions.toReversed()) {
             notify.success("Incoming transaction", description)
         }
     } catch {}
@@ -136,7 +141,7 @@ async function retireSession(
         client.removeQueries({ predicate: (query) => !KEPT_ON_LOCK_HASHES.has(query.queryHash) })
         client.getMutationCache().clear()
         installCustomTokens([])
-        resetPrices()
+        resetQuotes()
     }
 }
 
@@ -183,6 +188,20 @@ async function resumeSession(client: QueryClient): Promise<void> {
     }
 }
 
+function watchNetworkReturn(client: QueryClient): void {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    window.addEventListener("online", () => {
+        clearTimeout(timer)
+        timer = setTimeout(() => {
+            attempt("Network return", () => ipc.networkReturned())
+            void client.refetchQueries(
+                { type: "active", predicate: ({ state }) => state.status === "error" },
+                { cancelRefetch: false },
+            )
+        }, NETWORK_RETURN_DELAY_MS)
+    })
+}
+
 export function startSession(client: QueryClient, router: RegisteredRouter): void {
     const scheduledHashes = new Set<string>()
 
@@ -192,7 +211,11 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
             return
         }
         scheduledHashes.add(hash)
-        setTimeout(() => {
+        const timer = setInterval(() => {
+            if (client.isFetching({ queryKey: key }) > 0) {
+                return
+            }
+            clearInterval(timer)
             scheduledHashes.delete(hash)
             void client.invalidateQueries({ queryKey: key })
         }, INVALIDATE_DEBOUNCE_MS)
@@ -200,21 +223,28 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
 
     subscribe(events.balanceChanged, (chain) => {
         scheduleInvalidation(moneyKeys.root)
-        scheduleInvalidation(addressKeys.root)
+        scheduleInvalidation(addressQueries.list(chain).queryKey)
         scheduleInvalidation([...txKeys.quotes, chain])
     })
 
-    subscribe(events.txDetected, (detected) => {
+    subscribe(events.txsDetected, (txs) => {
         scheduleInvalidation(txKeys.root)
         scheduleInvalidation(moneyKeys.root)
-        scheduleInvalidation(addressQueries.list(detected.txid.chain).queryKey)
-        void announceIncoming(client, detected)
+        for (const [chain, detected] of Map.groupBy(txs, (tx) => tx.txid.chain)) {
+            scheduleInvalidation(addressQueries.list(chain).queryKey)
+            void announceIncoming(client, chain, detected)
+        }
     })
 
     subscribe(events.txUpdated, (chain) => {
         scheduleInvalidation(txKeys.root)
         scheduleInvalidation(moneyKeys.root)
-        scheduleInvalidation(chain === null ? txKeys.quotes : [...txKeys.quotes, chain])
+        if (chain === null) {
+            scheduleInvalidation(addressKeys.root)
+            scheduleInvalidation(txKeys.quotes)
+        } else {
+            scheduleInvalidation([...txKeys.quotes, chain])
+        }
     })
 
     subscribe(events.txConfirmed, () => {
@@ -227,12 +257,23 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
 
     subscribe(events.staleChainsChanged, () => {
         scheduleInvalidation(chainQueries.stale().queryKey)
+        void client.refetchQueries(
+            {
+                queryKey: txKeys.quotes,
+                type: "active",
+                predicate: ({ state }) =>
+                    hasCode(state.error, "endpoints_down") || hasCode(state.error, "rpc"),
+            },
+            { cancelRefetch: false },
+        )
     })
 
     subscribe(events.startupChanged, recordStartupStatus)
 
     subscribe(events.pricesChanged, setPrices)
-    subscribe(events.priceHistoryChanged, setPriceHistory)
+    subscribe(events.priceHistoryChanged, () => {
+        void loadPriceHistory()
+    })
 
     subscribe(events.lockChanged, (state) => {
         applyLockState(client, router, state)
@@ -264,4 +305,5 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
     ])
     void loadStartupStatus(client)
     void resumeSession(client)
+    watchNetworkReturn(client)
 }

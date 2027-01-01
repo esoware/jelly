@@ -9,12 +9,11 @@ use jelly_net::{
     Standing,
 };
 use parking_lot::Mutex;
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use zeroize::Zeroizing;
 
 use crate::abi;
-use crate::address;
 use crate::broadcast::BroadcastReply;
 use crate::error::TronError;
 use crate::route::{MAX_RESPONSE_BYTES, Request, Route, Wanted};
@@ -80,23 +79,21 @@ pub struct Answered {
     endpoint: EndpointLabel,
     route: Route,
     body: String,
+    fault: Option<String>,
 }
 
 impl Answered {
-    pub const fn new(endpoint: EndpointLabel, route: Route, body: String) -> Self {
-        Self { endpoint, route, body }
+    pub fn new(endpoint: EndpointLabel, route: Route, body: String) -> Self {
+        let fault = serde_json::from_str::<Fault>(&body).ok().and_then(Fault::message);
+        Self { endpoint, route, body, fault }
     }
 
-    pub(crate) const fn endpoint(&self) -> &EndpointLabel {
-        &self.endpoint
-    }
-
-    fn fault(&self) -> Option<String> {
-        serde_json::from_str::<Fault>(&self.body).ok()?.message()
+    pub(crate) fn into_endpoint(self) -> EndpointLabel {
+        self.endpoint
     }
 
     fn is_busy(&self) -> bool {
-        self.fault().is_some_and(|detail| detail.contains(BUSY_FAULT))
+        self.fault.as_ref().is_some_and(|detail| detail.contains(BUSY_FAULT))
     }
 
     fn turned_away(&self) -> NetError {
@@ -105,8 +102,8 @@ impl Answered {
 
     /// After [`NetError::PassedOver`], this answer is still one to settle for.
     fn shortfall(&self, request: &Request) -> Option<NetError> {
-        let detail = match self.fault() {
-            Some(fault) if fault.contains(BUSY_FAULT) => return Some(self.turned_away()),
+        let detail = match self.fault {
+            Some(_) if self.is_busy() => return Some(self.turned_away()),
             Some(_) => "the request was refused",
             None if !self.is_readable(request) => {
                 return Some(NetError::protocol(&self.endpoint, "the answer lacks what it is for"));
@@ -129,33 +126,32 @@ impl Answered {
 
     /// An error in another shape must not pass for an account without coins.
     fn is_readable(&self, request: &Request) -> bool {
-        let read = |body: &str| serde_json::from_str::<Value>(body).unwrap_or_default();
-        let (answer, asked) = (read(&self.body), read(request.body().unwrap_or_default()));
-        let has = |member: &str| !answer[member].is_null();
-        let account = |value: &Value| address::Body::parse("account", value.as_str()?).ok();
+        let outline = || serde_json::from_str::<Outline>(&self.body).unwrap_or_default();
+        let subject = request.subject();
         match self.route {
-            Route::ChainParameters => !answer["chainParameter"][0].is_null(),
-            Route::Contract => has("origin_address") && self.decode::<SmartContract>().is_ok(),
+            Route::ChainParameters => outline().parameters.first().is_some_and(Option::is_some),
+            Route::Contract => {
+                self.decode::<SmartContract>().is_ok_and(|contract| contract.origin().is_some())
+            }
             _ if self.is_empty() => true,
-            Route::NowBlock => has("blockID"),
-            Route::Account => {
-                account(&answer["address"]) == account(&asked["address"])
-                    && self.decode::<Account>().is_ok()
+            Route::NowBlock => outline().block_id.is_some(),
+            Route::Account => self.decode::<Account>().is_ok_and(|account| account.is_at(subject)),
+            Route::AccountResource => {
+                self.decode::<Resources>().is_ok_and(|resources| resources.has_free_limit())
             }
-            Route::AccountResource => has("freeNetLimit") && self.decode::<Resources>().is_ok(),
-            Route::ConstantContract => {
-                let is_test_run = asked["function_selector"] == abi::TRANSFER_SIGNATURE;
-                has("result")
-                    && self.decode::<ConstantCall>().is_ok_and(|call| {
-                        let has_energy = call.energy_used() > 0 || !is_test_run;
-                        call.failure().is_some() || (call.first_word().is_some() && has_energy)
-                    })
-            }
-            Route::TransactionById => answer["txID"] == asked["value"],
+            Route::ConstantContract => self.decode::<ConstantCall>().is_ok_and(|call| {
+                let has_energy = call.energy_used() > 0 || subject != abi::TRANSFER_SIGNATURE;
+                let has_answer = call.first_word().is_some() && has_energy;
+                call.has_result() && (has_answer || call.failure().is_some())
+            }),
+            Route::TransactionById => outline().txid.as_deref() == Some(subject),
             Route::TransactionInfoById => {
-                answer["id"] == asked["value"] && answer["blockNumber"].is_u64()
+                let receipt = outline();
+                receipt.id.as_deref() == Some(subject) && receipt.block_number.is_some()
             }
-            Route::NativeHistory | Route::TokenHistory | Route::InternalHistory => has("data"),
+            Route::NativeHistory | Route::TokenHistory | Route::InternalHistory => {
+                outline().data.is_some()
+            }
             Route::BroadcastHex | Route::BroadcastTransaction => true,
         }
     }
@@ -175,12 +171,12 @@ impl Answered {
         self.body.trim() == "{}"
     }
 
-    pub(crate) fn decode<T: DeserializeOwned>(&self) -> Result<T, TronError> {
-        if let Some(detail) = self.fault() {
+    pub(crate) fn decode<'a, T: Deserialize<'a>>(&'a self) -> Result<T, TronError> {
+        if let Some(detail) = &self.fault {
             return Err(TronError::Fault {
                 endpoint: self.endpoint.clone(),
                 route: self.route,
-                detail,
+                detail: detail.clone(),
             });
         }
         serde_json::from_str(&self.body).map_err(|source| TronError::Answer {
@@ -208,6 +204,21 @@ impl Fault {
     fn message(self) -> Option<String> {
         self.upper.or(self.error).filter(|text| !text.trim().is_empty())
     }
+}
+
+/// The members that tell an answer from an error in another shape. The rest can be megabytes.
+#[derive(Debug, Default, Deserialize)]
+struct Outline {
+    #[serde(rename = "chainParameter", default)]
+    parameters: Vec<Option<IgnoredAny>>,
+    #[serde(rename = "blockID")]
+    block_id: Option<IgnoredAny>,
+    #[serde(rename = "txID")]
+    txid: Option<String>,
+    id: Option<String>,
+    #[serde(rename = "blockNumber")]
+    block_number: Option<u64>,
+    data: Option<IgnoredAny>,
 }
 
 #[derive(Debug)]
@@ -248,7 +259,6 @@ impl PooledNode {
             .filter(|_| is_trongrid(endpoint.label()))
             .map(|key| key.with_str(|text| Zeroizing::new(text.to_owned())));
         let key_header = key.as_deref().map(|key| (API_KEY_HEADER, key.as_str()));
-        let route = request.route();
         let http = match request.body() {
             Some(body) => HttpRequest::post_json(body),
             None => HttpRequest::get(),
@@ -262,7 +272,7 @@ impl PooledNode {
             )
             .await?
             .into_body()?;
-        Ok(Answered::new(endpoint.label().clone(), route, body))
+        Ok(Answered::new(endpoint.label().clone(), request.route(), body))
     }
 }
 
@@ -369,6 +379,7 @@ impl TronNode for PooledNode {
 mod tests {
     use jelly_core::{ChainId, TokenId, Transport, test_util::FakeClock};
     use jelly_net::test_util::{LoopbackHttp, ServedRequest, http_pool, http_pool_over};
+    use serde_json::Value;
 
     use super::*;
     use crate::client::TronClient;
@@ -433,7 +444,7 @@ mod tests {
             let (node, servers) = serving(&[RECEIPT; 2][..count], is_pinned).await;
             let request = Request::transaction_info_by_id("aa");
             let first = node.call(&request).await.unwrap();
-            node.call(&request.but(Some(first.endpoint()))).await.unwrap();
+            node.call(&request.but(Some(&first.endpoint))).await.unwrap();
             let requests: Vec<usize> =
                 servers.iter().map(|server| server.requests().len()).collect();
             assert_eq!(requests, asked, "{count} endpoints, pinned: {is_pinned}");
@@ -579,7 +590,7 @@ mod tests {
                 (r#"{"data":[7]}"#, true),
             ] {
                 let answer = answered(stream.route(), body);
-                let is_read = answer.is_readable(&request) && answer.decode::<Page>().is_ok();
+                let is_read = answer.is_readable(&request) && answer.decode::<Page<'_>>().is_ok();
                 assert_eq!(is_read, is_page, "{stream:?}: {body}");
             }
         }

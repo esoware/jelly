@@ -30,7 +30,7 @@ use crate::credentials::Credentials;
 use crate::dialer::{Dialer, Socket};
 use crate::endpoint::{Endpoint, UrlRejection};
 use crate::error::NetError;
-use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse, decode_result, envelope_result};
+use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse, envelope_result, json_rpc_decode_result};
 use crate::pool::{Outcome, Pool};
 use crate::retry_after::RetryAfter;
 
@@ -52,13 +52,13 @@ pub trait WsSockets: Send + Sync + fmt::Debug {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsSubscription {
-    method: String,
+    method: &'static str,
     params: serde_json::Value,
 }
 
 impl WsSubscription {
-    pub fn new(method: impl Into<String>, params: serde_json::Value) -> Self {
-        Self { method: method.into(), params }
+    pub const fn new(method: &'static str, params: serde_json::Value) -> Self {
+        Self { method, params }
     }
 }
 
@@ -120,7 +120,7 @@ impl WsClient {
     ) -> Result<T, NetError> {
         let connection = self.connection().await?;
         let raw = connection.call(method, params).await?;
-        decode_result(self.label(), &raw)
+        json_rpc_decode_result(self.label(), &raw)
     }
 
     pub async fn register(&self, subscriptions: &[WsSubscription]) -> Result<(), NetError> {
@@ -132,14 +132,14 @@ impl WsClient {
             _ => guard.insert(WatchState {
                 connection: Arc::clone(&connection),
                 registered: Vec::with_capacity(subscriptions.len()),
-                seen: *connection.notices().borrow(),
+                seen: *connection.inner.notices.borrow(),
                 last_wake_millis,
                 is_fresh: true,
             }),
         };
         for subscription in subscriptions {
             if !state.registered.contains(subscription) {
-                connection.call(&subscription.method, &subscription.params).await?;
+                connection.call(subscription.method, &subscription.params).await?;
                 state.registered.push(subscription.clone());
                 state.is_fresh = true;
             }
@@ -183,7 +183,7 @@ impl WsClient {
                 continue;
             }
             state.is_fresh = false;
-            state.seen = *connection.notices().borrow();
+            state.seen = *connection.inner.notices.borrow();
             state.last_wake_millis = self.clock.elapsed_millis();
             return if connection.is_live() { Ok(()) } else { Err(closed(self.label())) };
         }
@@ -221,12 +221,9 @@ impl Pool<WsClient> {
         loop {
             let current = subscriptions();
             let registered = self
-                .call(operation, rotate_on_any_failure, |client| {
-                    let current = current.clone();
-                    async move {
-                        client.register(&current).await?;
-                        Ok(client)
-                    }
+                .call(operation, rotate_on_any_failure, async |client: Arc<WsClient>| {
+                    client.register(&current).await?;
+                    Ok(client)
                 })
                 .await;
             if let Ok(client) = registered
@@ -335,7 +332,7 @@ impl WsConnection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = JsonRpcRequest::new(id, method, params)?;
         let wait = self.inner.register(id)?;
-        if self.outgoing.send(Message::text(request.as_str())).await.is_err() {
+        if self.outgoing.send(Message::text(request.into_string())).await.is_err() {
             self.inner.abandon(id);
             return Err(closed(&self.inner.label));
         }

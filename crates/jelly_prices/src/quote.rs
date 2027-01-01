@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use jelly_core::FiatCurrency;
 use serde::Deserialize;
@@ -21,18 +21,14 @@ impl QuoteRequest {
 
     /// Asks every rate, not just the shown currency's, so the request reveals nothing
     /// about the user.
-    pub(crate) fn for_tickers(tickers: &BTreeSet<Ticker>) -> Self {
+    pub(crate) fn for_tickers(tickers: Vec<Ticker>) -> Self {
         let coins = tickers.iter().map(|&ticker| Pair::asset(ticker).canonical);
         let rates = RatePair::all().map(|rate| rate.pair.canonical);
-        Self { pairs: coins.chain(rates).collect(), tickers: tickers.iter().copied().collect() }
+        Self { pairs: coins.chain(rates).collect(), tickers }
     }
 
     pub(crate) fn for_every_pair(&self) -> Self {
         Self { pairs: Vec::new(), tickers: self.tickers.clone() }
-    }
-
-    pub(crate) fn drop_pairs_missing_in(&mut self, body: &str) {
-        self.pairs.retain(|pair| body.contains(&format!("\"{pair}\"")));
     }
 
     #[cfg(test)]
@@ -46,21 +42,31 @@ impl QuoteRequest {
     }
 
     pub(crate) fn decode(&self, body: &str) -> Result<Quotes, PriceError> {
-        let result = kraken::result::<Entry>(body)?;
+        Ok(self.quotes_in(&kraken::result(body)?))
+    }
+
+    /// A pair missing from the answer for every pair is gone, so no later request names it.
+    pub(crate) fn decode_every_pair(&mut self, body: &str) -> Result<Quotes, PriceError> {
+        let result = kraken::result(body)?;
+        self.pairs.retain(|&pair| result.contains_key(pair));
+        Ok(self.quotes_in(&result))
+    }
+
+    fn quotes_in(&self, result: &BTreeMap<String, Entry>) -> Quotes {
         let mut quotes = Quotes::default();
         for &ticker in &self.tickers {
-            match last_trade(&result, Pair::asset(ticker)) {
+            match last_trade(result, Pair::asset(ticker)) {
                 Ok(usd) => quotes.accepted.push(Quote { ticker, usd }),
                 Err(reason) => quotes.rejected.push(RejectedQuote { ticker, reason }),
             }
         }
         for RatePair { currency, pair } in RatePair::all() {
-            match last_trade(&result, pair) {
+            match last_trade(result, pair) {
                 Ok(per_dollar) => quotes.rates.push(Rate { currency, per_dollar }),
                 Err(reason) => quotes.unrated.push(RejectedRate { currency, reason }),
             }
         }
-        Ok(quotes)
+        quotes
     }
 }
 
@@ -131,6 +137,8 @@ pub(crate) struct Quotes {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::fixtures::{kraken_key, kraken_rate_key, planned, rated_currencies};
 

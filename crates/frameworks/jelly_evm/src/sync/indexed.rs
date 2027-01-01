@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::mem::take;
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
@@ -104,10 +106,17 @@ pub(super) async fn indexed_history(
     // One node can answer with another chain's height, so no read counts past the lower of two.
     let indexed = tip.min(sheets.height).saturating_sub(inputs.params.indexer_lag_blocks());
     let overlap = inputs.params.rescan_overlap_blocks();
-    indexing_by_address.retain(|id, _| watched.iter().any(|entry| entry.address_id == *id));
+    indexing_by_address.retain(|id, _| cursors.contains_key(id));
     let mut entries: Vec<(&Watched, &Sheet)> = watched.iter().zip(&sheets.rows).collect();
-    entries.sort_by_key(|(entry, _)| {
-        indexing_by_address.get(&entry.address_id).and_then(|state| state.failed_millis)
+    // Each read takes seconds, and after a restart every address is due, so a payment shows up
+    // sooner if its address goes first.
+    entries.sort_by_cached_key(|(entry, sheet)| {
+        let last = indexing_by_address.get(&entry.address_id);
+        let has_changed = match last {
+            Some(last) => last.sheet != **sheet,
+            None => cursors[&entry.address_id].native_balance != sheet.native,
+        };
+        (last.and_then(|last| last.failed_millis), !has_changed)
     });
     // A read is three requests, and Ethereum and Avalanche share keyless Routescan's 10,000 a day.
     let addresses = u32::try_from(watched.len()).unwrap_or(u32::MAX);
@@ -116,7 +125,7 @@ pub(super) async fn indexed_history(
     let mut has_stopped = false;
     for (entry, sheet) in entries {
         let address_id = entry.address_id;
-        let mut cursor = cursors.get(&address_id).cloned().unwrap_or_default();
+        let cursor = cursors.entry(address_id).or_default();
         let has_coin_news = match indexing_by_address.get(&address_id) {
             Some(last) => (last.sheet.native, last.sheet.nonce) != (sheet.native, sheet.nonce),
             // Across a restart only the judged native balance is remembered.
@@ -226,26 +235,18 @@ pub(super) async fn indexed_history(
             || unpriced_from.is_some();
         if !is_truncated {
             let listed = positions_of(records.iter());
-            let removed =
-                drop_reorganized(inputs, &mut cursor, start..=u64::MAX, listed, tip).await;
-            state.emitted.retain(|record| {
-                !removed.iter().any(|txid| txid.to_string() == record.txid.value())
-            });
+            let dropped = drop_reorganized(inputs, cursor, start..=u64::MAX, listed, tip).await;
+            state.emitted.retain(|record| !dropped.contains(&record.txid));
         }
-        let native_rows = positions_of(
-            records.iter().filter(|record| matches!(record.asset, AssetId::Native(_))),
-        );
-        let mut read_records = HashSet::with_capacity(records.len());
-        for mut record in records {
-            let mut remembered = record.clone();
-            remembered.confirmations = 0;
-            if !state.emitted.contains(&remembered) {
-                state.token_news.explain(record.asset);
-                cursor.claim(entry.owner, &mut record);
-                inputs.events.emit(WalletEvent::TxDetected(record)).await;
-            }
-            read_records.insert(remembered);
-        }
+        let has_coin_change = cursor.native_balance.is_some()
+            && sheet.native.is_some()
+            && sheet.nonce.is_some()
+            && (cursor.native_balance, cursor.native_nonce) != (sheet.native, sheet.nonce);
+        let native_rows = if has_coin_change {
+            positions_of(records.iter().filter(|record| matches!(record.asset, AssetId::Native(_))))
+        } else {
+            Vec::new()
+        };
 
         let covered = covered_to(&native, start, indexed)
             .min(covered_to(&internal, start, indexed))
@@ -256,10 +257,22 @@ pub(super) async fn indexed_history(
         cursor.apply(Window { from: start, to: covered, frontier: Frontier::Forward });
         cursor.is_indexed = true;
         let next_start = cursor.history_from(overlap);
+        let mut read_records = HashSet::new();
+        for mut record in records {
+            let confirmations = take(&mut record.confirmations);
+            if record.height.is_none_or(|height| height >= next_start) {
+                read_records.insert(record.clone());
+            }
+            if !state.emitted.contains(&record) {
+                record.confirmations = confirmations;
+                state.token_news.explain(record.asset);
+                cursor.claim(entry.owner, &mut record);
+                inputs.events.emit(WalletEvent::TxDetected(record)).await;
+            }
+        }
         // Finding this `forward_to` stored later proves this pass's write only if this read
         // moved it there and the read remembered before left a different one.
         if cursor.forward_to != stored_to && cursor.forward_to != state.emitted_to {
-            read_records.retain(|record| record.height.is_none_or(|height| height >= next_start));
             state.emitted = read_records;
             state.emitted_to = cursor.forward_to;
         }
@@ -273,10 +286,6 @@ pub(super) async fn indexed_history(
             }
             state.reread.back_off(FIRST_REREAD, sweep, inputs.clock);
         }
-        let has_coin_change = cursor.native_balance.is_some()
-            && sheet.native.is_some()
-            && sheet.nonce.is_some()
-            && (cursor.native_balance, cursor.native_nonce) != (sheet.native, sheet.nonce);
         let is_judged = |row: &Newest| {
             cursor.judged_txids.contains(&row.txid)
                 || cursor.native_since.is_some_and(|since| row.height < since)
@@ -290,7 +299,6 @@ pub(super) async fn indexed_history(
         } else if is_truncated || state.is_deferring(inputs.clock) {
             outcome.explanations.insert(address_id, Explained::Deferred);
         }
-        cursors.insert(address_id, cursor);
     }
     outcome
 }
@@ -320,11 +328,13 @@ async fn records_of(
     let is_own_deposit = |row: &NativeRow| {
         inputs.params.has_l1_data_fee && row.gas_price == Some(0) && row.to == Some(row.from)
     };
-    let mut native = native.to_vec();
-    for row in native.iter_mut().filter(|row| is_own_deposit(row)) {
-        row.from = Address::ZERO;
+    let mut native = Cow::Borrowed(native);
+    if native.iter().any(is_own_deposit) {
+        for row in native.to_mut().iter_mut().filter(|row| is_own_deposit(row)) {
+            row.from = Address::ZERO;
+        }
     }
-    let native = native.as_slice();
+    let native = native.as_ref();
     let mut unpriced_from = None;
     if inputs.params.has_l1_data_fee {
         let sent: BTreeMap<B256, u64> = native
@@ -354,12 +364,11 @@ async fn records_of(
     }
     let coin = inputs.params.native();
     let mut records = record::of_native(coin, entry, native, internal, receipt_fee_wei, tip);
-    let mut transfers = record::weth9_rows(inputs.tokens, entry, native, internal);
-    transfers.extend_from_slice(tokens);
+    let wrapped = record::weth9_rows(inputs.tokens, entry, native, internal);
     records.extend(record::of_tokens(
         inputs.tokens,
         entry,
-        &transfers,
+        wrapped.iter().chain(tokens),
         native,
         receipt_fee_wei,
         tip,

@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use jelly_core::{AssetId, CustomToken, FiatCurrency, Token};
-use serde::Serialize;
+use jelly_core::{AssetId, Coin, CustomToken, FiatCurrency, Token};
+use serde::{Deserialize, Serialize};
 
 use crate::llama::TokenQuote;
 use crate::price::Price;
 use crate::quote::Quotes;
+use crate::saved::SavedPrices;
+use crate::ticker::Ticker;
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -24,8 +26,10 @@ pub struct PriceBook {
     rates: BTreeMap<FiatCurrency, Dated>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `prices.json` holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Dated {
+    #[serde(deserialize_with = "Price::from_saved")]
     value: Price,
     pub(crate) as_of_unix_secs: i64,
 }
@@ -33,6 +37,24 @@ pub(crate) struct Dated {
 impl PriceBook {
     pub(crate) const fn new(currency: FiatCurrency) -> Self {
         Self { currency, usd_prices: BTreeMap::new(), rates: BTreeMap::new() }
+    }
+
+    pub(crate) fn restored(currency: FiatCurrency, saved: &SavedPrices) -> Self {
+        let mut usd_prices = BTreeMap::new();
+        for (&coin, &usd) in &saved.quotes {
+            usd_prices.extend(Ticker::of(coin).assets().map(|asset| (asset, usd)));
+        }
+        Self { currency, usd_prices, rates: saved.rates.clone() }
+    }
+
+    /// Without the custom tokens, which would tell what the user holds.
+    pub(crate) fn listed_quotes(&self) -> BTreeMap<Coin, Dated> {
+        Ticker::all()
+            .filter_map(|ticker| {
+                let usd = ticker.assets().find_map(|asset| self.usd_prices.get(&asset))?;
+                Some((ticker.coin(), *usd))
+            })
+            .collect()
     }
 
     pub(crate) const fn currency(&self) -> FiatCurrency {
@@ -44,7 +66,6 @@ impl PriceBook {
         &self.usd_prices
     }
 
-    #[cfg(test)]
     pub(crate) const fn rates(&self) -> &BTreeMap<FiatCurrency, Dated> {
         &self.rates
     }

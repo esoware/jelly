@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, Deadline, ScriptKind,
-    TxDirection, TxId, TxOutcome, WalletEvent, WatchedAddress,
+    TxDirection, TxId, TxOutcome, TxRequest, WalletEvent, WatchedAddress,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
 };
 use jelly_keypair::Secp256k1Key;
@@ -52,6 +52,11 @@ impl ZcashNode for PacedNode {
 
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
         self.node.broadcast(raw_hex).await
+    }
+
+    /// As if another endpoint had the block.
+    fn expect_height(&self, height: u32) {
+        self.node.state.lock().height = height;
     }
 }
 
@@ -393,6 +398,56 @@ async fn bug_an_address_the_endpoints_refuse_hides_no_other() {
     assert_eq!(sink.records().len(), 1);
 }
 
+#[tokio::test]
+async fn one_check_of_the_tip_covers_every_address_read_before_it() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    adapter.set_watch_set(&crowd(&node, 20)).await.unwrap();
+    let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    assert!(progress.is_history_complete);
+    assert_eq!(node.state.lock().block_hash_reads, 1);
+    assert_eq!(node.cursors.advance_count(), 20);
+}
+
+/// Replaces the tip once a pass has found it, and answers for `RECIPIENT` only from then on.
+#[derive(Debug)]
+struct ReorgingNode {
+    node: Arc<Node>,
+}
+
+#[async_trait]
+impl ZcashNode for ReorgingNode {
+    async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
+        let answer = self.node.get(route).await;
+        if matches!(route, Route::BlockHash(_)) {
+            let mut state = self.node.state.lock();
+            state.hash = "cd".repeat(32);
+            state.refused_address = None;
+        }
+        answer
+    }
+
+    async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
+        self.node.broadcast(raw_hex).await
+    }
+}
+
+#[tokio::test]
+async fn an_address_read_after_the_tip_was_checked_has_it_checked_again() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.refused_address = Some(RECIPIENT.to_owned());
+        state.address_history.insert(RECIPIENT.to_owned(), Vec::new());
+    }
+    let adapter = adapter_through(&node, ReorgingNode { node: Arc::clone(&node) });
+    let late = WatchedAddressBuilder::new(2, CHAIN, RECIPIENT).build();
+    adapter.set_watch_set(&[watched(), late]).await.unwrap();
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.expect_err("the tip is gone");
+    assert_eq!(node.state.lock().block_hash_reads, 2);
+    assert_eq!(node.cursors.advance_count(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn bug_a_wallet_that_grew_by_sixty_addresses_still_reads_its_histories() {
     let node = Node::new();
@@ -424,6 +479,41 @@ async fn bug_a_quote_answers_while_a_pass_is_running() {
         _ = timed_pass(&node, &adapter, &sink) => panic!("the quote waits for the pass"),
         quote = adapter.quote_fee(&request) => quote.unwrap(),
     };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_turns_down_a_tip_without_waiting_for_the_coins_a_quote_reads() {
+    let node = Node::new();
+    let adapter = paced(&node);
+    let addresses = crowd(&node, 3);
+    for unused in &addresses[1..] {
+        node.state.lock().address_coins.insert(unused.address.value().to_owned(), json!([]));
+    }
+    adapter.set_watch_set(&addresses).await.unwrap();
+    let sink = FakeEventSink::new();
+    timed_pass(&node, &adapter, &sink).await.unwrap();
+
+    node.state.lock().height -= 1;
+    let request = TxRequest { from_address_ids: vec![1, 2, 3], ..request() };
+    // The quote reads coins for six seconds, and the pass has its tip after five.
+    let pass = async {
+        sleep(READ_PACE / 2).await;
+        timed_pass(&node, &adapter, &sink).await
+    };
+    let (quote, refused) =
+        tokio::join!(adapter.quote_fee(&request), timeout(Duration::from_millis(5_500), pass));
+    quote.unwrap();
+    refused.expect("a payment would have dropped the pass").expect_err("the endpoint is behind");
+
+    node.state.lock().reads.clear();
+    adapter.build_tx(&request).await.unwrap();
+    let coins = addresses.iter().map(|entry| Route::Unspent(entry.address.value()));
+    let reads: Vec<String> = [Route::Status, Route::Block(HEIGHT)]
+        .into_iter()
+        .chain(coins)
+        .map(|route| format!("{route:?}"))
+        .collect();
+    assert_eq!(node.state.lock().reads, reads, "nothing the endpoint said is used");
 }
 
 #[derive(Debug)]

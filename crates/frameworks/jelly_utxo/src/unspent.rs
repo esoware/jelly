@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use bitcoin::{OutPoint, Script, Transaction, TxIn, TxOut, Txid};
@@ -51,14 +51,14 @@ impl fmt::Display for RefusedUnspent {
 pub(crate) struct Funding<'a> {
     pub(crate) params: &'a UtxoParams,
     pub(crate) txs: &'a BTreeMap<Txid, Transaction>,
-    pub(crate) prevouts: &'a PrevoutMap,
-    pub(crate) own_scripts: Vec<&'a Script>,
+    pub(crate) prevouts: &'a PrevoutMap<'a>,
+    pub(crate) own_scripts: HashSet<&'a Script>,
 }
 
 impl Funding<'_> {
     fn owns(&self, txout: &TxOut) -> bool {
         let locking = self.params.locking(txout.script_pubkey.as_script());
-        self.own_scripts.contains(&locking.script)
+        self.own_scripts.contains(locking.script)
     }
 
     fn is_own(&self, tx: &Transaction) -> bool {
@@ -71,20 +71,25 @@ impl Funding<'_> {
     /// What `tx` provably spends, or `None` if the wallet never signed for one of its coins. A
     /// server can make up such a transaction, and that must not settle a payment of the wallet.
     pub(crate) fn spends(&self, tx: &Transaction) -> Option<Vec<OutPoint>> {
-        let spent = |txin: &TxIn| self.prevouts.get(txin.previous_output).cloned();
-        let prevouts: Option<Vec<TxOut>> = tx.input.iter().map(spent).collect();
-        let signed = prevouts.map_or_default(|prevouts| signatures(tx, &prevouts));
-        let mut spends = Vec::with_capacity(tx.input.len());
-        for (index, txin) in tx.input.iter().enumerate() {
-            let Some(txout) = self.prevouts.get(txin.previous_output) else { continue };
-            // Electron Cash signs with a Schnorr scheme that libsecp256k1 doesn't have.
-            let needs_signature = self.owns(txout) && !self.params.has_fork_id;
-            if needs_signature && signed.get(index).copied().flatten().is_none() {
+        let spent = |txin: &TxIn| {
+            let outpoint = txin.previous_output;
+            Some((outpoint, self.prevouts.get(outpoint)?))
+        };
+        let known: Vec<(OutPoint, &TxOut)> = tx.input.iter().filter_map(spent).collect();
+        // Electron Cash signs with a Schnorr scheme that libsecp256k1 doesn't have.
+        let needs_signature = |txout: &TxOut| !self.params.has_fork_id && self.owns(txout);
+        if known.iter().any(|(_, txout)| needs_signature(txout)) {
+            if known.len() < tx.input.len() {
                 return None;
             }
-            spends.push(txin.previous_output);
+            let prevouts: Vec<&TxOut> = known.iter().map(|&(_, txout)| txout).collect();
+            let signed = signatures(tx, &prevouts);
+            let mut inputs = signed.iter().zip(prevouts);
+            if inputs.any(|(signed, txout)| signed.is_none() && needs_signature(txout)) {
+                return None;
+            }
         }
-        Some(spends)
+        Some(known.into_iter().map(|(outpoint, _)| outpoint).collect())
     }
 }
 
@@ -180,14 +185,14 @@ mod tests {
 
     fn funding<'a>(
         txs: &'a BTreeMap<Txid, Transaction>,
-        prevouts: &'a PrevoutMap,
+        prevouts: &'a PrevoutMap<'a>,
         ours: &'a TestKey,
     ) -> Funding<'a> {
         Funding {
             params: &BITCOIN,
             txs,
             prevouts,
-            own_scripts: vec![ours.script().script_pubkey()],
+            own_scripts: HashSet::from([ours.script().script_pubkey()]),
         }
     }
 
@@ -204,7 +209,7 @@ mod tests {
             value: bitcoin::Amount::from_sat(RECEIVED_SAT),
             height: Some(MINED_AT),
         };
-        let prevouts = PrevoutMap::index(txs.values());
+        let prevouts = PrevoutMap::index(&txs);
         let funding = funding(&txs, &prevouts, &received.ours);
         let (kept, refused) =
             verified_unspents(from_ref(&honest), received.ours.script(), &[], &funding);
@@ -257,7 +262,7 @@ mod tests {
             params: &BITCOIN,
             txs: &txs,
             prevouts: &prevouts,
-            own_scripts: vec![ours.script_pubkey()],
+            own_scripts: HashSet::from([ours.script_pubkey()]),
         };
         let (kept, refused) = verified_unspents(from_ref(&listed), &ours, &[], &funding);
         assert!(kept.is_empty());
@@ -276,7 +281,7 @@ mod tests {
             value: bitcoin::Amount::from_sat(RECEIVED_SAT),
             height: Some(MINED_AT),
         };
-        let prevouts = PrevoutMap::index(txs.values());
+        let prevouts = PrevoutMap::index(&txs);
         let (kept, refused) = verified_unspents(
             &[entry, entry],
             received.ours.script(),
@@ -322,7 +327,7 @@ mod tests {
             listed(hogex.compute_txid(), 1),
             listed(payment, 0),
         ];
-        let prevouts = PrevoutMap::index(txs.values());
+        let prevouts = PrevoutMap::index(&txs);
         for (params, pegged_out) in [(&*LITECOIN, Origin::Pegout), (&*BITCOIN, Origin::Ordinary)] {
             let funding = Funding { params, ..funding(&txs, &prevouts, &received.ours) };
             let (kept, refused) =
@@ -363,7 +368,7 @@ mod tests {
         };
         let txs = BTreeMap::from([(txid, tx)]);
         let prevouts = PrevoutMap::default();
-        let own_scripts = vec![script.script_pubkey()];
+        let own_scripts = HashSet::from([script.script_pubkey()]);
 
         let on_bitcoin_cash = Funding {
             params: &BITCOIN_CASH,
@@ -438,7 +443,7 @@ mod tests {
             params: &BITCOIN_CASH,
             txs: &txs,
             prevouts: &prevouts,
-            own_scripts: vec![script.script_pubkey()],
+            own_scripts: HashSet::from([script.script_pubkey()]),
         };
 
         let (kept, refused) = verified_unspents(&listed, &script, &[], &on_bitcoin_cash);
@@ -477,7 +482,7 @@ mod tests {
             .into_iter()
             .map(|tx| (tx.compute_txid(), tx.clone()))
             .collect();
-        let prevouts = PrevoutMap::index(txs.values());
+        let prevouts = PrevoutMap::index(&txs);
         let listed = |txid, vout, value| Unspent {
             outpoint: OutPoint { txid, vout },
             value: bitcoin::Amount::from_sat(value),
@@ -499,7 +504,8 @@ mod tests {
         assert_eq!(origin_of(change.compute_txid()), Some(Origin::Own));
         assert_eq!(kept.iter().filter(|coin| coin.is_trusted()).count(), 1);
 
-        let unread = PrevoutMap::index([&change]);
+        let own = change.clone();
+        let unread = PrevoutMap::index([(&own.compute_txid(), &own)]);
         let from_nothing = Transaction { input: Vec::new(), ..made_up.clone() };
         for (tx, prevouts) in [(change, &unread), (made_up, &prevouts), (from_nothing, &prevouts)] {
             let txid = tx.compute_txid();

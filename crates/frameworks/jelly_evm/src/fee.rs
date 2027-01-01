@@ -146,7 +146,7 @@ impl FeeMarket {
         let mut levels = [FeePair::ZERO; 3];
         for (column, (slot, tuning)) in levels.iter_mut().zip(LEVELS).enumerate() {
             let sampled =
-                units::scale_pct("priority fee", median(&history.column(column)?), tuning.tip_pct)?
+                units::scale_pct("priority fee", median(history.column(column)?), tuning.tip_pct)?
                     .max(params.min_priority_fee_wei);
             let tip = params.max_priority_fee_wei.map_or(sampled, |ceiling| sampled.min(ceiling));
             // Full blocks double the base fee in 72 seconds on Ethereum and in 35 on Base.
@@ -172,17 +172,16 @@ impl FeeMarket {
 }
 
 /// Adds half the gap instead of halving the sum, which could overflow.
-fn median(values: &[u128]) -> u128 {
+fn median(mut values: Vec<u128>) -> u128 {
     if values.is_empty() {
         return 0;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    let middle = sorted.len() / 2;
-    if sorted.len() % 2 == 1 {
-        return sorted[middle];
+    values.sort_unstable();
+    let middle = values.len() / 2;
+    if values.len() % 2 == 1 {
+        return values[middle];
     }
-    let (lower, upper) = (sorted[middle - 1], sorted[middle]);
+    let (lower, upper) = (values[middle - 1], values[middle]);
     lower + (upper - lower) / 2
 }
 
@@ -551,11 +550,11 @@ mod tests {
 
     #[test]
     fn a_median_ignores_arrival_order_and_averages_the_even_case_without_overflow() {
-        assert_eq!(median(&[]), 0);
-        assert_eq!(median(&[7]), 7);
-        assert_eq!(median(&[10, 20, 30, 40]), 25);
-        assert_eq!(median(&[40, 10, 30, 20]), 25, "the order it arrives in does not matter");
-        assert_eq!(median(&[u128::MAX, u128::MAX]), u128::MAX, "two maxima do not overflow");
+        assert_eq!(median(Vec::new()), 0);
+        assert_eq!(median(vec![7]), 7);
+        assert_eq!(median(vec![10, 20, 30, 40]), 25);
+        assert_eq!(median(vec![40, 10, 30, 20]), 25, "the order it arrives in does not matter");
+        assert_eq!(median(vec![u128::MAX, u128::MAX]), u128::MAX, "two maxima do not overflow");
     }
 
     #[test]

@@ -28,14 +28,11 @@ impl TonDestination {
                 TonAddress::from_base64_url_flags(target)
                     .or_else(|_| TonAddress::from_base64_std_flags(target))
                     .map_err(|_| invalid)?;
-            if is_testnet {
+            if is_testnet || !matches!(address.workchain, 0 | -1) {
                 return Err(AddressError::WrongNetwork { chain: CHAIN });
             }
             (address, Some(!is_non_bounceable))
         };
-        if !matches!(address.workchain, 0 | -1) {
-            return Err(AddressError::WrongNetwork { chain: CHAIN });
-        }
         Ok(Self { address, is_bounceable })
     }
 

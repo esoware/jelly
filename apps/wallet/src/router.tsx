@@ -22,9 +22,10 @@ import { ChainView } from "@/features/wallet/chain.tsx"
 import { ContactsView } from "@/features/wallet/contacts.tsx"
 import { WalletLayout, WalletLayoutFallback } from "@/features/wallet/layout.tsx"
 import { PortfolioView } from "@/features/wallet/portfolio.tsx"
-import { isChainId } from "@/lib/chain.ts"
+import { allChains, isChainId } from "@/lib/chain.ts"
 import { appQueries } from "@/query/app.ts"
 import { chainQueries } from "@/query/chain.ts"
+import { endpointQueries } from "@/query/endpoint.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { tokenQueries } from "@/query/token.ts"
@@ -180,7 +181,12 @@ const currencyRoute = createRoute({
 const networkRoute = createRoute({
     getParentRoute: () => settingsRoute,
     path: "network",
-    loader: ({ context: { queryClient } }) => queryClient.query(settingQueries.all()),
+    loader: async ({ context: { queryClient } }) => {
+        void Promise.allSettled(
+            allChains().map((chain) => queryClient.query(endpointQueries.list(chain))),
+        )
+        await queryClient.query(settingQueries.all())
+    },
     component: NetworkView,
 })
 

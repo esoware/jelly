@@ -6,7 +6,7 @@ use zcash_primitives::transaction::coinbase::is_coinbase;
 use zcash_protocol::value::{BalanceError, Zatoshis};
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
-use crate::address::{address_of, is_pay_to_pubkey, script};
+use crate::address::{address_of, listed_address, script};
 use crate::client::TxInfo;
 use crate::config::CHAIN;
 use crate::entry::SPEC;
@@ -119,11 +119,7 @@ pub(crate) fn summarize(
     own: &BTreeSet<String>,
     previous_outputs: &BTreeMap<OutPoint, TxOut<Zatoshis>>,
 ) -> Result<Record, ZcashError> {
-    let owner_of = |output: &TxOut<Zatoshis>| {
-        own.iter().map(String::as_str).find(|candidate| {
-            output.script_pubkey() == &script(candidate) || is_pay_to_pubkey(output, candidate)
-        })
-    };
+    let owner_of = |output: &TxOut<Zatoshis>| own.get(&listed_address(output)?).map(String::as_str);
     let bundle = info.tx.transparent_bundle().ok_or(ZcashError::Protocol)?;
     let mut ours_in_zat = 0;
     let mut ours_out_zat = 0;
@@ -146,7 +142,7 @@ pub(crate) fn summarize(
                 is_spender = true;
                 ours_in_zat = add(ours_in_zat, value_zat)?;
             } else if sender.is_none() {
-                sender = address_of(&output.script_pubkey().0.0);
+                sender = address_of(&output.script_pubkey().0);
             }
             match owner {
                 Some(owner) => {
@@ -168,12 +164,11 @@ pub(crate) fn summarize(
             is_receiver = true;
             ours_out_zat = add(ours_out_zat, value_zat)?;
         } else {
-            let named = address_of(&output.script_pubkey().0.0);
             if recipient.is_none() {
-                recipient.clone_from(&named);
+                recipient = address_of(&output.script_pubkey().0);
             }
             if stranger.is_none() && owner.is_none() {
-                stranger = named;
+                stranger = address_of(&output.script_pubkey().0);
             }
         }
     }

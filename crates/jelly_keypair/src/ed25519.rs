@@ -35,7 +35,7 @@ impl Ed25519Key {
     }
 
     pub fn key_material(&self) -> KeyMaterial {
-        KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(self.seed.to_vec()))
+        ed25519_seed_material(&self.seed)
     }
 
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
@@ -66,6 +66,10 @@ impl fmt::Debug for Ed25519Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Ed25519Key({}, <redacted>)", hex::encode(self.public))
     }
+}
+
+pub(crate) fn ed25519_seed_material(seed: &[u8; 32]) -> KeyMaterial {
+    KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(seed.to_vec()))
 }
 
 #[cfg(test)]

@@ -147,21 +147,20 @@ fn find(body: &[u8], wanted: [u8; 4]) -> Option<&[u8]> {
 }
 
 fn file(chunks: &[([u8; 4], &[u8])]) -> Vec<u8> {
-    let mut body = b"WEBP".to_vec();
+    let mut file = b"RIFF\0\0\0\0WEBP".to_vec();
     for &(name, data) in chunks {
-        push_chunk(&mut body, name, data);
+        file.extend(name);
+        file.extend(size_field(data.len()));
+        file.extend(data);
+        if !data.len().is_multiple_of(2) {
+            file.push(0);
+        }
     }
-    let mut file = Vec::with_capacity(body.len() + 8);
-    push_chunk(&mut file, *b"RIFF", &body);
+    let size = size_field(file.len() - 8);
+    file[4..8].copy_from_slice(&size);
     file
 }
 
-fn push_chunk(bytes: &mut Vec<u8>, name: [u8; 4], data: &[u8]) {
-    let size = u32::try_from(data.len()).expect("a logo is a few megabytes at most");
-    bytes.extend(name);
-    bytes.extend(size.to_le_bytes());
-    bytes.extend(data);
-    if !data.len().is_multiple_of(2) {
-        bytes.push(0);
-    }
+fn size_field(bytes: usize) -> [u8; 4] {
+    u32::try_from(bytes).expect("a logo is a few megabytes at most").to_le_bytes()
 }

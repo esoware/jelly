@@ -38,8 +38,8 @@ pub enum MoneroError {
     Blob { what: &'static str },
     #[error("monero wallet state is too large to persist: {what}")]
     TooLargeToPersist { what: &'static str },
-    #[error("the block scan did not finish")]
-    ScanTask,
+    #[error("{what} did not finish")]
+    Task { what: &'static str },
     #[error("monero block {height} a node served does not scan")]
     UnscannableBlock { height: u64 },
     #[error("two monero nodes follow different chains")]
@@ -107,9 +107,6 @@ pub enum MoneroError {
     Build(#[source] SendError),
     #[error("the transaction could not be signed")]
     Sign(#[source] SendError),
-
-    #[error("internal: {context}")]
-    Internal { context: &'static str },
 }
 
 impl MoneroError {
@@ -128,7 +125,7 @@ impl MoneroError {
             | Self::Cursor(_)
             | Self::Blob { .. }
             | Self::TooLargeToPersist { .. }
-            | Self::ScanTask
+            | Self::Task { .. }
             | Self::UnscannableBlock { .. }
             | Self::ChainSplit
             | Self::ForeignChain { .. }
@@ -156,8 +153,7 @@ impl MoneroError {
             | Self::WrongKeyLength { .. }
             | Self::KeyNotOwner
             | Self::Build(_)
-            | Self::Sign(_)
-            | Self::Internal { .. } => None,
+            | Self::Sign(_) => None,
         }
     }
 
@@ -172,7 +168,7 @@ impl MoneroError {
             | Self::Cursor(_)
             | Self::Blob { .. }
             | Self::TooLargeToPersist { .. }
-            | Self::ScanTask
+            | Self::Task { .. }
             | Self::UnscannableBlock { .. }
             | Self::ChainSplit
             | Self::ForeignChain { .. }
@@ -199,8 +195,7 @@ impl MoneroError {
             | Self::WrongKeyLength { .. }
             | Self::KeyNotOwner
             | Self::Build(_)
-            | Self::Sign(_)
-            | Self::Internal { .. } => false,
+            | Self::Sign(_) => false,
         }
     }
 
@@ -246,9 +241,7 @@ impl From<MoneroError> for ChainError {
             too_large @ MoneroError::TooLargeToPersist { .. } => {
                 Self::internal("monero wallet state", too_large)
             }
-            MoneroError::ScanTask => {
-                Self::internal_without_source("the monero block scan did not finish")
-            }
+            task @ MoneroError::Task { .. } => Self::internal("a monero task", task),
 
             error @ (MoneroError::Answer { .. }
             | MoneroError::FeeCeiling { .. }
@@ -285,7 +278,6 @@ impl From<MoneroError> for ChainError {
             | MoneroError::Sign(_)) => Self::signing(error),
 
             MoneroError::Entropy { source } => Self::internal("system entropy", source),
-            MoneroError::Internal { context } => Self::internal_without_source(context),
         }
     }
 }

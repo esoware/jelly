@@ -6,7 +6,6 @@ use jelly_core::KeyError;
 use sha2::Sha512;
 use zeroize::Zeroizing;
 
-use crate::ed25519::Ed25519Key;
 use crate::path::Bip32Path;
 
 const ED25519_CURVE: &[u8] = b"ed25519 seed";
@@ -63,10 +62,6 @@ impl Slip10Node {
     pub(crate) fn with_key_bytes<R>(&self, read: impl FnOnce(&[u8; 32]) -> R) -> R {
         read(&self.key)
     }
-
-    pub(crate) fn to_ed25519_key(&self) -> Ed25519Key {
-        Ed25519Key::from_seed_bytes(&self.key)
-    }
 }
 
 impl fmt::Debug for Slip10Node {
@@ -80,6 +75,7 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
+    use crate::ed25519::Ed25519Key;
     use crate::fixtures::path;
 
     /// Verbatim from slip-0010.md.
@@ -126,9 +122,10 @@ mod tests {
                     "chain code at {}",
                     step.path
                 );
+                let public = node.with_key_bytes(Ed25519Key::from_seed_bytes).public_bytes();
                 // SLIP-10 prefixes an ed25519 public key with 0x00.
                 assert_eq!(
-                    format!("00{}", hex::encode(node.to_ed25519_key().public_bytes())),
+                    format!("00{}", hex::encode(public)),
                     step.public,
                     "public key at {}",
                     step.path

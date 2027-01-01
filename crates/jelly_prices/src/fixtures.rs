@@ -11,12 +11,12 @@ use crate::quote::QuoteRequest;
 use crate::ticker::Ticker;
 
 pub(crate) fn planned(tickers: &[Ticker]) -> QuoteRequest {
-    QuoteRequest::for_tickers(&tickers.iter().copied().collect())
+    QuoteRequest::for_tickers(tickers.to_vec())
 }
 
 pub(crate) fn rate_limited(wait: Duration) -> PriceError {
     let retry_after = Some(RetryAfter::After(wait));
-    NetError::RateLimited { endpoint: endpoint(), retry_after }.into()
+    NetError::RateLimited { endpoint: endpoint(), retry_after, message: None }.into()
 }
 
 pub(crate) async fn settle() {

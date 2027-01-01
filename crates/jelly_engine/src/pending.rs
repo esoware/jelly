@@ -2,12 +2,11 @@ use std::ptr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use jelly_core::{ChainAdapter, ChainId, PendingTxId, TxPreview, TxWarning, UnsignedTx};
+use jelly_core::{ChainAdapter, ChainId, Moment, PendingTxId, TxPreview, TxWarning, UnsignedTx};
 use jelly_store::AddressRow;
 use serde::Serialize;
 
 use crate::contact::KnownParty;
-use crate::session::Moment;
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -24,7 +23,7 @@ pub struct PreparedTx {
 /// `unsigned` stays exactly as the adapter built it, because a signer may rebuild the
 /// preview from the payload and refuse one that differs. The engine's own warnings join
 /// only the preview the user sees.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct PendingTx {
     pub(crate) id: PendingTxId,
     /// In the preview's source order.

@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
@@ -6,6 +8,7 @@ use jelly_core::{
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
+use tokio::time::timeout;
 
 use crate::common::{self, PASSWORD, harness, harness_with, record, secret};
 
@@ -33,9 +36,9 @@ async fn balance_updates_coalesce_to_the_latest_in_the_window() {
     }
     sink.emit(WalletEvent::TxDetected(record(added.id, "coalescing-marker"))).await;
 
-    assert!(matches!(events.recv().await.unwrap(), WalletEvent::TxDetected(_)));
+    assert!(matches!(*events.recv().await.unwrap(), WalletEvent::TxDetected(_)));
     let received = events.recv().await.unwrap();
-    let WalletEvent::BalanceChanged(update) = received else {
+    let WalletEvent::BalanceChanged(update) = &*received else {
         panic!("expected the coalesced balance, got {received:?}");
     };
     assert_eq!(update.balance, Amount::from_base_units(3));
@@ -55,7 +58,7 @@ async fn every_detected_transaction_survives_its_window() {
     }
     let mut seen = Vec::new();
     while seen.len() < 5 {
-        if let WalletEvent::TxDetected(record) = events.recv().await.unwrap() {
+        if let WalletEvent::TxDetected(record) = &*events.recv().await.unwrap() {
             seen.push(record.txid.value().to_owned());
         }
     }
@@ -65,13 +68,32 @@ async fn every_detected_transaction_survives_its_window() {
     assert_eq!(page.rows.len(), 5);
 }
 
+#[tokio::test]
+async fn a_full_window_is_written_at_once() {
+    let config = EngineConfig {
+        event_capacity: NonZeroUsize::new(2).unwrap(),
+        event_flush: Duration::from_secs(3600),
+        ..test_util::config()
+    };
+    let harness = harness_with(config).await;
+    harness.seed_wallet("full").await;
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let mut events = harness.engine.subscribe();
+    let sink = test_util::event_sink(&harness.engine);
+    for txid in ["first", "second"] {
+        sink.emit(WalletEvent::TxDetected(record(added.id, txid))).await;
+    }
+    let sightings = timeout(Duration::from_secs(10), next_sightings(&mut events, 2)).await;
+    assert_eq!(sightings.expect("nothing more fits into the window").len(), 2);
+}
+
 async fn next_sightings(
-    events: &mut broadcast::Receiver<WalletEvent>,
+    events: &mut broadcast::Receiver<Arc<WalletEvent>>,
     count: usize,
 ) -> Vec<(&'static str, String)> {
     let mut sightings = Vec::new();
     while sightings.len() < count {
-        match events.recv().await.expect("an event") {
+        match &*events.recv().await.expect("an event") {
             WalletEvent::TxDetected(record) => {
                 sightings.push(("detected", record.txid.value().to_owned()));
             }
@@ -129,7 +151,7 @@ async fn a_confirmation_is_forwarded_without_a_row() {
 
     sink.emit(WalletEvent::TxConfirmed(TxId::new(CHAIN, "somewhere"))).await;
     let received = events.recv().await.unwrap();
-    assert_eq!(received, WalletEvent::TxConfirmed(TxId::new(CHAIN, "somewhere")));
+    assert_eq!(*received, WalletEvent::TxConfirmed(TxId::new(CHAIN, "somewhere")));
     assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
 }
 
@@ -166,8 +188,8 @@ async fn an_evm_reorg_clears_the_mined_position_from_history() {
         harness.clock.advance(Duration::from_secs(60));
         sink.emit(WalletEvent::TxDropped(TxId::new(chain, &txid))).await;
         loop {
-            if let WalletEvent::TxDropped(dropped) = events.recv().await.unwrap() {
-                assert_eq!(dropped, TxId::new(chain, &txid));
+            if let WalletEvent::TxDropped(dropped) = &*events.recv().await.unwrap() {
+                assert_eq!(*dropped, TxId::new(chain, &txid));
                 break;
             }
         }

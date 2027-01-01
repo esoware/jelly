@@ -32,9 +32,9 @@ impl VaultPassword {
     pub(crate) fn forms(&self) -> Vec<Self> {
         let typed = self.0.expose_secret();
         let mut forms = vec![self.composed()];
-        for form in [typed, collect_secret(typed.nfd()).as_str()].map(SecretString::from) {
-            if forms.iter().all(|known| known.0.expose_secret() != form.expose_secret()) {
-                forms.push(Self(form));
+        for form in [typed, collect_secret(typed.nfd()).as_str()] {
+            if forms.iter().all(|known| known.0.expose_secret() != form) {
+                forms.push(Self(SecretString::from(form)));
             }
         }
         forms

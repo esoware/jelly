@@ -257,6 +257,7 @@ pub(crate) struct FakeNode {
     /// What the node behind [`OTHER_ENDPOINT`] has instead.
     other_blocks: Mutex<Option<Chain>>,
     is_distrusted: AtomicBool,
+    is_cooling_down: AtomicBool,
     outputs_through: Mutex<Box<dyn Fn(u64) -> u64 + Send + Sync>>,
     real_outputs: Mutex<HashMap<u64, [Point; 2]>>,
     published: Mutex<Vec<Vec<u8>>>,
@@ -280,10 +281,12 @@ pub(crate) struct FakeNode {
     distribution_calls: AtomicUsize,
     block_endpoints: Mutex<Vec<String>>,
     blocks_served: AtomicUsize,
+    max_blocks_at_once: AtomicUsize,
     before_blocks: Mutex<Option<BlocksHook>>,
     should_time_out: Mutex<Option<BlocksPredicate>>,
     before_broadcast: Mutex<Option<BroadcastHook>>,
     before_fees: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    before_distribution: Mutex<Option<DistributionHook>>,
 }
 
 type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -291,6 +294,8 @@ type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
 type BlocksHook = Box<dyn Fn(&RangeInclusive<u64>) -> Pause + Send + Sync>;
 
 type BlocksPredicate = Box<dyn Fn(&RangeInclusive<u64>) -> bool + Send + Sync>;
+
+type DistributionHook = Box<dyn Fn() -> Pause + Send + Sync>;
 
 type BroadcastHook = Box<dyn Fn(Option<&str>) -> Pause + Send + Sync>;
 
@@ -314,6 +319,7 @@ impl FakeNode {
             blocks: Mutex::new(BTreeMap::new()),
             other_blocks: Mutex::new(None),
             is_distrusted: AtomicBool::new(false),
+            is_cooling_down: AtomicBool::new(false),
             outputs_through: Mutex::new(Box::new(outputs_through)),
             real_outputs: Mutex::new(HashMap::new()),
             published: Mutex::new(Vec::new()),
@@ -334,10 +340,12 @@ impl FakeNode {
             distribution_calls: AtomicUsize::new(0),
             block_endpoints: Mutex::new(Vec::new()),
             blocks_served: AtomicUsize::new(0),
+            max_blocks_at_once: AtomicUsize::new(usize::MAX),
             before_blocks: Mutex::new(None),
             should_time_out: Mutex::new(None),
             before_broadcast: Mutex::new(None),
             before_fees: Mutex::new(None),
+            before_distribution: Mutex::new(None),
         }
     }
 
@@ -355,6 +363,10 @@ impl FakeNode {
         *self.should_time_out.lock() = Some(Box::new(should_time_out));
     }
 
+    pub(crate) fn stop_after_blocks(&self, count: usize) {
+        self.max_blocks_at_once.store(count, Ordering::SeqCst);
+    }
+
     pub(crate) fn hook_broadcasts(
         &self,
         hook: impl Fn(Option<&str>) -> Pause + Send + Sync + 'static,
@@ -364,6 +376,10 @@ impl FakeNode {
 
     pub(crate) fn hook_fees(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.before_fees.lock() = Some(Box::new(hook));
+    }
+
+    pub(crate) fn hook_distributions(&self, hook: impl Fn() -> Pause + Send + Sync + 'static) {
+        *self.before_distribution.lock() = Some(Box::new(hook));
     }
 
     pub(crate) fn serve(&self, blocks: Vec<ScannableBlock>) {
@@ -464,8 +480,18 @@ impl FakeNode {
         self.missing_members.lock().insert(position);
     }
 
+    /// Serves a commitment of order four there.
+    pub(crate) fn twist_member(&self, position: u64) {
+        let twisted = CompressedPoint::from([0; 32]).decompress().expect("a curve point");
+        self.real_outputs.lock().insert(position, [unowned_point(0xa1, position), twisted]);
+    }
+
     pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64 + Send + Sync + 'static) {
         *self.outputs_through.lock() = Box::new(outputs_through);
+    }
+
+    pub(crate) fn cool_ring_node_down(&self) {
+        self.is_cooling_down.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn time_out_rings_until_distribution(&self, count: usize) {
@@ -536,6 +562,7 @@ impl MoneroNode for FakeNode {
         if self.should_time_out.lock().as_ref().is_some_and(|should| should(&range)) {
             return Err(timed_out());
         }
+        let range = range.take(self.max_blocks_at_once.load(Ordering::SeqCst));
         let blocks: Vec<ScannableBlock> = self.read_chain(endpoint, |chain| {
             range.filter_map(|height| chain.get(&height).cloned()).collect()
         });
@@ -558,6 +585,10 @@ impl MoneroNode for FakeNode {
         self.is_distrusted.store(endpoint == ENDPOINT, Ordering::SeqCst);
     }
 
+    fn is_cooling_down(&self, endpoint: &str) -> bool {
+        endpoint == ENDPOINT && self.is_cooling_down.load(Ordering::SeqCst)
+    }
+
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
         self.fee_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(hook) = self.before_fees.lock().as_ref() {
@@ -568,6 +599,10 @@ impl MoneroNode for FakeNode {
 
     async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
         self.distribution_calls.fetch_add(1, Ordering::SeqCst);
+        let before = self.before_distribution.lock().as_ref().map(|hook| hook());
+        if let Some(before) = before {
+            before.await;
+        }
         let cumulative = (0..=height).map(&*self.outputs_through.lock()).collect();
         Ok(Distribution::new(cumulative, height, ENDPOINT))
     }
@@ -784,6 +819,16 @@ pub(crate) async fn reopen(
     restore_height: u64,
     config: MoneroConfig,
 ) -> MoneroAdapter {
+    reopen_generated(harness, account, restore_height, None, config).await
+}
+
+pub(crate) async fn reopen_generated(
+    harness: &Harness,
+    account: MoneroAccount,
+    restore_height: u64,
+    generated_at_unix_secs: Option<i64>,
+    config: MoneroConfig,
+) -> MoneroAdapter {
     let adapter = MoneroAdapter::new(
         Arc::<FakeNode>::clone(&harness.node),
         account.clone(),
@@ -791,6 +836,7 @@ pub(crate) async fn reopen(
         Arc::<MemoryCursorStore>::clone(&harness.cursors),
         Arc::<FakeClock>::clone(&harness.clock),
         restore_height,
+        generated_at_unix_secs,
     )
     .await
     .expect("the adapter builds");
@@ -825,7 +871,7 @@ pub(crate) async fn fixture_adapter(
     let recorded = recorded();
     let account = account(&recorded);
     let height = recorded_height(&recorded);
-    let adapter = MoneroAdapter::new(node, account.clone(), config, cursors, clock, height)
+    let adapter = MoneroAdapter::new(node, account.clone(), config, cursors, clock, height, None)
         .await
         .expect("the adapter builds");
     adapter

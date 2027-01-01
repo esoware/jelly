@@ -7,6 +7,7 @@ use jelly_core::{
 use crate::cursor::CursorPending;
 use crate::error::UtxoError;
 use crate::original::Original;
+use crate::utxo::{sum, value_of};
 
 /// A payment of the wallet, by its own copy of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,8 +38,8 @@ impl SentTx {
         }
     }
 
-    pub(crate) fn original(&self) -> Result<Original, UtxoError> {
-        Original::over(self.tx.clone(), self.prevouts.clone())
+    pub(crate) fn original(self) -> Result<Original, UtxoError> {
+        Original::over(self.tx, self.prevouts)
     }
 
     /// The direction has to match what a pass records for the same send.
@@ -46,11 +47,12 @@ impl SentTx {
         let is_transfer = self.prevouts.first().is_some_and(|spent| {
             self.tx.output.iter().all(|txout| txout.script_pubkey == spent.script_pubkey)
         });
+        let spent = sum(self.prevouts.iter().map(value_of));
         CursorPending {
             txid: self.txid(),
             direction: if is_transfer { TxDirection::SelfTransfer } else { TxDirection::Outgoing },
             spends: self.spends(),
-            fee: self.original().ok().map(|original| original.fee()),
+            fee: spent.checked_sub(sum(self.tx.output.iter().map(value_of))),
             height: None,
             unlisted_since: None,
         }
@@ -60,11 +62,10 @@ impl SentTx {
 impl BookedPayment for SentTx {
     const SLOT: ReservationSlot = ReservationSlot::UtxoSends;
 
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let stored = sent.iter().flat_map(|(payment, _)| {
-            let Self { chain, tx, prevouts } = payment.clone();
-            let stored: Stored = (chain.as_str().to_owned(), tx, prevouts);
-            serialize(&stored)
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let stored = sent.iter().flat_map(|&(payment, _)| {
+            let Self { chain, tx, prevouts } = payment;
+            serialize(&(chain.as_str().to_owned(), tx, prevouts))
         });
         CursorBytes::new(stored.collect())
     }
@@ -77,7 +78,8 @@ impl BookedPayment for SentTx {
             payload = &payload[read..];
             let chain = ChainId::parse(&chain).ok_or("its chain is unknown")?;
             let payment = Self { chain, tx, prevouts };
-            sent.push((payment.clone(), payment.signed()));
+            let signed = payment.signed();
+            sent.push((payment, signed));
         }
         Ok(sent)
     }
@@ -100,7 +102,8 @@ mod tests {
             (payment.clone(), payment.signed())
         };
         let both = [sent(0x52), sent(0x51)];
-        let stored = SentTx::encode(&both).with_bytes(<[u8]>::to_vec);
+        let borrowed = both.each_ref().map(|(payment, signed)| (payment, signed));
+        let stored = SentTx::encode(&borrowed).with_bytes(<[u8]>::to_vec);
         assert_eq!(SentTx::decode(7, &stored).unwrap(), both);
         SentTx::decode(7, &stored[..stored.len() - 1]).unwrap_err();
 

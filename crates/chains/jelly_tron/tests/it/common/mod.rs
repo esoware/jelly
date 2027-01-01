@@ -239,12 +239,11 @@ impl FakeNode {
     }
 
     pub(crate) fn count(&self, route: Route) -> usize {
-        self.calls().iter().filter(|call| call.route == route).count()
+        self.state.lock().calls.iter().filter(|call| call.route == route).count()
     }
 
     pub(crate) fn last_body(&self, route: Route) -> Option<String> {
-        let call = self.calls().into_iter().rfind(|call| call.route == route)?;
-        call.body
+        self.state.lock().calls.iter().rfind(|call| call.route == route)?.body.clone()
     }
 
     pub(crate) fn forget_calls(&self) {

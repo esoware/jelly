@@ -1,9 +1,12 @@
+use std::mem::take;
+
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TxDetail, TxPayload,
-    TxRequest, TxWarning, TxWarningKind, UnsignedTx, test_util::assert_refused,
+    Amount, ChainAdapter as _, ChainError, Clock as _, Deadline, FeeLevel, FeeSelection,
+    SendAmount, TxDetail, TxPayload, TxRequest, TxWarning, TxWarningKind, UnsignedTx,
+    test_util::{FakeEventSink, assert_refused},
 };
 use jelly_keypair::Secp256k1Key;
-use jelly_zcash::{ENTRY, ZcashAdapter};
+use jelly_zcash::{ENTRY, Route, ZcashAdapter};
 use serde_json::{Value, json};
 use zcash_primitives::transaction::{Transaction, TxVersion};
 use zcash_protocol::{TxId, consensus::BranchId};
@@ -156,6 +159,7 @@ async fn fee_scales_with_inputs_and_never_uses_coinbase_outputs() {
     node.state.lock().transactions.insert(txid.clone(), document(&reward, Some(1)));
     node.state.lock().coins =
         json!([{"txid":txid,"vout":0,"value":"1000000","confirmations":HEIGHT}]);
+    node.outlast_kept_answers();
     assert_refused(
         &adapter.quote_fee(&request).await.unwrap_err(),
         "0.01 ZEC of the balance is of a kind Jelly cannot send, such as mining rewards. To move \
@@ -164,6 +168,7 @@ async fn fee_scales_with_inputs_and_never_uses_coinbase_outputs() {
     let spendable = json!({"txid":node.funding.txid().to_string(),"vout":0,"value":"1000000",
         "confirmations":1});
     node.state.lock().coins.as_array_mut().unwrap().push(spendable);
+    node.outlast_kept_answers();
     request.amount = SendAmount::Exact { value: Amount::from_base_units(500_000) };
     adapter.build_tx(&request).await.expect("the other coin pays");
 }
@@ -362,6 +367,7 @@ async fn coins_worth_no_more_than_the_fee_they_add_are_left_alone() {
     // A third coin has to be worth more than the 5000 zatoshis it adds.
     for (third_zat, inputs) in [(5_000, 2), (5_001, 3)] {
         seed_coins(&node, &[(1_000_000, 21), (6_000, 21), (third_zat, 21)]);
+        node.outlast_kept_answers();
         let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
         let signed = signed_and_discarded(&adapter, &unsigned).await;
         assert_eq!(signed.transparent_bundle().unwrap().vin().len(), inputs, "{third_zat}");
@@ -376,6 +382,7 @@ async fn a_small_coin_becomes_worth_spending_in_the_block_the_fee_drops() {
     // ZIP 2009 lowers the fee for blocks from 3590000 on.
     for (height, inputs, max_zat) in [(3_589_998, 2, 140_000), (3_589_999, 3, 150_000)] {
         node.state.lock().height = height;
+        node.outlast_kept_answers();
         let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
         assert_eq!(unsigned.preview.amount.base_units(), max_zat, "{height}");
         let signed = signed_and_discarded(&adapter, &unsigned).await;
@@ -493,6 +500,8 @@ async fn false_prevout_values_and_duplicate_outpoints_are_refused() {
     }
     let error = adapter.quote_fee(&request()).await.unwrap_err();
     assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
+    node.state.lock().coins.as_array_mut().unwrap().pop();
+    adapter.quote_fee(&request()).await.expect("neither answer was kept");
 }
 
 #[tokio::test]
@@ -505,6 +514,7 @@ async fn a_slightly_lagging_indexer_uses_its_own_tip_but_large_lag_is_refused() 
     let expiry = TxDetail::new("Expires after block", (HEIGHT + 41).to_string());
     assert!(unsigned.preview.details.contains(&expiry), "{:?}", unsigned.preview.details);
     node.state.lock().backend_lead_blocks = 11;
+    node.outlast_kept_answers();
     assert_refused(
         &adapter.quote_fee(&request()).await.unwrap_err(),
         "The Zcash indexer is catching up. Try again shortly.",
@@ -619,9 +629,11 @@ async fn unconfirmed_change_is_spent_and_someone_elses_unconfirmed_payment_is_na
          they confirm.",
     );
     node.state.lock().coins[0]["confirmations"] = 1.into();
+    node.outlast_kept_answers();
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
+    adapter.quote_fee(&request()).await.expect_err("no endpoint lists the change yet");
     {
         let mut state = node.state.lock();
         let txid = signed.txid.value().to_owned();
@@ -633,4 +645,71 @@ async fn unconfirmed_change_is_spent_and_someone_elses_unconfirmed_payment_is_na
     request.amount = SendAmount::Max;
     let unsigned = adapter.build_tx(&request).await.unwrap();
     assert_eq!(unsigned.preview.amount.base_units(), 480_000);
+}
+
+#[tokio::test]
+async fn an_edit_and_the_review_reuse_what_a_quote_read_and_a_broadcast_reads_a_new_tip() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let tip_reads = [Route::Status, Route::Block(HEIGHT)].map(|route| format!("{route:?}"));
+    let coin_reads = [format!("{:?}", Route::Unspent(OWNER))];
+    let reads = || take(&mut node.state.lock().reads);
+
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    reads();
+    adapter.quote_fee(&request()).await.unwrap();
+    assert_eq!(reads(), coin_reads, "the pass left its tip");
+    adapter.quote_fee(&paying(exactly(400_000))).await.unwrap();
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    assert!(reads().is_empty(), "nothing is asked twice");
+    adapter.broadcast(&signed).await.unwrap();
+    assert_eq!(reads(), tip_reads);
+}
+
+#[tokio::test]
+async fn nothing_kept_outlasts_a_suspend_that_stopped_the_monotonic_clock() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    adapter.quote_fee(&request()).await.unwrap();
+    node.state.lock().reads.clear();
+    node.clock.set_unix_millis(node.clock.now_millis().unwrap() + 60_000);
+    adapter.quote_fee(&request()).await.unwrap();
+    let reads = [Route::Status, Route::Block(HEIGHT), Route::Unspent(OWNER)];
+    assert_eq!(node.state.lock().reads, reads.map(|route| format!("{route:?}")));
+}
+
+#[tokio::test]
+async fn a_payment_confirmed_between_two_passes_can_be_spent_right_after_the_second() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.coins[0]["confirmations"] = 0.into();
+        state.balance = String::from("0");
+        state.unconfirmed_balance = String::from("1000000");
+    }
+    let adapter = node.adapter().await;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    adapter.quote_fee(&request()).await.expect_err("the coin is not confirmed yet");
+    {
+        let mut state = node.state.lock();
+        state.coins[0]["confirmations"] = 1.into();
+        state.balance = String::from("1000000");
+        state.unconfirmed_balance = String::from("0");
+    }
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    adapter.quote_fee(&request()).await.expect("the pass saw the balance change");
+}
+
+#[tokio::test]
+async fn a_payment_is_not_built_on_a_tip_a_pass_turned_down() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    node.state.lock().height -= 1;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.expect_err("the endpoint is behind");
+    node.state.lock().height += 1;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let expiry = TxDetail::new("Expires after block", (HEIGHT + 41).to_string());
+    assert!(unsigned.preview.details.contains(&expiry), "{:?}", unsigned.preview.details);
 }

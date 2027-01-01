@@ -7,6 +7,7 @@ use jelly_core::{
     BuildError, ChainId, ChainSpec, Clock, PinStore, ProxySetting, Transport, random_bytes,
 };
 use parking_lot::RwLock;
+use tokio::task::spawn_blocking;
 
 use crate::connect::{Connect, NoIdentity};
 use crate::dialer::Dialer;
@@ -24,6 +25,11 @@ const TARGET: &str = "jelly::net::network";
 
 /// Keyless Routescan allows two requests a second, and a free Etherscan key three.
 const HISTORY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// An Electrum server 350 ms away takes 1.9 s to connect and answer a first call.
+const NEXT_DIAL_DELAY: Duration = Duration::from_secs(2);
+
+const PROXIED_NEXT_DIAL_DELAY: Duration = Duration::from_secs(4);
 
 pub struct PreparedProxy {
     http: HttpClient,
@@ -85,20 +91,20 @@ impl Network {
         self.egress.read().http.clone()
     }
 
+    #[cfg(feature = "test-util")]
     pub fn proxy(&self) -> Option<ProxySetting> {
         self.egress.read().proxy.clone()
     }
 
     /// Lets the caller persist the setting before any traffic uses it.
-    pub fn prepare_proxy(&self, proxy: Option<ProxySetting>) -> Result<PreparedProxy, NetError> {
-        let current = self.egress();
-        // A client keeps the system proxy it was built with.
-        let http = if current.proxy == proxy && proxy != Some(ProxySetting::System) {
-            current.http.clone()
-        } else {
-            HttpClient::new(proxy.as_ref())?
-        };
-        Ok(PreparedProxy { http, proxy })
+    ///
+    /// Always a new client. An old one keeps the system proxy it was built with, and connections
+    /// that can have died while the computer slept.
+    pub async fn prepare_proxy(proxy: Option<ProxySetting>) -> Result<PreparedProxy, NetError> {
+        // On macOS reading the system proxy runs a program.
+        spawn_blocking(move || Ok(PreparedProxy { http: HttpClient::new(proxy.as_ref())?, proxy }))
+            .await
+            .map_err(|source| NetError::config("the http client could not be built", source))?
     }
 
     /// Pools built before this keep the old route until rebuilt.
@@ -110,10 +116,9 @@ impl Network {
         }
     }
 
-    pub fn with_proxy(&self, proxy: Option<ProxySetting>) -> Result<Self, NetError> {
+    pub async fn with_proxy(&self, proxy: Option<ProxySetting>) -> Result<Self, NetError> {
         let current = self.egress();
-        let prepared = Arc::new(self.prepare_proxy(proxy)?);
-        // The system proxy may have changed since the shared client was built.
+        let prepared = Arc::new(Self::prepare_proxy(proxy).await?);
         if prepared.proxy == current.proxy {
             let mut shared = self.egress.write();
             if Arc::ptr_eq(&shared, &current) {
@@ -133,15 +138,17 @@ impl Network {
     }
 
     fn connect_timeout(&self) -> Duration {
-        if self.proxy().is_some() { PROXIED_CONNECT_TIMEOUT } else { CONNECT_TIMEOUT }
+        let is_proxied = self.egress.read().proxy.is_some();
+        if is_proxied { PROXIED_CONNECT_TIMEOUT } else { CONNECT_TIMEOUT }
     }
 
     pub fn ws_dialer(&self) -> Result<Dialer, NetError> {
-        Dialer::ca_validated(self.proxy(), self.connect_timeout())
+        Dialer::ca_validated(self.egress().proxy.as_ref(), self.connect_timeout())
     }
 
     pub fn electrum_dialer(&self, chain: ChainId) -> Result<Dialer, NetError> {
-        Dialer::pinned(Arc::clone(&self.pins), chain, self.proxy(), self.connect_timeout())
+        let pins = Arc::clone(&self.pins);
+        Dialer::pinned(pins, chain, self.egress().proxy.as_ref(), self.connect_timeout())
     }
 
     pub fn primary_pool<C, K>(
@@ -164,10 +171,18 @@ impl Network {
                 self.runtime.pacer().set_min_interval(&entry.url, Some(interval));
             }
         }
-        if matches!(transport, Transport::ElectrumSsl | Transport::MoneroRpc) {
+        let is_volunteer_run = matches!(transport, Transport::ElectrumSsl | Transport::MoneroRpc);
+        if is_volunteer_run {
             shuffle_shipped(&mut endpoints);
         }
-        Ok(Arc::new(self.runtime.pool(spec.chain, transport, Arc::new(connector), endpoints)))
+        let mut pool = self.runtime.pool(spec.chain, transport, Arc::new(connector), endpoints);
+        // Many of these are down, or on a port that a public network blocks.
+        if is_volunteer_run {
+            let is_proxied = self.egress.read().proxy.is_some();
+            let delay = if is_proxied { PROXIED_NEXT_DIAL_DELAY } else { NEXT_DIAL_DELAY };
+            pool.set_next_dial_delay(delay);
+        }
+        Ok(Arc::new(pool))
     }
 
     pub fn rest_pool(
@@ -250,9 +265,10 @@ mod tests {
         for is_rebuild in [false, true] {
             network.apply_proxy(PreparedProxy { http: http.clone(), proxy: proxy.clone() });
             if is_rebuild {
-                network.with_proxy(proxy.clone()).expect("a route");
+                network.with_proxy(proxy.clone()).await.expect("a route");
             } else {
-                network.apply_proxy(network.prepare_proxy(proxy.clone()).expect("a route"));
+                let prepared = Network::prepare_proxy(proxy.clone()).await;
+                network.apply_proxy(prepared.expect("a route"));
             }
 
             let label = EndpointLabel::new("http", "target.invalid", None);
@@ -265,11 +281,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bug_a_connection_through_a_proxy_gets_longer_than_a_direct_one() {
+    #[tokio::test]
+    async fn bug_a_connection_through_a_proxy_gets_longer_than_a_direct_one() {
         let direct = direct_network(&[]);
         let socks = ProxySetting::Socks5h { url: "127.0.0.1:9050".to_owned() };
-        let proxied = direct.with_proxy(Some(socks)).expect("a route");
+        let proxied = direct.with_proxy(Some(socks)).await.expect("a route");
         assert!(proxied.connect_timeout() > direct.connect_timeout());
     }
 

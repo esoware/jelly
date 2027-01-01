@@ -46,7 +46,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // keeps the state a nonce read this deep needs.
     confirmations_target: 100,
     balance_depth_blocks: Some(0),
-    // Every shipped endpoint that serves old logs accepts this width.
+    // Every shipped endpoint that serves old logs accepts this width, except Sentio's.
     log_window_blocks: 10_000,
     // The WETH predeploy is in genesis.
     backfill_floor: 0,

@@ -275,19 +275,16 @@ impl Ledger {
     }
 
     /// For an attempt that left the send in no mempool, which proves nothing about the others.
-    pub(crate) fn release_only_attempt(&mut self, txid: B256) -> bool {
+    pub(crate) fn release_only_attempt(&mut self, txid: B256) -> Option<Tracked> {
         let is_only_attempt = self
             .entry(txid)
             .is_some_and(|entry| matches!(entry.state, State::Signed { attempts: 1, .. }));
-        is_only_attempt && self.release(txid)
+        if is_only_attempt { self.release(txid) } else { None }
     }
 
-    pub(crate) fn release(&mut self, txid: B256) -> bool {
-        let Some(index) = self.entries.iter().position(|entry| entry.txid() == Some(txid)) else {
-            return false;
-        };
-        self.entries.remove(index);
-        true
+    pub(crate) fn release(&mut self, txid: B256) -> Option<Tracked> {
+        let index = self.entries.iter().position(|entry| entry.txid() == Some(txid))?;
+        Some(self.entries.remove(index))
     }
 
     /// The nonce is spent with or without `receipt`.
@@ -598,10 +595,11 @@ mod tests {
     #[test]
     fn a_slot_is_released_only_after_a_single_attempt() {
         let txid = txid_of(4);
-        assert!(sent_ledger(4).release_only_attempt(txid));
+        assert!(sent_ledger(4).release_only_attempt(txid).is_some());
         let mut sent_twice = sent_ledger(4);
         sent_twice.mark_sent(txid);
-        assert!(!sent_twice.release_only_attempt(txid), "the first one may have landed");
+        let released = sent_twice.release_only_attempt(txid);
+        assert!(released.is_none(), "the first one may have landed");
         assert_eq!(sent_twice.watching().len(), 1);
     }
 

@@ -1,5 +1,5 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
-import { useDeferredValue, useState } from "react"
+import { useDeferredValue, useMemo, useState } from "react"
 
 import type { Payee } from "@/features/wallet/contacts.tsx"
 import { NORMAL_FEE, withEstimatedGas } from "@/features/wallet/fee-form.ts"
@@ -30,7 +30,7 @@ import { assetContract, assetDecimals, assetLabel, isSameAsset } from "@/lib/cha
 import { describeFailure } from "@/lib/failure.ts"
 import { fiatToBaseUnits } from "@/lib/fiat.ts"
 import { trimmedOrNull } from "@/lib/format.ts"
-import { addressBalance, spendableAmount } from "@/lib/portfolio.ts"
+import { addressBalance, groupBalances, spendableAmount } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { settingQueries, useSettingMutation } from "@/query/setting.ts"
@@ -95,20 +95,26 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
             : toBaseUnits(amountInput.text, decimals)
 
     const sourceAddresses = addresses.data ?? []
-    const fromIds = chosenFromIds ?? sourceAddresses.slice(0, 1).map((row) => row.id)
-    const sources = fromIds.flatMap((id) => sourceAddresses.filter((row) => row.id === id))
+    const sources = useMemo(() => {
+        const rows = addresses.data ?? []
+        return chosenFromIds === null
+            ? rows.slice(0, 1)
+            : chosenFromIds.flatMap((id) => rows.find((row) => row.id === id) ?? [])
+    }, [addresses.data, chosenFromIds])
 
-    const balanceRows = balances.data ?? []
+    const addressBalances = useMemo(() => groupBalances(balances.data ?? []), [balances.data])
     function balanceFor(addressId: number, wanted: AssetId): bigint | null {
-        const balance = addressBalance(balanceRows, addressId, wanted)
+        const balance = addressBalance(addressBalances, addressId, wanted)
         return balance === undefined ? null : spendableAmount(balance)
     }
 
-    const holder = sourceAddresses.find(
-        (row) => (balanceFor(row.id, asset) ?? ZERO_AMOUNT) > ZERO_AMOUNT,
-    )
-    if (chosenFromIds === null && holder !== undefined) {
-        setChosenFromIds([holder.id])
+    if (chosenFromIds === null) {
+        const holder = sourceAddresses.find(
+            (row) => (balanceFor(row.id, asset) ?? ZERO_AMOUNT) > ZERO_AMOUNT,
+        )
+        if (holder !== undefined) {
+            setChosenFromIds([holder.id])
+        }
     }
 
     function totalFor(wanted: AssetId): bigint | null {
@@ -253,6 +259,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                     setNonce("")
                                     setFee(withEstimatedGas(fee))
                                 }}
+                                assets={assets}
                                 asset={asset}
                                 onAssetChange={changeAsset}
                                 balanceFor={balanceFor}

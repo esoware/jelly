@@ -158,9 +158,8 @@ pub(crate) fn transaction_hash(row: &Value) -> Result<&str, XrpError> {
 }
 
 pub(crate) fn ledger_index(row: &Value) -> Result<u32, XrpError> {
-    let tx = tx_fields(row);
     row.get("ledger_index")
-        .or_else(|| tx.get("ledger_index"))
+        .or_else(|| tx_fields(row).get("ledger_index"))
         .and_then(Value::as_u64)
         .and_then(|index| u32::try_from(index).ok())
         .ok_or(XrpError::Protocol)

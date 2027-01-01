@@ -50,19 +50,22 @@ export function Button({
     children,
     ...props
 }: ButtonProps) {
-    const spinnerSize = SPINNER_SIZES[size]
-    // oxlint-disable-next-line react/no-react-children -- the spinner takes the icon child's place
-    const nodes = Children.toArray(children)
-    const iconIndex = nodes.findIndex((node) => isValidElement(node) && node.type === Icon)
-    const loadingChildren =
-        iconIndex === -1 ? (
-            <>
-                <span className="invisible contents">{children}</span>
-                <Spinner size={spinnerSize} className="absolute inset-0 m-auto" />
-            </>
-        ) : (
-            nodes.with(iconIndex, <Spinner key="spinner" size={spinnerSize} />)
-        )
+    let content = children
+    if (isLoading === true) {
+        const spinnerSize = SPINNER_SIZES[size]
+        // oxlint-disable-next-line react/no-react-children -- the spinner takes the icon child's place
+        const nodes = Children.toArray(children)
+        const iconIndex = nodes.findIndex((node) => isValidElement(node) && node.type === Icon)
+        content =
+            iconIndex === -1 ? (
+                <>
+                    <span className="invisible contents">{children}</span>
+                    <Spinner size={spinnerSize} className="absolute inset-0 m-auto" />
+                </>
+            ) : (
+                nodes.with(iconIndex, <Spinner key="spinner" size={spinnerSize} />)
+            )
+    }
 
     return (
         <button
@@ -74,7 +77,7 @@ export function Button({
                 className,
             )}
         >
-            {isLoading === true ? loadingChildren : children}
+            {content}
         </button>
     )
 }

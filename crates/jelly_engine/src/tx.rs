@@ -4,18 +4,18 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote,
-    FeeSelection, PaymentRequest, PendingTxId, RequestedAsset, SignedTx, TxDirection, TxId,
+    FeeSelection, Moment, PaymentRequest, PendingTxId, RequestedAsset, SignedTx, TxDirection, TxId,
     TxOutcome, TxPreview, TxRecord, TxRequest, TxWarning, TxWarningKind, UnsignedTx,
     clean_reference, random_bytes, wire_enum,
 };
-use jelly_store::{AddressRow, SyncBatch, TxFilter};
+use jelly_store::{AddressRow, TxFilter};
 use secrecy::SecretString;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::error::task_error;
 use crate::events::announcement;
 use crate::pending::{PendingTx, PreparedTx};
-use crate::session::{Moment, Session};
+use crate::session::Session;
 use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::tx";
@@ -34,8 +34,15 @@ impl WalletEngine {
     pub async fn quote_fees(&self, request: TxRequest) -> Result<FeeQuote, CoreError> {
         let session = self.require_session().await?;
         let (request, _sources) = self.resolve_request(&session, request).await?;
-        let adapter = self.adapter(request.asset.chain())?;
-        session.until_locked(adapter.quote_fee(&request)).await
+        let chain = request.asset.chain();
+        let adapter = self.adapter(chain)?;
+        let quote = session.until_locked(adapter.quote_fee(&request)).await?;
+        if let Some(running) = self.inner.chains.supervision_of(chain, &adapter) {
+            session.tasks.spawn(async move {
+                running.run_until_cancelled(adapter.read_ahead(&request)).await;
+            });
+        }
+        Ok(quote)
     }
 
     pub async fn prepare_tx(&self, request: TxRequest) -> Result<PreparedTx, CoreError> {
@@ -134,18 +141,10 @@ impl WalletEngine {
         session.verify_password(password).await?;
 
         // Password checking and signing can each outlast the review.
-        let authorized = self.authorized(&mut review, id).await?;
-        let chain = authorized.chain();
+        let chain = self.authorized(&mut review, id).await?.chain();
         let adapter = self.adapter(chain)?;
         let _paused = self.inner.chains.slot(chain).pause().await;
-        let (signed, mut review) = sign(
-            Arc::clone(&session),
-            Arc::clone(&adapter),
-            authorized.signers,
-            authorized.unsigned,
-            review,
-        )
-        .await?;
+        let (signed, mut review) = sign(Arc::clone(&session), Arc::clone(&adapter), review).await?;
 
         if session.cancel.is_cancelled() {
             return Err(CoreError::Locked);
@@ -157,9 +156,9 @@ impl WalletEngine {
             .clock
             .now_secs()
             .map_err(|error| CoreError::internal("the system clock is unusable", error))?;
-        let spent = self.authorized(&mut review, id).await?;
+        self.authorized(&mut review, id).await?;
         // Before the broadcast, so the same preview can't reach the network twice.
-        *review = None;
+        let spent = review.take().ok_or(CoreError::UnknownPendingTx(id))?;
         // After a failure too, since a chain that lost rows takes no send until it reads again.
         self.inner.chains.slot(chain).kick();
         let unresolved = match adapter.broadcast(&signed).await {
@@ -174,13 +173,13 @@ impl WalletEngine {
         let txid = signed.txid;
         let to = self.inner.table.entry(chain).listed_spelling(&spent.preview().to);
         let record = sent_record(&spent, to, &txid, seen_unix_secs);
-        let batch = SyncBatch { txs: vec![record.clone()], ..SyncBatch::default() };
-        match self.inner.store.apply_sync_batch(batch).await {
-            Ok(writes) => {
-                if let Some(event) = announcement(record, writes.txs[0]) {
-                    self.inner.events.publish(event);
-                }
-            }
+        let recording = self.inner.store.transact(move |writer| {
+            let write = writer.put_tx(&record)?;
+            Ok(announcement(record, write))
+        });
+        match recording.await {
+            Ok(Some(event)) => self.inner.events.publish(event),
+            Ok(None) => {}
             Err(error) => tracing::warn!(
                 target: TARGET,
                 %error,
@@ -229,20 +228,19 @@ impl WalletEngine {
     /// A replacement adapter never saw the old reservations and could hand the same coins
     /// or nonce to another send, so its predecessor's authorizations mustn't stay
     /// submittable.
-    async fn authorized(
+    async fn authorized<'a>(
         &self,
-        review: &mut Option<PendingTx>,
+        review: &'a mut Option<PendingTx>,
         id: PendingTxId,
-    ) -> Result<PendingTx, CoreError> {
+    ) -> Result<&'a PendingTx, CoreError> {
         let held = review.as_ref().filter(|held| held.id == id);
         let held = held.ok_or(CoreError::UnknownPendingTx(id))?;
         let is_published =
             self.adapter(held.chain()).is_ok_and(|adapter| held.is_held_by(&adapter));
-        if is_published && !held.is_expired(Moment::now(self.inner.clock.as_ref())) {
-            return Ok(held.clone());
+        if !is_published || held.is_expired(Moment::now(self.inner.clock.as_ref())) {
+            release_review(review).await;
         }
-        release_review(review).await;
-        Err(CoreError::RebuildRequired)
+        review.as_ref().ok_or(CoreError::RebuildRequired)
     }
 
     /// The preview's chain is what the user approves and what picks the adapter that signs
@@ -274,7 +272,8 @@ impl WalletEngine {
         *review = Some(pending);
         let to = self.inner.table.entry(chain).listed_spelling(&view.preview.to);
         let reference = reference_of(&view.preview);
-        let payee = self.parties(wallet_id).await?.find(chain, &to, Some(&reference));
+        let parties = self.parties(wallet_id, Some(chain)).await?;
+        let payee = parties.find(chain, &to, Some(&reference));
         Ok(PreparedTx { payee, ..view })
     }
 
@@ -282,12 +281,13 @@ impl WalletEngine {
     /// another payee at the same address.
     async fn repeat_warning(&self, wallet_id: i64, preview: &TxPreview) -> Option<TxWarning> {
         let to = self.inner.table.entry(preview.chain).listed_spelling(&preview.to);
+        let reference = reference_of(preview);
         let pending = self.inner.store.pending_sends(wallet_id).await.ok()?;
         let is_repeat = pending.iter().any(|row| {
             row.asset == preview.asset
                 && row.counterparty.as_ref() == Some(&to)
                 && row.amount == preview.amount
-                && row.reference.clone().unwrap_or_default() == reference_of(preview)
+                && row.reference.as_deref().unwrap_or_default() == reference
         });
         is_repeat.then(|| {
             TxWarning::new(
@@ -314,9 +314,9 @@ impl WalletEngine {
         if !ids.iter().all(|id| named.insert(id)) {
             return Err(CoreError::invalid_input("Choose each address once."));
         }
-        let mut rows = Vec::with_capacity(ids.len());
-        for &address_id in ids {
-            rows.push(self.require_row(session.wallet_id(), address_id).await?);
+        let rows = self.inner.store.get_addresses(ids.clone()).await?;
+        if let Some(foreign) = rows.iter().find(|row| row.wallet_id != session.wallet_id()) {
+            return Err(CoreError::not_found("address", foreign.id.to_string()));
         }
         let chain = request.asset.chain();
         if rows.iter().any(|row| row.chain != chain) {
@@ -356,19 +356,16 @@ impl WalletEngine {
     /// An incoming row isn't enough, since a send between the wallet's own addresses leaves
     /// one for an address whose key signed nothing.
     async fn require_sent_tx(&self, wallet_id: i64, txid: &TxId) -> Result<(), CoreError> {
-        for direction in [TxDirection::Outgoing, TxDirection::SelfTransfer] {
-            let filter = TxFilter {
-                chain: Some(txid.chain()),
-                txid: Some(txid.value().to_owned()),
-                direction: Some(direction),
-                ..TxFilter::new(wallet_id)
-            };
-            let page = self.inner.store.list_txs(filter).await?;
-            if !page.rows.is_empty() {
-                return Ok(());
-            }
+        let filter = TxFilter {
+            chain: Some(txid.chain()),
+            txid: Some(txid.value().to_owned()),
+            ..TxFilter::new(wallet_id)
+        };
+        let page = self.inner.store.list_txs(filter).await?;
+        if page.rows.iter().all(|row| row.direction == TxDirection::Incoming) {
+            return Err(CoreError::not_found("transaction", txid.value()));
         }
-        Err(CoreError::not_found("transaction", txid.value()))
+        Ok(())
     }
 }
 
@@ -497,18 +494,18 @@ async fn release(pending: &PendingTx) {
 async fn sign(
     session: Arc<Session>,
     adapter: Arc<dyn ChainAdapter>,
-    signers: Vec<AddressRow>,
-    unsigned: UnsignedTx,
     review: OwnedMutexGuard<Option<PendingTx>>,
 ) -> Result<(SignedTx, OwnedMutexGuard<Option<PendingTx>>), CoreError> {
     let tasks = session.tasks.clone();
     tasks
         .spawn_blocking(move || {
+            let PendingTx { signers, unsigned, .. } =
+                review.as_ref().ok_or(CoreError::RebuildRequired)?;
             let keys = signers
                 .iter()
                 .map(|row| derive::resolve_key(&session, row))
                 .collect::<Result<Vec<_>, _>>()?;
-            let signed = adapter.sign_tx(&unsigned, &keys)?;
+            let signed = adapter.sign_tx(unsigned, &keys)?;
             // The task holds the send guard, so a dropped caller can't let anything retire
             // the adapter or release its nonce before signing finishes.
             Ok((signed, review))

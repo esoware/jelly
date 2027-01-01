@@ -21,7 +21,7 @@ const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 const REFERENCE_FEE_DROPS: u64 = 10;
 const LEDGER_WAIT: Duration = Duration::from_secs(1);
-const DELETION_SEQUENCE_GAP: u32 = 256;
+pub(crate) const DELETION_SEQUENCE_GAP: u32 = 256;
 // Up-to-date servers behind one address can be this far apart.
 const MAX_LEDGER_LAG: u64 = 2;
 // AccountDelete's 1000-object limit, in pages of at most 400 that count filtered-out objects.
@@ -192,7 +192,7 @@ impl XrpClient {
     }
 
     pub(crate) async fn ledger(&self) -> Result<Ledger, XrpError> {
-        let result = self.node.call(Method::ServerState, json!({})).await?;
+        let result = self.node.call(Method::ServerState, &json!({})).await?;
         let ledger: Ledger =
             decode(result.pointer("/state/validated_ledger").ok_or(XrpError::Protocol)?)?;
         if ledger.seq == 0
@@ -224,11 +224,11 @@ impl XrpClient {
         ledger: &Ledger,
     ) -> Result<Option<AccountRoot>, XrpError> {
         let params = json!({"account": address, "ledger_hash": ledger.hash, "strict": true});
-        let mut answered = self.node.call(Method::AccountInfo, params.clone()).await;
+        let mut answered = self.node.call(Method::AccountInfo, &params).await;
         // Clio names the newest ledger of the server behind it, and has it itself a moment later.
         if answered.as_ref().is_err_and(XrpError::is_missing_ledgers) {
             sleep(LEDGER_WAIT).await;
-            answered = self.node.call(Method::AccountInfo, params).await;
+            answered = self.node.call(Method::AccountInfo, &params).await;
         }
         let result = answered?;
         if result["error"] == "actNotFound" {
@@ -257,7 +257,7 @@ impl XrpClient {
             "source_account": from, "destination_account": recipient.account,
             "ledger_hash": ledger.hash,
         });
-        let authorization = self.node.call(Method::DepositAuthorized, params).await?;
+        let authorization = self.node.call(Method::DepositAuthorized, &params).await?;
         Ok(authorization["deposit_authorized"] == true)
     }
 
@@ -275,7 +275,7 @@ impl XrpClient {
             if let Some(marker) = marker.take() {
                 params["marker"] = marker;
             }
-            let mut result = self.node.call(Method::AccountObjects, params).await?;
+            let mut result = self.node.call(Method::AccountObjects, &params).await?;
             if result["validated"] != true || result["account"] != address {
                 return Err(XrpError::Protocol);
             }
@@ -292,7 +292,7 @@ impl XrpClient {
     }
 
     pub(crate) async fn network_fee(&self) -> Result<NetworkFee, XrpError> {
-        let result = self.node.call(Method::Fee, json!({})).await?;
+        let result = self.node.call(Method::Fee, &json!({})).await?;
         let minimum_drops = drops_at(&result, "/drops/minimum_fee")?.max(REFERENCE_FEE_DROPS);
         let normal_drops = drops_at(&result, "/drops/open_ledger_fee")?.max(minimum_drops);
         Ok(NetworkFee { normal_drops, minimum_drops })
@@ -315,9 +315,9 @@ impl XrpClient {
         let mut result = loop {
             let limit = self.history_page_limit.load(Ordering::Relaxed);
             params["limit"] = limit.into();
-            match self.node.call(Method::AccountTx, params.clone()).await {
+            match self.node.call(Method::AccountTx, &params).await {
                 Err(XrpError::Net(NetError::TooLarge { .. })) if limit > MIN_HISTORY_PAGE_LIMIT => {
-                    let narrower = (limit / 4).max(MIN_HISTORY_PAGE_LIMIT);
+                    let narrower = (limit / 2).max(MIN_HISTORY_PAGE_LIMIT);
                     self.history_page_limit.store(narrower, Ordering::Relaxed);
                 }
                 Err(error) if error.is_missing_ledgers() => {
@@ -326,7 +326,8 @@ impl XrpClient {
                 }
                 answered => {
                     let answered = answered?;
-                    let wider = (limit * 2).min(HISTORY_PAGE_LIMIT);
+                    // Doubling would go straight back to a size that was just too large.
+                    let wider = (limit + limit / 8).min(HISTORY_PAGE_LIMIT);
                     self.history_page_limit.store(wider, Ordering::Relaxed);
                     break answered;
                 }
@@ -373,7 +374,7 @@ impl XrpClient {
 
     pub(crate) async fn tx(&self, hash: &str) -> Result<TxLookup, XrpError> {
         let params = json!({"transaction": hash, "binary": false});
-        let result = self.node.call(Method::Tx, params).await?;
+        let result = self.node.call(Method::Tx, &params).await?;
         if result["validated"] == true {
             if result["hash"].as_str().is_none_or(|found| !found.eq_ignore_ascii_case(hash)) {
                 return Err(XrpError::Protocol);

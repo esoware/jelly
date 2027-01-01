@@ -142,9 +142,9 @@ impl VaultFile {
     }
 
     /// Call only after the commitment check, so a failure means corruption.
-    pub(crate) fn open(&self, cipher: &SessionCipher) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    pub(crate) fn open(self, cipher: &SessionCipher) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         cipher
-            .open(&self.aead.nonce, &associated_data(&self.wallet_id), &self.ciphertext)
+            .open(&self.aead.nonce, &associated_data(&self.wallet_id), self.ciphertext)
             .ok_or_else(|| VaultError::corrupt("the ciphertext doesn't open under a proven key"))
     }
 

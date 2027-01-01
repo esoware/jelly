@@ -78,6 +78,17 @@ async fn a_native_payment_the_walk_finds_is_a_full_record_and_never_a_delta() {
 }
 
 #[tokio::test]
+async fn a_window_is_one_request_however_many_filters_it_takes() {
+    let harness = quiet_wallet().await;
+    let earlier = harness.node.batch_count();
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 10))));
+    harness.node.on(Method::Call, Answer::ok(&aggregate(&sheets_on(POLYGON, 1, 5 * ETH))));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.node.calls_to(Method::GetLogs).len(), 4);
+    assert_eq!(harness.node.batch_count() - earlier, 2, "the balances and the logs");
+}
+
+#[tokio::test]
 async fn a_change_the_walk_has_not_reached_yet_waits_for_the_walk_instead_of_becoming_a_delta() {
     let harness = quiet_wallet().await;
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheets_on(POLYGON, 1, 7 * ETH))));

@@ -33,7 +33,8 @@ pub use crate::health::HealthEntry;
 pub use crate::health::{HealthClass, HealthTracker};
 pub use crate::http::{HttpClient, HttpConnector, HttpEndpoint, HttpRequest, HttpResponse};
 pub use crate::jsonrpc::{
-    JsonRpcBatch, JsonRpcError, JsonRpcRequest, JsonRpcResponse, json_rpc_decode, unparsed,
+    JsonRpcBatch, JsonRpcError, JsonRpcRequest, JsonRpcResponse, json_rpc_decode,
+    json_rpc_decode_result, unparsed,
 };
 pub use crate::link::PublicLink;
 pub use crate::network::{Network, PreparedProxy};

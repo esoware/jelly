@@ -188,6 +188,27 @@ async fn bug_a_retry_after_a_failed_request_asks_for_the_same_ring() {
 }
 
 #[tokio::test]
+async fn a_build_replaces_the_node_of_a_read_ahead_that_has_gone_and_keeps_the_ring() {
+    let harness = Harness::new().await;
+    harness.adapter.read_ahead(&harness.request(Some(1_000))).await;
+    harness.node.time_out_rings_until_distribution(2);
+    let [ring] = &rings_in(&abandoned(&harness, 1_000).await)[..] else { panic!("one input") };
+    let requests = harness.node.ring_requests();
+    assert_eq!((requests.len(), harness.node.distribution_calls()), (2, 2));
+    assert!(requests.iter().all(|seen| ring.iter().all(|position| seen.contains(position))));
+}
+
+#[tokio::test]
+async fn a_build_does_not_wait_for_the_node_of_a_read_ahead_to_cool_down() {
+    let harness = Harness::new().await;
+    let request = harness.request(Some(1_000));
+    harness.adapter.read_ahead(&request).await;
+    harness.node.cool_ring_node_down();
+    harness.adapter.build_tx(&request).await.expect("another node serves the ring");
+    assert_eq!(harness.node.distribution_calls(), 2, "the counts come from the node asked");
+}
+
+#[tokio::test]
 async fn bug_members_a_node_denies_are_replaced_without_asking_again() {
     let harness = Harness::new().await;
     let real: Vec<u64> = harness.outputs.iter().map(WalletOutput::index_on_blockchain).collect();
@@ -199,6 +220,19 @@ async fn bug_members_a_node_denies_are_replaced_without_asking_again() {
     assert_eq!(first[0].len(), 16);
     assert!(!first[0].iter().any(is_denied));
     assert_eq!(rings_in(&abandoned(&harness, 1_000).await), first);
+}
+
+#[tokio::test]
+async fn members_with_torsion_are_left_out_of_a_ring() {
+    let harness = Harness::new().await;
+    let real: Vec<u64> = harness.outputs.iter().map(WalletOutput::index_on_blockchain).collect();
+    let is_twisted = |position: &u64| position.is_multiple_of(3) && !real.contains(position);
+    let twisted = (0..CHAIN_BLOCKS * 4).filter(is_twisted);
+    twisted.for_each(|position| harness.node.twist_member(position));
+
+    let [ring] = &rings_in(&abandoned(&harness, 1_000).await)[..] else { panic!("one input") };
+    assert_eq!(ring.len(), 16);
+    assert!(!ring.iter().any(is_twisted), "wallet2 takes no such member: {ring:?}");
 }
 
 #[tokio::test]

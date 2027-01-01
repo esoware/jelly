@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{EndpointLabel, FailureKind, ProxySetting};
+use reqwest::IntoUrl;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::redirect::Policy as RedirectPolicy;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use url::Url;
@@ -14,7 +16,8 @@ use crate::connect::{Connect, Identity, IdentityCheck};
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::jsonrpc::{
-    JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch, json_rpc_refusal,
+    JsonRpcBatch, JsonRpcError, JsonRpcRequest, json_rpc_decode_batch, json_rpc_decode_result,
+    json_rpc_refusal, json_rpc_result,
 };
 use crate::proxy::HttpRoute;
 use crate::public_dns::PublicResolver;
@@ -110,14 +113,14 @@ impl HttpClient {
         request: HttpRequest<'_>,
     ) -> Result<HttpResponse, NetError> {
         let client = if self.route.is_direct(url) { &self.public } else { &self.inner };
-        send_with(client, label, url.as_str(), request).await
+        send_with(client, label, url.clone(), request).await
     }
 }
 
 async fn send_with(
     client: &reqwest::Client,
     label: &EndpointLabel,
-    url: &str,
+    url: impl IntoUrl,
     request: HttpRequest<'_>,
 ) -> Result<HttpResponse, NetError> {
     let mut builder = match request.method {
@@ -148,12 +151,16 @@ async fn read_body(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, NetError> {
+    let too_large = || NetError::TooLarge { endpoint: label.clone(), max_bytes };
+    if response.content_length().is_some_and(|length| length > max_bytes as u64) {
+        return Err(too_large());
+    }
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) =
         response.chunk().await.map_err(|source| transport_error(label, timeout, source))?
     {
         if body.len() + chunk.len() > max_bytes {
-            return Err(NetError::TooLarge { endpoint: label.clone(), max_bytes });
+            return Err(too_large());
         }
         body.extend_from_slice(&chunk);
     }
@@ -274,9 +281,28 @@ impl HttpResponse {
     fn into_success(self) -> Result<(EndpointLabel, Vec<u8>), NetError> {
         match self.status {
             200..300 => Ok((self.label, self.body)),
+            429 => Err(NetError::RateLimited {
+                endpoint: self.label,
+                retry_after: self.retry_after,
+                message: stated_reason(&self.body),
+            }),
             status => Err(NetError::refused(self.label, status, self.retry_after)),
         }
     }
+}
+
+/// Sentio puts the message at the top, JSON-RPC in `error`.
+fn stated_reason(body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        message: Option<String>,
+        error: Option<JsonRpcError>,
+    }
+
+    let Refusal { message, error } = serde_json::from_slice(body).ok()?;
+    message.or_else(|| {
+        error.map(|(JsonRpcError::Object { message, .. } | JsonRpcError::Message(message))| message)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -321,8 +347,17 @@ impl HttpEndpoint {
         request: &JsonRpcRequest,
         timeout: impl Into<Option<Duration>>,
     ) -> Result<T, NetError> {
+        json_rpc_decode_result(self.label(), &self.rpc_raw(request, timeout).await?)
+    }
+
+    pub async fn rpc_raw(
+        &self,
+        request: &JsonRpcRequest,
+        timeout: impl Into<Option<Duration>>,
+    ) -> Result<Box<RawValue>, NetError> {
         let request = HttpRequest::post_json(request.as_str()).with_timeout(timeout);
-        json_rpc_decode(self.label(), &self.send("", request).await?.into_rpc_body()?)
+        let body = self.send("", request).await?.into_rpc_body()?;
+        Ok(json_rpc_result(self.label(), &body)?.to_owned())
     }
 
     /// A call's own error stays with its element. A rate limit is the endpoint's, so it fails the

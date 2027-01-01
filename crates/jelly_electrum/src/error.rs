@@ -121,8 +121,7 @@ impl From<ElectrumError> for NetError {
         let Some(endpoint) = error.label().cloned() else {
             return Self::config("an electrum failure with no endpoint", error);
         };
-        let kind = error.kind();
-        Self::endpoint(&endpoint, kind, error)
+        Self::Endpoint { endpoint, kind: error.kind(), source: Box::new(error) }
     }
 }
 

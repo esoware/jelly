@@ -1,6 +1,6 @@
-use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::{fmt, fs, io};
 
 use jelly_chains::AdapterFactory;
 use jelly_core::{
@@ -8,17 +8,17 @@ use jelly_core::{
     ProxySetting, SpkiPin, Transport,
 };
 use jelly_engine::{
-    DatabaseRebuilt, EngineConfig, EngineDeps, LockState, StartFailure, Started, StartupError,
-    WalletEngine,
+    AppSettings, DatabaseRebuilt, EngineConfig, EngineDeps, LockState, StartFailure, Started,
+    StartupError, WalletEngine,
 };
 use jelly_net::{
     Endpoint, EndpointRegistry, EndpointStatus, NetError, Network, PlaintextPolicy, ProbeReport,
 };
 use jelly_prices::Prices;
 use jelly_tokens::TokenIndex;
-use jelly_vault::MasterKeyStore;
+use jelly_vault::{MasterKeyStore, replace_file};
 use parking_lot::Mutex;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -27,10 +27,7 @@ use crate::error::IpcError;
 
 const TARGET: &str = "jelly::app::services";
 
-#[derive(Debug, Default)]
-pub struct ShellConfig {
-    pub engine: EngineConfig,
-}
+const PRICES_FILE: &str = "prices.json";
 
 #[derive(Debug)]
 pub struct ShellDeps {
@@ -48,6 +45,7 @@ pub struct Services {
     /// after a newer one.
     endpoint_reload: AsyncMutex<()>,
     prices: Prices,
+    prices_path: PathBuf,
     token_index: TokenIndex,
     rebuilt: Option<DatabaseRebuilt>,
     tasks: TaskTracker,
@@ -66,8 +64,9 @@ impl fmt::Debug for Services {
 impl Services {
     /// The engine takes the factory, the network takes the engine's TLS pins, and only then
     /// can the factory take the network.
-    pub async fn start(config: ShellConfig, deps: ShellDeps) -> Result<Arc<Self>, StartFailure> {
+    pub async fn start(config: EngineConfig, deps: ShellDeps) -> Result<Arc<Self>, StartFailure> {
         let ShellDeps { data_dir, clock, keystore } = deps;
+        let prices_path = data_dir.join(PRICES_FILE);
         let adapters = Arc::new(AdapterFactory::new());
         let checked = Arc::clone(&keystore);
         // A platform credential store can block.
@@ -80,7 +79,7 @@ impl Services {
             .and_then(|checked| checked.map_err(StartupError::from))
             .map_err(|error| StartFailure { error, rebuilt: None })?;
         let Started { engine, rebuilt } = WalletEngine::start(
-            config.engine,
+            config,
             EngineDeps {
                 data_dir,
                 clock: Arc::clone(&clock),
@@ -97,12 +96,13 @@ impl Services {
             );
         }
 
+        let AppSettings { proxy, fiat_currency, is_price_feed_enabled, .. } =
+            engine.app_settings().await;
         let wired = async {
-            let settings = engine.app_settings().await;
             let network = Network::start(
                 Arc::clone(&clock),
                 engine.pin_store(),
-                settings.proxy.clone(),
+                proxy,
                 jelly_chains::chains().entries(),
             )
             .map_err(|source| StartupError::NetworkSettings { source: Box::new(source) })?;
@@ -121,13 +121,13 @@ impl Services {
                     engine.delete_endpoint_health(chain, url).await.map_err(unreadable_database)?;
                 }
             }
-            Ok::<_, StartupError>((settings, network))
+            Ok::<_, StartupError>(network)
         }
         .await;
         // Shut the engine down rather than drop it. SQLite's own close never checkpoints while
         // another connection is open.
-        let (settings, network) = match wired {
-            Ok(wired) => wired,
+        let network = match wired {
+            Ok(network) => network,
             Err(error) => {
                 if let Err(shutdown) = engine.shutdown().await {
                     tracing::warn!(target: TARGET, error = %shutdown, "shutdown didn't complete");
@@ -136,22 +136,32 @@ impl Services {
             }
         };
 
+        let saved_prices = if is_price_feed_enabled {
+            let path = prices_path.clone();
+            spawn_blocking(move || fs::read(path).ok()).await.ok().flatten()
+        } else {
+            None
+        };
+        let (unlock_sender, unlocked) = watch::channel(false);
         let (prices, price_loops) = Prices::new(
-            settings.fiat_currency,
-            settings.is_price_feed_enabled,
+            fiat_currency,
+            is_price_feed_enabled,
+            saved_prices.as_deref(),
             engine.shown_tokens(),
+            unlocked,
             Arc::<Network>::clone(&network),
             clock,
         );
         let token_index = TokenIndex::new(Arc::<Network>::clone(&network), jelly_chains::chains());
 
-        let lock_state = engine.lock_state();
+        let mut lock_state = engine.lock_state();
         let services = Arc::new(Self {
             engine: Mutex::new(Some(engine)),
             network,
             proxy_write: AsyncMutex::new(()),
             endpoint_reload: AsyncMutex::new(()),
             prices,
+            prices_path,
             token_index,
             rebuilt,
             tasks: TaskTracker::new(),
@@ -166,6 +176,14 @@ impl Services {
                 }
             });
         }
+        services.spawn(async move {
+            loop {
+                unlock_sender.send_replace(lock_state.borrow_and_update().is_unlocked());
+                if lock_state.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
         Ok(services)
     }
 
@@ -190,6 +208,13 @@ impl Services {
         &self.token_index
     }
 
+    pub(crate) fn network_returned(&self) {
+        if let Some(engine) = self.engine.lock().as_ref() {
+            engine.network_returned();
+        }
+        self.prices.network_returned();
+    }
+
     pub(crate) async fn set_price_feed_enabled(&self, is_enabled: bool) -> Result<(), IpcError> {
         self.engine()?.set_price_feed_enabled(is_enabled).await?;
         self.prices.set_enabled(is_enabled);
@@ -205,7 +230,7 @@ impl Services {
     /// The price feed follows the route even while locked.
     pub async fn set_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), IpcError> {
         let _writing = self.proxy_write.lock().await;
-        let prepared = self.network.prepare_proxy(proxy.clone()).map_err(|error| {
+        let prepared = Network::prepare_proxy(proxy.clone()).await.map_err(|error| {
             tracing::warn!(target: TARGET, %error, "the outbound route was refused");
             IpcError::invalid_input("That proxy address cannot be used.")
         })?;
@@ -214,11 +239,11 @@ impl Services {
         Ok(())
     }
 
-    pub async fn endpoints_changed(&self) -> Result<(), IpcError> {
+    pub async fn endpoints_changed(&self, chain: ChainId) -> Result<(), IpcError> {
         let engine = self.engine()?;
         let _reloading = self.endpoint_reload.lock().await;
         load_endpoint_overrides(&engine, self.network.registry()).await?;
-        engine.endpoints_changed();
+        engine.endpoints_changed(&[chain]);
         Ok(())
     }
 
@@ -239,7 +264,7 @@ impl Services {
             self.network.registry().resolve(chain, url, plaintext).map_err(url_failure)?;
         let canonical_url = endpoint.url().to_owned();
         self.engine()?.add_endpoint(chain, canonical_url).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn delete_endpoint_override(
@@ -254,7 +279,7 @@ impl Services {
             engine.delete_endpoint_health(chain, canonical_url.clone()).await?;
         }
         engine.delete_endpoint(chain, canonical_url).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn set_endpoint_enabled(
@@ -265,7 +290,7 @@ impl Services {
     ) -> Result<(), IpcError> {
         let canonical_url = self.find_listed(chain, url)?.url().to_owned();
         self.engine()?.set_endpoint_enabled(chain, canonical_url, is_enabled).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn set_endpoint_pinned(
@@ -276,7 +301,7 @@ impl Services {
     ) -> Result<(), IpcError> {
         let canonical_url = self.find_listed(chain, url)?.url().to_owned();
         self.engine()?.set_endpoint_pinned(chain, canonical_url, is_pinned).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn probe_endpoint(
@@ -304,7 +329,7 @@ impl Services {
             .ok_or_else(|| IpcError::invalid_input("That is not a key of this endpoint."))?;
         let (host, port) = endpoint.host_port();
         self.engine()?.pin_store().put(chain, host, port, pin);
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     /// Refuses an unlisted URL, so a script in the page can't probe any host, or add one
@@ -336,6 +361,15 @@ impl Services {
         }
         if let Err(error) = engine.shutdown().await {
             tracing::warn!(target: TARGET, %error, "shutdown didn't complete");
+        }
+
+        // Last, since Windows can end the process a few seconds into a sign-out.
+        if let Some(bytes) = self.prices.saved() {
+            let path = self.prices_path.clone();
+            let written = spawn_blocking(move || replace_file(&path, &bytes)).await;
+            if let Err(error) = written.map_err(io::Error::from).flatten() {
+                tracing::warn!(target: TARGET, %error, "the prices weren't saved");
+            }
         }
     }
 }
@@ -392,14 +426,14 @@ fn unreadable_registry(error: NetError) -> IpcError {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::time::Duration;
 
-    use jelly_core::EndpointHealth;
+    use jelly_core::{EndpointHealth, SystemClock};
     use jelly_net::UrlRejection;
+    use serde_json::json;
 
     use super::*;
-    use crate::fixtures::started;
+    use crate::fixtures::{started, started_with};
 
     #[test]
     fn a_rejected_url_is_invalid_input_and_a_broken_list_is_internal() {
@@ -442,9 +476,8 @@ mod tests {
         let services = started(directory.path()).await;
         let shipped = services.network.registry().defaults(ChainId::Ethereum).unwrap();
         let shipped = shipped.endpoints[0].url.clone();
-        let removed = "https://rpc.example.test/v2?api_key=PRIVATEKEY".to_owned();
-        let record = |url: &str| EndpointHealthRecord {
-            chain: ChainId::Ethereum,
+        let record = |chain: ChainId, url: &str| EndpointHealthRecord {
+            chain,
             url: url.to_owned(),
             health: EndpointHealth {
                 score_permille: 900,
@@ -452,14 +485,18 @@ mod tests {
                 last_seen_unix_secs: 1_785_000_000,
             },
         };
-        let records = vec![record(&shipped), record(&removed)];
+        let records = vec![
+            record(ChainId::Ethereum, &shipped),
+            record(ChainId::Ethereum, "https://rpc.example.test/v2?api_key=PRIVATEKEY"),
+            record(ChainId::Bitcoin, "ssl://node.example.test:50002"),
+        ];
         services.engine().unwrap().put_endpoint_health(records).await.unwrap();
         services.shutdown().await;
 
         let reopened = started(directory.path()).await;
         let stored = reopened.engine().unwrap().list_endpoint_health().await.unwrap();
         reopened.shutdown().await;
-        assert_eq!(stored, [record(&shipped)]);
+        assert_eq!(stored, [record(ChainId::Ethereum, &shipped)]);
     }
 
     #[tokio::test]
@@ -484,5 +521,44 @@ mod tests {
             "the user deleted this endpoint, so its URL and the key in it should be gone, yet the \
              wallet database still holds {stored:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn saved_prices_are_served_before_an_unlock_and_written_back_at_shutdown() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(PRICES_FILE);
+        let now_unix_secs = SystemClock.now_secs().unwrap();
+        let yesterday_unix_secs = (now_unix_secs / 86_400 - 1) * 86_400;
+        let saved = json!({
+            "version": 1,
+            "quotes": {
+                "btc": { "value": "100000000000000", "as_of_unix_secs": now_unix_secs - 60 },
+            },
+            "rates": {},
+            "closes": { "XXBTZUSD": [[yesterday_unix_secs, "90000000000000"]] },
+        });
+        fs::write(&path, saved.to_string()).unwrap();
+
+        let services = started_with(directory.path(), r#"{"isPriceFeedEnabled":true}"#).await;
+        let snapshot = serde_json::to_value(services.prices().snapshot()).unwrap();
+        assert_eq!(snapshot["prices"][0]["price"], "100000000000000");
+        assert_eq!(snapshot["prices"][0]["asOfUnixSecs"], now_unix_secs - 60);
+        let history = serde_json::to_value(services.prices().history()).unwrap();
+        assert_eq!(history["prices"][0]["prices"][0]["price"], "90000000000000");
+
+        fs::remove_file(&path).unwrap();
+        services.shutdown().await;
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, saved);
+    }
+
+    #[tokio::test]
+    async fn a_price_feed_that_is_off_or_holds_nothing_writes_no_file() {
+        for settings in [r#"{"isPriceFeedEnabled":false}"#, r#"{"isPriceFeedEnabled":true}"#] {
+            let directory = tempfile::tempdir().unwrap();
+            let services = started_with(directory.path(), settings).await;
+            services.shutdown().await;
+            assert!(!directory.path().join(PRICES_FILE).exists(), "{settings}");
+        }
     }
 }

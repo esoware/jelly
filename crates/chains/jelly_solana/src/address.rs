@@ -1,4 +1,4 @@
-use jelly_core::{Address, AddressError, PaymentRequest, payment_uri};
+use jelly_core::{AddressError, PaymentRequest, payment_uri};
 use solana_pubkey::{ParsePubkeyError, Pubkey};
 use url::form_urlencoded;
 
@@ -6,15 +6,15 @@ use crate::config::CHAIN;
 use crate::entry::SPEC;
 use crate::error::SolanaError;
 
-pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
+pub(crate) fn validate(value: &str) -> Result<String, AddressError> {
     pubkey(value)?;
-    Ok(Address::assume_canonical(CHAIN, value.trim()))
+    Ok(value.trim().to_owned())
 }
 
 /// Reads a bare address or a Solana Pay link.
 pub(crate) fn payment_request(value: &str) -> Result<PaymentRequest, AddressError> {
     let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-        return Ok(PaymentRequest::to(validate(value)?.into_value()));
+        return Ok(PaymentRequest::to(validate(value)?));
     };
     uri.check(CHAIN)?;
     // A Solana Pay transaction request has a server's URL there.
@@ -23,7 +23,7 @@ pub(crate) fn payment_request(value: &str) -> Result<PaymentRequest, AddressErro
     {
         return Err(AddressError::UnsupportedRequest { chain: CHAIN });
     }
-    let address = validate(uri.target)?.into_value();
+    let address = validate(uri.target)?;
     let memo = form_urlencoded::parse(uri.query.as_bytes()).find(|(name, _)| name == "memo");
     let comment = memo.map(|(_, memo)| memo.into_owned()).filter(|memo| !memo.is_empty());
     let request = PaymentRequest::to(address).of_coin(uri.coins("amount", CHAIN)?);
@@ -31,7 +31,7 @@ pub(crate) fn payment_request(value: &str) -> Result<PaymentRequest, AddressErro
 }
 
 /// Program-derived addresses are off the curve by design, so this doesn't check the curve.
-fn pubkey(value: &str) -> Result<Pubkey, AddressError> {
+pub(crate) fn pubkey(value: &str) -> Result<Pubkey, AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });

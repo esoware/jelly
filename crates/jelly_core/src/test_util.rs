@@ -26,7 +26,7 @@ use crate::cursor::{
 use crate::endpoint::EndpointLabel;
 use crate::error::{ChainError, CoreError, KeyError};
 use crate::event::{BalanceUpdate, EventSink, WalletEvent};
-use crate::fee::FeeSelection;
+use crate::fee::{FeeLevel, FeeSelection};
 use crate::pin::{PinStore, SpkiPin};
 use crate::record::TxRecord;
 use crate::secret::{KeyKind, KeyMaterial};
@@ -515,6 +515,7 @@ pub fn build_request(chains: &[ChainId]) -> BuildRequest {
         proxy: None,
         api_keys: BTreeMap::new(),
         restore_heights: BTreeMap::new(),
+        wallet_created_at_unix_secs: 0,
         account_keys: BTreeMap::new(),
         tokens: Vec::new(),
     }
@@ -546,6 +547,10 @@ impl WatchedAddressBuilder {
     pub fn build(self) -> WatchedAddress {
         self.watched
     }
+}
+
+impl FeeSelection {
+    pub const NORMAL: Self = Self::Level { level: FeeLevel::Normal };
 }
 
 #[derive(Debug, Clone)]

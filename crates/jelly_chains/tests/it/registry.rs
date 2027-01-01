@@ -92,6 +92,18 @@ fn pinning_a_curated_default_moves_it_to_the_front() {
 }
 
 #[test]
+fn among_pinned_endpoints_the_users_own_go_first() {
+    let registry = registry();
+    let curated = curated_url(&registry, CHAIN);
+    let pinned = |url: &str| EndpointOverride { is_pinned: true, ..EndpointOverride::new(url) };
+    registry.load_overrides(overrides(CHAIN, [pinned(&curated), pinned(MINE)]));
+
+    let configured = registry.configured(CHAIN).unwrap();
+    let first: Vec<&str> = configured.iter().take(2).map(|row| row.endpoint.url()).collect();
+    assert_eq!(first, [MINE, curated.as_str()]);
+}
+
+#[test]
 fn a_user_endpoint_sorts_ahead_of_the_curated_defaults() {
     let registry = registry();
     registry.load_overrides(overrides(CHAIN, [EndpointOverride::new(MINE)]));

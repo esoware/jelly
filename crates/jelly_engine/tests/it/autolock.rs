@@ -121,11 +121,27 @@ async fn refreshing_after_a_background_event_does_not_hold_the_session_open() {
             Amount::from_base_units(units),
         )))
         .await;
-        while !matches!(events.recv().await.unwrap(), WalletEvent::BalanceChanged(_)) {}
+        while !matches!(*events.recv().await.unwrap(), WalletEvent::BalanceChanged(_)) {}
         let _ = harness.engine.list_balances().await;
     }
 
     test_util::poll_auto_lock(&harness.engine).await;
+    assert_eq!(harness.engine.lock_state_now(), IDLE);
+}
+
+#[tokio::test]
+async fn a_returning_network_does_not_hold_the_session_open() {
+    let harness = harness().await;
+    harness.seed_wallet("offline").await;
+    harness.engine.set_auto_lock_minutes(1).await.unwrap();
+    for _ in 0..2 {
+        harness.clock.advance(Duration::from_secs(31));
+        harness.engine.network_returned();
+    }
+    test_util::poll_auto_lock(&harness.engine).await;
+    assert_eq!(harness.engine.lock_state_now(), IDLE);
+
+    harness.engine.network_returned();
     assert_eq!(harness.engine.lock_state_now(), IDLE);
 }
 

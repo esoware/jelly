@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { Fragment, useId, useLayoutEffect, useRef, useState } from "react"
+import { Fragment, useId, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { ReactNode } from "react"
 import { createPortal } from "react-dom"
 
@@ -302,18 +302,20 @@ function ChartPlot({ asset, series, interval, width, height, isInteractive }: Ch
         setLabelWidth(group === null || labels.length === 0 ? 0 : Math.ceil(group.getBBox().width))
     }, [labels])
 
-    const shownCandles = new Map(plot.candles.map((candle) => [candle.key, candle]))
-    const shownYs = new Map(plot.line?.vertices.map((vertex) => [vertex.unixSecs, vertex.y]))
-    const spots =
-        target.line === null
-            ? target.candles.map((candle) => {
-                  const shown = shownCandles.get(candle.key) ?? candle
-                  return { x: shown.x, y: shown.closeY }
-              })
-            : target.line.vertices.map((vertex) => ({
-                  x: placeTime(plot.time, vertex.unixSecs),
-                  y: shownYs.get(vertex.unixSecs) ?? vertex.y,
-              }))
+    const spots = useMemo((): Spot[] => {
+        if (target.line === null) {
+            const shownCandles = new Map(plot.candles.map((candle) => [candle.key, candle]))
+            return target.candles.map((candle) => {
+                const shown = shownCandles.get(candle.key) ?? candle
+                return { x: shown.x, y: shown.closeY }
+            })
+        }
+        const shownYs = new Map(plot.line?.vertices.map((vertex) => [vertex.unixSecs, vertex.y]))
+        return target.line.vertices.map((vertex) => ({
+            x: placeTime(plot.time, vertex.unixSecs),
+            y: shownYs.get(vertex.unixSecs) ?? vertex.y,
+        }))
+    }, [plot, target])
     const hoveredIndex =
         !isInteractive || hover === null || hover.x < plot.bounds.left
             ? null

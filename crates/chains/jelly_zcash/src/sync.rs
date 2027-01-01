@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::take;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, SendStage, TxId,
@@ -50,6 +51,8 @@ struct Pass<'a> {
     /// The first page of each history, read ahead for the balance.
     newest: BTreeMap<i64, History>,
     hashes: BTreeMap<u32, String>,
+    /// The chain still held the tip after the last read of an address.
+    is_tip_checked: bool,
     progress: &'a mut Progress,
     clock: &'a dyn Clock,
     deadline: Deadline,
@@ -74,10 +77,7 @@ pub(crate) async fn run(
     states.sends.ensure_readable()?;
     let tip = client.tip(clock).await?;
     let tip_height = u64::from(tip.height);
-    let mut cursors = BTreeMap::new();
-    for entry in watched {
-        cursors.insert(entry.address_id, states.cursor(entry.address_id).await?);
-    }
+    let cursors = states.cursors(watched).await?;
     let seen_height = cursors.values().map(|cursor| cursor.tip_height).max().unwrap_or_default();
     if seen_height > tip.height {
         // A reorganization hardly ever ends below the tip it replaced, so this endpoint is most
@@ -102,6 +102,7 @@ pub(crate) async fn run(
         cursors,
         newest: BTreeMap::new(),
         hashes: BTreeMap::from([(tip.height, tip.hash.clone())]),
+        is_tip_checked: false,
         progress,
         clock,
         deadline,
@@ -168,6 +169,7 @@ impl Pass<'_> {
             return Ok(newest);
         }
         let newest = self.client.history_page(&entry.address, 1).await?;
+        self.is_tip_checked = false;
         self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
             entry.address_id,
             AssetId::Native(CHAIN),
@@ -179,7 +181,7 @@ impl Pass<'_> {
     /// Returns whether the endpoints still answer.
     async fn sync_address(&mut self, entry: &Watched) -> Result<bool, ZcashError> {
         let tip = self.tip;
-        let previous = self.cursors.remove(&entry.address_id).unwrap_or_default();
+        let mut previous = self.cursors.remove(&entry.address_id).unwrap_or_default();
         let is_chain_shorter = previous.tip_height > tip.height;
         self.progress.read.remove(&entry.address_id);
         let is_same_chain = previous.tip_height > 0
@@ -189,7 +191,7 @@ impl Pass<'_> {
         let Some(history) = self.history(entry).await? else {
             return Ok(true);
         };
-        let mut unverified = previous.unverified.clone();
+        let mut unverified = take(&mut previous.unverified);
         let mut records = previous.records.clone();
         if !is_same_chain {
             let fixed_height = if is_chain_shorter {
@@ -209,7 +211,7 @@ impl Pass<'_> {
         let is_complete = matches!(read, Ok(true));
         let has_new = draft.has_new;
         if read.is_ok() || has_new {
-            self.commit(entry, &previous, draft, &history, is_complete).await?;
+            self.commit(entry, previous, draft, &history, is_complete).await?;
         }
         if is_complete {
             self.progress.read.insert(entry.address_id);
@@ -307,8 +309,12 @@ impl Pass<'_> {
         // A busy address can change during every pass, so what this one read still counts.
         let is_unchanged = is_current
             || history.is_continued_from(&self.client.history_page(&entry.address, 1).await?);
-        if self.client.block_hash(tip.height).await? != tip.hash {
-            return Err(ZcashError::Protocol);
+        // One check covers every address read before it.
+        if !is_current || !self.is_tip_checked {
+            self.is_tip_checked = self.client.block_hash(tip.height).await? == tip.hash;
+            if !self.is_tip_checked {
+                return Err(ZcashError::Protocol);
+            }
         }
         Ok(is_unchanged)
     }
@@ -325,6 +331,7 @@ impl Pass<'_> {
                 known
             } else {
                 let answer = self.client.is_unused(address).await?;
+                self.is_tip_checked = false;
                 self.progress.unused.insert(address.clone(), answer);
                 answer
             };
@@ -387,7 +394,7 @@ impl Pass<'_> {
     async fn commit(
         &mut self,
         entry: &Watched,
-        previous: &Cursor,
+        previous: Cursor,
         draft: Draft,
         history: &History,
         is_complete: bool,
@@ -403,7 +410,7 @@ impl Pass<'_> {
             // leaves out.
             gone.extend(unverified.extract_if(.., |_, record| record.height.is_none()));
         }
-        let mut dropped = previous.dropped.clone();
+        let mut dropped = previous.dropped;
         dropped.retain(|txid, _| !records.contains_key(txid));
         for (txid, record) in gone {
             events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, &txid))).await;

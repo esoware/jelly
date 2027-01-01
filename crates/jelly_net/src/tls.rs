@@ -101,17 +101,15 @@ fn ca_verifier() -> Result<Arc<WebPkiServerVerifier>, NetError> {
     })
 }
 
+/// New for every route. A TLS ticket kept from a direct connection would tell the server who is
+/// behind the proxy.
 pub(crate) fn ca_validated_client_config() -> Result<Arc<ClientConfig>, NetError> {
-    static CELL: OnceLock<Result<Arc<ClientConfig>, rustls::Error>> = OnceLock::new();
-    CELL.get_or_init(|| {
-        let config = ClientConfig::builder_with_provider(Arc::clone(crypto_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(Arc::clone(roots()))
-            .with_no_client_auth();
-        Ok(Arc::new(config))
-    })
-    .clone()
-    .map_err(|source| NetError::config(NO_PROTOCOL_VERSION, source))
+    let config = ClientConfig::builder_with_provider(Arc::clone(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|source| NetError::config(NO_PROTOCOL_VERSION, source))?
+        .with_root_certificates(Arc::clone(roots()))
+        .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
 /// Trust on first use, because most public Electrum servers are self-signed.
@@ -247,6 +245,9 @@ impl ServerCertVerifier for TofuVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let sha256 = spki_sha256(end_entity.as_ref()).ok_or(CertificateError::BadEncoding)?;
         let host = server_name.to_str().to_ascii_lowercase();
+        if self.pins.get(self.chain, &host, self.port) == Some(SpkiPin { sha256 }) {
+            return Ok(ServerCertVerified::assertion());
+        }
         let is_ca_valid = self
             .ca
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
@@ -430,5 +431,12 @@ mod tests {
     #[test]
     fn a_ca_valid_replacement_is_recorded_over_the_old_key() {
         assert_eq!(verdict(Some(&pinned(FIRST)), &SECOND, true), Verdict::Record);
+    }
+
+    #[test]
+    fn every_route_starts_without_the_tickets_of_another() {
+        let first = ca_validated_client_config().expect("a config");
+        let second = ca_validated_client_config().expect("a config");
+        assert!(!Arc::ptr_eq(&first, &second), "a shared config shares its session store");
     }
 }

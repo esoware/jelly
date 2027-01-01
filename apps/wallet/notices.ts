@@ -128,12 +128,13 @@ function addComponent(
 
 function sortSections(sections: Map<string, Section>): Section[] {
     return [...sections.values()]
-        .map((section) => ({
-            section,
-            key: [section.title, section.components.toSorted()[0] ?? "", section.text ?? ""].join(
-                "\0",
-            ),
-        }))
+        .map((section) => {
+            const components = section.components.toSorted()
+            return {
+                section: { ...section, components },
+                key: [section.title, components[0] ?? "", section.text ?? ""].join("\0"),
+            }
+        })
         .toSorted((left, right) => (left.key < right.key ? -1 : 1))
         .map(({ section }) => section)
 }
@@ -148,7 +149,7 @@ function renderPart(title: string, sections: Section[]): string {
                 section.title,
                 "",
                 section.intro,
-                ...section.components.toSorted().map((component) => `    ${component}`),
+                ...section.components.map((component) => `    ${component}`),
             ]
             return (
                 section.text === null ? listing : [...listing, "", TEXT_RULE, "", section.text]

@@ -13,7 +13,7 @@ use tonlib_core::wallet::versioned::v5::WalletExtMsgBodyV5;
 use crate::address::TonDestination;
 use crate::error::TonError;
 use crate::payload::{Payment, Transfer};
-use crate::wallet::{Version, ton_wallet};
+use crate::wallet::Version;
 
 const SEND_PAY_FEES_SEPARATELY: u8 = 1;
 const SEND_IGNORE_ERRORS: u8 = 2;
@@ -24,11 +24,11 @@ const COMMENT_HEAD_BYTES: usize = 123;
 const COMMENT_TAIL_BYTES: usize = 127;
 
 pub(crate) fn body(payment: &Payment) -> Result<Cell, TonError> {
-    let wallet = ton_wallet(&payment.pubkey, payment.version);
+    let wallet_id = payment.version.wallet_id();
     let (message, mode) = internal_message(payment)?;
     let cell = match payment.version {
         Version::V5r1 => WalletExtMsgBodyV5 {
-            wallet_id: wallet.wallet_id,
+            wallet_id,
             valid_until: payment.valid_until,
             msg_seqno: payment.seqno,
             msgs_modes: vec![mode],
@@ -36,7 +36,7 @@ pub(crate) fn body(payment: &Payment) -> Result<Cell, TonError> {
         }
         .to_cell()?,
         Version::V4r2 => WalletExtMsgBodyV4 {
-            subwallet_id: wallet.wallet_id,
+            subwallet_id: wallet_id,
             valid_until: payment.valid_until,
             msg_seqno: payment.seqno,
             opcode: 0,
@@ -45,7 +45,7 @@ pub(crate) fn body(payment: &Payment) -> Result<Cell, TonError> {
         }
         .to_cell()?,
         Version::V3r2 => WalletExtMsgBodyV3 {
-            subwallet_id: wallet.wallet_id,
+            subwallet_id: wallet_id,
             valid_until: payment.valid_until,
             msg_seqno: payment.seqno,
             msgs_modes: vec![mode],

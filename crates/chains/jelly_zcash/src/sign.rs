@@ -74,6 +74,7 @@ pub(crate) fn matches_payment(tx: &Transaction, payment: &Payment) -> bool {
 struct Signer {
     key: Secp256k1Key,
     pubkey: [u8; 33],
+    script: Script,
 }
 
 fn signers(payment: &Payment, keys: &[KeyMaterial]) -> Result<Vec<Signer>, ZcashError> {
@@ -89,7 +90,7 @@ fn signers(payment: &Payment, keys: &[KeyMaterial]) -> Result<Vec<Signer>, Zcash
         if pubkey_address(&pubkey)? != source.address {
             return Err(ZcashError::Invalid(FOREIGN_KEY));
         }
-        signers.push(Signer { key, pubkey });
+        signers.push(Signer { key, pubkey, script: script(&source.address) });
     }
     Ok(signers)
 }
@@ -143,8 +144,9 @@ pub(crate) fn sign(
             .iter()
             .position(|source| source.address == coin.address)
             .expect("a valid payment spends only its sources' coins");
-        spent.push((coin.outpoint(), TxOut::new(zatoshis(coin.value_zat), script(&coin.address))));
-        owners.push(&signers[position]);
+        let owner = &signers[position];
+        spent.push((coin.outpoint(), TxOut::new(zatoshis(coin.value_zat), owner.script.clone())));
+        owners.push(owner);
     }
     let inputs = spent
         .iter()

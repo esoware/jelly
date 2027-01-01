@@ -3,7 +3,7 @@ use jelly_core::{
     SecretText,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
-use jelly_keypair::{Bip32Path, PathTemplate, Seed, parse_path, test_util::test_seed};
+use jelly_keypair::{Bip32Path, Ed25519Key, PathTemplate, Seed, parse_path, test_util::test_seed};
 use jelly_solana::{ENTRY, SPEC};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -226,7 +226,7 @@ fn solana_addresses_have_no_script() {
 
 #[test]
 fn a_solana_address_is_its_public_key() {
-    let key = test_seed().ed25519_at(&default_path(0)).expect("a key");
+    let key = Ed25519Key::try_from(&derived(&default_path(0))).expect("a key");
     let address = address_of(&key.key_material());
     let decoded = bs58::decode(&address).into_vec().expect("base58");
     assert_eq!(decoded, key.public_bytes());
@@ -242,7 +242,7 @@ fn a_solana_address_is_its_public_key() {
 
 #[test]
 fn every_keypair_encoding_imports_the_documented_address() {
-    let key = test_seed().ed25519_at(&default_path(0)).expect("a key");
+    let key = Ed25519Key::try_from(&derived(&default_path(0))).expect("a key");
     let mut keypair = key.with_secret_bytes(|seed| seed.to_vec());
     keypair.extend_from_slice(&key.public_bytes());
     let encoded = hex::encode(&keypair);

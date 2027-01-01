@@ -1,6 +1,5 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::FeeRate;
@@ -16,8 +15,6 @@ use crate::params::Auction;
 const TARGET: &str = "jelly::utxo::fee_api";
 
 const MAX_ANSWER_BYTES: usize = 4096;
-
-const FEE_API_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[async_trait]
 pub trait FeeApi: Send + Sync + fmt::Debug {
@@ -64,7 +61,7 @@ impl FeeApi for MempoolFeeApi {
 }
 
 async fn read(endpoint: &HttpEndpoint, route: &str) -> Result<RecommendedFees, NetError> {
-    let request = HttpRequest::get().with_timeout(FEE_API_TIMEOUT).with_max_bytes(MAX_ANSWER_BYTES);
+    let request = HttpRequest::get().with_max_bytes(MAX_ANSWER_BYTES);
     let body = endpoint.send(route, request).await?.into_bytes()?;
     serde_json::from_slice(&body).map_err(|source| {
         unparsed(endpoint.label(), &source, "the recommended-fee answer is not readable")

@@ -16,13 +16,9 @@ pub(crate) struct Watched {
 }
 
 impl Watched {
-    pub(crate) fn accounts(
-        &self,
-        tokens: &[SolanaToken],
-    ) -> impl Iterator<Item = (Option<SolanaToken>, Pubkey)> {
+    pub(crate) fn accounts(&self, tokens: &[SolanaToken]) -> impl Iterator<Item = Pubkey> {
         let owner = self.owner;
-        let tokens = tokens.iter().map(move |token| (Some(*token), token.account_of(&owner)));
-        iter::once((None, owner)).chain(tokens)
+        iter::once(owner).chain(tokens.iter().map(move |token| token.account_of(&owner)))
     }
 }
 

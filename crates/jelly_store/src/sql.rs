@@ -177,6 +177,19 @@ mod tests {
     }
 
     #[test]
+    fn a_page_of_one_chains_history_seeks_the_index_of_its_order() {
+        let (_scratch, connection) = shipped_file();
+        let seek = "SEARCH t USING INDEX idx_txs_chain_time (wallet_id=? AND chain=?";
+        let mut pages = shipped_statements();
+        pages.retain(|(name, _)| name.ends_with("LIST_CHAIN"));
+        assert_eq!(pages.len(), 2);
+        for (name, sql) in pages {
+            let steps = plan(&connection, sql);
+            assert!(steps.iter().any(|step| step.starts_with(seek)), "{name}: {steps:?}");
+        }
+    }
+
+    #[test]
     fn no_index_ships_that_no_statement_can_be_planned_onto() {
         let (_scratch, connection) = shipped_file();
         let mut used = String::new();

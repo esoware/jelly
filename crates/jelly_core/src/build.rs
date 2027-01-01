@@ -32,6 +32,7 @@ pub struct BuildRequest {
     /// Zero is the safe default. Starting above the true birthday misses funds, and starting
     /// below it only costs scan time.
     pub restore_heights: BTreeMap<ChainId, u64>,
+    pub wallet_created_at_unix_secs: i64,
     pub account_keys: BTreeMap<ChainId, Arc<KeyMaterial>>,
     /// On every chain. A token the user hid keeps syncing, so showing it again misses nothing.
     pub tokens: Vec<CustomToken>,
@@ -66,6 +67,7 @@ impl fmt::Debug for BuildRequest {
             .field("proxy", &self.proxy)
             .field("api_keys_for", &self.api_keys.keys())
             .field("restore_heights", &self.restore_heights)
+            .field("wallet_created_at_unix_secs", &self.wallet_created_at_unix_secs)
             .field("account_keys_for", &self.account_keys.keys())
             .field("tokens", &self.tokens)
             .finish()

@@ -198,7 +198,7 @@ pub(crate) enum Execution {
 }
 
 /// `gasUsedRatio` is a float, so it isn't read.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FeeHistory {
     /// Some providers omit the trailing prediction for the next block.

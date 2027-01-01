@@ -106,11 +106,12 @@ fn normalize_phrase(phrase: &str) -> Zeroizing<String> {
 
 /// BIP-39 words differ within their first four letters, so metal backups often hold no more.
 fn complete(word: &str) -> &str {
-    let mut listed = Language::English.words_by_prefix_iter(word);
-    match (listed.next(), listed.next()) {
-        (Some(only), None) if word.len() >= 4 => only,
-        _ => word,
+    if word.len() < 4 {
+        return word;
     }
+    let words = Language::English.word_list();
+    let nearest = words.partition_point(|listed| *listed < word);
+    words.get(nearest).filter(|listed| listed.starts_with(word)).copied().unwrap_or(word)
 }
 
 fn join_words(
@@ -139,6 +140,13 @@ mod tests {
                 .collect();
             let whole: String = lowered.join(" ").nfkd().collect();
             assert_eq!(normalize_phrase(phrase).as_str(), whole, "{phrase:?}");
+        }
+    }
+
+    #[test]
+    fn every_word_is_completed_from_its_first_four_letters() {
+        for whole in Language::English.word_list() {
+            assert_eq!(complete(&whole[..whole.len().min(4)]), *whole);
         }
     }
 

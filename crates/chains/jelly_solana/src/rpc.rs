@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
@@ -349,19 +350,23 @@ pub(crate) struct Preflight {
     pub(crate) logs: Vec<String>,
 }
 
+/// Owned only if the wire escapes something in it.
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
 fn decimal_u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    let text = String::deserialize(deserializer)?;
+    let Text(text) = Text::deserialize(deserializer)?;
     text.parse::<u64>().map_err(|_| D::Error::custom("base units are not a whole number"))
 }
 
 fn base58_pubkey<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Pubkey, D::Error> {
-    let text = String::deserialize(deserializer)?;
+    let Text(text) = Text::deserialize(deserializer)?;
     address::parse("account owner", &text)
         .map_err(|_| D::Error::custom("an account owner is not an address"))
 }
 
 fn base64_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error> {
-    let (text, encoding) = <(String, Encoding)>::deserialize(deserializer)?;
+    let (Text(text), encoding) = <(Text<'_>, Encoding)>::deserialize(deserializer)?;
     if encoding != Encoding::Base64 {
         return Ok(None);
     }
@@ -369,7 +374,7 @@ fn base64_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<
 }
 
 fn base58_hash<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hash, D::Error> {
-    let text = String::deserialize(deserializer)?;
+    let Text(text) = Text::deserialize(deserializer)?;
     text.parse().map_err(|_| D::Error::custom("a blockhash is not a hash"))
 }
 

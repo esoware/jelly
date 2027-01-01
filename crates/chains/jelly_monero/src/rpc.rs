@@ -58,7 +58,7 @@ pub(crate) struct TipAnswer {
 }
 
 /// monerod leaves out an array that would be empty.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub(crate) struct TransactionsAnswer {
     status: String,
     #[serde(default)]
@@ -72,8 +72,6 @@ pub(crate) struct HeldTransaction {
     tx_hash: String,
     #[serde(default)]
     pruned_as_hex: String,
-    #[serde(default)]
-    pub(crate) prunable_hash: String,
 }
 
 impl HeldTransaction {
@@ -83,8 +81,23 @@ impl HeldTransaction {
     }
 }
 
+/// Read apart from [`TransactionsAnswer`], so the transactions themselves are skipped.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct PrunableHashesAnswer {
+    #[serde(default)]
+    pub(crate) txs: Vec<PrunableHash>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PrunableHash {
+    #[serde(default)]
+    pub(crate) prunable_hash: String,
+}
+
 pub(crate) fn hash_in(text: &str) -> Option<[u8; 32]> {
-    hex::decode(text).ok()?.try_into().ok()
+    let mut hash = [0; 32];
+    hex::decode_to_slice(text, &mut hash).ok()?;
+    Some(hash)
 }
 
 #[derive(Debug, Deserialize)]

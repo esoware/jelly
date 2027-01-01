@@ -3,16 +3,20 @@ use std::fmt;
 use bitcoin::bech32::primitives::decode::SegwitHrpstringError;
 use bitcoin::bech32::{Fe32, Hrp, segwit};
 use bitcoin::{Script, ScriptBuf, WitnessProgram, WitnessVersion};
-use jelly_core::{Address, AddressError, ChainId};
+use jelly_core::{AddressError, ChainId};
 
 use crate::legacy::{Base58Versions, Legacy, decode_base58};
 use crate::params::AddressRefusal;
 
-pub trait AddressCodec: Send + Sync + fmt::Debug {
-    /// Returns the canonical form.
-    fn validate(&self, value: &str) -> Result<Address, AddressError>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAddress {
+    pub canonical: String,
+    pub script: ScriptBuf,
+}
 
-    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>>;
+pub trait AddressCodec: Send + Sync + fmt::Debug {
+    /// Every external address, watch rows and recipients alike, passes through here.
+    fn parse(&self, value: &str) -> Result<ParsedAddress, AddressError>;
 
     fn address_of(&self, script_pubkey: &[u8]) -> Option<String>;
 }
@@ -27,18 +31,36 @@ pub struct UtxoCodec {
     pub base58: Base58Versions,
 }
 
-struct Parsed {
-    canonical: String,
-    script: ScriptBuf,
-}
-
 impl AddressCodec for UtxoCodec {
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        Ok(Address::assume_canonical(self.chain, self.parse(value)?.canonical))
-    }
-
-    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>> {
-        Some(self.parse(value).ok()?.script.into_bytes())
+    /// Tries bech32 first because it names the network, so another network's address
+    /// reports as one instead of as a bad base58 checksum.
+    fn parse(&self, value: &str) -> Result<ParsedAddress, AddressError> {
+        let chain = self.chain;
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(AddressError::Empty { chain });
+        }
+        // Before any decoding, which can fail with an error that hides what the address is.
+        let is_refused = |refusal: &&AddressRefusal| {
+            let start = trimmed.get(..refusal.prefix.len());
+            start.is_some_and(|start| start.eq_ignore_ascii_case(refusal.prefix))
+        };
+        if let Some(refusal) = self.refusals.iter().find(is_refused) {
+            return Err(AddressError::Refused { message: refusal.message });
+        }
+        match segwit::decode(trimmed) {
+            Ok((parsed_hrp, version, program)) => {
+                self.parse_segwit(trimmed, parsed_hrp, version, &program)
+            }
+            Err(error) => {
+                if let Some(hrp) = self.segwit_hrp
+                    && let Some(error) = segwit_error(chain, hrp, trimmed, &error.0)
+                {
+                    return Err(error);
+                }
+                self.parse_base58(trimmed)
+            }
+        }
     }
 
     /// Renders every witness version, so a preview never hides a recipient it can
@@ -57,32 +79,6 @@ impl UtxoCodec {
         self.segwit_hrp.map(Hrp::parse_unchecked)
     }
 
-    /// Tries bech32 first because it names the network, so another network's address
-    /// reports as one instead of as a bad base58 checksum.
-    fn parse(&self, value: &str) -> Result<Parsed, AddressError> {
-        let chain = self.chain;
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            return Err(AddressError::Empty { chain });
-        }
-        // Before any decoding, which can fail with an error that hides what the address is.
-        let lowered = trimmed.to_ascii_lowercase();
-        if let Some(refusal) =
-            self.refusals.iter().find(|refusal| lowered.starts_with(refusal.prefix))
-        {
-            return Err(AddressError::Refused { message: refusal.message });
-        }
-        if let Some(hrp) = self.segwit_hrp
-            && let Some(error) = segwit_error(chain, hrp, trimmed)
-        {
-            return Err(error);
-        }
-        if let Ok((parsed_hrp, version, program)) = segwit::decode(trimmed) {
-            return self.parse_segwit(trimmed, parsed_hrp, version, &program);
-        }
-        self.parse_base58(trimmed)
-    }
-
     /// Relies on the decoder having applied every BIP-173 and BIP-350 rule.
     fn parse_segwit(
         &self,
@@ -90,7 +86,7 @@ impl UtxoCodec {
         parsed_hrp: Hrp,
         version: Fe32,
         program: &[u8],
-    ) -> Result<Parsed, AddressError> {
+    ) -> Result<ParsedAddress, AddressError> {
         let chain = self.chain;
         if self.hrp() != Some(parsed_hrp) {
             return Err(AddressError::WrongNetwork { chain });
@@ -99,23 +95,27 @@ impl UtxoCodec {
             .ok()
             .and_then(|witness_version| WitnessProgram::new(witness_version, program).ok())
             .ok_or(AddressError::WrongLength { chain })?;
-        Ok(Parsed {
+        Ok(ParsedAddress {
             canonical: value.to_ascii_lowercase(),
             script: ScriptBuf::new_witness_program(&witness_program),
         })
     }
 
-    fn parse_base58(&self, value: &str) -> Result<Parsed, AddressError> {
+    fn parse_base58(&self, value: &str) -> Result<ParsedAddress, AddressError> {
         let legacy = self.base58.read(self.chain, &decode_base58(self.chain, value)?)?;
-        Ok(Parsed { canonical: value.to_owned(), script: legacy.script_pubkey() })
+        Ok(ParsedAddress { canonical: value.to_owned(), script: legacy.script_pubkey() })
     }
 }
 
 /// No base58 address on a segwit chain starts with the chain's `hrp` and separator, so
 /// such a string gets a segwit error instead of a base58 one.
-fn segwit_error(chain: ChainId, hrp: &str, value: &str) -> Option<AddressError> {
-    let error = segwit::decode(value).err()?;
-    Some(match error.0 {
+fn segwit_error(
+    chain: ChainId,
+    hrp: &str,
+    value: &str,
+    error: &SegwitHrpstringError,
+) -> Option<AddressError> {
+    Some(match *error {
         SegwitHrpstringError::Unchecked(_) => {
             let (prefix, rest) = value.split_at_checked(hrp.len())?;
             if !prefix.eq_ignore_ascii_case(hrp) || !rest.starts_with('1') {
@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn length_errors_do_not_confuse_text_and_payload_sizes() {
         for value in [base58::encode_check(&[0; 22]), "2".repeat(51)] {
-            let error = BITCOIN.codec.validate(&value).unwrap_err();
+            let error = BITCOIN.codec.parse(&value).unwrap_err();
             assert_eq!(error, AddressError::WrongLength { chain: ChainId::Bitcoin });
             assert_eq!(
                 error.to_string(),

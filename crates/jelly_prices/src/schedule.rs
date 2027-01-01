@@ -1,6 +1,8 @@
 use std::time::Duration;
 
 use jelly_core::full_jitter;
+use tokio::sync::watch;
+use tokio::time::sleep;
 
 use crate::feed::PassReport;
 
@@ -19,6 +21,19 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
+    /// The network returning cuts short only the wait after a failure.
+    pub(crate) async fn rest(
+        &mut self,
+        report: PassReport,
+        network_returned: &mut watch::Receiver<()>,
+    ) {
+        let delay = self.next_delay(report);
+        tokio::select! {
+            Ok(()) = network_returned.changed(), if report.is_failure() => {}
+            () = sleep(delay) => {}
+        }
+    }
+
     pub(crate) fn next_delay(&mut self, report: PassReport) -> Duration {
         if report.is_failure() {
             return self.backoff(report.retry_after);

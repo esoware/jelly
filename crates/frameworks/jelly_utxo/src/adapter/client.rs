@@ -4,7 +4,7 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bitcoin::{ScriptBuf, Transaction, Txid};
+use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use jelly_core::{
     EndpointLabel, FailureKind, FeeRate, RejectionKind, RetryPolicy, Undelivered,
     is_too_young_to_lag,
@@ -122,8 +122,9 @@ impl UtxoClient {
 
     /// Whether each script has a history. A server refuses only one that is too long for it.
     pub(super) async fn used(&self, scripts: &[ScriptBuf]) -> Result<Vec<bool>, UtxoError> {
+        let scripts: Vec<&Script> = scripts.iter().map(ScriptBuf::as_script).collect();
         self.call("address history", async |client| {
-            let histories = client.histories(scripts).await?.into_iter();
+            let histories = client.histories(&scripts).await?.into_iter();
             Ok(histories.map(|history| !history.is_ok_and(|entries| entries.is_empty())).collect())
         })
         .await
@@ -246,8 +247,8 @@ impl UtxoClient {
             .call("transactions", async |client| {
                 let missing = fetched.lock().lacking(txids);
                 for batches in missing.chunks(2 * MAX_BATCH) {
-                    let served = client.txs(batches).await?;
-                    fetched.lock().add(served.into_iter().flatten());
+                    let served = batches.iter().copied().zip(client.txs(batches).await?);
+                    fetched.lock().add(served.filter_map(|(txid, tx)| Some((txid, tx.ok()?))));
                 }
                 let is_last = answers.fetch_add(1, Ordering::Relaxed) + 1 == MAX_REFUSALS;
                 if is_last || fetched.lock().lacking(txids).is_empty() {

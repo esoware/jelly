@@ -54,7 +54,8 @@ pub(crate) fn record_block(
     let mut records = record_spends(watched, state, &block, tip, &mut receipts);
     records.extend(payment_records(watched, &block, tip, &receipts));
     // A block read again is behind the ones remembered.
-    let has_noted = state.recent_blocks().any(|known| known.height >= block.block.height);
+    let has_noted =
+        state.recent_blocks().last().is_some_and(|newest| newest.height >= block.block.height);
     if !block.is_pool && !has_noted {
         state.note_block(block.block);
     }

@@ -4,12 +4,11 @@ use crate::error::MoneroError;
 
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
-    truncated: fn() -> MoneroError,
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) const fn new(bytes: &'a [u8], truncated: fn() -> MoneroError) -> Self {
-        Self { bytes, truncated }
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
@@ -17,7 +16,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn take(&mut self, length: usize) -> Result<&'a [u8], MoneroError> {
-        let (head, rest) = self.bytes.split_at_checked(length).ok_or_else(self.truncated)?;
+        let (head, rest) = self.bytes.split_at_checked(length).ok_or_else(ends_early)?;
         self.bytes = rest;
         Ok(head)
     }
@@ -48,10 +47,14 @@ impl<'a> Reader<'a> {
     }
 
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N], MoneroError> {
-        let (head, rest) = self.bytes.split_first_chunk::<N>().ok_or_else(self.truncated)?;
+        let (head, rest) = self.bytes.split_first_chunk::<N>().ok_or_else(ends_early)?;
         self.bytes = rest;
         Ok(*head)
     }
+}
+
+pub(crate) const fn ends_early() -> MoneroError {
+    MoneroError::Blob { what: "it ends early" }
 }
 
 pub(crate) fn write_text(

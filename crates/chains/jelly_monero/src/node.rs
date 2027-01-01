@@ -35,7 +35,7 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
     async fn tip_height(&self) -> Result<u64, MoneroError>;
 
     /// Each block builds on the one before and carries the transactions its header
-    /// names. Comes with the endpoint that answered.
+    /// names. A long range can end early. Comes with the endpoint that answered.
     async fn blocks(
         &self,
         choice: NodeChoice<'_>,
@@ -50,6 +50,9 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
 
     /// Asks every other node before this one from now on.
     fn distrust(&self, endpoint: &str);
+
+    /// Whether requests to it have to wait after one failed or met its rate limit.
+    fn is_cooling_down(&self, endpoint: &str) -> bool;
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError>;
 
@@ -169,6 +172,10 @@ impl MoneroNode for PooledNode {
 
     fn distrust(&self, endpoint: &str) {
         self.distrusted.lock().insert(endpoint.to_owned());
+    }
+
+    fn is_cooling_down(&self, endpoint: &str) -> bool {
+        self.pool.is_cooling_down(endpoint)
     }
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {

@@ -56,8 +56,8 @@ export function directionSign(direction: TxDirection): bigint {
     return direction === "outgoing" ? -1n : 1n
 }
 
-function txKey(row: TxEntry): string {
-    return `${row.txid}:${assetKey(row.asset)}`
+export function txKey({ txid, asset }: Pick<TxEntry, "txid" | "asset">): string {
+    return `${txid}:${assetKey(asset)}`
 }
 
 type TxProgress = "pending" | "confirming" | "confirmed"
@@ -152,10 +152,13 @@ export function canCancel(row: TxEntry): boolean {
 const CENT = pow10(PRICE_DECIMALS - 2)
 
 export function describeIncomingTx(row: TxEntry, prices: Prices): string | null {
+    if (row.direction !== "incoming" || hasNotRun(row)) {
+        return null
+    }
     const price = isPriceStale(row.asset, prices) ? null : priceForAsset(row.asset, prices)
     const value = fiatValue(row.amount, assetDecimals(row.asset), price)
     const isDust = value === null ? BigInt(row.amount) <= 1n : value < CENT
-    if (row.direction !== "incoming" || hasNotRun(row) || isDust) {
+    if (isDust) {
         return null
     }
     const fiat = value === null ? "" : ` (${formatFiat(value, prices.currency)})`

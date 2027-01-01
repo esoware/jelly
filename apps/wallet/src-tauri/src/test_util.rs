@@ -8,7 +8,13 @@ pub use crate::surface::COMMAND_NAMES;
 use crate::surface::builder;
 
 pub fn export_bindings(path: &Path) -> Result<(), specta_typescript::Error> {
-    builder().export(PresentNulls(Typescript::default()), path)
+    builder()
+        // Every type has one shape in both directions.
+        .disable_serde_phases()
+        // `Amount` and `Price` cross as decimal strings that the frontend parses as bigint,
+        // so every other IPC integer must stay below 2^53.
+        .dangerously_cast_bigints_to_number()
+        .export(PresentNulls(Typescript::default()), path)
 }
 
 /// serde reads a missing field as `None`, so specta would mark every `Option` optional. Rust

@@ -1,15 +1,20 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, FeeSelection, TokenId, TxWarningKind,
-    test_util::assert_refused,
+    test_util::{MemoryCursorStore, assert_refused},
 };
 use jelly_tron::{
-    Route,
+    Answered, Request, Route, TronAdapter, TronError, TronNode,
     test_util::{OWNER, RECIPIENT, USDT},
 };
+use tokio::task::yield_now;
 
 use crate::common::{
-    Answer, FRESH, FakeNode, Harness, TRX, USDT_ASSET, USDT_ORIGIN, account, base, detail, fixture,
-    funded, raw_data_hex, ready, request, send_max, warned,
+    Answer, FRESH, FakeNode, Harness, TRX, USDT_ASSET, USDT_ORIGIN, account, base, clock_at_head,
+    detail, fixture, funded, raw_data_hex, ready, request, send_max, warned, watched,
 };
 
 #[tokio::test]
@@ -245,6 +250,59 @@ async fn the_governance_parameters_are_read_once_per_reuse_window() {
         harness.fake.count(Route::ChainParameters),
         1,
         "the prices are per network, not per quote"
+    );
+}
+
+/// Answers a turn later, so requests sent together overlap.
+#[derive(Debug)]
+struct CountingNode {
+    fake: Arc<FakeNode>,
+    in_flight: AtomicUsize,
+    most_in_flight: AtomicUsize,
+}
+
+#[async_trait]
+impl TronNode for CountingNode {
+    async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+        yield_now().await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.fake.call(request).await
+    }
+
+    async fn broadcast(
+        &self,
+        preferred: &Request,
+        fallback: &Request,
+    ) -> Result<Answered, TronError> {
+        self.fake.broadcast(preferred, fallback).await
+    }
+}
+
+#[tokio::test]
+async fn a_quote_and_a_build_never_have_two_requests_in_flight() {
+    let node = Arc::new(CountingNode {
+        fake: funded(100_000_000),
+        in_flight: AtomicUsize::new(0),
+        most_in_flight: AtomicUsize::new(0),
+    });
+    let adapter = TronAdapter::new(
+        Arc::<CountingNode>::clone(&node),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::new(clock_at_head()),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    for asset in [TRX, USDT_ASSET] {
+        let payment = request(asset, RECIPIENT, 1_000_000);
+        adapter.quote_fee(&payment).await.unwrap();
+        adapter.build_tx(&payment).await.unwrap();
+    }
+    assert_eq!(
+        node.most_in_flight.load(Ordering::SeqCst),
+        1,
+        "once overlapping quotes fill an endpoint's slots, another host learns the addresses"
     );
 }
 

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
@@ -150,6 +151,8 @@ pub(crate) struct State {
     /// Whether a history page can carry whole transactions.
     pub(crate) has_history_txs: bool,
     pub(crate) single_reads: usize,
+    pub(crate) block_hash_reads: usize,
+    pub(crate) reads: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -194,6 +197,8 @@ impl Node {
                 history_pages: Vec::new(),
                 has_history_txs: true,
                 single_reads: 0,
+                block_hash_reads: 0,
+                reads: Vec::new(),
             }),
             clock: Arc::new(FakeClock::default()),
             cursors: Arc::new(MemoryCursorStore::new()),
@@ -210,12 +215,17 @@ impl Node {
         adapter.set_watch_set(&[watched()]).await.expect("the owner is watchable");
         adapter
     }
+
+    pub(crate) fn outlast_kept_answers(&self) {
+        self.clock.advance(Duration::from_secs(60));
+    }
 }
 
 #[async_trait]
 impl ZcashNode for Node {
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
         let mut state = self.state.lock();
+        state.reads.push(format!("{route:?}"));
         match route {
             Route::Status => {
                 state.height += state.rising_blocks;
@@ -233,7 +243,10 @@ impl ZcashNode for Node {
                     "backend":{"chain":"main","blocks":state.height + state.backend_lead_blocks,"bestBlockHash":state.hash,"consensus":{"nextblock":branch}}}),
                 )
             }
-            Route::BlockHash(_) => Ok(json!({"blockHash":state.hash})),
+            Route::BlockHash(_) => {
+                state.block_hash_reads += 1;
+                Ok(json!({"blockHash":state.hash}))
+            }
             Route::Block(_) => Ok(
                 json!({"hash":state.hash,"time":self.clock.now_secs().expect("the fake clock reads") - state.block_age_secs}),
             ),

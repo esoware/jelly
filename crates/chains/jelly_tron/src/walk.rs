@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::mem;
 
 use jelly_core::{Deadline, EventSink, TxId, TxOutcome, TxRecordBuilder, WalletEvent};
@@ -20,6 +20,7 @@ use crate::watched::Watched;
 const TARGET: &str = "jelly::tron::walk";
 
 /// Swallows failures, since the `/v1` routes have one host, which may be down or out of budget.
+/// Returns whether another walk would get further at once.
 pub(crate) async fn run(
     inputs: &PassInputs<'_>,
     entry: &Watched,
@@ -28,7 +29,7 @@ pub(crate) async fn run(
     events: &dyn EventSink,
     gate: &mut Gate,
     has_own_send: bool,
-) {
+) -> bool {
     let mut walk = AddressWalk {
         inputs: *inputs,
         entry,
@@ -36,12 +37,12 @@ pub(crate) async fn run(
         deadline,
         events,
         gate,
-        heights: HashMap::new(),
-        whole_txids: HashSet::new(),
+        whole_heights: HashMap::new(),
         fresh: HashMap::new(),
         listed: HashMap::new(),
         unsettled: Vec::new(),
         explained: Explained::default(),
+        is_behind: false,
     };
     for stream in Stream::ALL {
         let cursor = inputs.states.cursor(entry.address_id, stream);
@@ -64,6 +65,7 @@ pub(crate) async fn run(
         }
     }
     walk.gate.reconcile(&walk.explained);
+    walk.is_behind
 }
 
 struct PageEnd {
@@ -84,15 +86,16 @@ struct AddressWalk<'a> {
     deadline: Deadline,
     events: &'a dyn EventSink,
     gate: &'a mut Gate,
-    /// A TRC-20 row names no block, so a height from the native stream, walked first, saves a
-    /// receipt lookup.
-    heights: HashMap<String, u64>,
-    whole_txids: HashSet<String>,
+    /// The height of each transaction whose TRX record is whole. A TRC-20 row names no block, so
+    /// one from the native stream, walked first, saves a receipt lookup.
+    whole_heights: HashMap<String, Option<u64>>,
     /// The block times of the rows this stream's walk reported placed.
     fresh: HashMap<String, i64>,
+    /// The block times of the rows a fork could still drop that this stream listed again.
     listed: HashMap<String, Option<i64>>,
     unsettled: Vec<Inclusion>,
     explained: Explained,
+    is_behind: bool,
 }
 
 impl AddressWalk<'_> {
@@ -115,6 +118,12 @@ impl AddressWalk<'_> {
         }
 
         if cursor != before {
+            let tip_millis = self.head.block.timestamp_millis;
+            // Or passes would spin on an indexer that refuses them, or on a lag that holds more rows
+            // than a pass reads.
+            let has_gone_on = cursor.from_millis > before.from_millis
+                && cursor.from_millis < Some(tip_millis.saturating_sub(INDEXER_LAG_MILLIS));
+            self.is_behind |= has_gone_on && !cursor.is_complete;
             states.set_cursor(address_id, stream, cursor.clone());
             states.persist_scan(address_id).await?;
             let fresh = mem::take(&mut self.fresh);
@@ -223,14 +232,15 @@ impl AddressWalk<'_> {
                 for row in &rows {
                     cursor.advance(row.timestamp_millis(), tip_millis);
                     // A native row lists its internal transfers, so its TRX record is whole.
-                    self.whole_txids.insert(row.txid().to_owned());
+                    let known = self.whole_heights.entry(row.txid().to_owned()).or_default();
+                    *known = row.height().or(*known);
                     self.report(stream, row).await?;
                 }
                 end
             }
             Stream::Token => {
                 let (rows, end) = self.list::<TokenRow>(stream, order, cursor).await?;
-                for tx in TokenTx::group(&rows) {
+                for tx in TokenTx::group(rows) {
                     cursor.advance(tx.timestamp_millis(), tip_millis);
                     self.report(stream, &tx).await?;
                 }
@@ -261,10 +271,10 @@ impl AddressWalk<'_> {
             client.history::<T>(stream, &self.entry.address, order).await?;
         let reported = self.gate.reported.entry(stream).or_default();
         for row in &rows {
-            let has_moved = cursor.unsettled.iter().any(|held| {
-                held.txid == row.txid() && row.timestamp_millis() != Some(held.timestamp_millis)
-            });
-            if has_moved {
+            let Some(held) = cursor.unsettled.iter().find(|held| held.txid == row.txid()) else {
+                continue;
+            };
+            if row.timestamp_millis() != Some(held.timestamp_millis) {
                 reported.forget(row.txid());
             }
             self.listed.insert(row.txid().to_owned(), row.timestamp_millis());
@@ -279,13 +289,10 @@ impl AddressWalk<'_> {
         stream: Stream,
         row: &T,
     ) -> Result<(), TronError> {
-        if let Some(height) = row.height() {
-            self.heights.insert(row.txid().to_owned(), height);
-        }
         if self.is_reported(stream, row.txid()) {
             return Ok(());
         }
-        let records = row.records(self.entry.address_id, &self.entry.address, self.inputs.tokens);
+        let records = row.records(self.entry.address_id, &self.entry.body, self.inputs.tokens);
         if records.is_empty() {
             return Ok(());
         }
@@ -296,23 +303,22 @@ impl AddressWalk<'_> {
     /// `rows`, never just this one.
     async fn internal(&mut self, row: &InternalRow, rows: &[InternalRow]) -> Result<(), TronError> {
         let txid = row.txid();
-        if !row.pays(&self.entry.address)
-            || self.whole_txids.contains(txid)
+        if self.whole_heights.contains_key(txid)
             || self.is_reported(Stream::Internal, txid)
+            || !row.pays(&self.entry.body)
         {
             return Ok(());
         }
         self.ensure_time()?;
         let called = self.inputs.client.transaction(txid).await?;
-        self.whole_txids.insert(txid.to_owned());
+        self.whole_heights.insert(txid.to_owned(), None);
         // The native stream lists the address's own calls, with their fees and all they moved.
-        if called.sender().is_none_or(|sender| sender == self.entry.address) {
+        if called.sender().is_none_or(|sender| sender == self.entry.body) {
             return Ok(());
         }
         let steps = rows.iter().filter(|step| step.txid() == txid).cloned().collect();
         let paid = called.with_steps(row.timestamp_millis(), steps);
-        let record =
-            paid.trx_record(self.entry.address_id, &self.entry.address, self.inputs.tokens);
+        let record = paid.trx_record(self.entry.address_id, &self.entry.body, self.inputs.tokens);
         let Some(record) = record else { return Ok(()) };
         self.emit_placed(Stream::Internal, &paid, vec![record]).await
     }
@@ -332,9 +338,10 @@ impl AddressWalk<'_> {
         if let Some(height) = height
             && let Some(timestamp_millis) = row.timestamp_millis()
         {
-            let txid = row.txid().to_owned();
-            self.fresh.insert(txid.clone(), timestamp_millis);
+            let txid = row.txid();
+            self.fresh.insert(txid.to_owned(), timestamp_millis);
             if !tip.has_settled(height) {
+                let txid = txid.to_owned();
                 self.unsettled.push(Inclusion { txid, height, timestamp_millis });
             }
         }
@@ -346,9 +353,7 @@ impl AddressWalk<'_> {
                 self.explained.add(stream, &record);
             }
             // The follow-up says so once a second endpoint does.
-            if record.outcome == TxOutcome::Failed
-                && self.inputs.states.sends.find(&record.txid).is_some()
-            {
+            if record.outcome == TxOutcome::Failed && self.inputs.states.sends.has(&record.txid) {
                 continue;
             }
             self.events.emit(WalletEvent::TxDetected(record)).await;
@@ -357,7 +362,8 @@ impl AddressWalk<'_> {
     }
 
     async fn height<T: Recorded + Sync>(&self, row: &T) -> Result<RowHeight, TronError> {
-        if let Some(height) = row.height().or_else(|| self.heights.get(row.txid()).copied()) {
+        let known = || self.whole_heights.get(row.txid()).copied().flatten();
+        if let Some(height) = row.height().or_else(known) {
             return Ok(RowHeight { height: Some(height), is_stand_in: false });
         }
         let Some(mined_millis) = row.timestamp_millis() else {

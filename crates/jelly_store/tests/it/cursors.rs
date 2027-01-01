@@ -1,5 +1,10 @@
-use jelly_core::{ChainId, CursorBytes, CursorScope, ReservationSlot, ScanAdvance, ScanStream};
-use jelly_store::{Store, StoreError, SyncBatch};
+use std::time::Duration;
+
+use jelly_core::{
+    ChainId, Clock as _, CursorBytes, CursorScope, ReservationSlot, ScanAdvance, ScanStream,
+};
+use jelly_store::{Store, StoreError, Writer};
+use rusqlite::Connection;
 
 use crate::common::{self, scan};
 
@@ -9,17 +14,9 @@ async fn advance(
     stream: ScanStream,
     value: &[u8],
 ) -> Result<(), StoreError> {
-    store
-        .apply_sync_batch(SyncBatch {
-            scans: vec![ScanAdvance {
-                scope: CursorScope::Address(address_id),
-                stream,
-                cursor: CursorBytes::copied(value),
-            }],
-            ..SyncBatch::default()
-        })
-        .await
-        .map(drop)
+    let scope = CursorScope::Address(address_id);
+    let advance = ScanAdvance { scope, stream, cursor: CursorBytes::copied(value) };
+    store.transact(move |writer| writer.put_scan(&advance)).await
 }
 
 async fn held(store: &Store, address_id: i64, slot: ReservationSlot) -> Option<Vec<u8>> {
@@ -42,6 +39,31 @@ async fn a_cursor_round_trips_and_is_replaced_in_place() {
 
     advance(&harness.store, address.id, stream, b"second").await.unwrap();
     assert_eq!(scan(&harness.store, address.id, stream).await, Some(b"second".to_vec()));
+}
+
+#[tokio::test]
+async fn a_cursor_that_is_stored_already_is_not_written_again() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "unchanged").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ton, "UQunchanged").await;
+    let created_at = harness.clock.now_secs().unwrap();
+    let (quiet, busy) = (ScanStream::TonTransactions, ScanStream::TronTransfers);
+    for busy_bytes in [b"first".as_slice(), b"second"] {
+        advance(&harness.store, address.id, quiet, b"same").await.unwrap();
+        advance(&harness.store, address.id, busy, busy_bytes).await.unwrap();
+        harness.clock.advance(Duration::from_secs(60));
+    }
+
+    let closed = harness.close().await;
+    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
+    let stored = |stream: ScanStream| -> (Vec<u8>, i64) {
+        let sql = "SELECT cursor, updated_at FROM scan_cursors WHERE namespace = ?1";
+        connection
+            .query_row(sql, [stream.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("the cursor is stored")
+    };
+    assert_eq!(stored(quiet), (b"same".to_vec(), created_at));
+    assert_eq!(stored(busy), (b"second".to_vec(), created_at + 60));
 }
 
 #[tokio::test]
@@ -133,15 +155,20 @@ async fn forgetting_reconstructible_scans_keeps_other_streams_addresses_and_rese
     for stream in protected {
         advance(&harness.store, address.id, stream, b"reconciliation").await.unwrap();
     }
-    harness.store.forget_reconstructible_scans(vec![address.id]).await.unwrap();
-    harness.store.forget_reconstructible_scans(vec![address.id]).await.unwrap();
+    let forget = async |address_ids: Vec<i64>| {
+        let forgetting =
+            move |writer: &Writer<'_>| writer.forget_reconstructible_scans(&address_ids);
+        harness.store.transact(forgetting).await.unwrap();
+    };
+    forget(vec![address.id]).await;
+    forget(vec![address.id]).await;
     for stream in protected {
         assert_eq!(
             scan(&harness.store, address.id, stream).await,
             Some(b"reconciliation".to_vec())
         );
     }
-    harness.store.forget_reconstructible_scans(Vec::new()).await.unwrap();
+    forget(Vec::new()).await;
 
     assert_eq!(scan(&harness.store, address.id, ScanStream::TronTransfers).await, None);
     assert_eq!(
@@ -180,16 +207,14 @@ async fn a_wallet_scoped_cursor_has_no_address_row_to_live_under() {
     let wallet = common::wallet(&harness.store, "wallet scope").await;
     common::address(&harness.store, wallet.id, ChainId::Monero, "4Wallet").await;
 
+    let advance = ScanAdvance {
+        scope: CursorScope::Wallet,
+        stream: ScanStream::MoneroScan,
+        cursor: CursorBytes::copied(b"scan"),
+    };
     let error = harness
         .store
-        .apply_sync_batch(SyncBatch {
-            scans: vec![ScanAdvance {
-                scope: CursorScope::Wallet,
-                stream: ScanStream::MoneroScan,
-                cursor: CursorBytes::copied(b"scan"),
-            }],
-            ..SyncBatch::default()
-        })
+        .transact(move |writer| writer.put_scan(&advance))
         .await
         .expect_err("nothing to file it under");
     assert!(matches!(error, StoreError::MissingReference { .. }), "{error:?}");

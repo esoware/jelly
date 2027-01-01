@@ -137,6 +137,7 @@ async fn landed_replay(session: Session) {
             Arc::<ControlledCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&harness.clock),
             harness.height,
+            None,
         )
     };
     harness.adapter = build().await.expect("the adapter builds");
@@ -492,6 +493,7 @@ async fn an_unreadable_sends_blob_refuses_every_unlock_and_is_left_as_it_was() {
                 Arc::<MemoryCursorStore>::clone(&harness.cursors),
                 Arc::<FakeClock>::clone(&harness.clock),
                 harness.height,
+                None,
             )
             .await
             .unwrap_err();

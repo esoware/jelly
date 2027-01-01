@@ -85,7 +85,7 @@ impl Reader<'_> {
 
 impl Writer<'_> {
     /// Whether it differs from what was stored, which every pass states again.
-    pub(crate) fn put_balance(&self, update: &BalanceUpdate) -> Result<bool, StoreError> {
+    pub fn put_balance(&self, update: &BalanceUpdate) -> Result<bool, StoreError> {
         let held = serde_json::to_string(&update.held)
             .map_err(|_| StoreError::Internal { context: "a held balance is not JSON" })?;
         let changed = sql::run(

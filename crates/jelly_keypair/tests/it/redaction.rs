@@ -1,7 +1,7 @@
 use jelly_core::test_util::{MARKER, assert_rejected_without_leak};
 use jelly_keypair::{
-    Secp256k1Key, Seed, parse_path,
-    test_util::{BIP84_WIF, test_seed},
+    Ed25519Key, Secp256k1Key, Seed, parse_path,
+    test_util::{BIP84_WIF, key_at},
     wif_decode,
 };
 
@@ -31,7 +31,7 @@ fn a_seed_redacts_its_debug() {
 
 #[test]
 fn a_secp256k1_key_redacts_its_debug() {
-    let key = test_seed().secp256k1_at(&parse_path("m/44'/60'/0'/0/0").unwrap()).expect("a key");
+    let key = Secp256k1Key::try_from(&key_at("m/44'/60'/0'/0/0")).expect("a key");
     let debug = format!("{key:?}");
     assert!(debug.contains("redacted"));
     key.with_secret_bytes(|bytes| assert!(!debug.contains(&hex::encode(bytes))));
@@ -39,7 +39,7 @@ fn a_secp256k1_key_redacts_its_debug() {
 
 #[test]
 fn an_ed25519_key_redacts_its_debug() {
-    let key = test_seed().ed25519_at(&parse_path("m/44'/501'/0'/0'").unwrap()).expect("a key");
+    let key = Ed25519Key::from_seed_bytes(&[7; 32]);
     let debug = format!("{key:?}");
     assert!(debug.contains("redacted"));
     key.with_secret_bytes(|seed| assert!(!debug.contains(&hex::encode(seed))));

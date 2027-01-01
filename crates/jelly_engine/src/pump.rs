@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::take;
 use std::panic::AssertUnwindSafe;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use futures_util::FutureExt as _;
 use jelly_core::{
     AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes, CursorScope,
-    ScanAdvance, ScanStream, TxId, TxRecord, TxRetraction, WalletEvent,
+    ScanAdvance, ScanStream, WalletEvent,
 };
-use jelly_store::{SyncBatch, SyncWrites, TxWrite};
+use jelly_store::{StoreError, TxWrite, Writer};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -33,7 +33,8 @@ struct Flush {
     balances: BTreeMap<(i64, AssetId), BalanceUpdate>,
     progress: BTreeMap<ChainId, ChainSyncProgress>,
     lossless: Vec<Emitted>,
-    scans: BTreeMap<(CursorScope, ScanStream), CursorBytes>,
+    scans: BTreeMap<(CursorScope, ScanStream), ScanAdvance>,
+    /// Vault cursors can't join the `SQLite` transaction, so they're written after it.
     secrets: SecretScans,
     waiters: Vec<oneshot::Sender<()>>,
 }
@@ -43,7 +44,7 @@ impl Flush {
     fn absorb(&mut self, item: Inbound) {
         let emitted = match item {
             Inbound::Advance { advance, .. } => {
-                self.scans.insert((advance.scope, advance.stream), advance.cursor);
+                self.scans.insert((advance.scope, advance.stream), advance);
                 return;
             }
             Inbound::SecretAdvance { wallet_id, advance, .. } => {
@@ -72,41 +73,10 @@ impl Flush {
         }
     }
 
-    fn txs(&self) -> (Vec<Correction>, Vec<TxRecord>) {
-        let mut corrections = Vec::new();
-        let mut txs = Vec::new();
-        for emitted in &self.lossless {
-            match emitted.event {
-                WalletEvent::TxDetected(ref record) | WalletEvent::TxUpdated(ref record) => {
-                    txs.push(record.clone());
-                }
-                WalletEvent::TxDropped(ref txid) => {
-                    let wallet_id = emitted.wallet_id;
-                    let fix = Fix::DroppedInclusion { wallet_id, txid: txid.clone() };
-                    corrections.push(Correction { preceding: take(&mut txs), fix });
-                }
-                WalletEvent::TxRetracted(ref retraction) => {
-                    let fix = Fix::Retraction(retraction.clone());
-                    corrections.push(Correction { preceding: take(&mut txs), fix });
-                }
-                WalletEvent::BalanceChanged(_)
-                | WalletEvent::TxConfirmed(_)
-                | WalletEvent::SyncProgress(_) => {}
-            }
-        }
-        (corrections, txs)
-    }
-
-    fn balance_updates(&self) -> Vec<BalanceUpdate> {
-        self.balances.values().cloned().collect()
-    }
-
-    /// Vault cursors can't join the `SQLite` transaction, so they're written after it.
-    fn advances(&self) -> Vec<ScanAdvance> {
-        self.scans
-            .iter()
-            .map(|(&(scope, stream), cursor)| ScanAdvance { scope, stream, cursor: cursor.clone() })
-            .collect()
+    /// A confirmation is only announced.
+    fn has_writes(&self) -> bool {
+        let is_write = |emitted: &Emitted| !matches!(emitted.event, WalletEvent::TxConfirmed(_));
+        self.lossless.iter().any(is_write) || !self.balances.is_empty() || !self.scans.is_empty()
     }
 
     fn address_ids(&self) -> BTreeSet<i64> {
@@ -117,14 +87,61 @@ impl Flush {
                     Some(record.address_id)
                 }
                 WalletEvent::TxRetracted(ref retraction) => Some(retraction.address_id),
-                WalletEvent::BalanceChanged(ref update) => Some(update.address_id),
-                WalletEvent::TxConfirmed(_)
+                WalletEvent::BalanceChanged(_)
+                | WalletEvent::TxConfirmed(_)
                 | WalletEvent::TxDropped(_)
                 | WalletEvent::SyncProgress(_) => None,
             })
             .chain(self.balances.keys().map(|&(address_id, _)| address_id))
             .chain(self.scans.keys().filter_map(|(scope, _)| scope.address_id()))
             .collect()
+    }
+
+    /// A dropped block or a retraction changes rows already stored, so each event lands in arrival
+    /// order.
+    fn write(&self, writer: &Writer<'_>) -> Result<Written, StoreError> {
+        let mut written = Written::default();
+        for address_id in self.address_ids() {
+            if writer.is_address_deleted(address_id)? {
+                written.deleted.insert(address_id);
+            }
+        }
+        for Emitted { wallet_id, event } in &self.lossless {
+            match event {
+                WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) => {
+                    if !written.deleted.contains(&record.address_id) {
+                        written.writes.push(writer.put_tx(record)?);
+                    }
+                }
+                // A record without a height keeps the one its row holds.
+                WalletEvent::TxDropped(txid) => writer.clear_tx_inclusion(*wallet_id, txid)?,
+                WalletEvent::TxRetracted(retraction) => {
+                    written.retractions.push(writer.retract_native_tx(retraction)?);
+                }
+                WalletEvent::BalanceChanged(_)
+                | WalletEvent::TxConfirmed(_)
+                | WalletEvent::SyncProgress(_) => {}
+            }
+        }
+        for update in self.balances.values() {
+            if !written.deleted.contains(&update.address_id) && writer.put_balance(update)? {
+                written.balances.push(update.clone());
+            }
+        }
+        for advance in self.scans.values() {
+            let address_id = advance.scope.address_id();
+            if address_id.is_none_or(|address_id| !written.deleted.contains(&address_id)) {
+                writer.put_scan(advance)?;
+            }
+        }
+        tracing::debug!(
+            target: TARGET,
+            events = self.lossless.len(),
+            balances = self.balances.len(),
+            scans = self.scans.len(),
+            "a window of sync results was written"
+        );
+        Ok(written)
     }
 
     /// Persists before publishing, so the interface can query the announced rows.
@@ -142,47 +159,14 @@ impl Flush {
             inner.events.publish(WalletEvent::SyncProgress(progress));
         }
 
+        let window = Arc::new(self);
         let mut attempts = 0;
         let written = loop {
-            let (corrections, txs) = self.txs();
-            let mut batch =
-                SyncBatch { txs, balances: self.balance_updates(), scans: self.advances() };
-            if corrections.is_empty() && batch.is_empty() {
+            if !window.has_writes() {
                 break Written::default();
             }
-            let address_ids = self.address_ids();
-            let written = inner
-                .store
-                .transact(move |writer| {
-                    let mut written = Written::default();
-                    for address_id in address_ids {
-                        if writer.is_address_deleted(address_id)? {
-                            written.deleted.insert(address_id);
-                        }
-                    }
-                    let is_kept = |address_id: i64| !written.deleted.contains(&address_id);
-                    for Correction { mut preceding, fix } in corrections {
-                        preceding.retain(|record| is_kept(record.address_id));
-                        let rows = SyncBatch { txs: preceding, ..SyncBatch::default() };
-                        written.writes.extend(writer.apply_sync_batch(&rows)?.txs);
-                        match fix {
-                            Fix::DroppedInclusion { wallet_id, txid } => {
-                                writer.clear_tx_inclusion(wallet_id, &txid)?;
-                            }
-                            Fix::Retraction(retraction) => {
-                                written.retractions.push(writer.retract_native_tx(&retraction)?);
-                            }
-                        }
-                    }
-                    batch.txs.retain(|record| is_kept(record.address_id));
-                    batch.balances.retain(|update| is_kept(update.address_id));
-                    batch.scans.retain(|advance| advance.scope.address_id().is_none_or(is_kept));
-                    let SyncWrites { txs, balances } = writer.apply_sync_batch(&batch)?;
-                    written.writes.extend(txs);
-                    written.balances = balances;
-                    Ok(written)
-                })
-                .await;
+            let rows = Arc::clone(&window);
+            let written = inner.store.transact(move |writer| rows.write(writer)).await;
             match written {
                 Ok(written) => break written,
                 Err(error) => tracing::warn!(
@@ -196,7 +180,7 @@ impl Flush {
                 tracing::error!(
                     target: TARGET,
                     attempts,
-                    events = self.lossless.len(),
+                    events = window.lossless.len(),
                     "giving up on a window of sync results the database refused"
                 );
                 return false;
@@ -204,27 +188,11 @@ impl Flush {
             // Pace the retry so an unusable database isn't hammered.
             cancel.run_until_cancelled(sleep(inner.config.retry_delay)).await;
         };
-        rebroadcast(inner, self.lossless, written);
-        write_secrets(inner, self.secrets).await;
+        let window = Arc::into_inner(window).expect("the transaction let go of the window");
+        rebroadcast(inner, window.lossless, written);
+        write_secrets(inner, window.secrets).await;
         true
     }
-}
-
-/// A change to rows already stored, which must land at its point in arrival order.
-#[derive(Debug)]
-struct Correction {
-    preceding: Vec<TxRecord>,
-    fix: Fix,
-}
-
-#[derive(Debug)]
-enum Fix {
-    /// A record without a height keeps the one its row holds.
-    DroppedInclusion {
-        wallet_id: i64,
-        txid: TxId,
-    },
-    Retraction(TxRetraction),
 }
 
 /// `rebroadcast` pairs `writes` and `retractions` with the events by arrival order.
@@ -299,8 +267,8 @@ pub(crate) async fn run(
     cancel: CancellationToken,
 ) {
     let capacity = config.event_capacity.get();
-    let mut buffer: Vec<Inbound> = Vec::with_capacity(capacity);
     loop {
+        let mut buffer: Vec<Inbound> = Vec::new();
         let received = tokio::select! {
             biased;
             () = cancel.cancelled() => receiver.len(),
@@ -314,25 +282,25 @@ pub(crate) async fn run(
         let window = sleep(config.event_flush);
         tokio::pin!(window);
         let mut checked = 0;
-        while !buffer[checked..].iter().any(|item| matches!(item, Inbound::Settle(_))) {
+        while buffer.len() < capacity
+            && !buffer[checked..].iter().any(|item| matches!(item, Inbound::Settle(_)))
+        {
             checked = buffer.len();
-            let room = capacity.saturating_sub(checked);
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
                 () = &mut window => break,
-                received = receiver.recv_many(&mut buffer, room), if room > 0 => {
+                received = receiver.recv_many(&mut buffer, capacity - checked) => {
                     if received == 0 {
                         break;
                     }
                 }
             }
         }
-        while let Ok(item) = receiver.try_recv() {
+        while buffer.len() < capacity
+            && let Ok(item) = receiver.try_recv()
+        {
             buffer.push(item);
-            if buffer.len() >= capacity {
-                break;
-            }
         }
 
         let Some(inner) = weak.upgrade() else {
@@ -340,8 +308,7 @@ pub(crate) async fn run(
         };
         let losses = inner.events.losses();
         let mut flush = Flush::default();
-        #[expect(clippy::iter_with_drain, reason = "the buffer is reused across flush windows")]
-        for item in buffer.drain(..) {
+        for item in buffer {
             if item.is_stale(losses) {
                 tracing::debug!(
                     target: TARGET,
@@ -370,29 +337,38 @@ pub(crate) async fn run(
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{Amount, TxDirection};
+    use jelly_core::{Amount, TxDirection, TxId, TxRecord};
+    use jelly_store::TxFilter;
 
     use super::*;
-    use crate::fixtures::{harness, seed_wallet};
+    use crate::fixtures::{Harness, harness, seed_wallet};
     use crate::test_util::settled;
 
-    fn record(txid: &str) -> TxRecord {
-        TxRecord::builder(
+    fn mined(address_id: i64, txid: &str) -> WalletEvent {
+        let record = TxRecord::builder(
             AssetId::Native(ChainId::Bitcoin),
-            1,
+            address_id,
             TxId::new(ChainId::Bitcoin, txid),
             TxDirection::Incoming,
             Amount::from_base_units(1),
-        )
-        .build()
+        );
+        WalletEvent::TxDetected(record.confirmed_at(100, None, 100).build())
     }
 
-    const fn emitted(event: WalletEvent) -> Emitted {
-        Emitted { wallet_id: 1, event }
-    }
-
-    fn detected(txid: &str) -> Inbound {
-        Inbound::Event(emitted(WalletEvent::TxDetected(record(txid))))
+    /// The heights that the rows of one window end up with, by txid.
+    async fn heights(
+        harness: &Harness,
+        wallet_id: i64,
+        events: Vec<WalletEvent>,
+    ) -> BTreeMap<String, Option<u64>> {
+        let mut flush = Flush::default();
+        for event in events {
+            flush.absorb(Inbound::Event(Emitted { wallet_id, event }));
+        }
+        let store = &harness.engine.inner.store;
+        store.transact(move |writer| flush.write(writer)).await.unwrap();
+        let rows = store.list_txs(TxFilter::new(wallet_id)).await.unwrap().rows;
+        rows.into_iter().map(|row| (row.txid, row.height)).collect()
     }
 
     fn advance(address_id: i64, cursor: &[u8]) -> Inbound {
@@ -406,55 +382,52 @@ mod tests {
         }
     }
 
-    fn txids(records: &[TxRecord]) -> Vec<String> {
-        records.iter().map(|record| record.txid.value().to_owned()).collect()
-    }
-
-    #[test]
-    fn a_confirmation_clears_nothing() {
-        let mut flush = Flush::default();
-        flush.absorb(detected("one"));
-        flush.absorb(detected("two"));
+    #[tokio::test]
+    async fn a_confirmation_clears_nothing() {
+        let harness = harness().await;
+        let wallet = seed_wallet(&harness.engine, "confirmed").await;
+        let owner = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap().id;
         let confirmed = WalletEvent::TxConfirmed(TxId::new(ChainId::Bitcoin, "one"));
-        flush.absorb(Inbound::Event(emitted(confirmed)));
-
-        let (dropped, txs) = flush.txs();
-        assert!(dropped.is_empty(), "a confirmation clears nothing");
-        assert_eq!(txs.len(), 2);
+        let events = vec![mined(owner, "one"), mined(owner, "two"), confirmed];
+        let stored = heights(&harness, wallet.id, events).await;
+        let kept = ["one", "two"].map(|txid| (txid.to_owned(), Some(100)));
+        assert_eq!(stored, BTreeMap::from(kept));
     }
 
-    #[test]
-    fn a_dropped_inclusion_cuts_the_window_where_it_arrived() {
-        let mut flush = Flush::default();
-        flush.absorb(detected("before"));
-        let event = WalletEvent::TxDropped(TxId::new(ChainId::Ethereum, "dropped"));
-        flush.absorb(Inbound::Event(Emitted { wallet_id: 3, event }));
-        flush.absorb(detected("after"));
-
-        let (dropped, txs) = flush.txs();
-        let [Correction { preceding, fix: Fix::DroppedInclusion { wallet_id: 3, txid } }] =
-            dropped.as_slice()
-        else {
-            panic!("expected one dropped inclusion, got {dropped:?}");
-        };
-        assert_eq!(txids(preceding), vec!["before"]);
-        assert_eq!(txid.value(), "dropped");
-        assert_eq!(txids(&txs), vec!["after"]);
-        assert_eq!(flush.lossless.len(), 3, "the drop is still rebroadcast");
+    #[tokio::test]
+    async fn a_dropped_inclusion_lands_where_it_arrived() {
+        let harness = harness().await;
+        let wallet = seed_wallet(&harness.engine, "dropped").await;
+        let owner = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap().id;
+        let dropped = |txid: &str| WalletEvent::TxDropped(TxId::new(ChainId::Bitcoin, txid));
+        let events = vec![
+            mined(owner, "before"),
+            dropped("before"),
+            dropped("after"),
+            mined(owner, "after"),
+        ];
+        let stored = heights(&harness, wallet.id, events).await;
+        let expected = [("before", None), ("after", Some(100))];
+        let expected = expected.map(|(txid, height)| (txid.to_owned(), height));
+        assert_eq!(stored, BTreeMap::from(expected));
     }
 
     #[test]
     fn a_window_keeps_one_cursor_per_stream_and_the_newest_of_them() {
         let mut flush = Flush::default();
-        flush.absorb(detected("one"));
+        flush.absorb(Inbound::Event(Emitted { wallet_id: 1, event: mined(1, "one") }));
         flush.absorb(advance(1, b"first"));
         flush.absorb(advance(1, b"second"));
         flush.absorb(advance(2, b"other"));
 
-        let advances = flush.advances();
+        let advances: Vec<&ScanAdvance> = flush.scans.values().collect();
         assert_eq!(advances.len(), 2);
-        assert_eq!(flush.txs().1.len(), 1, "the rows the cursor is justified by are in the window");
-        let first = &advances[0];
+        assert_eq!(
+            flush.lossless.len(),
+            1,
+            "the rows the cursor is justified by are in the window"
+        );
+        let first = advances[0];
         assert_eq!(first.scope, CursorScope::Address(1));
         assert!(first.cursor.with_bytes(|bytes| bytes == b"second"));
     }
@@ -474,7 +447,7 @@ mod tests {
         });
         flush.absorb(advance(1, b"electrum"));
 
-        assert_eq!(flush.advances().len(), 1, "only the plain cursor rides the batch");
+        assert_eq!(flush.scans.len(), 1, "only the plain cursor rides the batch");
         assert_eq!(
             flush
                 .secrets

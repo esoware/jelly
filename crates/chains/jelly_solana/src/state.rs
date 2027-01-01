@@ -2,6 +2,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -44,18 +45,54 @@ pub(crate) enum TokenAccountSeen {
     ClosedAt(u64),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The scan blob, so the field names are a disk format.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AddressState {
+    version: u8,
     scan: SignatureCursor,
+    #[serde(default, rename = "tokens", skip_serializing_if = "BTreeMap::is_empty")]
     token_scans: BTreeMap<String, SignatureCursor>,
     /// Tokens whose account may have received something no walk has read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     token_accounts: BTreeMap<String, TokenAccountSeen>,
     /// The token of each account of the owner's that isn't an associated one, by its address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     other_accounts: BTreeMap<String, String>,
+    #[serde(skip)]
     is_scan_dirty: bool,
 }
 
+impl Default for AddressState {
+    fn default() -> Self {
+        Self {
+            version: SCAN_VERSION,
+            scan: SignatureCursor::default(),
+            token_scans: BTreeMap::new(),
+            token_accounts: BTreeMap::new(),
+            other_accounts: BTreeMap::new(),
+            is_scan_dirty: false,
+        }
+    }
+}
+
 impl AddressState {
+    fn encode(&self) -> CursorBytes {
+        CursorBytes::new(serde_json::to_vec(self).expect("a scan cursor is plain json"))
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let stored: Self = serde_json::from_slice(bytes).ok()?;
+        match stored.version {
+            SCAN_VERSION => Some(stored),
+            OLD_SCAN_VERSION => {
+                let scan = SignatureCursor::default();
+                Some(Self { version: SCAN_VERSION, scan, ..stored })
+            }
+            _ => None,
+        }
+    }
+
     /// Drops the walks of tokens the user removed, and reads the owner's history again without
     /// them. The SOL a transfer cost was recorded only as part of it.
     ///
@@ -81,50 +118,37 @@ impl AddressState {
             }
         }
     }
-}
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ScanWire {
-    version: u8,
-    scan: SignatureCursor,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    tokens: BTreeMap<String, SignatureCursor>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    token_accounts: BTreeMap<String, TokenAccountSeen>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    other_accounts: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SendsWire {
-    version: u8,
-    pending: Vec<Tracked>,
-}
-
-impl ScanWire {
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        let wire: Self = serde_json::from_slice(bytes).ok()?;
-        match wire.version {
-            SCAN_VERSION => Some(wire),
-            OLD_SCAN_VERSION => Some(Self { scan: SignatureCursor::default(), ..wire }),
-            _ => None,
+    /// Whether a token's account has history left to read. The owner signs whatever leaves such an
+    /// account, so one that neither has a walk nor came up in the owner's never held anything.
+    fn is_token_unread(&self, token: SolanaToken) -> bool {
+        let key = token.asset().key();
+        match self.token_scans.get(&key) {
+            Some(scan) => !scan.is_complete(),
+            None => self.token_accounts.contains_key(&key),
         }
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendsWire<P> {
+    version: u8,
+    pending: Vec<P>,
 }
 
 impl BookedPayment for Tracked {
     const SLOT: ReservationSlot = ReservationSlot::SolanaSends;
 
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let pending = sent.iter().map(|(payment, _)| payment.clone()).collect();
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let pending = sent.iter().map(|&(payment, _)| payment).collect();
         let wire = SendsWire { version: SENDS_VERSION, pending };
         CursorBytes::new(serde_json::to_vec(&wire).expect("sends in flight are plain json"))
     }
 
     fn decode(address_id: i64, payload: &[u8]) -> Result<Vec<(Self, SignedTx)>, String> {
-        let wire: SendsWire = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
+        let wire: SendsWire<Self> =
+            serde_json::from_slice(payload).map_err(|error| error.to_string())?;
         if wire.version != SENDS_VERSION {
             return Err(format!("version {} is not supported", wire.version));
         }
@@ -235,8 +259,8 @@ impl States {
         *self.first_listed.lock() = account.map(str::to_owned);
     }
 
-    pub(crate) fn read_through(&self) -> BTreeSet<String> {
-        self.read_through.lock().clone()
+    pub(crate) fn take_read_through(&self) -> BTreeSet<String> {
+        mem::take(&mut *self.read_through.lock())
     }
 
     pub(crate) fn set_read_through(&self, accounts: BTreeSet<String>) {
@@ -245,19 +269,17 @@ impl States {
 
     /// Reloads every scan cursor, so history whose events were dropped is walked again.
     pub(crate) async fn load(&self, address_ids: &[i64]) -> Result<(), SolanaError> {
-        let scopes: Vec<CursorScope> =
-            address_ids.iter().copied().map(CursorScope::Address).collect();
-        let scans =
-            self.cursors.load_scans(&scopes, &[SCAN_STREAM]).await.map_err(SolanaError::Cursor)?;
+        let stored = self
+            .cursors
+            .load_address_scans(address_ids, SCAN_STREAM)
+            .await
+            .map_err(SolanaError::Cursor)?;
+        let mut addresses = self.addresses.lock();
         for &address_id in address_ids {
-            let scope = CursorScope::Address(address_id);
             let mut state = AddressState::default();
-            if let Some(row) = scans.iter().find(|row| row.scope == scope) {
-                if let Some(wire) = row.cursor.with_bytes(ScanWire::decode) {
-                    state.scan = wire.scan;
-                    state.token_scans = wire.tokens;
-                    state.token_accounts = wire.token_accounts;
-                    state.other_accounts = wire.other_accounts;
+            if let Some(cursor) = stored.get(&address_id) {
+                if let Some(read) = cursor.with_bytes(AddressState::decode) {
+                    state = read;
                 } else {
                     tracing::warn!(
                         target: TARGET,
@@ -268,7 +290,7 @@ impl States {
                 }
             }
             state.cover(&self.custom);
-            self.addresses.lock().insert(address_id, state);
+            addresses.insert(address_id, state);
         }
         Ok(())
     }
@@ -282,6 +304,7 @@ impl States {
         }
     }
 
+    /// An unchanged one is left alone, so a quiet pass writes nothing.
     pub(crate) fn set_scan(
         &self,
         address_id: i64,
@@ -290,13 +313,20 @@ impl States {
     ) {
         let mut addresses = self.addresses.lock();
         let state = addresses.entry(address_id).or_default();
-        state.is_scan_dirty = true;
         match token {
+            None if state.scan == scan => return,
             None => state.scan = scan,
             Some(token) => {
-                state.token_scans.insert(token.asset().key(), scan);
+                let key = token.asset().key();
+                let held = state.token_scans.get(&key);
+                // A walk that never began must not leave one that reads as unfinished.
+                if held.map_or_else(|| scan == SignatureCursor::default(), |held| *held == scan) {
+                    return;
+                }
+                state.token_scans.insert(key, scan);
             }
         }
+        state.is_scan_dirty = true;
     }
 
     pub(crate) fn token_account(
@@ -334,26 +364,24 @@ impl States {
     pub(crate) fn other_accounts(&self, address_id: i64, tokens: &[SolanaToken]) -> Vec<Pubkey> {
         let addresses = self.addresses.lock();
         let Some(state) = addresses.get(&address_id) else { return Vec::new() };
-        let is_carried = |key: &String| tokens.iter().any(|token| token.asset().key() == *key);
+        let is_carried = |key: &str| {
+            let asset = AssetId::parse_key(key);
+            tokens.iter().any(|token| Some(token.asset()) == asset)
+        };
         let others = state.other_accounts.iter().filter(|(_, key)| is_carried(key));
         others.filter_map(|(account, _)| account.parse().ok()).collect()
     }
 
-    /// Whether a token's account has history left to read. The owner signs whatever leaves such an
-    /// account, so one that neither has a walk nor came up in the owner's never held anything.
     pub(crate) fn is_token_unread(&self, address_id: i64, token: SolanaToken) -> bool {
         let addresses = self.addresses.lock();
-        let Some(state) = addresses.get(&address_id) else { return true };
-        let key = token.asset().key();
-        match state.token_scans.get(&key) {
-            Some(scan) => !scan.is_complete(),
-            None => state.token_accounts.contains_key(&key),
-        }
+        addresses.get(&address_id).is_none_or(|state| state.is_token_unread(token))
     }
 
     pub(crate) fn is_complete(&self, address_id: i64, tokens: &[SolanaToken]) -> bool {
-        self.scan(address_id, None).is_complete()
-            && !tokens.iter().any(|token| self.is_token_unread(address_id, *token))
+        let addresses = self.addresses.lock();
+        addresses.get(&address_id).is_some_and(|state| {
+            state.scan.is_complete() && !tokens.iter().any(|token| state.is_token_unread(*token))
+        })
     }
 
     pub(crate) fn retain(&self, watched: &[i64]) {
@@ -377,25 +405,15 @@ impl States {
 
     /// Durable only when the transaction carrying this pass's rows commits, not on return.
     pub(crate) async fn persist_scan(&self, address_id: i64) -> Result<(), SolanaError> {
-        let Some(snapshot) = self.addresses.lock().get(&address_id).map(|state| ScanWire {
-            version: SCAN_VERSION,
-            scan: state.scan.clone(),
-            tokens: state.token_scans.clone(),
-            token_accounts: state.token_accounts.clone(),
-            other_accounts: state.other_accounts.clone(),
-        }) else {
+        let Some(cursor) = self.addresses.lock().get(&address_id).map(AddressState::encode) else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec(&snapshot).expect("a scan cursor is plain json");
         self.cursors
-            .advance(CursorScope::Address(address_id), SCAN_STREAM, CursorBytes::new(bytes))
+            .advance(CursorScope::Address(address_id), SCAN_STREAM, cursor)
             .await
             .map_err(SolanaError::Cursor)?;
-        if let Some(state) = self.addresses.lock().get_mut(&address_id)
-            && (&state.scan, &state.token_scans, &state.token_accounts)
-                == (&snapshot.scan, &snapshot.tokens, &snapshot.token_accounts)
-            && state.other_accounts == snapshot.other_accounts
-        {
+        // Only a pass changes a scan, and it waits for this write.
+        if let Some(state) = self.addresses.lock().get_mut(&address_id) {
             state.is_scan_dirty = false;
         }
         Ok(())
@@ -540,11 +558,11 @@ mod tests {
 
     #[test]
     fn a_scan_blob_with_no_token_walks_still_reads() {
-        let wire =
-            ScanWire::decode(br#"{"version":3,"scan":{"newest":"a","backfillComplete":true}}"#)
+        let state =
+            AddressState::decode(br#"{"version":3,"scan":{"newest":"a","backfillComplete":true}}"#)
                 .expect("a sparse current blob");
-        assert_eq!(wire.scan.newest.as_deref(), Some("a"));
-        assert!(wire.tokens.is_empty());
+        assert_eq!(state.scan.newest.as_deref(), Some("a"));
+        assert!(state.token_scans.is_empty());
     }
 
     #[tokio::test]
@@ -564,6 +582,12 @@ mod tests {
         assert_eq!((scan.newest.as_deref(), scan.is_complete()), (Some("b"), true));
         let seen = states.token_account(7, usdc().asset());
         assert_eq!(seen, Some(TokenAccountSeen::ClosedAt(5)));
+
+        states.set_scan(7, None, scan.clone());
+        states.persist_scan(7).await.unwrap();
+        let fresh = States::new(store, Vec::new());
+        fresh.load(&[7]).await.unwrap();
+        assert_eq!(fresh.scan(7, None), scan, "what is written back is no longer 0.5.0's");
     }
 
     #[test]
@@ -587,6 +611,13 @@ mod tests {
         assert!(states.is_complete(7, &[usdc()]));
         states.set_token_account(7, usdc().asset(), Some(TokenAccountSeen::ClosedAt(1)));
         assert!(!states.is_complete(7, &[usdc()]), "the walk came across it");
+    }
+
+    #[test]
+    fn a_token_walk_that_never_began_is_not_kept_as_an_unfinished_one() {
+        let (states, _) = states();
+        states.set_scan(7, Some(usdc()), SignatureCursor::default());
+        assert!(!states.is_token_unread(7, usdc()));
     }
 
     #[tokio::test]

@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::future::ready;
+use std::mem::take;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,12 +8,14 @@ use jelly_core::{
     Amount, ChainAdapter as _, Clock as _, CursorBytes, SendAmount, TxDirection, WalletEvent,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, records},
 };
-use jelly_monero::{MoneroConfig, test_util::account_balance};
+use jelly_monero::{ENTRY, MoneroAdapter, MoneroConfig, test_util::account_balance};
 use monero_address::SubaddressIndex;
+use parking_lot::Mutex;
 
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, PRIMARY_ID, base_chain, config, fixture_adapter,
-    owned_in, payment, recorded_block, reopen, replace_scan, stored_scan, stranger, watched,
+    owned_in, payment, recorded_block, reopen, reopen_generated, replace_scan, stored_scan,
+    stranger, watched,
 };
 
 #[tokio::test]
@@ -147,6 +151,122 @@ async fn bug_a_coin_spent_in_blocks_a_raised_birthday_skips_is_not_counted() {
         "expected the coin spent in block {spent} not to count, since the wallet never read that \
          block, but it holds {total:?} of coins worth {one_output:?} each"
     );
+}
+
+const DAY_SECS: i64 = 86_400;
+const TWO_DAYS_OF_BLOCKS: u64 = 1_440;
+
+/// The height that the engine stores for a phrase generated then, and the likely one.
+fn heights_at(unix_secs: i64) -> (u64, u64) {
+    let range = ENTRY.height_range_at(unix_secs).expect("monero is scanned from a height");
+    (*range.start(), range.start().midpoint(*range.end()))
+}
+
+fn generated_at(harness: &Harness, age_days: i64) -> i64 {
+    harness.clock.now_secs().expect("the fake clock always answers") - age_days * DAY_SECS
+}
+
+/// Where each request for blocks starts, from now on.
+fn starts_asked_for(node: &FakeNode) -> Arc<Mutex<Vec<u64>>> {
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&starts);
+    node.hook_blocks(move |range| {
+        seen.lock().push(*range.start());
+        Box::pin(ready(()))
+    });
+    starts
+}
+
+async fn open(harness: &Harness, restore_height: u64, generated: Option<i64>) -> MoneroAdapter {
+    reopen_generated(harness, harness.account.clone(), restore_height, generated, config()).await
+}
+
+async fn run_pass(harness: &Harness, adapter: &MoneroAdapter) {
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    adapter.sync(deadline, &FakeEventSink::new()).await.expect("the pass succeeds");
+}
+
+#[tokio::test]
+async fn a_generated_wallet_is_scanned_from_two_days_before_its_phrase() {
+    // The clock was ahead of the chain at the creation, or the estimate has gained on it since.
+    for (age_days, blocks_behind) in [(0, 0), (30, 0), (0, 5_000), (30, 5_000)] {
+        let harness = Harness::unsynced(config()).await;
+        let generated = generated_at(&harness, age_days);
+        let (stored, likely) = heights_at(generated);
+        let born_at = likely - blocks_behind;
+        harness.node.set_tip(born_at + age_days.unsigned_abs() * 720);
+        let starts = starts_asked_for(&harness.node);
+
+        let adapter = open(&harness, stored, Some(generated)).await;
+        run_pass(&harness, &adapter).await;
+        assert_eq!(
+            *starts.lock(),
+            [born_at - TWO_DAYS_OF_BLOCKS],
+            "{age_days} days old and {blocks_behind} blocks behind"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_generated_wallet_skips_nothing_once_the_clock_was_set_back() {
+    let harness = Harness::unsynced(config()).await;
+    let generated = generated_at(&harness, -1);
+    let (stored, likely) = heights_at(generated);
+    harness.node.set_tip(likely);
+    let starts = starts_asked_for(&harness.node);
+
+    let adapter = open(&harness, stored, Some(generated)).await;
+    run_pass(&harness, &adapter).await;
+    assert_eq!(*starts.lock(), [stored], "nothing says when the phrase was generated");
+}
+
+#[tokio::test]
+async fn a_generated_wallet_goes_on_where_it_stopped_and_reads_from_a_height_the_user_sets() {
+    let harness = Harness::unsynced(config()).await;
+    let generated = generated_at(&harness, 0);
+    let (stored, likely) = heights_at(generated);
+    let first = likely - TWO_DAYS_OF_BLOCKS;
+    let blocks = ChainBuilder::default().run(first, TWO_DAYS_OF_BLOCKS + 1, 1);
+    harness.node.serve(blocks.finish());
+    harness.node.set_tip(likely);
+    let starts = starts_asked_for(&harness.node);
+
+    let opened = open(&harness, stored, Some(generated)).await;
+    let rebuilt_meanwhile = open(&harness, stored, Some(generated)).await;
+    run_pass(&harness, &opened).await;
+    assert_eq!(take(&mut *starts.lock()).first(), Some(&first));
+
+    let reopened = open(&harness, stored, Some(generated)).await;
+    for adapter in [&opened, &rebuilt_meanwhile, &reopened] {
+        run_pass(&harness, adapter).await;
+        assert!(starts.lock().is_empty(), "no block is read twice");
+    }
+
+    let set_by_user = stored + 1_000;
+    let moved = open(&harness, set_by_user, None).await;
+    run_pass(&harness, &moved).await;
+    assert_eq!(*starts.lock(), [set_by_user]);
+}
+
+#[tokio::test]
+async fn a_scan_that_began_or_was_lost_skips_no_blocks() {
+    let partial = MoneroConfig { blocks_per_pass: 6, batch_blocks: 3, ..config() };
+    let harness = Harness::with(partial).await;
+    let held = account_balance(&harness.adapter, 0).total();
+    assert!(held > Amount::ZERO);
+    let generated = Some(generated_at(&harness, 0));
+    let starts = starts_asked_for(&harness.node);
+
+    let begun = open(&harness, harness.height, generated).await;
+    run_pass(&harness, &begun).await;
+    assert_eq!(take(&mut *starts.lock()).first(), Some(&(harness.height + 6)));
+    assert_eq!(account_balance(&begun, 0).total(), held);
+
+    replace_scan(&*harness.cursors, CursorBytes::copied(b"unreadable")).await.unwrap();
+    let lost = open(&harness, harness.height, generated).await;
+    run_pass(&harness, &lost).await;
+    assert_eq!(starts.lock().first(), Some(&harness.height));
+    assert_eq!(account_balance(&lost, 0).total(), held);
 }
 
 type History =

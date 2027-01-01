@@ -128,12 +128,13 @@ fn sync_on_return(window: &WebviewWindow) {
             return;
         }
         let Some(services) = handle.state::<AppState>().services_now() else { return };
+        services.prices().network_returned();
         let Ok(engine) = services.engine() else { return };
         // Window events arrive outside the runtime.
         let runtime = async_runtime::handle();
         let _entered = runtime.inner().enter();
         // Refused only while no wallet is open.
-        services.spawn(async move { drop(engine.sync_now(None).await) });
+        services.spawn(async move { drop(engine.wake_chains().await) });
     });
 }
 

@@ -19,6 +19,7 @@ use tonlib_core::types::TonAddress;
 
 use crate::address::non_bounceable;
 use crate::config::CHAIN;
+use crate::cursor::{deserialize_address, serialize_address};
 use crate::error::TonError;
 use crate::jetton::{
     BURN, BURN_NOTIFICATION, Body, INTERNAL_TRANSFER, TRANSFER, read_body, read_comment,
@@ -50,6 +51,10 @@ impl Returns {
     /// Call before a walk of the wallet's history, and [`Reader::claim`] after it.
     pub(crate) const fn hold(&mut self) {
         self.unread_lt = u64::MAX;
+    }
+
+    pub(crate) fn has_send_of(&self, token: Token) -> bool {
+        self.sends.iter().any(|sent| sent.asset == AssetId::Token(token))
     }
 
     /// Only the jetton wallet's own history shows a refusal by the recipient's wallet, and it can
@@ -105,8 +110,15 @@ struct Await {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Part {
-    Bounce { to: String, value_nanogram: u64 },
-    Jetton { query_id: u64, amount: Amount },
+    Bounce {
+        #[serde(serialize_with = "serialize_address", deserialize_with = "deserialize_address")]
+        to: TonAddress,
+        value_nanogram: u64,
+    },
+    Jetton {
+        query_id: u64,
+        amount: Amount,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,7 +129,8 @@ struct Orphan {
     utime: u32,
     height: u64,
     txid: String,
-    from: String,
+    #[serde(serialize_with = "serialize_address", deserialize_with = "deserialize_address")]
+    from: TonAddress,
     value_nanogram: u64,
     fee_nanogram: u64,
 }
@@ -295,8 +308,7 @@ impl Reader<'_> {
     }
 
     pub(crate) fn wallet_tx(&self, tx: &Tx, returns: &mut Returns) -> Result<Reading, TonError> {
-        let mut reading =
-            Reading { records: self.expire(tx.utime, returns)?, ..Reading::default() };
+        let mut reading = Reading { records: self.expire(tx.utime, returns), ..Reading::default() };
         match tx.inbound {
             Inbound::External => {
                 let movements = self.movements(tx)?;
@@ -352,7 +364,7 @@ impl Reader<'_> {
                             utime: tx.utime,
                             height: self.tip,
                             txid: tx.txid.clone(),
-                            from: from.to_hex(),
+                            from: from.clone(),
                             value_nanogram,
                             fee_nanogram: tx.fee_nanogram,
                         };
@@ -421,7 +433,7 @@ impl Reader<'_> {
                     utime: tx.utime,
                     height: self.tip,
                     txid: tx.txid.clone(),
-                    from: from.to_hex(),
+                    from: from.clone(),
                     value_nanogram: 0,
                     fee_nanogram: 0,
                 };
@@ -442,28 +454,24 @@ impl Reader<'_> {
     }
 
     /// Call after a complete walk. A wallet return that no send claimed is a receipt after all.
-    pub(crate) fn settle(&self, returns: &mut Returns) -> Result<Vec<TxRecord>, TonError> {
+    pub(crate) fn settle(&self, returns: &mut Returns) -> Vec<TxRecord> {
         let now = self.sync_utime;
         let records = returns
             .orphans
             .extract_if(.., |orphan| orphan.back.is_wallet_return())
             .map(|orphan| self.receipt(&orphan))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         returns.orphans.retain(|orphan| orphan.utime.saturating_add(RETURN_WINDOW_SECONDS) >= now);
         returns.sends.retain(|sent| {
             matches!(sent.asset, AssetId::Token(_))
                 || sent.utime.saturating_add(RETURN_WINDOW_SECONDS) >= now
         });
-        Ok(records)
+        records
     }
 
     /// A wallet return more than a window newer than `utime` has no unread send left, so it
     /// settles as a receipt now.
-    pub(crate) fn expire(
-        &self,
-        utime: u32,
-        returns: &mut Returns,
-    ) -> Result<Vec<TxRecord>, TonError> {
+    pub(crate) fn expire(&self, utime: u32, returns: &mut Returns) -> Vec<TxRecord> {
         let horizon = utime.saturating_add(RETURN_WINDOW_SECONDS);
         returns
             .orphans
@@ -524,14 +532,14 @@ impl Reader<'_> {
             reading.retractions.push(self.retraction(&tx.txid));
         }
         for (asset, movement) in movements {
-            let target = movement.target().cloned();
+            let target = movement.target();
             let mut sent = Sent {
                 txid: tx.txid.clone(),
                 lt: tx.lt,
                 utime: tx.utime,
                 height: self.tip,
                 asset,
-                direction: if target.as_ref() == Some(self.owner) {
+                direction: if target == Some(self.owner) {
                     TxDirection::SelfTransfer
                 } else {
                     TxDirection::Outgoing
@@ -539,7 +547,7 @@ impl Reader<'_> {
                 outcome: if is_failed { TxOutcome::Failed } else { TxOutcome::Success },
                 amount: Amount::from_base_units(movement.amount),
                 fee_nanogram: movement.fee_nanogram,
-                counterparty: target.as_ref().map(non_bounceable),
+                counterparty: target.map(non_bounceable),
                 comment: movement.comment.filter(|_| movement.targets.len() == 1),
                 awaits: if is_failed { Vec::new() } else { movement.awaits },
                 excesses: Vec::new(),
@@ -607,6 +615,7 @@ impl Reader<'_> {
     }
 
     fn withdrawal(&self, message: &Outbound) -> Option<Withdrawal> {
+        let token = self.token_at(&message.to)?;
         let (query_id, amount, target, comment) = match read_body(&message.body) {
             Body::Transfer { query_id, amount, destination, comment } => {
                 (query_id, amount, Some(destination), comment)
@@ -618,8 +627,7 @@ impl Reader<'_> {
             | Body::Bounced { .. }
             | Body::Other => return None,
         };
-        let token = self.token_at(&message.to).filter(|_| amount > 0)?;
-        Some(Withdrawal { token, query_id, amount, target, comment })
+        (amount > 0).then_some(Withdrawal { token, query_id, amount, target, comment })
     }
 
     fn movements(&self, tx: &Tx) -> Result<Vec<(AssetId, Movement)>, TonError> {
@@ -654,7 +662,7 @@ impl Reader<'_> {
                 if message.is_bounceable {
                     native.awaits.push(Await {
                         part: Part::Bounce {
-                            to: message.to.to_hex(),
+                            to: message.to.clone(),
                             value_nanogram: message.value_nanogram,
                         },
                         returned_by: None,
@@ -695,11 +703,13 @@ impl Reader<'_> {
         record
     }
 
-    fn receipt(&self, orphan: &Orphan) -> Result<TxRecord, TonError> {
-        let from = TonAddress::from_hex_str(&orphan.from).map_err(|_| TonError::Protocol)?;
-        let direction =
-            if from == *self.owner { TxDirection::SelfTransfer } else { TxDirection::Incoming };
-        Ok(TxRecord::builder(
+    fn receipt(&self, orphan: &Orphan) -> TxRecord {
+        let direction = if orphan.from == *self.owner {
+            TxDirection::SelfTransfer
+        } else {
+            TxDirection::Incoming
+        };
+        TxRecord::builder(
             AssetId::Native(CHAIN),
             self.address_id,
             TxId::new(CHAIN, &orphan.txid),
@@ -707,10 +717,10 @@ impl Reader<'_> {
             Amount::from(orphan.value_nanogram),
         )
         .fee(Amount::from(orphan.fee_nanogram))
-        .counterparty(non_bounceable(&from))
+        .counterparty(non_bounceable(&orphan.from))
         .confirmed_at(orphan.height, Some(i64::from(orphan.utime)), self.tip)
         .stand_in_height()
-        .build())
+        .build()
     }
 
     fn native(&self, tx: &Tx) -> Result<TxRecord, TonError> {
@@ -923,7 +933,7 @@ mod tests {
         );
         assert_eq!(record.amount, Amount::ZERO);
         assert_eq!(fee(&record), BOUNCED_SEND_FEE_NANOGRAM);
-        assert!(reader.settle(&mut returns).unwrap().is_empty());
+        assert!(reader.settle(&mut returns).is_empty());
     }
 
     #[test]
@@ -988,7 +998,7 @@ mod tests {
             delivered.counterparty.as_deref(),
             Some("UQCFJEP4WZ_mpdo0_kMEmsTgvrMHG7K_tWY16pQhKHwoOtFz")
         );
-        assert!(reader.settle(&mut returns).unwrap().is_empty());
+        assert!(reader.settle(&mut returns).is_empty());
     }
 
     #[test]
@@ -1002,7 +1012,7 @@ mod tests {
         let again = walk(&reader, &mut returns, &rows);
         assert_eq!(again, first, "a walk that reads the same history again changes nothing");
         assert!(walk(&reader, &mut returns, from_ref(&rows[2])).is_empty());
-        assert!(reader.settle(&mut returns).unwrap().is_empty());
+        assert!(reader.settle(&mut returns).is_empty());
     }
 
     #[test]
@@ -1012,7 +1022,7 @@ mod tests {
         let mut returns = Returns::default();
         let rows = rows(include_str!("../tests/fixtures/usdt_owner.json"));
         let mut records = walk(&reader, &mut returns, &rows);
-        records.extend(reader.settle(&mut returns).unwrap());
+        records.extend(reader.settle(&mut returns));
         assert!(records.iter().all(|record| record.asset == NATIVE));
         assert_eq!(records.len(), 6, "every transaction is a Gram record of its own");
         let notification = records.iter().find(|record| record.amount.base_units() == 1).unwrap();
@@ -1202,7 +1212,7 @@ mod tests {
         let rows = rows(include_str!("../tests/fixtures/usdt_swap_excesses.json"));
         let sent = one(walk(&reader, &mut returns, &rows));
         assert_eq!((sent.asset, sent.amount.base_units()), (USDT, 250_000));
-        let receipts = moved(&reader.settle(&mut returns).unwrap(), NATIVE);
+        let receipts = moved(&reader.settle(&mut returns), NATIVE);
         assert!(receipts.is_empty(), "excesses of the send pass for money received: {receipts:?}");
         // 955983 + 365000000 attached + 263425 forwarding - (352477256 back - 4 * 51868).
         assert_eq!(fee(&sent), 13_949_624);

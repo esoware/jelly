@@ -67,7 +67,6 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         Some(token) => Route::token(payer, recipient, token),
     };
     route.memo = request.comment.clone().filter(|comment| !comment.is_empty());
-    let sampled_accounts = route.writable_accounts();
     let block_height = inputs.states.block_height();
     // Before the balance, so one that a pass settles in between isn't missed.
     let sends = inputs.states.in_flight(address_id);
@@ -76,8 +75,10 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         inputs.client.optional_reads(&route)
     );
     let reads = reads?;
+    let mut is_fee_sampled = true;
     match (&mut route.leg, reads.destination) {
         (Leg::Token { destination, .. }, Some(found)) => {
+            is_fee_sampled = *destination == found.account;
             *destination = found.account;
             route.has_destination_account = found.is_open;
         }
@@ -86,11 +87,8 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         }
     }
     // A recipient that is itself the token account to credit wasn't in the fee sample.
-    let optional = if route.writable_accounts() == sampled_accounts {
-        optional
-    } else {
-        inputs.client.optional_reads(&route).await
-    };
+    let optional =
+        if is_fee_sampled { optional } else { inputs.client.optional_reads(&route).await };
 
     let account_rent = RentQuote::new(0, optional.account_rent_lamports);
     let token_account_rent = token
@@ -99,14 +97,11 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
 
     let probe = probe_amount(request, route.leg, reads.lamports, reads.available.spendable);
     let Simulated { units, has_failed } = compute_units(inputs.client, &route, probe).await?;
-    let market = FeeLevel::ALL.map(|level| {
-        Pricing::sampled(
-            &optional.fee_samples,
-            level,
-            units.limit(),
-            inputs.config.max_level_priority_fee_lamports,
-        )
-    });
+    let market = Pricing::sampled(
+        &optional.fee_samples,
+        units.limit(),
+        inputs.config.max_level_priority_fee_lamports,
+    );
     let pricing = match chosen_fee {
         Chosen::Lamports(lamports) => Pricing::chosen(lamports, units.limit()),
         Chosen::Level(level) => level.pick(market),
@@ -183,7 +178,7 @@ async fn compute_units(
     let compiled = ComputeUnits::compiled(route.shape(), route.memo.as_deref());
     // The simulation replaces the blockhash, so the probe carries none.
     let message = route.compile(probe, ComputeUnits::MAX, 0, Hash::default());
-    match client.simulate(&message).await {
+    match client.simulate(message).await {
         Ok(None) => Ok(Simulated { units: compiled, has_failed: true }),
         Ok(Some(0)) => Ok(Simulated { units: compiled, has_failed: false }),
         Ok(Some(consumed)) => {

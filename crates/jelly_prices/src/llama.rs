@@ -34,19 +34,18 @@ impl TokenQuoteRequest {
     pub(crate) const MAX_BYTES: usize = 65_536;
 
     pub(crate) fn for_tokens(tokens: &BTreeSet<CustomToken>) -> Vec<Self> {
-        let keyed: Vec<(String, CustomToken)> = tokens
-            .iter()
-            .filter_map(|token| {
-                let network = network(token.chain())?;
-                Some((format!("{network}:{}", token.contract()), *token))
-            })
-            .collect();
-        keyed
+        let priced: Vec<(&str, CustomToken)> =
+            tokens.iter().filter_map(|&token| Some((network(token.chain())?, token))).collect();
+        priced
             .chunks(TOKENS_PER_REQUEST)
             .map(|chunk| {
-                let keys: Vec<&str> = chunk.iter().map(|(key, _)| key.as_str()).collect();
+                let tokens: Vec<(String, CustomToken)> = chunk
+                    .iter()
+                    .map(|&(network, token)| (format!("{network}:{}", token.contract()), token))
+                    .collect();
+                let keys: Vec<&str> = tokens.iter().map(|(key, _)| key.as_str()).collect();
                 let url = format!("https://{HOST}/prices/current/{}", keys.join(","));
-                Self { url, tokens: chunk.to_vec() }
+                Self { url, tokens }
             })
             .collect()
     }

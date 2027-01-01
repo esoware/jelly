@@ -25,7 +25,7 @@ pub(crate) fn normalized_hash(address: &TonAddress, body: &ArcCell) -> Result<St
         .store_u8(4, 0)?
         .store_bit(false)?
         .store_bit(true)?
-        .store_reference(&Arc::clone(body))?;
+        .store_reference(body)?;
     Ok(hex::encode(builder.build()?.cell_hash().as_slice()))
 }
 

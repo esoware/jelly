@@ -49,10 +49,10 @@ pub(crate) fn optional_u64_to_db(
 pub(crate) fn wire<T>(
     row: &Row<'_>,
     column: Column,
-    parse: fn(&str) -> Option<T>,
+    parse: impl FnOnce(&str) -> Option<T>,
 ) -> Result<T, StoreError> {
-    let raw: String = row.get(column.name)?;
-    parse(&raw).ok_or_else(|| column.decode_error())
+    let raw = row.get_ref(column.name)?.as_str().map_err(rusqlite::Error::from)?;
+    parse(raw).ok_or_else(|| column.decode_error())
 }
 
 pub(crate) fn optional_wire<T>(
@@ -60,18 +60,18 @@ pub(crate) fn optional_wire<T>(
     column: Column,
     parse: fn(&str) -> Option<T>,
 ) -> Result<Option<T>, StoreError> {
-    let raw: Option<String> = row.get(column.name)?;
-    raw.map(|text| parse(&text).ok_or_else(|| column.decode_error())).transpose()
+    let raw = row.get_ref(column.name)?.as_str_or_null().map_err(rusqlite::Error::from)?;
+    raw.map(|text| parse(text).ok_or_else(|| column.decode_error())).transpose()
 }
 
 pub(crate) fn amount(row: &Row<'_>, column: Column) -> Result<Amount, StoreError> {
-    let raw: Vec<u8> = row.get(column.name)?;
-    amount_from_blob(&raw).ok_or_else(|| column.decode_error())
+    let raw = row.get_ref(column.name)?.as_blob().map_err(rusqlite::Error::from)?;
+    amount_from_blob(raw).ok_or_else(|| column.decode_error())
 }
 
 pub(crate) fn optional_amount(row: &Row<'_>, column: Column) -> Result<Option<Amount>, StoreError> {
-    let raw: Option<Vec<u8>> = row.get(column.name)?;
-    raw.map(|bytes| amount_from_blob(&bytes).ok_or_else(|| column.decode_error())).transpose()
+    let raw = row.get_ref(column.name)?.as_blob_or_null().map_err(rusqlite::Error::from)?;
+    raw.map(|bytes| amount_from_blob(bytes).ok_or_else(|| column.decode_error())).transpose()
 }
 
 pub(crate) fn int<T: TryFrom<i64>>(row: &Row<'_>, column: Column) -> Result<T, StoreError> {

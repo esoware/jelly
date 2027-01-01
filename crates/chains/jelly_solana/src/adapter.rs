@@ -152,7 +152,7 @@ impl ChainAdapter for SolanaAdapter {
                 self.watch_set()
                     .iter()
                     .flat_map(|entry| entry.accounts(&tokens))
-                    .map(|(_, account)| client::account_subscription(&account))
+                    .map(|account| client::account_subscription(&account))
                     .collect()
             })
             .await;
@@ -202,9 +202,8 @@ impl ChainAdapter for SolanaAdapter {
         if chain != CHAIN {
             return Err(SolanaError::ForeignChain { chain }.into());
         }
-        let (raw, signature) = (tx.raw.as_bytes(), tx.txid.value());
-        let attempt = async |_send| {
-            let delivered = broadcast::deliver(&self.client, raw, signature, Attempt::First).await;
+        let attempt = async |send| {
+            let delivered = broadcast::deliver(&self.client, &send, Attempt::First).await;
             let delivery = delivered.map_err(|error| Undelivered {
                 is_absent: matches!(error, SolanaError::Rejected(_))
                     || matches!(&error, SolanaError::Net(error) if error.is_unsent()),

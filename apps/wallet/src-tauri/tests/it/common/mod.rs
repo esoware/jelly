@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jelly_core::SystemClock;
-use jelly_engine::test_util;
-use jelly_lib::{ShellConfig, ShellDeps};
+pub(crate) use jelly_engine::test_util::config;
+use jelly_lib::ShellDeps;
 use jelly_vault::test_util::MemoryKeyStore;
 use secrecy::SecretString;
 use serde_json::Value;
@@ -23,10 +23,6 @@ pub(crate) fn tauri_conf() -> Value {
     let text =
         fs::read_to_string(manifest_dir().join("tauri.conf.json")).expect("tauri.conf.json reads");
     serde_json::from_str(&text).expect("tauri.conf.json is json")
-}
-
-pub(crate) fn config() -> ShellConfig {
-    ShellConfig { engine: test_util::config() }
 }
 
 pub(crate) fn deps(data_dir: &Path) -> ShellDeps {

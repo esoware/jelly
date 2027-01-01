@@ -2,15 +2,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem::{replace, take};
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-util"))]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
     AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError, CursorScope,
     CustomToken, ScanAdvance, ScanStream,
 };
-use jelly_store::{ChainStatePatch, ChainStateRow, Patch, SyncBatch};
+use jelly_store::{ChainStatePatch, ChainStateRow, Patch};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch};
 use tokio::time::sleep;
@@ -118,13 +117,16 @@ pub(crate) struct Chains {
     /// Chains waiting for a rebuild. The next one takes them all, so requests don't queue behind
     /// each other.
     outdated: Mutex<BTreeSet<ChainId>>,
-    is_debounce_pending: AtomicBool,
+    /// Waiting out a debounce, which is pending while any is here. From `outdated`, another
+    /// rebuild would take them early.
+    edited: Mutex<BTreeSet<ChainId>>,
     /// Those of the open wallet that aren't hidden, on the chains it uses.
     shown_tokens: watch::Sender<BTreeSet<CustomToken>>,
     /// Held from reading what's shown to publishing it, so the newest read is published last.
     pub(crate) showing: AsyncMutex<()>,
     /// Held from reading the poll intervals until their loops start, so the newest read wins.
     pacing: AsyncMutex<()>,
+    network_returned: watch::Sender<()>,
     pub(crate) status: StatusBoard,
 }
 
@@ -148,6 +150,21 @@ impl Chains {
     pub(crate) fn slot(&self, chain: ChainId) -> Arc<ChainSlot> {
         let mut guard = self.slots.lock();
         Arc::clone(guard.entry(chain).or_insert_with(|| Arc::new(ChainSlot::default())))
+    }
+
+    /// `None` once a rebuild has replaced `adapter`.
+    pub(crate) fn supervision_of(
+        &self,
+        chain: ChainId,
+        adapter: &Arc<dyn ChainAdapter>,
+    ) -> Option<CancellationToken> {
+        // Taken before the comparison, since a rebuild publishes its adapter and then cancels this.
+        let running = self.supervision.lock().get(&chain).cloned()?;
+        let is_published = matches!(
+            self.adapters().outcome(chain),
+            Some(ChainOutcome::Built(published)) if Arc::ptr_eq(published, adapter)
+        );
+        is_published.then_some(running)
     }
 
     pub(crate) fn retire(&self) {
@@ -251,8 +268,7 @@ impl WalletEngine {
             now_unix_secs.and_then(|now| self.inner.table.entry(chain).height_range_at(now));
         if let Some((height, reached)) = height.zip(reached) {
             // A node that is still syncing reports an old tip.
-            let tip = self.inner.chains.status.tips().get(&chain).copied();
-            let tip = tip.filter(|tip| tip >= reached.start());
+            let tip = self.inner.chains.status.tip(chain).filter(|tip| tip >= reached.start());
             if height > tip.unwrap_or_else(|| *reached.end()) {
                 return Err(CoreError::invalid_input(tip.map_or_else(
                     || String::from("This block does not exist yet."),
@@ -298,12 +314,18 @@ impl WalletEngine {
             let scopes = address_ids.iter().copied().map(CursorScope::Address).collect();
             let entry = self.inner.table.entry(chain);
             let scans = store.load_scans(scopes, ScanStream::ALL.to_vec()).await?;
-            let rewound = scans.into_iter().filter_map(|scan| {
-                entry.rewind_scan(&scan.cursor).map(|cursor| ScanAdvance { cursor, ..scan })
-            });
-            let batch = SyncBatch { scans: rewound.collect(), ..SyncBatch::default() };
-            store.forget_reconstructible_scans(address_ids).await?;
-            store.apply_sync_batch(batch).await?;
+            let rewound: Vec<ScanAdvance> = scans
+                .into_iter()
+                .filter_map(|scan| {
+                    entry.rewind_scan(&scan.cursor).map(|cursor| ScanAdvance { cursor, ..scan })
+                })
+                .collect();
+            store
+                .transact(move |writer| {
+                    writer.forget_reconstructible_scans(&address_ids)?;
+                    rewound.iter().try_for_each(|advance| writer.put_scan(advance))
+                })
+                .await?;
             Ok::<_, CoreError>(())
         };
         let forgotten = forgetting.await;
@@ -327,6 +349,21 @@ impl WalletEngine {
             self.inner.chains.slot(chain).kick();
         }
         Ok(chains)
+    }
+
+    /// For a return to the window. The loops ran on meanwhile, so quiet histories keep their own
+    /// timers.
+    pub async fn wake_chains(&self) -> Result<(), CoreError> {
+        self.require_session().await?;
+        for chain in self.inner.chains.adapters().built() {
+            self.inner.chains.slot(chain).kick();
+        }
+        Ok(())
+    }
+
+    /// Wakes only the loops that wait out a failure.
+    pub fn network_returned(&self) {
+        self.inner.chains.network_returned.send_replace(());
     }
 
     pub(crate) async fn rebuild_adapters(&self) -> Result<(), CoreError> {
@@ -386,9 +423,14 @@ impl WalletEngine {
         self.show_tokens(&session).await
     }
 
-    pub fn endpoints_changed(&self) {
-        if self.inner.chains.is_debounce_pending.swap(true, Ordering::SeqCst) {
-            return;
+    pub fn endpoints_changed(&self, chains: &[ChainId]) {
+        {
+            let mut edited = self.inner.chains.edited.lock();
+            let is_debounce_pending = !edited.is_empty();
+            edited.extend(chains);
+            if is_debounce_pending {
+                return;
+            }
         }
         let weak = Arc::downgrade(&self.inner);
         let cancel = self.inner.cancel.clone();
@@ -401,12 +443,12 @@ impl WalletEngine {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            inner.chains.is_debounce_pending.store(false, Ordering::SeqCst);
+            let edited: Vec<ChainId> = take(&mut *inner.chains.edited.lock()).into_iter().collect();
             let engine = Self { inner };
             if engine.inner.session.current().is_none() {
                 return;
             }
-            if let Err(error) = engine.rebuild_adapters().await {
+            if let Err(error) = engine.rebuild_chains(&edited).await {
                 tracing::warn!(
                     target: TARGET,
                     %error,
@@ -434,9 +476,9 @@ impl WalletEngine {
         outdated: &BTreeSet<ChainId>,
     ) -> Result<BuildPlan, CoreError> {
         let wallet_id = session.wallet_id();
+        let wallet = self.inner.store.get_wallet(wallet_id).await?;
         let states = self.inner.store.list_chain_states(wallet_id).await?;
-        let rows = self.inner.store.list_tokens(wallet_id).await?;
-        let tokens: Vec<CustomToken> = rows.into_iter().map(|row| row.token).collect();
+        let tokens = self.inner.store.list_bare_tokens(wallet_id).await?;
         let (proxy, api_keys) =
             self.inner.settings.read(|stored| (stored.proxy.clone(), stored.api_keys())).await;
         let published = self.inner.chains.adapters();
@@ -450,6 +492,7 @@ impl WalletEngine {
                 api_keys,
                 proxy,
                 restore_heights: restore_heights(&states),
+                wallet_created_at_unix_secs: wallet.created_at_unix_secs,
                 account_keys: session.account_keys(),
                 tokens,
             },
@@ -482,6 +525,7 @@ impl WalletEngine {
                 adapter: Arc::clone(adapter),
                 slot: self.inner.chains.slot(chain),
                 supervision: running,
+                network_returned: self.inner.chains.network_returned.subscribe(),
                 poll: Duration::from_secs(u64::from(interval_secs)),
             };
             session.tasks.spawn(chain_loop.run(Arc::downgrade(&self.inner)));

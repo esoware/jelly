@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use bitcoin::{Script, Transaction, Txid};
+use bitcoin::{Script, Transaction, TxOut, Txid};
 use jelly_core::{Amount, AssetId, TxDirection, TxRecord};
 
 use crate::params::{BumpMethod, UtxoParams};
@@ -31,25 +31,23 @@ fn summarize(
     params: &UtxoParams,
     tx: &Transaction,
     script_pubkey: &Script,
-    own_scripts: &[&Script],
-    prevouts: &PrevoutMap,
+    own_scripts: &HashSet<&Script>,
+    prevouts: &PrevoutMap<'_>,
 ) -> TxSummary {
+    let spent = || tx.input.iter().filter_map(|txin| prevouts.get(txin.previous_output));
+    let is_here = |txout: &TxOut| params.locking(&txout.script_pubkey).script == script_pubkey;
+    let address_of = |txout: &TxOut| params.address_of(&txout.script_pubkey);
+
     let mut ours_in = Amount::ZERO;
-    let mut sender = None;
     let mut payer: Option<&Script> = None;
     let mut has_other_payer = false;
     let mut has_stranger = false;
-    // It spends the last one's first output and the peg-ins, whose addresses nobody has keys for.
-    let is_hogex = params.is_hogex(tx);
-
-    for previous in tx.input.iter().filter_map(|txin| prevouts.get(txin.previous_output)) {
+    for previous in spent() {
         let locking = params.locking(previous.script_pubkey.as_script()).script;
         if locking == script_pubkey {
             ours_in = sum([ours_in, value_of(previous)]);
-        } else if sender.is_none() && !is_hogex {
-            sender = params.address_of(previous.script_pubkey.as_script());
         }
-        if own_scripts.contains(&locking) {
+        if own_scripts.contains(locking) {
             payer.get_or_insert(locking);
             has_other_payer |= locking != script_pubkey;
         } else {
@@ -59,22 +57,9 @@ fn summarize(
 
     let mut ours_out = Amount::ZERO;
     let mut to_others = Amount::ZERO;
-    let mut recipient = None;
-    let mut stranger = None;
     for txout in &tx.output {
-        let value = value_of(txout);
-        let locking = params.locking(txout.script_pubkey.as_script()).script;
-        if locking == script_pubkey {
-            ours_out = sum([ours_out, value]);
-        } else {
-            to_others = sum([to_others, value]);
-            if recipient.is_none() {
-                recipient = params.address_of(txout.script_pubkey.as_script());
-            }
-            if stranger.is_none() && !own_scripts.contains(&locking) {
-                stranger = params.address_of(txout.script_pubkey.as_script());
-            }
-        }
+        let total = if is_here(txout) { &mut ours_out } else { &mut to_others };
+        *total = sum([*total, value_of(txout)]);
     }
 
     let fee = prevouts.fee_of(tx);
@@ -82,22 +67,35 @@ fn summarize(
     // so the wallet's share stays inside the amount.
     let is_shared = has_stranger && payer.is_some();
     let paid_fee = fee.filter(|_| payer == Some(script_pubkey) && !is_shared);
-    let paid = stranger.or(recipient);
+
+    // Nobody has keys for what a HogEx spends, the last one's first output and the peg-ins.
+    let sender = || {
+        if params.is_hogex(tx) {
+            return None;
+        }
+        spent().filter(|previous| !is_here(previous)).find_map(address_of)
+    };
+    let recipient = || {
+        let others = || tx.output.iter().filter(|txout| !is_here(txout));
+        let is_stranger =
+            |txout: &&TxOut| !own_scripts.contains(params.locking(&txout.script_pubkey).script);
+        others().filter(is_stranger).find_map(address_of).or_else(|| others().find_map(address_of))
+    };
 
     let (direction, amount, counterparty) = if ours_in.is_zero() {
-        (TxDirection::Incoming, ours_out, sender)
+        (TxDirection::Incoming, ours_out, sender())
     } else if !has_other_payer && !is_shared {
         if to_others.is_zero() {
             (TxDirection::SelfTransfer, ours_out, None)
         } else {
-            (TxDirection::Outgoing, to_others, paid)
+            (TxDirection::Outgoing, to_others, recipient())
         }
     } else {
         let cost = sum([ours_out, paid_fee.unwrap_or(Amount::ZERO)]);
         match ours_in.checked_sub(cost) {
-            Some(lost) if !lost.is_zero() => (TxDirection::Outgoing, lost, paid),
+            Some(lost) if !lost.is_zero() => (TxDirection::Outgoing, lost, recipient()),
             Some(_) => (TxDirection::SelfTransfer, ours_out, None),
-            None => (TxDirection::Incoming, cost.saturating_sub(ours_in), sender),
+            None => (TxDirection::Incoming, cost.saturating_sub(ours_in), sender()),
         }
     };
 
@@ -109,22 +107,17 @@ fn summarize(
 fn can_be_speed_up(
     params: &UtxoParams,
     tx: &Transaction,
-    own_scripts: &[&Script],
-    prevouts: &PrevoutMap,
+    own_scripts: &HashSet<&Script>,
+    prevouts: &PrevoutMap<'_>,
 ) -> bool {
     let [output] = tx.output.as_slice() else { return false };
-    let owners: Option<Vec<&Script>> = tx
-        .input
-        .iter()
-        .map(|txin| {
-            let previous = prevouts.get(txin.previous_output)?;
-            Some(params.locking(previous.script_pubkey.as_script()).script)
-        })
-        .collect();
-    owners.is_some_and(|owners| {
-        owners.first() == Some(&params.locking(output.script_pubkey.as_script()).script)
-            && owners.iter().all(|owner| own_scripts.contains(owner))
-    })
+    let paid = params.locking(&output.script_pubkey).script;
+    let mut owners = tx.input.iter().map(|txin| {
+        let previous = prevouts.get(txin.previous_output)?;
+        Some(params.locking(&previous.script_pubkey).script)
+    });
+    owners.clone().next().flatten() == Some(paid)
+        && owners.all(|owner| owner.is_some_and(|owner| own_scripts.contains(owner)))
 }
 
 /// A parent mined in the same block counts, since only a child of an unconfirmed parent
@@ -142,7 +135,7 @@ fn unconfirmed_parent(
 pub(crate) struct Viewpoint<'a> {
     pub(crate) address_id: i64,
     pub(crate) script_pubkey: &'a Script,
-    pub(crate) own_scripts: &'a [&'a Script],
+    pub(crate) own_scripts: &'a HashSet<&'a Script>,
     pub(crate) heights: &'a HashMap<Txid, Option<u32>>,
 }
 
@@ -150,8 +143,9 @@ pub(crate) struct Viewpoint<'a> {
 pub(crate) fn tx_record(
     params: &UtxoParams,
     viewpoint: &Viewpoint<'_>,
+    txid: Txid,
     tx: &Transaction,
-    prevouts: &PrevoutMap,
+    prevouts: &PrevoutMap<'_>,
     confirmed: Option<Confirmed>,
     tip_height: u32,
 ) -> (TxRecord, Option<Amount>) {
@@ -168,7 +162,7 @@ pub(crate) fn tx_record(
     let mut builder = TxRecord::builder(
         AssetId::Native(params.chain),
         address_id,
-        params.txid(tx.compute_txid()),
+        params.txid(txid),
         direction,
         amount,
     )
@@ -194,6 +188,8 @@ pub(crate) fn tx_record(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use bitcoin::{OutPoint, ScriptBuf};
     use jelly_core::ScriptKind;
 
@@ -206,27 +202,27 @@ mod tests {
     fn pooled(
         funded: &[(&TestKey, u64)],
         outputs: &[(ScriptBuf, u64)],
-    ) -> (Transaction, PrevoutMap) {
+    ) -> (Transaction, BTreeMap<Txid, Transaction>) {
         let paying: Vec<(ScriptBuf, u64)> =
             funded.iter().map(|(key, value)| (key.script_pubkey(), *value)).collect();
         let funding = tx_paying(&paying);
-        let spent: Vec<OutPoint> = (0u32..)
-            .take(funded.len())
-            .map(|vout| OutPoint { txid: funding.compute_txid(), vout })
-            .collect();
-        (tx_spending_each(&spent, outputs), PrevoutMap::index([&funding]))
+        let txid = funding.compute_txid();
+        let spent: Vec<OutPoint> =
+            (0u32..).take(funded.len()).map(|vout| OutPoint { txid, vout }).collect();
+        (tx_spending_each(&spent, outputs), BTreeMap::from([(txid, funding)]))
     }
 
     fn of(
         params: &UtxoParams,
         tx: &Transaction,
-        prevouts: &PrevoutMap,
+        funding: &BTreeMap<Txid, Transaction>,
         key: &TestKey,
         own: &[&TestKey],
     ) -> TxSummary {
         let scripts: Vec<ScriptBuf> = own.iter().map(|key| key.script_pubkey()).collect();
-        let scripts: Vec<&Script> = scripts.iter().map(ScriptBuf::as_script).collect();
-        summarize(params, tx, key.script_pubkey().as_script(), &scripts, prevouts)
+        let scripts: HashSet<&Script> = scripts.iter().map(ScriptBuf::as_script).collect();
+        let prevouts = PrevoutMap::index(funding);
+        summarize(params, tx, key.script_pubkey().as_script(), &scripts, &prevouts)
     }
 
     #[test]
@@ -234,13 +230,13 @@ mod tests {
         let first = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
         let second = test_key(&BITCOIN, ScriptKind::P2tr, 3);
         let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
-        let (tx, prevouts) = pooled(
+        let (tx, funding) = pooled(
             &[(&first, 60_000), (&second, 70_000)],
             &[(theirs.script_pubkey(), 120_000), (first.script_pubkey(), 9_000)],
         );
         let own = [&first, &second];
-        let paid = of(&BITCOIN, &tx, &prevouts, &first, &own);
-        let joined = of(&BITCOIN, &tx, &prevouts, &second, &own);
+        let paid = of(&BITCOIN, &tx, &funding, &first, &own);
+        let joined = of(&BITCOIN, &tx, &funding, &second, &own);
         assert_eq!(
             (paid.direction, paid.amount, paid.fee),
             (TxDirection::Outgoing, units(50_000), Some(units(1_000)))
@@ -258,8 +254,8 @@ mod tests {
         let stranger = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
         let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 3);
         let of_ours = |outputs: &[(ScriptBuf, u64)]| {
-            let (tx, prevouts) = pooled(&[(&ours, 10_000), (&stranger, 90_000)], outputs);
-            of(&BITCOIN, &tx, &prevouts, &ours, &[&ours])
+            let (tx, funding) = pooled(&[(&ours, 10_000), (&stranger, 90_000)], outputs);
+            of(&BITCOIN, &tx, &funding, &ours, &[&ours])
         };
         let paid = of_ours(&[(theirs.script_pubkey(), 92_000), (ours.script_pubkey(), 3_000)]);
         assert_eq!(
@@ -277,14 +273,14 @@ mod tests {
         let first = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
         let second = test_key(&BITCOIN, ScriptKind::P2pkh, 4);
         let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
-        let (tx, prevouts) = pooled(
+        let (tx, funding) = pooled(
             &[(&first, 10_000), (&second, 200_000)],
             &[(theirs.script_pubkey(), 100_000), (first.script_pubkey(), 109_000)],
         );
         let own = [&first, &second];
-        let gained = of(&BITCOIN, &tx, &prevouts, &first, &own);
+        let gained = of(&BITCOIN, &tx, &funding, &first, &own);
         assert_eq!((gained.direction, gained.amount), (TxDirection::Incoming, units(100_000)));
-        let lost = of(&BITCOIN, &tx, &prevouts, &second, &own);
+        let lost = of(&BITCOIN, &tx, &funding, &second, &own);
         assert_eq!((lost.direction, lost.amount), (TxDirection::Outgoing, units(200_000)));
         assert_eq!(lost.amount.checked_sub(gained.amount), Some(units(100_000)));
     }
@@ -294,15 +290,15 @@ mod tests {
         let change = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
         let spender = test_key(&BITCOIN, ScriptKind::P2pkh, 4);
         let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
-        let (tx, prevouts) = pooled(
+        let (tx, funding) = pooled(
             &[(&spender, 130_000)],
             &[(change.script_pubkey(), 9_000), (theirs.script_pubkey(), 120_000)],
         );
         let own = [&change, &spender];
-        let sent = of(&BITCOIN, &tx, &prevouts, &spender, &own);
+        let sent = of(&BITCOIN, &tx, &funding, &spender, &own);
         assert_eq!((sent.direction, sent.amount), (TxDirection::Outgoing, units(129_000)));
         assert_eq!(sent.counterparty.as_deref(), Some(theirs.address()));
-        let received = of(&BITCOIN, &tx, &prevouts, &change, &own);
+        let received = of(&BITCOIN, &tx, &funding, &change, &own);
         assert_eq!((received.direction, received.amount), (TxDirection::Incoming, units(9_000)));
         assert_eq!(sent.amount.checked_sub(received.amount), Some(units(120_000)));
     }
@@ -311,20 +307,22 @@ mod tests {
     fn child_record(
         params: &UtxoParams,
         child: &Transaction,
-        prevouts: &PrevoutMap,
+        funding: &BTreeMap<Txid, Transaction>,
         own: &[&TestKey],
         parent_height: Option<u32>,
     ) -> TxRecord {
         let scripts: Vec<ScriptBuf> = own.iter().map(|key| key.script_pubkey()).collect();
-        let own_scripts: Vec<&Script> = scripts.iter().map(ScriptBuf::as_script).collect();
+        let own_scripts: HashSet<&Script> = scripts.iter().map(ScriptBuf::as_script).collect();
         let viewpoint = Viewpoint {
             address_id: 7,
-            script_pubkey: own_scripts[0],
+            script_pubkey: &scripts[0],
             own_scripts: &own_scripts,
             heights: &HashMap::from([(child.input[0].previous_output.txid, parent_height)]),
         };
         let at = Confirmed { height: 102, unix_seconds: None };
-        let (record, _) = tx_record(params, &viewpoint, child, prevouts, Some(at), 110);
+        let txid = child.compute_txid();
+        let prevouts = PrevoutMap::index(funding);
+        let (record, _) = tx_record(params, &viewpoint, txid, child, &prevouts, Some(at), 110);
         record
     }
 
@@ -332,11 +330,11 @@ mod tests {
     fn only_a_transaction_that_moves_something_rules_a_speed_up_out() {
         let first = test_key(&LITECOIN, ScriptKind::P2wpkh, 1);
         let second = test_key(&LITECOIN, ScriptKind::P2wpkh, 2);
-        let (child, prevouts) =
+        let (child, funding) =
             pooled(&[(&first, 60_000), (&second, 40_000)], &[(first.script_pubkey(), 99_000)]);
         let parent = child.input[0].previous_output.txid;
         let read = |own: &[&TestKey], parent_height: Option<u32>| {
-            child_record(&LITECOIN, &child, &prevouts, own, parent_height)
+            child_record(&LITECOIN, &child, &funding, own, parent_height)
         };
         let sped_up = read(&[&first, &second], Some(102));
         assert_eq!(sped_up.pays_for, Some(LITECOIN.txid(parent)));
@@ -357,10 +355,10 @@ mod tests {
     fn bug_combining_coins_is_no_speed_up_on_a_chain_that_has_none() {
         for params in [&BITCOIN, &BITCOIN_CASH] {
             let ours = test_key(params, ScriptKind::P2pkh, 1);
-            let (combined, prevouts) =
+            let (combined, funding) =
                 pooled(&[(&ours, 60_000), (&ours, 40_000)], &[(ours.script_pubkey(), 99_000)]);
             for parent_height in [None, Some(102)] {
-                let record = child_record(params, &combined, &prevouts, &[&ours], parent_height);
+                let record = child_record(params, &combined, &funding, &[&ours], parent_height);
                 assert_eq!(
                     (record.direction, record.amount, record.pays_for, record.can_be_speed_up),
                     (TxDirection::SelfTransfer, units(99_000), None, false)
@@ -374,12 +372,12 @@ mod tests {
     fn bug_a_transfer_to_another_own_address_is_never_recorded_as_a_speed_up() {
         let from = test_key(&LITECOIN, ScriptKind::P2wpkh, 1);
         let to = test_key(&LITECOIN, ScriptKind::P2wpkh, 2);
-        let (transfer, prevouts) = pooled(&[(&from, 60_000)], &[(to.script_pubkey(), 59_000)]);
+        let (transfer, funding) = pooled(&[(&from, 60_000)], &[(to.script_pubkey(), 59_000)]);
         for (own, direction) in
             [([&from, &to], TxDirection::Outgoing), ([&to, &from], TxDirection::Incoming)]
         {
             for parent_height in [None, Some(102)] {
-                let record = child_record(&LITECOIN, &transfer, &prevouts, &own, parent_height);
+                let record = child_record(&LITECOIN, &transfer, &funding, &own, parent_height);
                 assert_eq!(
                     (record.direction, record.amount, record.pays_for, record.can_be_speed_up),
                     (direction, units(59_000), None, false),
@@ -399,9 +397,9 @@ mod tests {
             0,
             &[(with_tokens(&ours.script_pubkey()), 800), (theirs.script_pubkey(), 3_000)],
         );
-        let prevouts = PrevoutMap::index([&funding]);
+        let prevouts = PrevoutMap::index([(&funding.compute_txid(), &funding)]);
         let own = [ours.script_pubkey()];
-        let own: Vec<&Script> = own.iter().map(ScriptBuf::as_script).collect();
+        let own: HashSet<&Script> = own.iter().map(ScriptBuf::as_script).collect();
         let summary =
             summarize(&BITCOIN_CASH, &payment, ours.script_pubkey().as_script(), &own, &prevouts);
         assert_eq!(summary.direction, TxDirection::Incoming);
@@ -410,7 +408,7 @@ mod tests {
         assert_eq!(summary.counterparty.as_deref(), Some(theirs.address()));
 
         let spend = tx_spending(&payment, 0, &[(with_tokens(&theirs.script_pubkey()), 700)]);
-        let prevouts = PrevoutMap::index([&payment]);
+        let prevouts = PrevoutMap::index([(&payment.compute_txid(), &payment)]);
         let summary =
             summarize(&BITCOIN_CASH, &spend, ours.script_pubkey().as_script(), &own, &prevouts);
         assert_eq!(summary.direction, TxDirection::Outgoing);

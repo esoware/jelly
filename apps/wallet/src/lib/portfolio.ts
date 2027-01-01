@@ -25,8 +25,6 @@ export function spendableAmount({ amount, held }: BalanceRecord): bigint {
     return held.reduce((left, entry) => left - BigInt(entry.amount), BigInt(amount))
 }
 
-const WEIGHT_SCALE = 1_000_000n
-
 const TENTHS_PER_PERCENT = 10n
 
 const TENTHS_PER_WHOLE = 1000n
@@ -37,19 +35,20 @@ export interface Holdings extends AssetTotal {
     tokens: readonly AssetTotal[]
 }
 
-export function holdingsFor(chain: ChainId, totals: readonly AssetTotal[]): Holdings {
-    const asset = nativeAsset(chain)
-    const native = totals.find((row) => isSameAsset(row.asset, asset)) ?? null
-    return {
-        chain,
-        asset,
-        amount: native?.amount ?? "0",
-        held: native?.held ?? [],
-        isUnread: native === null,
-        tokens: totals.filter(
-            (row) => row.asset.kind === "token" && assetChain(row.asset) === chain,
-        ),
-    }
+export function holdingsFor(chains: readonly ChainId[], totals: readonly AssetTotal[]): Holdings[] {
+    const totalsByChain = Map.groupBy(totals, (row) => assetChain(row.asset))
+    return chains.map((chain) => {
+        const rows = totalsByChain.get(chain) ?? []
+        const native = rows.find((row) => row.asset.kind === "native") ?? null
+        return {
+            chain,
+            asset: nativeAsset(chain),
+            amount: native?.amount ?? "0",
+            held: native?.held ?? [],
+            isUnread: native === null,
+            tokens: rows.filter((row) => row.asset.kind === "token"),
+        }
+    })
 }
 
 export function positionOf(holdings: Holdings, asset: AssetId): AssetTotal {
@@ -59,12 +58,18 @@ export function positionOf(holdings: Holdings, asset: AssetId): AssetTotal {
     return held ?? { asset, amount: "0", held: [] }
 }
 
+export type AddressBalances = ReadonlyMap<number, readonly BalanceRecord[]>
+
+export function groupBalances(balances: readonly BalanceRecord[]): AddressBalances {
+    return Map.groupBy(balances, (row) => row.addressId)
+}
+
 export function addressBalance(
-    balances: readonly BalanceRecord[],
+    balances: AddressBalances,
     addressId: number,
     asset: AssetId,
 ): BalanceRecord | undefined {
-    return balances.find((row) => row.addressId === addressId && isSameAsset(row.asset, asset))
+    return balances.get(addressId)?.find((row) => isSameAsset(row.asset, asset))
 }
 
 export function holdsFunds(
@@ -127,7 +132,7 @@ export function sliceWeights(allocation: Allocation): SliceWeight[] {
         .filter((entry) => entry.value > 0n)
         .map(({ asset, value }) => ({
             asset,
-            weight: Math.max(1, Number((value * WEIGHT_SCALE) / allocation.total)),
+            weight: Math.max(1, Number((value * TENTHS_PER_WHOLE) / allocation.total)),
         }))
 }
 

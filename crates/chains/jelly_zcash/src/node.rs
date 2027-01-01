@@ -115,7 +115,7 @@ impl PooledNode {
 
     async fn read_in_view(&self, route: Route<'_>) -> Result<Value, ZcashError> {
         let is_tip = matches!(route, Route::Block(_));
-        let newest = self.view.read().newest.clone().filter(|_| is_tip);
+        let newest = if is_tip { self.view.read().newest.clone() } else { None };
         let standing = |endpoint: &Endpoint| match &newest {
             Some(label) if label == endpoint.label() => Standing::Preferred,
             Some(_) => Standing::Fallback,

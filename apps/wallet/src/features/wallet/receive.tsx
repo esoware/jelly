@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { QRCodeSVG } from "qrcode.react"
 import { useState } from "react"
 
-import type { AssetId, ChainId, ScriptKind } from "@/ipc/bindings.gen.ts"
+import type { AssetId, ChainId } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { toBaseUnits } from "@/lib/amount.ts"
 import {
@@ -14,9 +14,8 @@ import {
     nativeAsset,
 } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { addressKeys, addressQueries } from "@/query/address.ts"
+import { addressQueries } from "@/query/address.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { txPageQuery, txQueries } from "@/query/tx.ts"
 import { Button } from "@/ui/button.tsx"
 import { Card } from "@/ui/card.tsx"
 import {
@@ -58,16 +57,11 @@ function ReceiveBody({ chain, asset }: ReceiveBodyProps) {
     const addressRows = addresses.data ?? []
     const selected = addressRows.find((row) => row.id === chosenId) ?? addressRows.at(0) ?? null
 
-    const { canPoolSources, hasPaymentLinks, hasSubaddresses } = chainMeta(chain)
-    const payments = useQuery({
-        ...txQueries.page(txPageQuery({ chain, addressId: selected?.id ?? null })),
-        enabled: selected !== null && (canPoolSources || hasSubaddresses),
-    })
-    const add = useIpcMutation<number, ScriptKind | null>({
-        mutationFn: (script) => ipc.addAddress(chain, script, null),
+    const { hasPaymentLinks, hasSubaddresses } = chainMeta(chain)
+    const add = useIpcMutation<number>({
+        mutationFn: () => ipc.addAddress(chain, null, null),
         errorTitle: "Could not add the address",
-        invalidates: [addressKeys.root],
-        onDone: setChosenId,
+        invalidates: [addressQueries.list(chain).queryKey],
     })
 
     const [amountText, setAmountText] = useState("")
@@ -78,18 +72,6 @@ function ReceiveBody({ chain, asset }: ReceiveBodyProps) {
     )
     const shared = link.data ?? address
     const linkError = link.error === null ? null : describeFailure(link.error)
-    const newAddressButton = (
-        <Button
-            variant="secondary"
-            size="sm"
-            isLoading={add.isPending}
-            onClick={() => {
-                add.mutate(selected?.scriptKind ?? null)
-            }}
-        >
-            {hasSubaddresses ? "New subaddress" : "New address"}
-        </Button>
-    )
 
     return (
         <ListStatus
@@ -99,7 +81,18 @@ function ReceiveBody({ chain, asset }: ReceiveBodyProps) {
             errorTitle="Could not load the addresses"
             emptyTitle="No receiving address"
             emptyDescription="Create one to see its QR code."
-            emptyAction={newAddressButton}
+            emptyAction={
+                <Button
+                    variant="secondary"
+                    size="sm"
+                    isLoading={add.isPending}
+                    onClick={() => {
+                        add.mutate()
+                    }}
+                >
+                    {hasSubaddresses ? "New subaddress" : "New address"}
+                </Button>
+            }
             skeletonRowCount={1}
             skeletonClassName="h-40 w-full"
         >
@@ -161,15 +154,6 @@ function ReceiveBody({ chain, asset }: ReceiveBodyProps) {
                                 />
                             </Field>
                         ) : null}
-
-                        {payments.data === undefined || payments.data.rows.length === 0 ? null : (
-                            <div className="flex items-center justify-between gap-2">
-                                <p className="text-caption text-fg-muted">
-                                    This address has been used. A new one keeps your payments apart.
-                                </p>
-                                {newAddressButton}
-                            </div>
-                        )}
                     </div>
                 </div>
             )}

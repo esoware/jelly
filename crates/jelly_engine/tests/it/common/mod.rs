@@ -150,6 +150,7 @@ pub(crate) struct FakeState {
     pub(crate) resent: Mutex<Vec<TxId>>,
     pub(crate) unseen: Mutex<Vec<UnseenTx>>,
     pass_number: AtomicU64,
+    pub(crate) hurries: AtomicU64,
     pub(crate) last_watch_set: Mutex<Vec<WatchedAddress>>,
     last_from: Mutex<Vec<String>>,
     /// Like a real signer that rebuilds the preview from the payload, `sign_tx` refuses
@@ -161,12 +162,17 @@ pub(crate) struct FakeState {
     pub(crate) should_hang_sync: AtomicBool,
     pub(crate) should_hang_reads: AtomicBool,
     pub(crate) should_hang_broadcast: AtomicBool,
+    pub(crate) should_fail_quote: AtomicBool,
+    pub(crate) should_hang_read_ahead: AtomicBool,
+    pub(crate) read_aheads: AtomicUsize,
+    pub(crate) read_ahead_started: Notify,
     /// Where the adapter finds that the payment expired.
     pub(crate) expires_at: Mutex<Option<Step>>,
     /// Like the chains that follow a send, stores the bytes before they go out.
     pub(crate) should_reserve: AtomicBool,
     pub(crate) read_started: Notify,
     pub(crate) has_unread_history: AtomicBool,
+    /// Of the next pass alone.
     pub(crate) is_behind: AtomicBool,
     emits_for: Mutex<Option<i64>>,
     counts_for: Mutex<Option<i64>>,
@@ -350,7 +356,6 @@ impl ChainAdapter for FakeAdapter {
         _deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
-        self.state.has_unread_history.store(false, Ordering::SeqCst);
         let _pass = self.state.pass.try_lock().expect("no other pass is running");
         let _gate = self.state.gate.lock().await;
         let should_panic = self.state.should_panic_next_sync.swap(false, Ordering::SeqCst);
@@ -400,24 +405,35 @@ impl ChainAdapter for FakeAdapter {
             .build();
             events.emit(WalletEvent::TxDetected(record)).await;
         }
-        let is_history_complete = !self.state.is_behind.load(Ordering::SeqCst);
-        Ok(ChainSyncProgress::at_tip(self.chain, tip, is_history_complete))
+        let is_history_complete = !self.state.has_unread_history.load(Ordering::SeqCst);
+        let is_behind = self.state.is_behind.swap(false, Ordering::SeqCst);
+        let progress = ChainSyncProgress::at_tip(self.chain, tip, is_history_complete);
+        Ok(ChainSyncProgress { is_behind, ..progress })
     }
 
-    async fn wait_activity(&self) {
-        if !self.state.has_unread_history.load(Ordering::SeqCst) {
-            pending::<()>().await;
-        }
+    fn hurry(&self) {
+        self.state.hurries.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
         self.state.read_from_node().await;
+        if self.state.should_fail_quote.load(Ordering::SeqCst) {
+            return Err(ChainError::rpc("the fake quote was refused"));
+        }
         Ok(FeeQuote {
             fee: Amount::from_base_units(1_000),
             custom: None,
             max_amount: None,
             levels: Vec::new(),
         })
+    }
+
+    async fn read_ahead(&self, _request: &TxRequest) {
+        self.state.read_aheads.fetch_add(1, Ordering::SeqCst);
+        self.state.read_ahead_started.notify_one();
+        if self.state.should_hang_read_ahead.load(Ordering::SeqCst) {
+            pending::<()>().await;
+        }
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
@@ -768,18 +784,18 @@ impl AdapterBuilder for FakeBuilder {
 }
 
 /// The pump rebroadcasts only after the batch is written, so this also waits for the write.
-pub(crate) async fn next_detected(events: &mut broadcast::Receiver<WalletEvent>) -> String {
+pub(crate) async fn next_detected(events: &mut broadcast::Receiver<Arc<WalletEvent>>) -> String {
     loop {
-        if let WalletEvent::TxDetected(record) = events.recv().await.expect("an event") {
+        if let WalletEvent::TxDetected(record) = &*events.recv().await.expect("an event") {
             return record.txid.value().to_owned();
         }
     }
 }
 
-pub(crate) async fn next_announced(events: &mut broadcast::Receiver<WalletEvent>) -> String {
+pub(crate) async fn next_announced(events: &mut broadcast::Receiver<Arc<WalletEvent>>) -> String {
     loop {
         if let WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) =
-            events.recv().await.expect("an event")
+            &*events.recv().await.expect("an event")
         {
             return record.txid.value().to_owned();
         }
@@ -787,18 +803,18 @@ pub(crate) async fn next_announced(events: &mut broadcast::Receiver<WalletEvent>
 }
 
 /// Callers wait for what they expect first.
-pub(crate) fn drain(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<WalletEvent> {
+pub(crate) fn drain(events: &mut broadcast::Receiver<Arc<WalletEvent>>) -> Vec<WalletEvent> {
     let mut drained = Vec::new();
     loop {
         match events.try_recv() {
-            Ok(event) => drained.push(event),
+            Ok(event) => drained.push(Arc::unwrap_or_clone(event)),
             Err(TryRecvError::Empty) => return drained,
             Err(error) => panic!("the event stream broke: {error}"),
         }
     }
 }
 
-pub(crate) fn detected_so_far(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<String> {
+pub(crate) fn detected_so_far(events: &mut broadcast::Receiver<Arc<WalletEvent>>) -> Vec<String> {
     drain(events)
         .into_iter()
         .filter_map(|event| {

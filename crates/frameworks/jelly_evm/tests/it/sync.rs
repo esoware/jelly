@@ -685,8 +685,7 @@ async fn a_pass_whose_deadline_falls_during_a_log_query_returns_the_walk_it_made
     adapter.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
     let events = FakeEventSink::new();
 
-    // A window is two queries, so the thirty-first is part way through when the
-    // deadline passes.
+    // A window takes a second, so one is part way through when the deadline passes.
     let deadline = clock.deadline_in(Duration::from_millis(60_500));
     let progress = adapter.sync(deadline, &events).await;
     assert!(progress.is_ok(), "a pass that ran out of time stops with what it has: {progress:?}");
@@ -748,7 +747,7 @@ async fn an_unreadable_scan_cursor_blocks_every_operation_and_is_never_overwritt
     assert_eq!(harness.cursors.advance_count(), 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_log_walk_far_behind_the_tip_has_history_left_to_read_and_goes_on_at_once() {
     static SHORT_HISTORY: EvmParams =
         EvmParams { log_window_blocks: 100, backfill_floor: TIP - 99, ..*ETHEREUM };
@@ -761,9 +760,8 @@ async fn a_log_walk_far_behind_the_tip_has_history_left_to_read_and_goes_on_at_o
 
     harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 350))));
     let pass = async || {
-        let is_complete = harness.sync().await.unwrap().is_history_complete;
-        let woken = timeout(Duration::from_secs(1), harness.adapter.wait_activity()).await;
-        (is_complete, woken.is_ok())
+        let progress = harness.sync().await.unwrap();
+        (progress.is_history_complete, progress.is_behind)
     };
     let passes = [pass().await, pass().await, pass().await];
     assert_eq!(
@@ -799,7 +797,7 @@ async fn an_address_watched_before_its_first_use_has_no_older_history_to_wait_fo
 async fn bug_an_address_found_unused_twice_has_no_older_blocks_to_walk() {
     for (logs, at_balances, floor) in [
         (Answer::ok("[]"), TIP, Value::from(0)),
-        (Answer::ok("[]"), TIP - 5_000, Value::from(TIP - 8_999)),
+        (Answer::ok("[]"), TIP - 9_000, Value::from(TIP - 16_999)),
         (Answer::refused("limit exceeded"), TIP, Value::Null),
     ] {
         let harness = Harness::ethereum();
@@ -816,6 +814,25 @@ async fn bug_an_address_found_unused_twice_has_no_older_blocks_to_walk() {
 }
 
 #[tokio::test]
+async fn a_pass_over_a_long_history_reads_eight_older_windows_in_one_request_each() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(ETH));
+    assert!(!harness.sync().await.unwrap().is_history_complete);
+
+    let expected: Vec<(u64, u64)> =
+        (0..9).map(|index| TIP - index * 1_000).map(|to| (to - 999, to)).collect();
+    assert_eq!(windows(&harness), expected, "the newest blocks and then the eight below them");
+    assert_eq!(harness.node.calls_to(Method::GetLogs).len(), 18, "two filters a window");
+    assert_eq!(harness.node.batch_count(), 10, "the balances and one request a window");
+    assert_eq!(
+        harness.stored_cursor().await["backfillFrom"],
+        TIP - 8_999,
+        "a window counts only with the height of the node that read it"
+    );
+}
+
+#[tokio::test]
 async fn a_backfill_walks_down_over_successive_passes() {
     static SHORT_HISTORY: EvmParams =
         EvmParams { log_window_blocks: 100, backfill_floor: TIP - 300, ..*ETHEREUM };
@@ -826,16 +843,9 @@ async fn a_backfill_walks_down_over_successive_passes() {
     harness.watch_owner().await.unwrap();
     harness.node.quiet(&sheet(ETH));
     let lowest_from_block = || {
-        let windows = harness.node.calls_to(Method::GetLogs);
+        let lowest = windows(&harness).into_iter().map(|(from, _)| from).min();
         harness.node.forget_calls();
-        windows
-            .iter()
-            .map(|call| {
-                let params: Value = serde_json::from_str(&call.params).unwrap();
-                let from = params[0]["fromBlock"].as_str().unwrap().trim_start_matches("0x");
-                u64::from_str_radix(from, 16).unwrap()
-            })
-            .min()
+        lowest
     };
 
     let mut reached = u64::MAX;
@@ -863,13 +873,7 @@ async fn bug_a_pass_far_behind_the_tip_never_asks_for_more_blocks_than_the_netwo
     harness.sync().await.unwrap();
 
     let mut highest = 0;
-    for call in harness.node.calls_to(Method::GetLogs) {
-        let params: Value = serde_json::from_str(&call.params).unwrap();
-        let bound = |name: &str| {
-            let text = params[0][name].as_str().expect("a bound").trim_start_matches("0x");
-            u64::from_str_radix(text, 16).expect("a block height")
-        };
-        let (from, to) = (bound("fromBlock"), bound("toBlock"));
+    for (from, to) in windows(&harness) {
         assert!(
             to - from < OPTIMISM.log_window_blocks,
             "blocks {from} to {to} are {} blocks",
@@ -965,7 +969,26 @@ async fn bug_income_mined_while_the_wallet_was_closed_is_not_dated_when_it_opens
     );
 }
 
-/// A window on Polygon is four queries, and over Tor each can take seven seconds.
+/// Walking the logs of an address, or listing its history, can take the rest of a pass.
+#[tokio::test(start_paused = true)]
+async fn balances_are_reported_before_the_history_is_read() {
+    let node = FakeNode::new();
+    node.quiet(&sheet(ETH));
+    let clock = Arc::new(FakeClock::default());
+    let slow = SlowCalls::new(node, &clock, Method::GetLogs, Duration::from_secs(60));
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let adapter =
+        EvmAdapter::builder(ETHEREUM, slow, cursors, Arc::<FakeClock>::clone(&clock)).build();
+    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
+    let events = FakeEventSink::new();
+
+    let pass = adapter.sync(clock.deadline_in(Duration::from_secs(120)), &events);
+    let ended = timeout(Duration::from_secs(1), pass).await;
+    assert!(ended.is_err(), "the first log query is still on its way: {ended:?}");
+    assert_eq!(balances(&events.drain()).len(), SHEET_ENTRIES);
+}
+
+/// Over Tor a request can take seven seconds.
 #[tokio::test(start_paused = true)]
 async fn bug_a_pass_whose_deadline_falls_in_a_slow_log_window_still_reports_its_balances() {
     let sheet = sheets_on(POLYGON, 1, ETH);
@@ -979,7 +1002,7 @@ async fn bug_a_pass_whose_deadline_falls_in_a_slow_log_window_still_reports_its_
     adapter.set_watch_set(&[watched(7, ChainId::Polygon, OWNER)]).await.unwrap();
     let events = FakeEventSink::new();
 
-    let progress = adapter.sync(clock.deadline_in(Duration::from_secs(120)), &events).await;
+    let progress = adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await;
     let reported = balances(&events.drain()).len();
     assert!(
         progress.is_ok() && reported == sheet.len(),

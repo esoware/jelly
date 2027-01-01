@@ -17,7 +17,7 @@ import { formatAmount } from "@/lib/amount.ts"
 import { truncateMiddle } from "@/lib/format.ts"
 import { createSignal } from "@/lib/signal.ts"
 
-let chainsById: ReadonlyMap<ChainId, ChainMeta> = new Map()
+let chainsById: ReadonlyMap<string, ChainMeta> = new Map()
 
 let coinsById: ReadonlyMap<Coin, CoinMeta> = new Map()
 
@@ -62,7 +62,7 @@ export function installCatalog(
 }
 
 export function allChains(): readonly ChainId[] {
-    return [...chainsById.keys()]
+    return Array.from(chainsById.values(), (entry) => entry.chain)
 }
 
 export function chainMeta(chain: ChainId): ChainMeta {
@@ -101,7 +101,7 @@ export function assetFromKey(key: string): AssetId | null {
 }
 
 export function isChainId(value: string): value is ChainId {
-    return allChains().some((chain) => chain === value)
+    return chainsById.has(value)
 }
 
 export function chainName(chain: ChainId): string {
@@ -202,10 +202,17 @@ export function formatAssetAmount(amount: Amount, asset: AssetId): string {
     return `${formatAmount(amount, assetDecimals(asset))} ${assetLabel(asset)}`
 }
 
-export function shippedAssets(chain: ChainId): AssetId[] {
-    return [...assetsByKey.values()]
-        .filter((entry) => entry.chain === chain)
-        .map((entry) => entry.asset)
+interface ShippedToken {
+    token: Token
+    contract: string
+}
+
+export function shippedTokens(chain: ChainId): ShippedToken[] {
+    return [...assetsByKey.values()].flatMap(({ asset, chain: home, contract }) =>
+        home === chain && asset.kind === "token" && contract !== null
+            ? [{ token: asset.value, contract }]
+            : [],
+    )
 }
 
 interface AssetGroup {

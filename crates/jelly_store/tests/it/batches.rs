@@ -1,7 +1,7 @@
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, CursorBytes, CursorScope, ScanAdvance, ScanStream,
 };
-use jelly_store::{StoreError, SyncBatch, TxFilter};
+use jelly_store::{StoreError, TxFilter};
 
 use crate::common::{self, record};
 
@@ -12,20 +12,20 @@ async fn one_batch_commits_records_balances_and_progress_together() {
     let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qbatch").await;
     let stream = ScanStream::BitcoinElectrumStatus;
 
-    let batch = SyncBatch {
-        txs: vec![record(address.id, "batched", Some(1_700_000_000))],
-        balances: vec![BalanceUpdate::new(
-            address.id,
-            AssetId::Native(ChainId::Bitcoin),
-            Amount::from_base_units(7),
-        )],
-        scans: vec![ScanAdvance {
-            scope: CursorScope::Address(address.id),
-            stream,
-            cursor: CursorBytes::copied(b"height:800000"),
-        }],
+    let batched = record(address.id, "batched", Some(1_700_000_000));
+    let native = AssetId::Native(ChainId::Bitcoin);
+    let balance = BalanceUpdate::new(address.id, native, Amount::from_base_units(7));
+    let advance = ScanAdvance {
+        scope: CursorScope::Address(address.id),
+        stream,
+        cursor: CursorBytes::copied(b"height:800000"),
     };
-    harness.store.apply_sync_batch(batch).await.unwrap();
+    let writing = harness.store.transact(move |writer| {
+        writer.put_tx(&batched)?;
+        writer.put_balance(&balance)?;
+        writer.put_scan(&advance)
+    });
+    writing.await.unwrap();
 
     assert_eq!(harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.len(), 1);
     assert_eq!(harness.store.list_balances(wallet.id).await.unwrap().len(), 1);
@@ -42,16 +42,19 @@ async fn a_batch_that_names_a_missing_address_writes_nothing_at_all() {
     let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qatomic").await;
     let stream = ScanStream::BitcoinElectrumStatus;
 
-    let batch = SyncBatch {
-        txs: vec![record(address.id, "good", Some(1_700_000_000)), record(404, "orphan", None)],
-        scans: vec![ScanAdvance {
-            scope: CursorScope::Address(address.id),
-            stream,
-            cursor: CursorBytes::copied(b"height:900000"),
-        }],
-        ..SyncBatch::default()
+    let (good, orphan) =
+        (record(address.id, "good", Some(1_700_000_000)), record(404, "orphan", None));
+    let advance = ScanAdvance {
+        scope: CursorScope::Address(address.id),
+        stream,
+        cursor: CursorBytes::copied(b"height:900000"),
     };
-    let error = harness.store.apply_sync_batch(batch).await.expect_err("the batch is refused");
+    let writing = harness.store.transact(move |writer| {
+        writer.put_scan(&advance)?;
+        writer.put_tx(&good)?;
+        writer.put_tx(&orphan)
+    });
+    let error = writing.await.expect_err("the batch is refused");
     assert!(matches!(error, StoreError::NotFound { entity: "address", .. }), "{error:?}");
 
     assert!(harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.is_empty());

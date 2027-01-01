@@ -2,12 +2,14 @@
 //! read. The layout is block.tlb's `Hashmap`.
 
 use std::iter::repeat_with;
-use std::sync::Arc;
 
-use tonlib_core::cell::{ArcCell, Cell, CellParser, TonCellError};
+use tonlib_core::cell::{Cell, CellParser, TonCellError};
 
-pub(crate) fn find(root: &ArcCell, key: &[bool]) -> Result<Option<Cell>, TonCellError> {
-    let mut node = Arc::clone(root);
+pub(crate) fn find<'a>(
+    root: &'a Cell,
+    key: &[bool],
+) -> Result<Option<CellParser<'a>>, TonCellError> {
+    let mut node = root;
     let mut rest = key;
     loop {
         let mut parser = node.parser();
@@ -16,11 +18,10 @@ pub(crate) fn find(root: &ArcCell, key: &[bool]) -> Result<Option<Cell>, TonCell
             return Ok(None);
         };
         let Some((is_right, after)) = after.split_first() else {
-            return parser.load_remaining().map(Some);
+            return Ok(Some(parser));
         };
-        let left = parser.next_reference()?;
-        let right = parser.next_reference()?;
-        node = if *is_right { right } else { left };
+        let branches = [node.reference(0)?, node.reference(1)?];
+        node = branches[usize::from(*is_right)];
         rest = after;
     }
 }
@@ -70,7 +71,7 @@ mod tests {
             let root = builder.build().unwrap().to_arc();
             for key in (0..400u16).chain([65_535]) {
                 let found = find(&root, &bits(&key.to_be_bytes())).unwrap();
-                let value = found.map(|leaf| leaf.parser().load_u16(16).unwrap());
+                let value = found.map(|mut leaf| leaf.load_u16(16).unwrap());
                 assert_eq!(value, entries.get(&key).copied(), "{key} of {keys:?}");
             }
         }

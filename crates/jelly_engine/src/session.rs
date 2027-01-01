@@ -1,11 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, wire_enum};
+use jelly_core::{
+    ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, Moment, wire_enum,
+};
 use jelly_keypair::Seed;
+use jelly_store::AddressRow;
 use jelly_vault::{UnlockedVault, VaultError, VaultPassword};
 use parking_lot::RwLock;
 use secrecy::SecretString;
@@ -54,28 +57,6 @@ impl LockState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Moment {
-    elapsed_millis: u64,
-    unix_millis: Option<u64>,
-}
-
-impl Moment {
-    pub(crate) fn now(clock: &dyn Clock) -> Self {
-        Self { elapsed_millis: clock.elapsed_millis(), unix_millis: clock.now_millis().ok() }
-    }
-
-    /// macOS and Linux stop the monotonic clock in a suspend, and the wall clock can be set back.
-    pub(crate) fn since(self, earlier: Self) -> Duration {
-        let elapsed = self.elapsed_millis.saturating_sub(earlier.elapsed_millis);
-        let on_the_wall = self
-            .unix_millis
-            .zip(earlier.unix_millis)
-            .map_or(0, |(now, then)| now.saturating_sub(then));
-        Duration::from_millis(elapsed.max(on_the_wall))
-    }
-}
-
 /// Nothing outside it holds the vault or keys, except adapters' account keys until lock,
 /// so dropping it drops every secret.
 pub(crate) struct Session {
@@ -86,6 +67,9 @@ pub(crate) struct Session {
     /// blocks inline reads on their runtime worker.
     vault: Arc<RwLock<UnlockedVault>>,
     keys: SeedKeys,
+    /// Rows the seed proved, by id. The interface lists every address again after each balance
+    /// change, and the seed gives the same answer until the lock.
+    pub(crate) proven_rows: RwLock<HashMap<i64, AddressRow>>,
     last_activity: RwLock<Moment>,
     pub(crate) tasks: TaskTracker,
     pub(crate) cancel: CancellationToken,
@@ -110,6 +94,7 @@ impl Session {
             table,
             vault: Arc::new(RwLock::new(vault)),
             keys,
+            proven_rows: RwLock::default(),
             last_activity: RwLock::new(Moment::now(clock)),
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),

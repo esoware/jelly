@@ -92,111 +92,80 @@ pub(crate) struct Newest {
     pub(crate) txid: B256,
 }
 
+/// Reads back only as the version this build writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub(crate) struct Version;
+
+impl From<Version> for u8 {
+    fn from(_version: Version) -> Self {
+        VERSION
+    }
+}
+
+impl TryFrom<u8> for Version {
+    type Error = &'static str;
+
+    fn try_from(stored: u8) -> Result<Self, Self::Error> {
+        if stored == VERSION { Ok(Self) } else { Err("another version wrote it") }
+    }
+}
+
 /// Keeps the last judged native balance and nonce, so a later pass can tell an
-/// unexplained native change from a cold start.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// unexplained native change from a cold start. Field names are a disk format.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ScanCursor {
+    pub(crate) version: Version,
     pub(crate) forward_to: Option<u64>,
     pub(crate) backfill_from: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) native_balance: Option<u128>,
     /// Read with `native_balance`, so it says which of the address's own sends that
     /// balance reflects.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) native_nonce: Option<u64>,
     pub(crate) settled_through: u64,
     /// The history service, not a log walk, read up to `forward_to`. Logs leave out native
     /// transfers.
+    ///
+    /// A cursor without it may have stepped over a transfer listed late, so it reads the whole
+    /// history again.
+    #[serde(rename = "indexed", default)]
     pub(crate) is_indexed: bool,
     /// A pass found the address empty with nothing sent, so the backfill has nothing to find,
     /// short of tokens that a relayer moved out.
+    #[serde(rename = "unused", default)]
     pub(crate) has_been_unused: bool,
     /// No higher than the block `native_balance` was first judged at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) native_since: Option<u64>,
     /// Oldest first, and only those no transaction has named yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) placeholders: Vec<Placeholder>,
     /// Asset keys of the tokens the frontiers cover that the user added or that were listed after
     /// 0.5.0. A key names the scale, and a token added again at another one is a new asset with no
     /// records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) custom_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) newest: Vec<Newest>,
     /// Native transactions `native_balance` already counts that the next indexed read lists again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) judged_txids: BTreeSet<B256>,
     /// Payments from the wallet's other addresses that `native_balance` already counts and whose
     /// sends are still tracked.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) own_income: BTreeSet<B256>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Wire {
-    version: u8,
-    forward_to: Option<u64>,
-    backfill_from: Option<u64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    native_balance: Option<u128>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    native_nonce: Option<u64>,
-    settled_through: u64,
-    /// A cursor without it may have stepped over a transfer listed late, so it reads the whole
-    /// history again.
-    #[serde(rename = "indexed", default)]
-    is_indexed: bool,
-    #[serde(rename = "unused", default)]
-    has_been_unused: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    native_since: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    placeholders: Vec<Placeholder>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    custom_tokens: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    newest: Vec<Newest>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    judged_txids: BTreeSet<B256>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    own_income: BTreeSet<B256>,
 }
 
 impl ScanCursor {
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let wire = Wire {
-            version: VERSION,
-            forward_to: self.forward_to,
-            backfill_from: self.backfill_from,
-            native_balance: self.native_balance,
-            native_nonce: self.native_nonce,
-            settled_through: self.settled_through,
-            is_indexed: self.is_indexed,
-            has_been_unused: self.has_been_unused,
-            native_since: self.native_since,
-            placeholders: self.placeholders.clone(),
-            custom_tokens: self.custom_tokens.clone(),
-            newest: self.newest.clone(),
-            judged_txids: self.judged_txids.clone(),
-            own_income: self.own_income.clone(),
-        };
-        serde_json::to_vec(&wire).expect("a scan cursor is json")
+        serde_json::to_vec(self).expect("a scan cursor is json")
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
-        let wire: Wire = serde_json::from_slice(bytes).ok()?;
-        if wire.version != VERSION {
-            return None;
-        }
-        Some(Self {
-            forward_to: wire.forward_to,
-            backfill_from: wire.backfill_from,
-            native_balance: wire.native_balance,
-            native_nonce: wire.native_nonce,
-            settled_through: wire.settled_through,
-            is_indexed: wire.is_indexed,
-            has_been_unused: wire.has_been_unused,
-            native_since: wire.native_since,
-            placeholders: wire.placeholders,
-            custom_tokens: wire.custom_tokens,
-            newest: wire.newest,
-            judged_txids: wire.judged_txids,
-            own_income: wire.own_income,
-        })
+        serde_json::from_slice(bytes).ok()
     }
 
     /// Reads the whole history again. The judged balance stays, and so do the placeholders, which
@@ -250,6 +219,9 @@ impl ScanCursor {
     /// Names the placeholder a mined native transaction accounts for, one that moved the balance
     /// by as much the same way between judgments that bracket the transaction's block.
     pub(crate) fn claim(&mut self, owner: Address, record: &mut TxRecord) {
+        if record.detection != TxDetection::Full || !matches!(record.asset, AssetId::Native(_)) {
+            return;
+        }
         let Some(height) = record.height else { return };
         let (is_incoming, moved) = match record.direction {
             TxDirection::Incoming => (true, Some(record.amount)),
@@ -258,9 +230,6 @@ impl ScanCursor {
             }
             TxDirection::SelfTransfer => (false, record.fee),
         };
-        if record.detection != TxDetection::Full || !matches!(record.asset, AssetId::Native(_)) {
-            return;
-        }
         let Some(wei) = moved.map(Amount::base_units) else { return };
         let found = self.placeholders.iter().position(|placeholder| {
             placeholder.is_incoming == is_incoming
@@ -515,8 +484,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_is_written_with_the_names_and_the_omissions_of_version_0_5_0() {
+        let hash = B256::repeat_byte(1);
+        let empty = r#"{"version":1,"forwardTo":9,"backfillFrom":null,"nativeBalance":null,"nativeNonce":null,"settledThrough":0,"indexed":true,"unused":true}"#;
+        let full = format!(
+            r#"{{"version":1,"forwardTo":9,"backfillFrom":0,"nativeBalance":340282366920938463463374607431768211455,"nativeNonce":4,"settledThrough":5,"indexed":false,"unused":false,"nativeSince":6,"placeholders":[{{"from":1,"at":2,"incoming":true,"wei":3}}],"customTokens":["added"],"newest":[{{"height":9,"txid":"{hash}"}}],"judgedTxids":["{hash}"],"ownIncome":["{hash}"]}}"#
+        );
+        for stored in [empty, &full] {
+            let cursor = ScanCursor::decode(stored.as_bytes()).expect("a stored cursor");
+            assert_eq!(str::from_utf8(&cursor.encode()), Ok(stored));
+        }
+    }
+
+    #[test]
     fn a_cursor_round_trips_and_unreadable_formats_are_refused() {
         let cursor = ScanCursor {
+            version: Version,
             forward_to: Some(21_000_000),
             backfill_from: Some(20_999_000),
             native_balance: Some(u128::MAX),

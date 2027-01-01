@@ -217,11 +217,14 @@ pub(crate) async fn reserve(
         (owner, address_id, SentSet::with(&ledger, owner, Some(txid)))
     };
     if let Err(error) = write(cursors, address_id, &set).await {
-        if !ledger.lock().was_sent(txid) {
-            ledger.lock().release(txid);
-        }
+        let set = {
+            let mut ledger = ledger.lock();
+            if !ledger.was_sent(txid) {
+                ledger.release(txid);
+            }
+            SentSet::of(&ledger, owner)
+        };
         // The failed write may have landed, and must not send the payment at the next start.
-        let set = SentSet::of(&ledger.lock(), owner);
         let _ = write(cursors, address_id, &set).await;
         return Err(error);
     }

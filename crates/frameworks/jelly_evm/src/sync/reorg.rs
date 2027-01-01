@@ -23,7 +23,7 @@ pub(super) async fn drop_reorganized(
     read: RangeInclusive<u64>,
     listed: Vec<Newest>,
     tip: u64,
-) -> Vec<B256> {
+) -> Vec<TxId> {
     let (missing, mut newest): (Vec<Newest>, Vec<Newest>) = mem::take(&mut cursor.newest)
         .into_iter()
         .filter(|known| !listed.iter().any(|row| row.txid == known.txid))
@@ -41,10 +41,12 @@ pub(super) async fn drop_reorganized(
             ),
         }
     }
+    let mut dropped = Vec::with_capacity(removed.len());
     for txid in &removed {
         tracing::warn!(target: TARGET, %txid, "a reorganization removed a recorded transaction");
         let txid = TxId::new(inputs.params.chain, txid.to_string());
-        inputs.events.emit(WalletEvent::TxDropped(txid)).await;
+        inputs.events.emit(WalletEvent::TxDropped(txid.clone())).await;
+        dropped.push(txid);
     }
     newest.extend(missing.into_iter().filter(|known| !removed.contains(&known.txid)));
     newest.extend(listed);
@@ -53,5 +55,5 @@ pub(super) async fn drop_reorganized(
     newest.sort_unstable();
     newest.dedup();
     cursor.newest = newest;
-    removed
+    dropped
 }

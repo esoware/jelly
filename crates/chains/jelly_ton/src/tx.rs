@@ -92,40 +92,41 @@ impl AccountTx {
         if outgoing.is_some() != (outgoing_count > 0) {
             return Err(TonError::Protocol);
         }
-        let mut txid = hex::encode(self.transaction_id.hash);
-        let inbound = match incoming {
-            None => Inbound::None,
+        let own_txid = || hex::encode(self.transaction_id.hash);
+        let (txid, inbound) = match incoming {
+            None => (own_txid(), Inbound::None),
             Some(Message { info: Info::ExternalIn { to }, body }) if to == *account => {
-                txid = normalized_hash(account, &body)?;
-                Inbound::External
+                (normalized_hash(account, &body)?, Inbound::External)
             }
             Some(Message { info: Info::Internal(info), body }) if info.to == *account => {
-                Inbound::Internal {
+                let inbound = Inbound::Internal {
                     from: info.from,
                     value_nanogram: info.value_nanogram,
                     is_bounced: info.is_bounced,
                     body,
-                }
+                };
+                (own_txid(), inbound)
             }
             Some(_) => return Err(TonError::Protocol),
         };
         let mut outbound = Vec::new();
-        for index in 0..outgoing_count {
-            let messages = outgoing.as_ref().ok_or(TonError::Protocol)?;
-            // The dictionary is keyed by fifteen bits.
-            let key = dict::bits(&index.to_be_bytes());
-            let entry = dict::find(messages, &key[1..])?.ok_or(TonError::Protocol)?;
-            let Message { info, body } = Message::read(&entry.parser().next_reference()?)?;
-            match info {
-                Info::Internal(info) if info.from == *account => outbound.push(Outbound {
-                    to: info.to,
-                    value_nanogram: info.value_nanogram,
-                    fee_nanogram: info.fee_nanogram,
-                    is_bounceable: info.is_bounceable,
-                    body,
-                }),
-                Info::ExternalOut => {}
-                Info::Internal(_) | Info::ExternalIn { .. } => return Err(TonError::Protocol),
+        if let Some(messages) = outgoing {
+            for index in 0..outgoing_count {
+                // The dictionary is keyed by fifteen bits.
+                let key = dict::bits(&index.to_be_bytes());
+                let mut entry = dict::find(&messages, &key[1..])?.ok_or(TonError::Protocol)?;
+                let Message { info, body } = Message::read(&entry.next_reference()?)?;
+                match info {
+                    Info::Internal(info) if info.from == *account => outbound.push(Outbound {
+                        to: info.to,
+                        value_nanogram: info.value_nanogram,
+                        fee_nanogram: info.fee_nanogram,
+                        is_bounceable: info.is_bounceable,
+                        body,
+                    }),
+                    Info::ExternalOut => {}
+                    Info::Internal(_) | Info::ExternalIn { .. } => return Err(TonError::Protocol),
+                }
             }
         }
         Ok(Tx {
@@ -180,7 +181,7 @@ impl Message {
             Info::Internal(Internal::read(&mut parser)?)
         };
         parser.load_tlb::<Option<EitherRef<StateInit>>>()?;
-        Ok(Self { info, body: parser.load_tlb::<EitherRef<ArcCell>>()?.value })
+        Ok(Self { info, body: parser.load_either_cell_or_cell_ref()? })
     }
 }
 

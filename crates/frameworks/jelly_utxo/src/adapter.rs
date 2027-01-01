@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitcoin::Transaction;
+use bitcoin::{Script, Transaction};
 use jelly_core::{
     Address, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline,
     EventSink, FeeBump, FeeQuote, HeldSend, KeyMaterial, PendingTracker, Resender, ScriptProbe,
@@ -58,8 +58,6 @@ pub struct UtxoAdapter {
     /// Held for a whole pass, which makes `sync` single-flight. The transactions are what a
     /// pass that ran out of time had fetched.
     pass: Mutex<Fetched>,
-    /// The last pass left history undecoded, so the next one starts at once.
-    is_behind: AtomicBool,
     is_blocked: AtomicBool,
 }
 
@@ -93,7 +91,6 @@ impl UtxoAdapter {
             state: RwLock::new(ChainState::default()),
             fee_cache: FeeCache::new(fee_api),
             pass: Mutex::new(Fetched::default()),
-            is_behind: AtomicBool::new(false),
             is_blocked: AtomicBool::new(false),
         })
     }
@@ -117,8 +114,15 @@ impl UtxoAdapter {
 
     async fn admit(&self, addresses: &[WatchedAddress]) -> Result<(), UtxoError> {
         self.ensure_readable()?;
-        let resolved = watched::resolve(&self.params, addresses)?;
         let watched = self.watch_set();
+        let is_watched = |(entry, address): (&Watched, &WatchedAddress)| {
+            entry.address_id == address.id && entry.address == address.address.value()
+        };
+        // The engine sends the set before every pass, and it seldom changes.
+        if watched.len() == addresses.len() && watched.iter().zip(addresses).all(is_watched) {
+            return Ok(());
+        }
+        let resolved = watched::resolve(&self.params, addresses)?;
         let admitted: Vec<&Watched> =
             resolved.iter().filter(|entry| !watched.contains(entry)).collect();
         let stored = self
@@ -196,7 +200,7 @@ impl UtxoAdapter {
         let built = send::build(&self.params, &fee_context, &plan, rate)?;
         let (owner, outpoints) = (built.payload.unsigned_txid(), built.payload.outpoints());
         let conflicts = plan.unsettled().conflicts(owner, &outpoints);
-        let mut unsigned = self.unsigned(&built, &fee_context, 0)?;
+        let mut unsigned = self.unsigned(built, &fee_context, 0)?;
         unsigned.preview.warnings.extend(plan.contested_warnings(&self.params, &conflicts));
         Ok(unsigned)
     }
@@ -225,20 +229,23 @@ impl UtxoAdapter {
 
     fn unsigned(
         &self,
-        built: &BuiltTx,
+        built: BuiltTx,
         fee_context: &FeeContext,
         evicted: usize,
     ) -> Result<UnsignedTx, UtxoError> {
         let payload = &built.payload;
-        let outpoints = payload.outpoints();
         let rate = rate_for(payload.fee(), payload.predicted_weight());
+        let is_waited_on = |sent: &SentTx| {
+            let txid = sent.txid();
+            payload.inputs().iter().any(|input| input.outpoint.txid == txid)
+                && self.state.read().confirmations(&txid) == 0
+        };
         // A child pays for what it waits on.
         let waits_for_slower = payload.intent().pays_for.is_none()
             && payload.intent().replaces.is_none_or(|replaced| replaced.lift.is_zero())
             && self
                 .sent()
-                .filter(|sent| outpoints.iter().any(|spent| spent.txid == sent.txid()))
-                .filter(|sent| self.state.read().confirmations(&sent.txid()) == 0)
+                .filter(is_waited_on)
                 .filter_map(|sent| sent.original().ok())
                 .any(|parent| parent.rate().sat_per_kwu() < rate.sat_per_kwu() / 2);
         send::unsigned(&self.params, built, fee_context, evicted, waits_for_slower)
@@ -247,8 +254,9 @@ impl UtxoAdapter {
     async fn deliver(&self, tx: &Transaction) -> Result<(), Undelivered> {
         self.client.broadcast(tx).await.map_err(|undelivered| {
             // A rebuilt payment can have the same txid as one that a pass has seen.
-            let is_seen = self.state.read().unsettled().contains(&tx.compute_txid());
-            Undelivered { is_absent: undelivered.is_absent && !is_seen, ..undelivered }
+            let is_absent = undelivered.is_absent
+                && !self.state.read().unsettled().contains(&tx.compute_txid());
+            Undelivered { is_absent, ..undelivered }
         })
     }
 }
@@ -268,8 +276,6 @@ impl ChainAdapter for UtxoAdapter {
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut fetched = self.pass.lock().await;
         self.ensure_readable().map_err(|error| error.into_chain_error(self.params.chain))?;
-        // A pass that fails waits out its backoff.
-        self.is_behind.store(false, Ordering::Release);
         let watched = self.watch_set();
         let passed = self
             .run_pass(&watched, &mut fetched, deadline, events)
@@ -288,15 +294,10 @@ impl ChainAdapter for UtxoAdapter {
 
     /// The pool logs its own failures, so this logs only a failed subscription.
     async fn wait_activity(&self) {
-        if self.is_behind.load(Ordering::Acquire) {
-            return;
-        }
         loop {
-            let scripts: Vec<bitcoin::ScriptBuf> = self
-                .watch_set()
-                .iter()
-                .map(|entry| entry.script.script_pubkey().to_owned())
-                .collect();
+            let watched = self.watch_set();
+            let scripts: Vec<&Script> =
+                watched.iter().map(|entry| entry.script.script_pubkey()).collect();
             if let Ok(client) = self.client.watch_client().await {
                 match client.watch(&scripts).await {
                     Ok(()) => return,

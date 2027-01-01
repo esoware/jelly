@@ -1,6 +1,6 @@
-use alloy::consensus::{SignableTransaction as _, Signed, TxEip1559, TxEnvelope};
+use alloy::consensus::{SignableTransaction as _, TxEip1559, TxEnvelope};
 use alloy::eips::eip2718::{Decodable2718 as _, Encodable2718 as _};
-use alloy::primitives::{Address, B256, Bytes, Signature};
+use alloy::primitives::{Address, B256, Bytes, Signature, keccak256};
 use jelly_core::KeyMaterial;
 use jelly_keypair::Secp256k1Key;
 
@@ -44,8 +44,8 @@ pub(crate) fn sign(payload: &EvmPayload, key: &KeyMaterial) -> Result<Envelope, 
     let recoverable = signing.sign_prehash_recoverable(&digest.0);
     let signature =
         Signature::from_raw_array(&recoverable).map_err(|_| EvmError::UnencodableRecovery)?;
-    let signed: Signed<_> = payload.tx().clone().into_signed(signature);
-    Ok(Envelope { txid: *signed.hash(), raw: Bytes::from(signed.encoded_2718()) })
+    let raw = Bytes::from(payload.tx().clone().into_signed(signature).encoded_2718());
+    Ok(Envelope { txid: keccak256(&raw), raw })
 }
 
 #[cfg(test)]

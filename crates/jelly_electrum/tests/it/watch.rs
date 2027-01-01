@@ -8,7 +8,7 @@ use jelly_electrum::{
 };
 use tokio::time::{sleep, timeout};
 
-use crate::common::script;
+use crate::common::{borrowed, script};
 
 fn watching_fake() -> FakeElectrum {
     let fake = FakeElectrum::new();
@@ -22,7 +22,7 @@ fn watching_fake() -> FakeElectrum {
 async fn a_fresh_registration_resolves_immediately_and_registers_both_subscriptions() {
     let fake = watching_fake();
     let client = fake.client().await.expect("the fake negotiates");
-    client.watch(&[script()]).await.expect("a fresh registration resolves");
+    client.watch(&[&script()]).await.expect("a fresh registration resolves");
     assert!(fake.has_been_called(Method::HeadersSubscribe), "the tip registration went out");
     assert_eq!(fake.calls_to(Method::ScripthashSubscribe).len(), 1, "one script registration");
 }
@@ -63,7 +63,7 @@ async fn a_changed_script_set_reregisters_before_waiting() {
     // The push arrives with the re-registration's answer, so this one call registers
     // and wakes.
     fake.push_notification(Method::ScripthashSubscribe, r#"["ab","cd"]"#);
-    timeout(Duration::from_secs(5), client.watch(&[script()]))
+    timeout(Duration::from_secs(5), client.watch(&[&script()]))
         .await
         .expect("the re-registration is woken by the push")
         .expect("the woken watch is an activity hint");
@@ -77,7 +77,7 @@ async fn a_refused_script_registration_degrades_to_headers_instead_of_failing() 
         let refusal = Answer::Error { code, message: message.to_owned() };
         fake.always(Method::ScripthashSubscribe, refusal);
         let client = fake.client().await.expect("the fake negotiates");
-        client.watch(&[script()]).await.expect("a refusal costs granularity, not the watch");
+        client.watch(&[&script()]).await.expect("a refusal costs granularity, not the watch");
         assert!(fake.has_been_called(Method::HeadersSubscribe), "the header registration stands");
     }
 }
@@ -118,7 +118,7 @@ async fn bug_a_script_the_server_refuses_never_keeps_the_later_ones_from_registe
     let fake = watching_fake();
     fake.on(Method::ScripthashSubscribe, Answer::Error { code: 1, message: "no".to_owned() });
     let client = fake.client().await.expect("the fake negotiates");
-    client.watch(&scripts).await.expect("a refusal costs an address its pushes");
+    client.watch(&borrowed(&scripts)).await.expect("a refusal costs an address its pushes");
     assert_eq!(fake.calls_to(Method::ScripthashSubscribe).len(), scripts.len());
 }
 

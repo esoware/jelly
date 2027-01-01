@@ -54,14 +54,14 @@ pub(crate) fn balance_of_args(owner: &address::Body) -> String {
 /// Also accepts older `TronWeb` calldata, which leaves `0x41` in the last pad byte.
 /// The VM reads only the low 20 bytes.
 pub(crate) fn decode_transfer(data: &[u8]) -> Result<(address::Body, u128), TronError> {
-    let mut calldata = data.to_vec();
-    if let Some(pad) = calldata.get_mut(LEGACY_PREFIX_AT)
-        && *pad == address::PREFIX
-    {
+    let foreign = || TronError::Foreign { detail: "calldata that is not a TRC-20 transfer" };
+    let mut calldata: [u8; TRANSFER_CALL_BYTES] = data.try_into().map_err(|_| foreign())?;
+    let pad = &mut calldata[LEGACY_PREFIX_AT];
+    if *pad == address::PREFIX {
         *pad = 0;
     }
-    let call = ITRC20::transferCall::abi_decode_with_config(&calldata, STRICT)
-        .map_err(|_| TronError::Foreign { detail: "calldata that is not a TRC-20 transfer" })?;
+    let call =
+        ITRC20::transferCall::abi_decode_with_config(&calldata, STRICT).map_err(|_| foreign())?;
     let amount =
         u128::try_from(call.value).map_err(|_| TronError::Overflow { what: "the token amount" })?;
     Ok((address::Body::from_tail(&call.to.into_array()), amount))

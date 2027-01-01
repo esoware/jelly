@@ -50,7 +50,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // the tip.
     confirmations_target: 16,
     balance_depth_blocks: None,
-    // Every shipped endpoint that serves logs accepts this width.
+    // Every shipped endpoint that serves logs accepts this width, except Sentio's.
     log_window_blocks: 10_000,
     // Bor logs native transfers from genesis.
     backfill_floor: 0,

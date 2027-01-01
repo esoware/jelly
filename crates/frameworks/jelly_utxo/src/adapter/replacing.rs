@@ -106,6 +106,10 @@ impl Replacing {
         &self.sources
     }
 
+    pub(super) const fn original(&self) -> &Original {
+        &self.original
+    }
+
     pub(super) fn sent(&self, params: &UtxoParams) -> SentTx {
         SentTx {
             chain: params.chain,
@@ -149,7 +153,8 @@ impl Replacing {
             lift,
         };
         // The recipient never pays for an earlier payment.
-        if let Ok(built) = build_replacement(params, &self.original, &request)
+        if !lift.is_zero()
+            && let Ok(built) = build_replacement(params, &self.original, &request)
             && built.payload.intent().replaces.is_some_and(|by| by.reduced_payment.is_none())
         {
             return Ok(built);

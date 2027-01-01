@@ -312,7 +312,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
 
     useEffect(() => {
         discardableRef.current = discardableOf(state)
-    })
+    }, [state])
 
     useEffect(
         () => () => {

@@ -136,9 +136,10 @@ export function nearestIndex(spots: readonly Spot[], x: number): number {
     let nearest = 0
     let distance = Number.POSITIVE_INFINITY
     for (const [i, spot] of spots.entries()) {
-        if (Math.abs(spot.x - x) < distance) {
+        const spotDistance = Math.abs(spot.x - x)
+        if (spotDistance < distance) {
             nearest = i
-            distance = Math.abs(spot.x - x)
+            distance = spotDistance
         }
     }
     return nearest

@@ -2,11 +2,11 @@ use std::fmt;
 
 use bitcoin::bip32::{Fingerprint, Xpriv, Xpub};
 use bitcoin::{NetworkKind, base58};
-use jelly_core::KeyError;
+use jelly_core::{KeyError, KeyKind, KeyMaterial};
 use zeroize::Zeroizing;
 
 use crate::path::Bip32Path;
-use crate::secp256k1::{Secp256k1Key, signing_context};
+use crate::secp256k1::signing_context;
 
 /// [`Bip32Node::derive`] walks one step at a time so each intermediate node is erased
 /// once its child exists.
@@ -31,9 +31,8 @@ impl Bip32Node {
         Ok(node)
     }
 
-    pub(crate) fn to_secp256k1_key(&self) -> Result<Secp256k1Key, KeyError> {
-        let secret = Zeroizing::new(self.inner.private_key.secret_bytes());
-        Secp256k1Key::from_secret_bytes(&secret)
+    pub(crate) fn key_material(&self) -> KeyMaterial {
+        KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(self.inner.private_key[..].to_vec()))
     }
 
     /// An xpub plus any non-hardened child private key recovers the parent xprv, which is

@@ -1,5 +1,6 @@
 use jelly_core::{Amount, Clock, CursorBytes, CustomToken, Token};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tonlib_core::types::TonAddress;
 
 use crate::client::{Account, Position};
@@ -8,6 +9,20 @@ use crate::history::{JettonWallet, Returns};
 
 const SCAN_VERSION: u8 = 3;
 
+pub(crate) fn serialize_address<S: Serializer>(
+    address: &TonAddress,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&address.to_hex())
+}
+
+pub(crate) fn deserialize_address<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<TonAddress, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    TonAddress::from_hex_str(&text).map_err(|_| D::Error::custom("an address does not parse"))
+}
+
 /// The next endpoint can answer from an earlier block.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +30,9 @@ pub(crate) struct Seen {
     tip: u64,
     lt: u64,
     utime: u32,
+    /// False when a slow clock cut the time, maybe to before the transaction.
+    #[serde(default)]
+    is_utime_whole: bool,
 }
 
 impl Seen {
@@ -29,11 +47,22 @@ impl Seen {
         account.is_timely(clock) && !self.is_newer_than(tip, lt, account.sync_utime)
     }
 
+    /// A block without `account`'s last transaction is older than the first one seen with it, so
+    /// that one stays once its time is whole.
+    fn followed_by(self, tip: u64, account: &Account, clock: &dyn Clock) -> Self {
+        let lt = account.last_transaction_id.lt;
+        if lt == self.lt && self.is_utime_whole {
+            return self;
+        }
+        let utime = account.seen_utime(clock);
+        Self { is_utime_whole: utime == account.sync_utime, ..self.advanced_to(tip, lt, utime) }
+    }
+
     fn advanced_to(self, tip: u64, lt: u64, utime: u32) -> Self {
         if utime > self.utime {
-            Self { tip, lt, utime }
+            Self { tip, lt, utime, ..self }
         } else {
-            Self { tip: tip.max(self.tip), lt, utime: self.utime }
+            Self { tip: tip.max(self.tip), lt, ..self }
         }
     }
 }
@@ -47,7 +76,7 @@ pub(crate) struct Walk {
     next: Option<Position>,
     /// The time of the row above `next`.
     next_utime: Option<u32>,
-    /// When a node last named `head_lt` as the newest.
+    /// When a node last named `head_lt` as the newest, or 0 if no send was waiting for that.
     #[serde(default)]
     head_utime: u32,
     /// Oldest first.
@@ -159,7 +188,8 @@ impl Walk {
 #[serde(deny_unknown_fields)]
 pub(crate) struct JettonCursor {
     pub(crate) token: Token,
-    wallet: String,
+    #[serde(serialize_with = "serialize_address", deserialize_with = "deserialize_address")]
+    pub(crate) wallet: TonAddress,
     is_confirmed: bool,
     balance: Amount,
     balance_lt: u64,
@@ -167,11 +197,13 @@ pub(crate) struct JettonCursor {
     balance_tip: u64,
     #[serde(default)]
     balance_utime: u32,
+    #[serde(default)]
+    is_balance_utime_whole: bool,
     walk: Walk,
 }
 
 impl JettonCursor {
-    fn at(token: Token, wallet: String, answered: Option<Amount>) -> Self {
+    fn at(token: Token, wallet: TonAddress, answered: Option<Amount>) -> Self {
         Self {
             token,
             wallet,
@@ -180,17 +212,13 @@ impl JettonCursor {
             balance_lt: 0,
             balance_tip: 0,
             balance_utime: 0,
+            is_balance_utime_whole: false,
             walk: Walk::default(),
         }
     }
 
-    pub(crate) fn address(&self) -> Result<TonAddress, TonError> {
-        TonAddress::from_hex_str(&self.wallet)
-            .map_err(|_| TonError::Internal("a stored jetton wallet does not parse"))
-    }
-
-    pub(crate) fn jetton_wallet(&self) -> Result<JettonWallet, TonError> {
-        Ok(JettonWallet { token: self.token, address: self.address()? })
+    pub(crate) fn jetton_wallet(&self) -> JettonWallet {
+        JettonWallet { token: self.token, address: self.wallet.clone() }
     }
 
     /// A master the user added can name any wallet as its own, even one of another jetton, so the
@@ -210,14 +238,31 @@ impl JettonCursor {
         self.is_confirmed && self.balance_lt == head_lt
     }
 
-    pub(crate) const fn seen(&self) -> Seen {
-        Seen { tip: self.balance_tip, lt: self.balance_lt, utime: self.balance_utime }
+    pub(crate) const fn is_empty_at(&self, head_lt: u64) -> bool {
+        self.balance.is_zero() && self.balance_lt == head_lt
     }
 
-    pub(crate) fn mark_seen(&mut self, tip: u64, utime: u32) {
-        let Seen { tip, utime, .. } = self.seen().advanced_to(tip, self.balance_lt, utime);
+    pub(crate) const fn seen(&self) -> Seen {
+        Seen {
+            tip: self.balance_tip,
+            lt: self.balance_lt,
+            utime: self.balance_utime,
+            is_utime_whole: self.is_balance_utime_whole,
+        }
+    }
+
+    /// `before` is what [`Self::seen`] was before the balance was read, which moves `balance_lt`.
+    pub(crate) fn mark_seen(
+        &mut self,
+        before: Seen,
+        tip: u64,
+        account: &Account,
+        clock: &dyn Clock,
+    ) {
+        let Seen { tip, utime, is_utime_whole, .. } = before.followed_by(tip, account, clock);
         self.balance_tip = tip;
         self.balance_utime = utime;
+        self.is_balance_utime_whole = is_utime_whole;
     }
 
     const fn confirm(&mut self, balance: Amount, head_lt: u64) {
@@ -301,8 +346,8 @@ impl Cursor {
         self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
     }
 
-    pub(crate) fn mark_seen(&mut self, tip: u64, lt: u64, utime: u32) {
-        self.seen = self.seen.advanced_to(tip, lt, utime);
+    pub(crate) fn mark_seen(&mut self, tip: u64, account: &Account, clock: &dyn Clock) {
+        self.seen = self.seen.followed_by(tip, account, clock);
     }
 
     /// Starts over when a walk began at a head that a node made up, since the logical time of an
@@ -314,15 +359,14 @@ impl Cursor {
     }
 
     pub(crate) fn has_wallet(&self, token: Token, wallet: &TonAddress) -> bool {
-        let wallet = wallet.to_hex();
-        self.jettons.iter().any(|jetton| jetton.token == token && jetton.wallet == wallet)
+        self.jettons.iter().any(|jetton| jetton.token == token && jetton.wallet == *wallet)
     }
 
     /// Reads the whole history again when it was begun without this jetton. `answered` is the
     /// balance of a wallet that named the jetton back.
-    pub(crate) fn learn(&mut self, token: Token, wallet: &TonAddress, answered: Option<Amount>) {
+    pub(crate) fn learn(&mut self, token: Token, wallet: TonAddress, answered: Option<Amount>) {
         self.jettons.retain(|jetton| jetton.token != token);
-        let jetton = JettonCursor::at(token, wallet.to_hex(), answered);
+        let jetton = JettonCursor::at(token, wallet, answered);
         if jetton.is_recognized() && self.wallet.has_begun() {
             self.start_over();
         }
@@ -358,7 +402,7 @@ impl Cursor {
         });
     }
 
-    pub(crate) fn jetton_wallets(&self) -> Result<Vec<JettonWallet>, TonError> {
+    pub(crate) fn jetton_wallets(&self) -> Vec<JettonWallet> {
         self.jettons
             .iter()
             .filter(|jetton| jetton.is_recognized())
@@ -400,6 +444,20 @@ mod tests {
     }
 
     #[test]
+    fn the_addresses_in_a_stored_cursor_keep_their_spelling() {
+        let walk = r#"{"latest_lt":7,"head_lt":7,"stop_lt":0,"next":null,"next_utime":null,"head_utime":9,"gaps":[]}"#;
+        let [wallet, payee] = ["0b", "c1"].map(|byte| format!("0:{}", byte.repeat(32)));
+        let sender = format!("-1:{}", "d2".repeat(32));
+        let stored = format!(
+            r#"{{"version":3,"seen":{{"tip":100,"lt":7,"utime":9,"is_utime_whole":true}},"wallet":{walk},"jettons":[{{"token":"usdt_jetton","wallet":"{wallet}","is_confirmed":true,"balance":"5","balance_lt":7,"balance_tip":100,"balance_utime":9,"is_balance_utime_whole":true,"walk":{walk}}}],"returns":{{"sends":[{{"txid":"aa","lt":5,"utime":9,"height":100,"asset":{{"kind":"native","value":"ton"}},"direction":"outgoing","outcome":"success","amount":"5","fee_nanogram":1,"counterparty":null,"comment":null,"awaits":[{{"part":{{"kind":"bounce","to":"{payee}","value_nanogram":5}},"returned_by":null}}],"excesses":[]}}],"orphans":[{{"back":{{"kind":"bounce"}},"lt":6,"utime":9,"height":100,"txid":"bb","from":"{sender}","value_nanogram":5,"fee_nanogram":1}}]}}}}"#
+        );
+        let cursor = Cursor::decode(stored.as_bytes()).unwrap();
+        assert_eq!(cursor.jettons[0].wallet.to_hex(), wallet);
+        cursor.encode().with_bytes(|bytes| assert_eq!(str::from_utf8(bytes).unwrap(), stored));
+        Cursor::decode(stored.replace(&sender, "-1:d2").as_bytes()).unwrap_err();
+    }
+
+    #[test]
     fn a_block_the_chain_never_had_refuses_the_real_ones_only_until_their_time_passes_it() {
         let seen = Seen::default().advanced_to(100, 1_000, 500);
         assert!(seen.is_newer_than(99, 900, 495), "a lagging node");
@@ -434,8 +492,8 @@ mod tests {
         let [first, second] = [token(1), token(2)];
         let wallet = TonAddress::new(0, [9; 32].into());
         let mut cursor = Cursor::default();
-        cursor.learn(TokenId::UsdtJetton.into(), &wallet, None);
-        cursor.learn(first.into(), &wallet, Some(Amount::ZERO));
+        cursor.learn(TokenId::UsdtJetton.into(), wallet.clone(), None);
+        cursor.learn(first.into(), wallet.clone(), Some(Amount::ZERO));
         cursor.confirm(0, Amount::from_base_units(5), 800);
         cursor.confirm(1, Amount::from_base_units(7), 900);
         cursor.wallet = Walk { latest_lt: 900, head_lt: 900, ..Walk::default() };
@@ -450,10 +508,10 @@ mod tests {
         assert_eq!(cursor.jettons.len(), 1);
 
         cursor.wallet = Walk { latest_lt: 900, head_lt: 900, ..Walk::default() };
-        cursor.learn(second.into(), &wallet, Some(Amount::ZERO));
+        cursor.learn(second.into(), wallet.clone(), Some(Amount::ZERO));
         assert!(!cursor.wallet.is_at(900));
         assert!(cursor.jettons[0].is_confirmed_at(800), "a balance needs no walk");
-        assert_eq!(cursor.jettons[0].address().unwrap(), wallet, "the lookup is kept");
+        assert_eq!(cursor.jettons[0].wallet, wallet, "the lookup is kept");
     }
 
     #[test]
@@ -464,15 +522,15 @@ mod tests {
         let read = Walk { latest_lt: 900, head_lt: 900, ..Walk::default() };
         let mut cursor = Cursor { wallet: read, ..Cursor::default() };
 
-        cursor.learn(added.into(), &wallet, None);
-        assert!(cursor.jetton_wallets().unwrap().is_empty());
+        cursor.learn(added.into(), wallet.clone(), None);
+        assert!(cursor.jetton_wallets().is_empty());
         assert!(cursor.wallet.is_at(900), "nothing is read differently yet");
         cursor.keep(&[]);
         assert!(cursor.wallet.is_at(900), "it hid no Gram");
 
-        cursor.learn(added.into(), &wallet, None);
+        cursor.learn(added.into(), wallet, None);
         cursor.confirm(0, Amount::from_base_units(7), 950);
-        assert_eq!(cursor.jetton_wallets().unwrap().len(), 1);
+        assert_eq!(cursor.jetton_wallets().len(), 1);
         assert!(!cursor.wallet.is_at(900), "its transfers were read as Gram");
 
         cursor.wallet = Walk { latest_lt: 950, head_lt: 950, ..Walk::default() };

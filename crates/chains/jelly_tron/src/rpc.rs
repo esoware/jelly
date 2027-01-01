@@ -58,9 +58,9 @@ impl NowBlock {
     }
 
     pub(crate) fn block_ref(&self, answer: &Answered) -> Result<BlockRef, TronError> {
-        let raw = hex::decode(&self.block_id).map_err(|_| answer.unusable("block id"))?;
-        let block_id: [u8; 32] =
-            raw.as_slice().try_into().map_err(|_| answer.unusable("block id"))?;
+        let mut block_id = [0u8; 32];
+        hex::decode_to_slice(&self.block_id, &mut block_id)
+            .map_err(|_| answer.unusable("block id"))?;
         Ok(BlockRef {
             number: self.block_header.raw_data.number,
             block_id,
@@ -123,6 +123,11 @@ struct PermissionKey {
 }
 
 impl Account {
+    pub(crate) fn is_at(&self, address: &str) -> bool {
+        let body = |text: &str| address::Body::parse("account", text).ok();
+        self.address.as_deref().and_then(body) == body(address)
+    }
+
     pub(crate) const fn balance_sun(&self) -> u64 {
         self.balance
     }
@@ -153,8 +158,8 @@ impl Account {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub(crate) struct Resources {
-    #[serde(rename = "freeNetLimit", default)]
-    free_net_limit: u64,
+    #[serde(rename = "freeNetLimit")]
+    free_net_limit: Option<u64>,
     #[serde(rename = "freeNetUsed", default)]
     free_net_used: u64,
     #[serde(rename = "NetLimit", default)]
@@ -168,8 +173,12 @@ pub(crate) struct Resources {
 }
 
 impl Resources {
-    pub(crate) const fn free_bandwidth(&self) -> u64 {
-        self.free_net_limit.saturating_sub(self.free_net_used)
+    pub(crate) const fn has_free_limit(&self) -> bool {
+        self.free_net_limit.is_some()
+    }
+
+    pub(crate) fn free_bandwidth(&self) -> u64 {
+        self.free_net_limit.unwrap_or_default().saturating_sub(self.free_net_used)
     }
 
     pub(crate) const fn staked_bandwidth(&self) -> u64 {
@@ -238,8 +247,7 @@ pub(crate) struct ConstantCall {
     /// Already counted in `energy_used`.
     #[serde(default)]
     energy_penalty: u64,
-    #[serde(default)]
-    result: CallResult,
+    result: Option<CallResult>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -258,15 +266,20 @@ impl ConstantCall {
         self.energy_penalty
     }
 
+    pub(crate) const fn has_result(&self) -> bool {
+        self.result.is_some()
+    }
+
     /// False when the node refused the request, as java-tron does unless it is told to run calls.
     pub(crate) const fn has_run(&self) -> bool {
-        self.result.result
+        matches!(self.result, Some(CallResult { result: true, .. }))
     }
 
     /// `result.result` stays true on a revert, so the message is the only failure signal.
     pub(crate) fn failure(&self) -> Option<String> {
-        let message = self.result.message.as_deref().unwrap_or_default();
-        if self.result.result && message.is_empty() {
+        let reported = self.result.as_ref().and_then(|result| result.message.as_deref());
+        let message = reported.unwrap_or_default();
+        if self.has_run() && message.is_empty() {
             return None;
         }
         if message.is_empty() {

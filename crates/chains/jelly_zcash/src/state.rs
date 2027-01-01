@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use jelly_core::{
@@ -11,6 +12,7 @@ use crate::cursor::Cursor;
 use crate::error::ZcashError;
 use crate::payload::Payment;
 use crate::sign;
+use crate::watched::Watched;
 
 const SENDS_VERSION: u8 = 1;
 
@@ -33,8 +35,8 @@ struct Sends {
 impl BookedPayment for Payment {
     const SLOT: ReservationSlot = ReservationSlot::ZcashSends;
 
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let pending = sent.iter().map(|(payment, signed)| StoredSend {
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let pending = sent.iter().map(|&(payment, signed)| StoredSend {
             payment: payment.clone(),
             txid: signed.txid.value().to_owned(),
             raw_hex: hex::encode(signed.raw.as_bytes()),
@@ -77,13 +79,17 @@ impl States {
     }
 
     /// An unreadable history is read again from its start.
-    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, ZcashError> {
-        let stored = self
-            .cursors
-            .load_scan(CursorScope::Address(address_id), ScanStream::ZcashTransactions)
-            .await?;
-        let cursor = stored.and_then(|stored| stored.with_bytes(Cursor::decode).ok());
-        Ok(cursor.unwrap_or_default())
+    pub(crate) async fn cursors(
+        &self,
+        watched: &[Watched],
+    ) -> Result<BTreeMap<i64, Cursor>, ZcashError> {
+        let address_ids: Vec<i64> = watched.iter().map(|entry| entry.address_id).collect();
+        let stored =
+            self.cursors.load_address_scans(&address_ids, ScanStream::ZcashTransactions).await?;
+        let readable = stored.into_iter().filter_map(|(address_id, cursor)| {
+            Some((address_id, cursor.with_bytes(Cursor::decode).ok()?))
+        });
+        Ok(readable.collect())
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), ZcashError> {

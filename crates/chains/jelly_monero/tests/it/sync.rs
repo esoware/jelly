@@ -588,6 +588,27 @@ async fn bug_payments_past_the_window_are_found_and_named_until_they_have_a_row(
 }
 
 #[tokio::test]
+async fn a_payment_only_the_window_widened_earlier_in_its_batch_holds_is_found() {
+    const APART: u64 = 41;
+    // The window of two holds (0, 0) and (0, 1), and the payment to (0, 1) widens it.
+    let harness = Harness::new().await;
+    let other = copy(&harness).await;
+    sync(&harness, &other).await;
+    let mut chain = base_chain(harness.height);
+    for (minor, height) in [(1, harness.tip + 1), (2, harness.tip + 1 + APART)] {
+        let (_, signed) = paid(&harness, &harness.account.address(0, minor), 1_000).await;
+        chain = chain.landed(height, 1, &signed).run(height + 1, APART - 1, 1);
+    }
+    harness.node.serve(chain.finish());
+    harness.node.set_tip(harness.tip + 2 * APART);
+    let requests = harness.node.block_calls();
+    sync(&harness, &other).await;
+    assert_eq!(harness.node.block_calls(), requests + 1, "both come in one batch");
+    let subaddresses = other.subaddresses().expect("monero mints subaddresses");
+    assert_eq!(subaddresses.unlisted(), [(0, 1..=1), (0, 1..=2)]);
+}
+
+#[tokio::test]
 async fn bug_a_payment_takes_only_what_it_costs_off_the_balance() {
     let harness = Harness::new().await;
     let coin = harness.recorded.output_amount;
@@ -694,4 +715,21 @@ async fn a_restore_asks_for_more_blocks_at_a_time_while_answers_are_quick() {
     assert_eq!(mem::take(&mut *asked.lock()), [100, 200, 400, 800]);
     harness.sync().await;
     assert!(asked.lock().iter().all(|&blocks| blocks <= 400), "it isn't tried again");
+}
+
+#[tokio::test]
+async fn a_node_that_stops_short_is_asked_for_the_rest_and_for_no_more_at_a_time() {
+    let harness = Harness::unsynced(MoneroConfig { batch_blocks: 100, ..config() }).await;
+    harness.node.stop_after_blocks(150);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    harness.node.time_out_blocks_when(move |range| {
+        seen.lock().push(range.end() - range.start() + 1);
+        false
+    });
+    let (progress, _) = harness.sync().await;
+    assert_eq!(synced_height(progress), Some(harness.tip));
+    let asked = mem::take(&mut *asked.lock());
+    assert_eq!(asked[..2], [100, 200]);
+    assert!(asked.iter().all(|&blocks| blocks <= 200), "150 say nothing about 400: {asked:?}");
 }

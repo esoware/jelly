@@ -12,6 +12,7 @@ mod llama;
 mod price;
 mod prices;
 mod quote;
+mod saved;
 mod schedule;
 mod switch;
 mod ticker;

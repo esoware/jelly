@@ -234,26 +234,23 @@ impl EtherscanHistory {
             api_key.with_str(|key| query.push_str(key));
         }
         self.pool
-            .call(action.as_str(), classify, move |endpoint| {
-                let query = query.clone();
-                async move {
-                    let body = endpoint
-                        .send_query(
-                            "",
-                            &query,
-                            HttpRequest::get()
-                                .with_timeout(REQUEST_TIMEOUT)
-                                .with_max_bytes(MAX_PAGE_BYTES),
-                        )
-                        .await?
-                        .into_body()?;
-                    match read_page(&body) {
-                        Ok(page) => Ok(Ok((page, body.len()))),
-                        Err(error) => match unanswered(&error, endpoint.label()) {
-                            Some(failure) => Err(failure),
-                            None => Ok(Err(error)),
-                        },
-                    }
+            .call(action.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
+                let body = endpoint
+                    .send_query(
+                        "",
+                        &query,
+                        HttpRequest::get()
+                            .with_timeout(REQUEST_TIMEOUT)
+                            .with_max_bytes(MAX_PAGE_BYTES),
+                    )
+                    .await?
+                    .into_body()?;
+                match read_page(&body) {
+                    Ok(page) => Ok(Ok((page, body.len()))),
+                    Err(error) => match unanswered(&error, endpoint.label()) {
+                        Some(failure) => Err(failure),
+                        None => Ok(Err(error)),
+                    },
                 }
             })
             .await

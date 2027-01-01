@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
-import { useState } from "react"
+import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual"
+import { useCallback, useState } from "react"
 
 import {
     CustomPathDialog,
@@ -24,8 +25,9 @@ import {
 } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { NONE, trimmedOrNull } from "@/lib/format.ts"
-import { addressBalance } from "@/lib/portfolio.ts"
-import { addressKeys, addressQueries } from "@/query/address.ts"
+import { addressBalance, groupBalances } from "@/lib/portfolio.ts"
+import type { AddressBalances } from "@/lib/portfolio.ts"
+import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys } from "@/query/tx.ts"
@@ -72,10 +74,10 @@ type AddressDialog =
 
 interface LabelFieldProps {
     row: AddressRecord
-    onCommit: (draft: string) => void
+    onRename: (row: AddressRecord, draft: string) => void
 }
 
-function LabelField({ row, onCommit }: LabelFieldProps) {
+function LabelField({ row, onRename }: LabelFieldProps) {
     const [draft, setDraft] = useState<string | null>(null)
 
     if (draft !== null) {
@@ -94,7 +96,7 @@ function LabelField({ row, onCommit }: LabelFieldProps) {
                 }}
                 onBlur={() => {
                     setDraft(null)
-                    onCommit(draft)
+                    onRename(row, draft)
                 }}
                 onKeyDown={(e) => {
                     if (e.key === "Enter") {
@@ -117,7 +119,7 @@ function LabelField({ row, onCommit }: LabelFieldProps) {
                 setDraft(row.label ?? "")
             }}
         >
-            {row.label ?? <MiddleTruncate value={row.address} className="font-mono text-caption" />}
+            {row.label ?? <span className="text-fg-faint">Unnamed</span>}
         </button>
     )
 }
@@ -190,7 +192,7 @@ interface AddressRowProps {
     row: AddressRecord
     balance: BalanceRecord | undefined
     isKeyShared: boolean
-    onRename: (draft: string) => void
+    onRename: (row: AddressRecord, draft: string) => void
     onOpen: (dialog: AddressDialog) => void
 }
 
@@ -203,19 +205,17 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
         >
             <div className="flex min-w-0 flex-1 flex-col">
                 <span className="flex min-w-0 items-center gap-2 text-body">
-                    <LabelField row={row} onCommit={onRename} />
+                    <LabelField row={row} onRename={onRename} />
                     {isStandaloneKey(row.source) ? <Badge>Standalone</Badge> : null}
                     <RowActions>
                         <CopyButton value={row.address} />
                         <AddressMenu row={row} isKeyShared={isKeyShared} onOpen={onOpen} />
                     </RowActions>
                 </span>
-                {row.label === null ? null : (
-                    <MiddleTruncate
-                        value={row.address}
-                        className="font-mono text-caption text-fg-muted"
-                    />
-                )}
+                <MiddleTruncate
+                    value={row.address}
+                    className="font-mono text-caption text-fg-muted"
+                />
             </div>
             <div className="shrink-0 text-caption text-fg-muted">
                 {balance === undefined ? null : (
@@ -223,6 +223,71 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
                 )}
             </div>
         </Row>
+    )
+}
+
+const ROW_HEIGHT_PX = 52
+const OVERSCAN = 8
+
+interface AddressRowsProps {
+    rows: readonly AddressRecord[]
+    balances: AddressBalances
+    asset: AssetId
+    scrollElement: HTMLElement | null
+    onRename: (row: AddressRecord, draft: string) => void
+    onOpen: (dialog: AddressDialog) => void
+}
+
+function AddressRows({ rows, balances, asset, scrollElement, onRename, onOpen }: AddressRowsProps) {
+    const [lastFocusedId, setLastFocusedId] = useState<number | null>(null)
+    const focusedIndex = rows.findIndex((row) => row.id === lastFocusedId)
+    const itemKey = useCallback((index: number) => rows[index]?.id ?? index, [rows])
+    // oxlint-disable-next-line react/incompatible-library -- The compiler skips this component, so itemKey is memoized by hand.
+    const virtualizer = useVirtualizer({
+        count: rows.length,
+        getScrollElement: () => scrollElement,
+        estimateSize: () => ROW_HEIGHT_PX,
+        getItemKey: itemKey,
+        overscan: OVERSCAN,
+        rangeExtractor: (range) => {
+            const tabStops = [0, focusedIndex - 1, focusedIndex, focusedIndex + 1, range.count - 1]
+            const indexes = new Set([
+                ...defaultRangeExtractor(range),
+                ...tabStops.filter((index) => index >= 0 && index < range.count),
+            ])
+            return [...indexes].toSorted((a, b) => a - b)
+        },
+    })
+
+    return (
+        <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+            {virtualizer.getVirtualItems().map((item) => {
+                const row = rows[item.index]
+                if (row === undefined) {
+                    return null
+                }
+                return (
+                    <div
+                        key={item.key}
+                        data-index={item.index}
+                        ref={virtualizer.measureElement}
+                        className="absolute top-0 left-0 w-full"
+                        style={{ transform: `translateY(${String(item.start)}px)` }}
+                        onFocus={() => {
+                            setLastFocusedId(row.id)
+                        }}
+                    >
+                        <AddressRow
+                            row={row}
+                            balance={addressBalance(balances, row.id, asset)}
+                            isKeyShared={keyHolders(rows, row).length > 1}
+                            onRename={onRename}
+                            onOpen={onOpen}
+                        />
+                    </div>
+                )
+            })}
+        </div>
     )
 }
 
@@ -529,6 +594,7 @@ function AddressDialogs({ chain, rows, dialog }: AddressDialogsProps) {
             return (
                 <DeleteKeyDialog
                     {...dialog.props}
+                    chain={chain}
                     rows={rows}
                     addressId={dialog.payload.addressId}
                 />
@@ -555,10 +621,10 @@ interface AddressesPanelProps {
 export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
     const addresses = useQuery(addressQueries.list(chain))
     const balances = useQuery(moneyQueries.balances())
-    const setLabel = useIpcMutation<null, LabelChange>({
+    const { mutate: saveLabel } = useIpcMutation<null, LabelChange>({
         mutationFn: (variables) => ipc.setAddressLabel(variables.addressId, variables.label),
         errorTitle: "Could not save the label",
-        invalidates: [addressKeys.root, txKeys.root],
+        invalidates: [addressQueries.list(chain).queryKey, txKeys.root],
         optimistic: (client, variables) => {
             client.setQueryData(addressQueries.list(chain).queryKey, (current) =>
                 current?.map((row) =>
@@ -568,14 +634,17 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
         },
     })
     const dialog = useDialogPayload<AddressDialog>()
+    const { show: showDialog } = dialog
+    const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
     const rows = addresses.data ?? []
+    const addressBalances = groupBalances(balances.data ?? [])
 
     function handleRename(row: AddressRecord, draft: string): void {
         const label = trimmedOrNull(draft)
         if (label === row.label) {
             return
         }
-        setLabel.mutate({ addressId: row.id, label })
+        saveLabel({ addressId: row.id, label })
     }
 
     return (
@@ -583,17 +652,10 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
             <PanelHeader
                 title="Addresses"
                 count={rows.length}
-                actions={
-                    <AddAddressMenu
-                        chain={chain}
-                        onOpen={(next) => {
-                            dialog.show(next)
-                        }}
-                    />
-                }
+                actions={<AddAddressMenu chain={chain} onOpen={showDialog} />}
             />
 
-            <PanelBody>
+            <PanelBody ref={setScrollArea}>
                 <ListStatus
                     state={addresses}
                     isEmpty={rows.length === 0}
@@ -607,20 +669,14 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
                     skeletonRowCount={SKELETON_ROWS}
                     isCompact
                 >
-                    {rows.map((row) => (
-                        <AddressRow
-                            key={row.id}
-                            row={row}
-                            balance={addressBalance(balances.data ?? [], row.id, asset)}
-                            isKeyShared={keyHolders(rows, row).length > 1}
-                            onRename={(draft) => {
-                                handleRename(row, draft)
-                            }}
-                            onOpen={(next) => {
-                                dialog.show(next)
-                            }}
-                        />
-                    ))}
+                    <AddressRows
+                        rows={rows}
+                        balances={addressBalances}
+                        asset={asset}
+                        scrollElement={scrollArea}
+                        onRename={handleRename}
+                        onOpen={showDialog}
+                    />
                 </ListStatus>
             </PanelBody>
 

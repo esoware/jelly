@@ -26,7 +26,7 @@ const SCAN_STREAM: ScanStream = ScanStream::TronTransfers;
 const SCAN_VERSION: u8 = 2;
 const SENDS_VERSION: u8 = 1;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StreamCursors {
     version: u8,
@@ -39,24 +39,37 @@ struct StreamCursors {
     custom_tokens: Vec<String>,
 }
 
+impl Default for StreamCursors {
+    fn default() -> Self {
+        Self {
+            version: SCAN_VERSION,
+            native: StreamCursor::default(),
+            token: StreamCursor::default(),
+            internal: StreamCursor::default(),
+            custom_tokens: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
-struct SendsWire {
+struct SendsWire<P> {
     version: u8,
-    pending: Vec<Tracked>,
+    pending: Vec<P>,
 }
 
 impl BookedPayment for Tracked {
     const SLOT: ReservationSlot = ReservationSlot::TronSends;
 
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let pending = sent.iter().map(|(payment, _)| payment.clone()).collect();
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let pending = sent.iter().map(|&(payment, _)| payment).collect();
         let bytes = serde_json::to_vec(&SendsWire { version: SENDS_VERSION, pending })
             .expect("the sends in flight always serialize");
         CursorBytes::new(bytes)
     }
 
     fn decode(_address_id: i64, payload: &[u8]) -> Result<Vec<(Self, SignedTx)>, String> {
-        let wire: SendsWire = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
+        let wire: SendsWire<Self> =
+            serde_json::from_slice(payload).map_err(|error| error.to_string())?;
         if wire.version != SENDS_VERSION {
             return Err(format!("version {} is not supported", wire.version));
         }
@@ -71,8 +84,7 @@ impl BookedPayment for Tracked {
 
 impl StreamCursors {
     fn encode(&self) -> Vec<u8> {
-        let stored = Self { version: SCAN_VERSION, ..self.clone() };
-        serde_json::to_vec(&stored).expect("the history cursors always serialize")
+        serde_json::to_vec(self).expect("the history cursors always serialize")
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -103,13 +115,13 @@ impl StreamCursors {
     fn cover(&mut self, custom_tokens: &[String]) -> bool {
         let is_added = custom_tokens.iter().any(|token| !self.custom_tokens.contains(token));
         let is_removed = self.custom_tokens.iter().any(|token| !custom_tokens.contains(token));
-        if is_added || is_removed {
-            self.native = StreamCursor::default();
-        }
         if is_added {
             self.token = StreamCursor::default();
         }
-        self.custom_tokens = custom_tokens.to_vec();
+        if is_added || is_removed {
+            self.native = StreamCursor::default();
+            self.custom_tokens = custom_tokens.to_vec();
+        }
         is_added || is_removed
     }
 
@@ -146,16 +158,16 @@ impl States {
 
     /// Reloads every cursor, so history whose events were dropped before commit is walked again.
     pub(crate) async fn load(&self, address_ids: &[i64]) -> Result<(), TronError> {
-        let scopes: Vec<CursorScope> =
-            address_ids.iter().copied().map(CursorScope::Address).collect();
-        let scans =
-            self.cursors.load_scans(&scopes, &[SCAN_STREAM]).await.map_err(TronError::Cursor)?;
+        let scans = self
+            .cursors
+            .load_address_scans(address_ids, SCAN_STREAM)
+            .await
+            .map_err(TronError::Cursor)?;
         let mut covered_ids = Vec::new();
         for &address_id in address_ids {
-            let scope = CursorScope::Address(address_id);
             let mut streams = StreamCursors::default();
-            if let Some(row) = scans.iter().find(|row| row.scope == scope) {
-                if let Some(stored) = row.cursor.with_bytes(StreamCursors::decode) {
+            if let Some(cursor) = scans.get(&address_id) {
+                if let Some(stored) = cursor.with_bytes(StreamCursors::decode) {
                     streams = stored;
                 } else {
                     tracing::warn!(

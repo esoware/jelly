@@ -119,12 +119,12 @@ async fn a_search_finds_a_contact_or_an_own_address_by_part_of_its_name() {
     }
     test_util::settled(engine).await;
     for (search, wanted) in [(" \u{e9}LIS", "1"), ("saving", "2")] {
-        for address_id in [None, Some(from)] {
+        for (chain, address_id) in [(None, None), (Some(TON), None), (None, Some(from))] {
             let search = Some(search.to_owned());
-            let query = TxQuery { address_id, search, ..TxQuery::default() };
+            let query = TxQuery { chain, address_id, search, ..TxQuery::default() };
             let rows = engine.list_txs(query).await.unwrap().rows;
             let found: Vec<&str> = rows.iter().map(|row| row.txid.as_str()).collect();
-            assert_eq!(found, [wanted], "{address_id:?}");
+            assert_eq!(found, [wanted], "{chain:?} {address_id:?}");
         }
     }
 }

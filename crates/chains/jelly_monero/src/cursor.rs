@@ -6,8 +6,9 @@ use monero_wallet::WalletOutput;
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 
+use crate::entry::newest_start;
 use crate::error::MoneroError;
-use crate::frame::{ByteCount, Reader, write_text};
+use crate::frame::{ByteCount, Reader, ends_early, write_text};
 use crate::params::{SCAN_STREAM, SENDS_SLOT};
 use crate::pending::InFlight;
 use crate::state::{BlockRef, OwnedOutput, ScanState, Sends, Spend};
@@ -213,7 +214,7 @@ fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Result<Vec<u8>, Monero
 }
 
 fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroError> {
-    let mut reader = Reader::new(blob, ends_early);
+    let mut reader = Reader::new(blob);
     if reader.take(SCAN_MAGIC.len())? != SCAN_MAGIC.as_slice() {
         return Err(MoneroError::Blob { what: "it is not monero scan state" });
     }
@@ -289,7 +290,7 @@ fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroE
 }
 
 fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroError> {
-    let mut reader = Reader::new(blob, ends_early);
+    let mut reader = Reader::new(blob);
     if reader.take(SENDS_MAGIC.len())? != SENDS_MAGIC.as_slice() {
         return Err(MoneroError::Blob { what: "it is not monero sends in flight" });
     }
@@ -390,7 +391,11 @@ pub(crate) struct SendsWriter<'a> {
 impl SendsWriter<'_> {
     /// Nothing may be broadcast until this returns `Ok`.
     pub(crate) async fn write(&self, state: &Mutex<ScanState>) -> Result<(), MoneroError> {
-        self.change(state, |_| {}).await
+        let blob = {
+            let state = state.lock();
+            encode_sends(state.public_spend(), state.sends())?
+        };
+        self.reserve(blob).await
     }
 
     /// Makes `change` on disk first, so memory never forgets what a restart brings back.
@@ -405,13 +410,24 @@ impl SendsWriter<'_> {
             change(&mut sends);
             encode_sends(state.public_spend(), &sends)?
         };
-        self.cursors
-            .reserve(CursorScope::Wallet, SENDS_SLOT, CursorBytes::new(blob))
-            .await
-            .map_err(MoneroError::Cursor)?;
+        self.reserve(blob).await?;
         change(state.lock().sends_mut());
         Ok(())
     }
+
+    async fn reserve(&self, blob: Vec<u8>) -> Result<(), MoneroError> {
+        self.cursors
+            .reserve(CursorScope::Wallet, SENDS_SLOT, CursorBytes::new(blob))
+            .await
+            .map_err(MoneroError::Cursor)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RestoredScan {
+    pub state: ScanState,
+    /// No scan was stored. An unreadable one doesn't count, since it can have found payments.
+    pub is_new: bool,
 }
 
 impl Blobs {
@@ -425,9 +441,13 @@ impl Blobs {
         &self,
         public_spend: [u8; 32],
         restore_height: u64,
+        generated_at_unix_secs: Option<i64>,
         lookahead: Lookahead,
     ) -> Result<ScanState, MoneroError> {
-        let mut state = self.restore_scan(public_spend, restore_height, lookahead).await?;
+        let mut state = self
+            .restore_scan(public_spend, restore_height, generated_at_unix_secs, lookahead)
+            .await?
+            .state;
         let held = self
             .cursors
             .load_reservation(CursorScope::Wallet, SENDS_SLOT)
@@ -439,18 +459,22 @@ impl Blobs {
         Ok(state)
     }
 
+    /// The scan of a phrase generated at `generated_at_unix_secs` can have started above
+    /// `restore_height`.
     pub(crate) async fn restore_scan(
         &self,
         public_spend: [u8; 32],
         restore_height: u64,
+        generated_at_unix_secs: Option<i64>,
         lookahead: Lookahead,
-    ) -> Result<ScanState, MoneroError> {
+    ) -> Result<RestoredScan, MoneroError> {
         let fresh = || ScanState::new(public_spend, restore_height, lookahead);
         let stored = self
             .cursors
             .load_scan(CursorScope::Wallet, SCAN_STREAM)
             .await
             .map_err(MoneroError::Cursor)?;
+        let is_new = stored.is_none();
         let decoded = stored.map(|blob| blob.with_bytes(|bytes| decode_scan(bytes, public_spend)));
         let mut state = match decoded {
             None => fresh(),
@@ -464,14 +488,17 @@ impl Blobs {
                 fresh()
             }
         };
-        state.set_restore_height(restore_height);
+        let starts = generated_at_unix_secs.map(|at| restore_height..=newest_start(at));
+        if starts.is_none_or(|starts| !starts.contains(&state.restore_height())) {
+            state.set_restore_height(restore_height);
+        }
         let Lookahead { major, minor } = lookahead;
         let last_in_window = Subaddress::new(major.saturating_sub(1), minor.saturating_sub(1));
         if state.widen(last_in_window, 1) {
             state.read_again();
         }
 
-        Ok(state)
+        Ok(RestoredScan { state, is_new })
     }
 
     /// `advance` makes it durable only after the rows its pass emitted.
@@ -494,10 +521,6 @@ impl Blobs {
 
 fn persisted_count(value: usize, what: &'static str) -> Result<u32, MoneroError> {
     u32::try_from(value).map_err(|_| MoneroError::TooLargeToPersist { what })
-}
-
-const fn ends_early() -> MoneroError {
-    MoneroError::Blob { what: "it ends early" }
 }
 
 #[cfg(test)]
@@ -773,8 +796,8 @@ mod tests {
         for case in stored_cases(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stored")) {
             let cursors = Arc::new(MemoryCursorStore::new());
             case.restore(&*cursors).await;
-            let state =
-                Blobs::new(cursors).restore(public_spend, 5, Lookahead::new(2, 2)).await.unwrap();
+            let blobs = Blobs::new(cursors);
+            let state = blobs.restore(public_spend, 5, None, Lookahead::new(2, 2)).await.unwrap();
             let senders: Vec<_> = state.sends().senders().values().copied().collect();
             let expected: &[_] =
                 if case.name == "displaced" { &[Subaddress::PRIMARY] } else { &[] };

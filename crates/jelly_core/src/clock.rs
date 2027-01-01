@@ -71,6 +71,35 @@ impl Deadline {
     }
 }
 
+/// macOS and Linux stop the monotonic clock in a suspend, and the wall clock can be set back.
+#[derive(Debug, Clone, Copy)]
+pub struct Moment {
+    elapsed_millis: u64,
+    unix_millis: Option<u64>,
+}
+
+impl Moment {
+    pub fn now(clock: &dyn Clock) -> Self {
+        Self { elapsed_millis: clock.elapsed_millis(), unix_millis: clock.now_millis().ok() }
+    }
+
+    /// By the clock that moved further.
+    pub fn since(self, earlier: Self) -> Duration {
+        let elapsed = self.elapsed_millis.saturating_sub(earlier.elapsed_millis);
+        let on_the_wall = self
+            .unix_millis
+            .zip(earlier.unix_millis)
+            .map_or(0, |(now, then)| now.saturating_sub(then));
+        Duration::from_millis(elapsed.max(on_the_wall))
+    }
+
+    /// Never true without a wall clock, since the computer can have slept.
+    pub fn is_within(self, most: Duration, clock: &dyn Clock) -> bool {
+        let now = Self::now(clock);
+        self.unix_millis.is_some() && now.unix_millis.is_some() && now.since(self) < most
+    }
+}
+
 /// Doubles the wait between reads of a source while it stays quiet.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Backoff {
@@ -103,7 +132,7 @@ impl Backoff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::FakeClock;
+    use crate::test_util::{FailingClock, FakeClock};
 
     const FIRST: Duration = Duration::from_secs(60);
     const CEILING: Duration = Duration::from_secs(600);
@@ -113,6 +142,24 @@ mod tests {
         assert!(!backoff.is_due(clock), "not before {wait:?}");
         clock.advance(Duration::from_secs(1));
         assert!(backoff.is_due(clock), "after {wait:?}");
+    }
+
+    #[test]
+    fn a_moment_ages_by_the_clock_that_moved_further_and_is_never_recent_without_one() {
+        const SECOND: Duration = Duration::from_secs(1);
+        let clock = FakeClock::default();
+        let read_at = Moment::now(&clock);
+        clock.advance(Duration::from_millis(999));
+        assert!(read_at.is_within(SECOND, &clock));
+        clock.advance(Duration::from_millis(1));
+        assert!(!read_at.is_within(SECOND, &clock));
+
+        let clock = FakeClock::default();
+        let read_at = Moment::now(&clock);
+        clock.set_unix_millis(FakeClock::DEFAULT_UNIX_MILLIS + 1_000);
+        assert!(!read_at.is_within(SECOND, &clock), "the computer slept");
+
+        assert!(!Moment::now(&FailingClock).is_within(SECOND, &FailingClock));
     }
 
     #[test]

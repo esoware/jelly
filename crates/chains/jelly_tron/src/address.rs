@@ -1,6 +1,6 @@
 use std::fmt;
 
-use jelly_core::{Address, AddressError};
+use jelly_core::AddressError;
 use jelly_keypair::Secp256k1Key;
 
 use crate::config::CHAIN;
@@ -15,10 +15,10 @@ const MAX_BASE58_CHARS: usize = 35;
 
 pub(crate) const TAIL_BYTES: usize = 20;
 
-pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
+pub(crate) fn validate(value: &str) -> Result<String, AddressError> {
     let trimmed = value.trim();
     decode_base58(trimmed)?;
-    Ok(Address::assume_canonical(CHAIN, trimmed))
+    Ok(trimmed.to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,9 +29,8 @@ impl Body {
     pub(crate) fn parse(field: &'static str, value: &str) -> Result<Self, TronError> {
         let trimmed = value.trim();
         let stripped = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-        if stripped.len() == 2 * BODY_BYTES
-            && let Ok(raw) = hex::decode(stripped)
-        {
+        let mut raw = [0u8; BODY_BYTES];
+        if hex::decode_to_slice(stripped, &mut raw).is_ok() {
             return Self::from_bytes(field, &raw);
         }
         decode_base58(trimmed)

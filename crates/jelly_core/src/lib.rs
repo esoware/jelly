@@ -48,7 +48,9 @@ pub use crate::build::{
     AdapterBuilder, AdapterSet, BuildError, BuildRequest, ChainOutcome, KeyService, SkipReason,
 };
 pub use crate::chain::ChainId;
-pub use crate::clock::{Backoff, Clock, ClockError, Deadline, SystemClock, duration_millis};
+pub use crate::clock::{
+    Backoff, Clock, ClockError, Deadline, Moment, SystemClock, duration_millis,
+};
 pub use crate::coin::Coin;
 pub use crate::cursor::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,

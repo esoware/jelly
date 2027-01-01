@@ -4,7 +4,6 @@ use jelly_vault::{BlobKind, SecretBlob, VaultPassword};
 use secrecy::SecretString;
 use zeroize::Zeroizing;
 
-use crate::error::blocking;
 use crate::{WalletEngine, derive, seed};
 
 const TARGET: &str = "jelly::engine::export";
@@ -15,10 +14,7 @@ impl WalletEngine {
         password: SecretString,
     ) -> Result<Zeroizing<String>, CoreError> {
         let entropy = self.reauthed_export(password, BlobKind::SeedEntropy).await?;
-        let phrase = blocking(move || {
-            entropy.with_bytes(Mnemonic::from_entropy).map(|mnemonic| mnemonic.phrase())
-        })
-        .await?;
+        let phrase = entropy.with_bytes(Mnemonic::from_entropy)?.phrase();
         tracing::warn!(target: TARGET, "seed phrase exported");
         Ok(phrase)
     }

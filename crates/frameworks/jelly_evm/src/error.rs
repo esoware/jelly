@@ -1,8 +1,8 @@
 use alloy::primitives::Address;
 use alloy::sol_types;
 use jelly_core::{
-    AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError,
-    Rejection,
+    AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, FailureKind,
+    KeyError, Rejection,
 };
 use jelly_net::{NetError, Outcome};
 
@@ -127,10 +127,11 @@ pub enum EvmError {
 
 /// BNB Smart Chain's form sets both to one gas price.
 fn least_price(max_fee_wei: u128, tip_wei: u128) -> String {
-    let (max_fee, tip) = (gwei(max_fee_wei), gwei(tip_wei));
-    if max_fee == tip {
+    let tip = gwei(tip_wei);
+    if max_fee_wei == tip_wei {
         return format!("gas price to at least {tip}");
     }
+    let max_fee = gwei(max_fee_wei);
     format!("fee per gas to at least {max_fee} and the priority fee to at least {tip}")
 }
 
@@ -155,11 +156,12 @@ impl EvmError {
             {
                 Self::LogWindowTooWide { endpoint }
             }
-            // A narrower window helps only once no host served this one.
+            // A narrower window helps only once no host served this one, a slow host included.
             NetError::AllFailed { ref attempts, .. }
                 if method == Method::GetLogs
-                    && let Some(refused) =
-                        attempts.iter().find(|attempt| is_range_complaint(&attempt.message)) =>
+                    && let Some(refused) = attempts.iter().find(|attempt| {
+                        attempt.kind == FailureKind::Timeout || is_range_complaint(&attempt.message)
+                    }) =>
             {
                 Self::LogWindowTooWide { endpoint: refused.endpoint.clone() }
             }
@@ -336,7 +338,8 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
 /// For receipts too, since `PublicNode` refuses those with HTTP 403.
 ///
 /// A host that won't serve logs, or only fewer blocks of them, is skipped without a penalty, so it
-/// stays up for the balance reads that follow. OP Labs and `QuickNode` complain with HTTP 413.
+/// stays up for the balance reads that follow. OP Labs and `QuickNode` complain with HTTP 413, and
+/// Sentio with HTTP 429.
 pub(crate) fn classify_logs(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { ref message, .. }
@@ -344,6 +347,7 @@ pub(crate) fn classify_logs(error: &NetError) -> Outcome {
         {
             Outcome::Skip
         }
+        NetError::RateLimited { .. } if caps_log_blocks(error) => Outcome::Skip,
         NetError::TooLarge { .. } | NetError::Status { status: 403 | 413, .. } => Outcome::Skip,
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
@@ -410,12 +414,31 @@ fn is_range_complaint(message: &str) -> bool {
     !is_behind_head(&text) && NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
-/// A refusal no window would fix. The BNB Chain data seeds answer a bare
-/// `limit exceeded` to every log query, and a pruned node answers `header not found`
-/// below the history it keeps.
+/// A refusal no window would fix. A pruned node answers `header not found` below the history it
+/// keeps.
 fn is_log_refusal(message: &str) -> bool {
-    let text = message.trim().to_ascii_lowercase();
-    text == "limit exceeded" || text.contains("header not found") || is_behind_head(&text)
+    let text = message.to_ascii_lowercase();
+    serves_no_logs(&text) || text.contains("header not found") || is_behind_head(&text)
+}
+
+/// The BNB Chain data seeds answer these to every log query, the longer one in a batch.
+fn serves_no_logs(lowercase: &str) -> bool {
+    lowercase.trim() == "limit exceeded"
+        || lowercase.contains("eth_getlogs in batch triggered rate limit")
+}
+
+/// Sentio's answer to a log query over more than 100 blocks, however idle the caller was.
+fn caps_log_blocks(error: &NetError) -> bool {
+    matches!(error, NetError::RateLimited { retry_after: None, message: Some(message), .. }
+        if message.contains("eth_getLogs is limited to"))
+}
+
+/// Whether the host would refuse the next log or receipt read too.
+pub(crate) fn is_outright_refusal(error: &NetError) -> bool {
+    if let NetError::Rpc { message, .. } = error {
+        return serves_no_logs(&message.to_ascii_lowercase());
+    }
+    matches!(error, NetError::Status { status: 403, .. }) || caps_log_blocks(error)
 }
 
 /// Gateways such as Pocket Network's can route to a backend far behind the tip, whose
@@ -434,15 +457,19 @@ fn is_revert(code: i64, message: &str) -> bool {
         "invalid jump destination",
         "evm error: invalidjump",
     ];
+    if code == GETH_REVERT_CODE {
+        return true;
+    }
     let text = message.to_ascii_lowercase();
-    code == GETH_REVERT_CODE || NEEDLES.iter().any(|needle| text.contains(needle))
+    NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
 const GETH_REVERT_CODE: i64 = 3;
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::test_util::endpoint;
+    use jelly_core::{EndpointAttempt, test_util::endpoint};
+    use jelly_net::RetryAfter;
 
     use super::*;
 
@@ -526,11 +553,53 @@ mod tests {
     }
 
     #[test]
+    fn a_log_window_a_host_ran_out_of_time_on_is_narrowed_and_an_unreachable_one_is_not() {
+        for (kind, is_narrowed) in [
+            (FailureKind::Timeout, true),
+            (FailureKind::Connect, false),
+            (FailureKind::Server, false),
+        ] {
+            let attempt = |kind| EndpointAttempt::new(endpoint(), kind, "no answer");
+            let failed = |method: Method| {
+                let error = NetError::AllFailed {
+                    chain: ChainId::Base,
+                    operation: method.as_str(),
+                    attempts: vec![attempt(FailureKind::Client), attempt(kind)],
+                    has_sent: true,
+                };
+                EvmError::from_net(method, error)
+            };
+            assert_eq!(failed(Method::GetLogs).is_window_too_wide(), is_narrowed, "{kind}");
+            assert!(!failed(Method::GetBalance).is_window_too_wide(), "{kind}");
+        }
+    }
+
+    #[test]
     fn a_host_that_serves_no_logs_is_skipped_rather_than_shrinking_the_window() {
         let refusal = rpc(-32005, "limit exceeded");
         assert_eq!(classify_logs(&refusal), Outcome::Skip);
         let error = EvmError::from_net(Method::GetLogs, refusal);
         assert!(!error.is_window_too_wide(), "{error:?}");
+    }
+
+    #[test]
+    fn only_a_refusal_that_holds_for_every_read_is_outright() {
+        for refusal in [
+            NetError::Status { endpoint: endpoint(), status: 403 },
+            rpc(-32005, "limit exceeded"),
+            rpc(-32005, "method eth_getLogs in batch triggered rate limit"),
+        ] {
+            assert!(is_outright_refusal(&refusal), "{refusal}");
+            assert_eq!(classify_logs(&refusal), Outcome::Skip, "{refusal}");
+        }
+        for passing in [
+            NetError::Status { endpoint: endpoint(), status: 413 },
+            NetError::rate_limited(&endpoint()),
+            rpc(-32602, "eth_getLogs block range is too large"),
+            rpc(-32000, "header not found"),
+        ] {
+            assert!(!is_outright_refusal(&passing), "{passing}");
+        }
     }
 
     #[test]
@@ -556,6 +625,32 @@ mod tests {
     }
 
     #[test]
+    fn a_429_that_refuses_the_log_window_is_told_apart_from_a_rate_limit() {
+        for (message, retry_after, outcome) in [
+            ("public eth_getLogs is limited to 100 blocks", None, Outcome::Skip),
+            (
+                "public eth_getLogs is limited to 100 blocks",
+                Some(RetryAfter::AtUnixSecs(0)),
+                Outcome::Rotate,
+            ),
+            ("too many requests", None, Outcome::Rotate),
+        ] {
+            let refused = || NetError::RateLimited {
+                endpoint: endpoint(),
+                retry_after,
+                message: Some(message.to_owned()),
+            };
+            assert_eq!(classify_logs(&refused()), outcome, "{message}, {retry_after:?}");
+            assert_eq!(classify(&refused()), Outcome::Rotate, "{message}, {retry_after:?}");
+            // Without a cooldown it would be asked first for every window.
+            let is_skipped = outcome == Outcome::Skip;
+            assert_eq!(is_outright_refusal(&refused()), is_skipped, "{message}, {retry_after:?}");
+            let error = EvmError::from_net(Method::GetLogs, refused());
+            assert!(!error.is_window_too_wide(), "{error:?}");
+        }
+    }
+
+    #[test]
     fn a_range_complaint_is_recognized_in_every_wording_providers_use() {
         for message in [
             "eth_getLogs block range is too large, max 1000",
@@ -563,6 +658,7 @@ mod tests {
             "Log response size exceeded",
             "Log response size exceeded. You can make eth_getLogs requests with up to a 1000 blocks range",
             "Block range limit exceeded.",
+            "Invalid params: this endpoint caps ultra-dense token scans to a narrow window; narrow the block range",
         ] {
             assert!(is_range_complaint(message), "{message}");
         }

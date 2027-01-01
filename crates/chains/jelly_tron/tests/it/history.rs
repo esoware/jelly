@@ -548,9 +548,7 @@ impl TronNode for Indexer {
         let status = |status: u16| NetError::Status { endpoint: endpoint(), status };
         let page = match self.fault() {
             None => self.page(request.query()),
-            Some(Fault::TooMany) => {
-                Err(NetError::RateLimited { endpoint: endpoint(), retry_after: None })
-            }
+            Some(Fault::TooMany) => Err(NetError::rate_limited(&endpoint())),
             Some(Fault::BadFingerprint) => Err(status(400)),
             Some(Fault::NoList) => Ok(String::from(r#"{"success":true}"#)),
             Some(Fault::NoRows) => Ok(fixture!("page_empty").to_owned()),
@@ -580,6 +578,7 @@ struct Pass {
     /// The payments it reported, in order.
     reported: Vec<usize>,
     is_complete: bool,
+    is_behind: bool,
 }
 
 impl Indexed {
@@ -623,6 +622,7 @@ impl Indexed {
         Pass {
             reported: records(&sink.drain()).iter().map(|record| id(&record.txid)).collect(),
             is_complete: progress.is_history_complete,
+            is_behind: progress.is_behind,
         }
     }
 
@@ -662,6 +662,26 @@ async fn an_unfinished_walk_stays_due_until_it_is_done() {
     assert_eq!(reported, 120, "each payment once");
 }
 
+#[tokio::test]
+async fn a_long_history_is_read_on_at_once_and_a_finished_or_refused_one_waits_for_the_poll() {
+    let has_more_at_once = async |indexed: &Indexed| {
+        let Pass { is_complete, is_behind, .. } = indexed.pass().await;
+        (is_complete, is_behind)
+    };
+    let long = Indexed::over(payments(120, -DAY_SECS), 1).await;
+    for expected in [(false, true), (false, true), (true, false), (true, false)] {
+        assert_eq!(has_more_at_once(&long).await, expected);
+    }
+
+    let refused = Indexed::over(payments(120, -DAY_SECS), 1).await;
+    assert_eq!(has_more_at_once(&refused).await, (false, true));
+    *refused.indexer.lost_before_millis.lock() = Some(i64::MAX);
+    assert_eq!(has_more_at_once(&refused).await, (false, false), "it would only be asked again");
+
+    let busy = Indexed::over(payments(120, 0), 1).await;
+    assert_eq!(has_more_at_once(&busy).await, (false, false), "its last hour is read every time");
+}
+
 /// Read upward alone, it would show last.
 #[tokio::test]
 async fn a_payment_that_comes_during_a_long_first_sync_shows_in_the_next_pass() {
@@ -698,7 +718,10 @@ async fn a_row_that_cannot_be_read_hides_no_other() {
 #[tokio::test]
 async fn bug_a_history_that_was_empty_at_first_is_read_past_the_budget_later() {
     let indexed = Indexed::over(Vec::new(), 1).await;
-    assert_eq!(indexed.pass().await, Pass { reported: Vec::new(), is_complete: true });
+    assert_eq!(
+        indexed.pass().await,
+        Pass { reported: Vec::new(), is_complete: true, is_behind: false }
+    );
     indexed.list(payments(120, -DAY_SECS));
     assert_eq!(indexed.sweeps(3).await, BTreeSet::from_iter(1..=120));
 }
@@ -804,7 +827,10 @@ async fn large_rows_deep_in_a_history_are_read_and_so_is_everything_around_them(
 #[tokio::test]
 async fn bug_a_history_is_not_complete_while_newer_pages_are_still_unread() {
     let indexed = Indexed::over(vec![Listed::new(1, HEAD_MILLIS - 87_000_000)], 1).await;
-    assert_eq!(indexed.pass().await, Pass { reported: vec![1], is_complete: true });
+    assert_eq!(
+        indexed.pass().await,
+        Pass { reported: vec![1], is_complete: true, is_behind: false }
+    );
 
     let while_closed = payments(121, -DAY_SECS);
     indexed.list(while_closed.into_iter().skip(1));
@@ -856,6 +882,29 @@ async fn bug_a_payment_a_fork_dropped_is_no_longer_reported_as_mined() {
         "a payment neither the indexer nor any node has two hundred blocks on does not stay \
          received in block 85304900"
     );
+}
+
+#[tokio::test]
+async fn a_payment_a_fork_moved_is_reported_once_more_in_its_new_block() {
+    let mined_in = |block: &str, millis: i64| {
+        let row = transfer_row(&txid_of(2), millis, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5);
+        history_page(&[&row.replace("85304900", block)], None)
+    };
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, mined_in("85304900", 1_786_585_767_000))
+        .always(Route::NowBlock, head_after(-36));
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    pass(&harness, &sink).await;
+    assert_eq!(block_kept(&sink.drain(), &txid_of(2)), Some(85_304_900), "two blocks deep");
+
+    fake.always(Route::NativeHistory, mined_in("85304901", 1_786_585_770_000))
+        .always(Route::NowBlock, head_after(600));
+    for block in [Some(85_304_901), None] {
+        harness.clock.advance(HISTORY_SWEEP);
+        pass(&harness, &sink).await;
+        assert_eq!(block_kept(&sink.drain(), &txid_of(2)), block);
+    }
 }
 
 /// How long after its block `TronGrid` can still list a row, behind rows it listed sooner.
@@ -974,7 +1023,10 @@ async fn an_old_payment_a_long_first_sync_reads_does_not_count_towards_a_new_bal
     indexed.indexer.inner.always(Route::Account, account(TRX_OWNER, 7_000_005));
     assert_eq!(indexed.pass().await.reported.len(), 22);
     indexed.list([Listed::new(121, HEAD_MILLIS - 30_000)]);
-    assert_eq!(indexed.pass().await, Pass { reported: vec![121], is_complete: true });
+    assert_eq!(
+        indexed.pass().await,
+        Pass { reported: vec![121], is_complete: true, is_behind: false }
+    );
     indexed.requests();
     indexed.pass().await;
     assert_eq!(indexed.requests(), 0, "the payment of five sun is all the balance moved by");

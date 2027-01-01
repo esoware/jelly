@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{Amount, Clock, RawTx, Token, TokenFacts};
@@ -21,12 +22,14 @@ use crate::error::TonError;
 use crate::jetton::{LISTED, listed_wallet, master};
 use crate::message;
 use crate::method::Method;
-use crate::node::{TonNode, newest_block};
+use crate::node::{TonNode, block_of, newest_block};
 use crate::payload::Payment;
 use crate::tx::AccountTx;
 use crate::wallet::{Version, ton_wallet};
 
-const TRANSACTIONS_PAGE_LIMIT: u32 = 32;
+const RECENT_PAGE_LIMIT: u32 = 32;
+/// The most <https://github.com/toncenter/ton-http-api> takes, which other providers run too.
+const FULL_PAGE_LIMIT: u32 = 100;
 const MAX_NODE_LAG_SECONDS: i64 = 120;
 const MAX_NODE_LEAD_SECONDS: i64 = 60;
 
@@ -41,6 +44,7 @@ pub(crate) const UNREASONABLE_FEE: TonError =
 #[derive(Debug)]
 pub(crate) struct TonClient {
     node: Arc<dyn TonNode>,
+    has_refused_full_page: AtomicBool,
 }
 
 /// In the node's shape, which the sync cursor also stores.
@@ -87,7 +91,7 @@ jelly_core::wire_enum! {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Account {
     #[serde(rename = "balance", deserialize_with = "nanogram")]
     pub(crate) balance_nanogram: u64,
@@ -131,7 +135,6 @@ impl Account {
                     Version::V4r2 => "This TON account does not match a V4R2 wallet.",
                     Version::V3r2 => "This TON account does not match a V3R2 wallet.",
                 });
-                let wallet = ton_wallet(pubkey, version);
                 let code = boc::root(&base64_bytes(&self.code)?)?;
                 if code.as_ref().cell_hash()
                     != VersionHelper::get_code(version.wallet_version())?.as_ref().cell_hash()
@@ -151,7 +154,10 @@ impl Account {
                 let Ok((seqno, wallet_id, public_key, is_enabled)) = read else {
                     return Err(mismatch);
                 };
-                if public_key.as_slice() != pubkey || wallet_id != wallet.wallet_id || !is_enabled {
+                if public_key.as_slice() != pubkey
+                    || wallet_id != version.wallet_id()
+                    || !is_enabled
+                {
                     return Err(mismatch);
                 }
                 Ok(Sequence { next_seqno: seqno, is_deploy: false })
@@ -186,13 +192,6 @@ fn nanogram<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error>
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, TonError> {
     serde_json::from_value(value).map_err(|_| TonError::Protocol)
-}
-
-fn account_at(result: Value, tip: u64) -> Result<Account, TonError> {
-    if result.pointer("/block_id/seqno").and_then(Value::as_u64) != Some(tip) {
-        return Err(TonError::Protocol);
-    }
-    decode(result)
 }
 
 fn address_slice(address: &TonAddress) -> Result<String, TonError> {
@@ -230,7 +229,7 @@ fn stack_number(entry: Option<&Value>) -> Result<u128, TonError> {
 
 impl TonClient {
     pub(crate) fn new(node: Arc<dyn TonNode>) -> Self {
-        Self { node }
+        Self { node, has_refused_full_page: AtomicBool::new(false) }
     }
 
     pub(crate) async fn tip(&self) -> Result<u64, TonError> {
@@ -245,10 +244,10 @@ impl TonClient {
         is_usable: impl Fn(u64, &Account) -> bool + Send + Sync,
     ) -> Result<(u64, Account), TonError> {
         let is_usable = |tip: u64, account: &Value| {
-            account_at(account.clone(), tip).is_ok_and(|account| is_usable(tip, &account))
+            Account::deserialize(account).is_ok_and(|account| is_usable(tip, &account))
         };
         let (tip, account) = self.node.head(&non_bounceable(address), &is_usable).await?;
-        Ok((tip, account_at(account, tip)?))
+        Ok((tip, decode(account)?))
     }
 
     pub(crate) async fn account(
@@ -260,7 +259,11 @@ impl TonClient {
             "address": non_bounceable(address),
             "seqno": tip,
         });
-        account_at(self.node.call(Method::GetAddressInformation, params).await?, tip)
+        let account = self.node.call(Method::GetAddressInformation, params).await?;
+        if block_of(&account) != Some(tip) {
+            return Err(TonError::Protocol);
+        }
+        decode(account)
     }
 
     pub(crate) async fn is_used(&self, address: &TonAddress) -> Result<bool, TonError> {
@@ -288,10 +291,7 @@ impl TonClient {
             params["seqno"] = json!(tip);
         }
         let mut result = self.node.call(Method::RunGet, params).await?;
-        let is_at_tip = tip.is_none_or(|tip| {
-            result.pointer("/block_id/seqno").and_then(Value::as_u64) == Some(tip)
-        });
-        if !is_at_tip {
+        if tip.is_some() && block_of(&result) != tip {
             return Err(TonError::Protocol);
         }
         match result["exit_code"].as_i64() {
@@ -408,10 +408,10 @@ impl TonClient {
     }
 
     pub(crate) async fn estimate_fee_nanogram(&self, payment: &Payment) -> Result<u64, TonError> {
-        let wallet = ton_wallet(&payment.pubkey, payment.version);
         let version = payment.version.wallet_version();
         let signed = VersionHelper::sign_msg(version, &message::body(payment)?, &[0; 64])?;
         let (init_code, init_data) = if payment.is_deploy {
+            let wallet = ton_wallet(&payment.pubkey, payment.version);
             (
                 STANDARD.encode(VersionHelper::get_code(version)?.to_boc(true)?),
                 STANDARD.encode(
@@ -444,15 +444,17 @@ impl TonClient {
     }
 
     /// Newest first, from `position` down. The node named `position`, so an empty page is
-    /// refused.
+    /// refused. What is at or below `stop_lt` is known already.
     ///
     /// A page can be too large: mainnet's `size_limits_config` lets one message hold 256 KiB.
     pub(crate) async fn transactions(
         &self,
         address: &TonAddress,
         position: &Position,
+        stop_lt: u64,
     ) -> Result<Vec<AccountTx>, TonError> {
-        let mut limit = TRANSACTIONS_PAGE_LIMIT;
+        let is_full = stop_lt == 0 && !self.has_refused_full_page.load(Ordering::Relaxed);
+        let mut limit = if is_full { FULL_PAGE_LIMIT } else { RECENT_PAGE_LIMIT };
         let page = loop {
             let params = json!({
                 "address": non_bounceable(address),
@@ -464,6 +466,11 @@ impl TonClient {
             match self.node.call(Method::GetTransactions, params).await {
                 Err(TonError::Net(NetError::TooLarge { .. })) if limit > 1 => {
                     limit = (limit / 4).max(1);
+                }
+                // ton-http-api refuses the whole page when its node no longer holds the oldest row.
+                Err(TonError::Net(error)) if limit > RECENT_PAGE_LIMIT && error.has_answer() => {
+                    self.has_refused_full_page.store(true, Ordering::Relaxed);
+                    limit = RECENT_PAGE_LIMIT;
                 }
                 page => break page?,
             }
@@ -560,6 +567,42 @@ mod tests {
         assert_eq!(stack_address(Some(&entry)).unwrap(), TonAddress::new(0, rewritten.into()));
     }
 
+    fn client_over(server: &LoopbackHttp) -> TonClient {
+        let http = HttpClient::new(None).expect("an http client");
+        let clock = Arc::new(SystemClock);
+        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, clock, &[server.url()]);
+        TonClient::new(Arc::new(PooledNode::new(pool, http)))
+    }
+
+    #[tokio::test]
+    async fn a_server_that_holds_too_few_rows_for_a_full_page_still_serves_the_newest() {
+        let limit_of = |body: &str| {
+            let call: Value = serde_json::from_str(body).expect("a json request");
+            call["params"]["limit"].as_u64().expect("the call limits its page")
+        };
+        let position = Position { lt: 9, hash: [0; 32] };
+        let row = json!({"utime": 1, "data": "", "transaction_id": position});
+        let server = LoopbackHttp::start(move |request| {
+            if limit_of(&request.body) > 32 {
+                return ("500 Internal Server Error", String::from(r#"{"ok":false}"#));
+            }
+            ("200 OK", json!({"ok": true, "result": [row]}).to_string())
+        })
+        .await
+        .expect("a loopback server");
+        let client = client_over(&server);
+
+        for _ in 0..2 {
+            let page = client.transactions(&TonAddress::NULL, &position, 0).await.unwrap();
+            assert_eq!(page.len(), 1);
+        }
+        let mut limits: Vec<u64> =
+            server.requests().iter().map(|request| limit_of(&request.body)).collect();
+        // The pool asks its only server twice.
+        limits.dedup();
+        assert_eq!(limits, [100, 32], "a full page is asked for once");
+    }
+
     #[tokio::test]
     async fn bug_a_page_of_the_largest_messages_the_network_allows_is_read() {
         // `size_limits_config` allows a message of 2^21 bits, and TON Center writes the body twice.
@@ -579,12 +622,9 @@ mod tests {
         })
         .await
         .expect("a loopback server");
-        let http = HttpClient::new(None).expect("an http client");
-        let clock = Arc::new(SystemClock);
-        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, clock, &[server.url()]);
-        let client = TonClient::new(Arc::new(PooledNode::new(pool, http)));
+        let client = client_over(&server);
 
-        let page = client.transactions(&TonAddress::NULL, &position).await;
+        let page = client.transactions(&TonAddress::NULL, &position, 0).await;
         assert!(page.is_ok(), "the walk can never get past this page: {page:?}");
     }
 }

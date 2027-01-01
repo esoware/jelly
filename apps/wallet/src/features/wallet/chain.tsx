@@ -67,7 +67,7 @@ function BalancePanel({
     const position = positionOf(holdings, asset)
     const amount = holdings.isUnread ? null : position.amount
     const text = formatAmount(amount, assetDecimals(asset))
-    const hasUnread = useHasUnreadBalances(chain)
+    const hasUnread = useHasUnreadBalances(true, chain)
 
     return (
         <HeroPanel style={accentStyle(assetColors(asset).color)} className="transition-colors">
@@ -148,9 +148,9 @@ export function ChainView() {
     const settings = useSuspenseQuery(settingQueries.all())
     const [action, setAction] = useState<Action>(null)
     const [range, setRange] = useState<ChartRange>("1d")
-    const prefetchCharts = usePriceChartPrefetch(chain)
-    const saveShownAsset = useSetShownAsset()
+    const { mutate: saveShownAsset } = useSetShownAsset()
     const assets = useVisibleAssets(chain)
+    const prefetchCharts = usePriceChartPrefetch(chain, assets)
 
     if (holdings === undefined) {
         return null
@@ -185,9 +185,7 @@ export function ChainView() {
                     holdings={holdings}
                     asset={asset}
                     assets={assets}
-                    onAssetChange={(next) => {
-                        saveShownAsset.mutate(next)
-                    }}
+                    onAssetChange={saveShownAsset}
                     onAssetMenuOpenChange={handleAssetMenuOpenChange}
                     onSend={() => {
                         setAction("send")

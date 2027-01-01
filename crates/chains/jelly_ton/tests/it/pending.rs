@@ -19,8 +19,8 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    BUSY, Ending, Node, RECIPIENT, USDT_SECRET, key, key_of, outbound, replay_usdt, request, row,
-    three_passes, watched, watched_as,
+    BUSY, Ending, Node, RECIPIENT, USDT_SECRET, ZERO_HASH, jetton_request, key, key_of, outbound,
+    replay_usdt, request, row, three_passes, watched, watched_as,
 };
 
 #[tokio::test]
@@ -169,6 +169,42 @@ fn land_at(node: &Node, signed: &SignedTx, lt: u64) -> Value {
         .expect("the row serializes");
     state.position = landed["transaction_id"].clone();
     landed
+}
+
+#[tokio::test]
+async fn tokens_that_leave_their_wallet_after_the_payment_landed_are_not_offered_again() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        let usdt = state.jetton(TokenId::UsdtJetton);
+        usdt.status = String::from("active");
+        usdt.balance = 100;
+    }
+    let adapter = node.adapter().await;
+    let tx = adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 40)).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let landed = land(&node, &signed);
+    {
+        let mut state = node.state.lock();
+        state.seqno = 2;
+        state.pages.push_back(json!([landed]));
+    }
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+
+    // A quote and a pass read the jetton wallet before it runs the transfer.
+    let max = TxRequest { amount: SendAmount::Max, ..jetton_request(TokenId::UsdtJetton, 0) };
+    let quote = adapter.quote_fee(&max).await.unwrap();
+    assert_eq!(quote.max_amount.map(Amount::base_units), Some(100));
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    {
+        let mut state = node.state.lock();
+        let usdt = state.jetton(TokenId::UsdtJetton);
+        usdt.balance = 60;
+        usdt.position = json!({"lt": "50000000000003", "hash": ZERO_HASH});
+    }
+    let tx = adapter.build_tx(&max).await.unwrap();
+    assert_eq!(tx.preview.amount.base_units(), 60);
 }
 
 /// What another app with the same key signs for the next payment of the wallet.

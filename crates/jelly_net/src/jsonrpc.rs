@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use jelly_core::EndpointLabel;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::error::NetError;
@@ -13,13 +13,13 @@ const TARGET: &str = "jelly::net::jsonrpc";
 #[derive(Debug, Clone)]
 pub struct JsonRpcRequest {
     id: u64,
-    text: Arc<str>,
+    text: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct JsonRpcBatch {
-    ids: Arc<[u64]>,
-    text: Arc<str>,
+    ids: Vec<u64>,
+    text: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -36,11 +36,15 @@ impl JsonRpcRequest {
             .map_err(|source| {
                 NetError::config("a json-rpc request could not be serialized", source)
             })?;
-        Ok(Self { id, text: Arc::from(text) })
+        Ok(Self { id, text })
     }
 
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+
+    pub fn into_string(self) -> String {
+        self.text
     }
 }
 
@@ -56,11 +60,15 @@ impl JsonRpcBatch {
             text.push_str(request.as_str());
         }
         text.push(']');
-        Self { ids: requests.iter().map(|request| request.id).collect(), text: Arc::from(text) }
+        Self { ids: requests.iter().map(|request| request.id).collect(), text }
     }
 
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+
+    pub fn into_string(self) -> String {
+        self.text
     }
 
     pub(crate) fn ids(&self) -> &[u64] {
@@ -72,7 +80,7 @@ impl JsonRpcBatch {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum JsonRpcError {
-    Object { code: i64, message: String },
+    Object { code: i64, message: String, data: Option<Value> },
     Message(String),
 }
 
@@ -95,7 +103,15 @@ impl JsonRpcError {
         if code == 429 {
             return NetError::rate_limited(label);
         }
-        let (Self::Object { message, .. } | Self::Message(message)) = self;
+        let message = match self {
+            // Pocket Network and Tenderly name the block range they allow only in the data.
+            Self::Object { message, data: Some(Value::String(reason)), .. }
+                if message.eq_ignore_ascii_case("invalid params") =>
+            {
+                format!("{message}: {reason}")
+            }
+            Self::Object { message, .. } | Self::Message(message) => message,
+        };
         NetError::Rpc { endpoint: label.clone(), code, message }
     }
 }
@@ -141,12 +157,19 @@ pub fn json_rpc_decode<T: DeserializeOwned>(
     label: &EndpointLabel,
     body: &str,
 ) -> Result<T, NetError> {
-    let envelope: JsonRpcResponse<&RawValue> = serde_json::from_str(body)
-        .map_err(|source| unparsed(label, &source, "the answer is not a json-rpc response"))?;
-    decode_result(label, envelope_result(label, envelope)?)
+    json_rpc_decode_result(label, json_rpc_result(label, body)?)
 }
 
-pub(crate) fn decode_result<T: DeserializeOwned>(
+pub(crate) fn json_rpc_result<'a>(
+    label: &EndpointLabel,
+    body: &'a str,
+) -> Result<&'a RawValue, NetError> {
+    let envelope = serde_json::from_str(body)
+        .map_err(|source| unparsed(label, &source, "the answer is not a json-rpc response"))?;
+    envelope_result(label, envelope)
+}
+
+pub fn json_rpc_decode_result<T: DeserializeOwned>(
     label: &EndpointLabel,
     raw: &RawValue,
 ) -> Result<T, NetError> {
@@ -178,8 +201,15 @@ pub(crate) fn json_rpc_decode_batch<'a>(
         request_ids.iter().map(|_| None).collect();
     let mut slots: HashMap<u64, &mut Option<Result<&'a RawValue, NetError>>> =
         request_ids.iter().copied().zip(answers.iter_mut()).collect();
+    let is_lone = envelopes.len() == 1;
     for envelope in envelopes {
-        let id = envelope.id.ok_or_else(|| NetError::protocol(label, "batch element has no id"))?;
+        let Some(id) = envelope.id else {
+            return Err(match envelope.error {
+                // The BNB Chain data seeds refuse a whole batch this way.
+                Some(error @ JsonRpcError::Object { .. }) if is_lone => error.into_error(label),
+                _ => NetError::protocol(label, "batch element has no id"),
+            });
+        };
         let slot = slots
             .get_mut(&id)
             .ok_or_else(|| NetError::protocol(label, "batch element has an unrequested id"))?;
@@ -282,6 +312,50 @@ mod tests {
         );
         let unreadable = answer(r#""no batches""#);
         assert!(matches!(unreadable, NetError::Protocol { .. }), "{unreadable}");
+    }
+
+    #[test]
+    fn a_batch_refused_in_an_array_of_one_keeps_the_code_and_message_of_its_error() {
+        const REFUSAL: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"method eth_getLogs in batch triggered rate limit"}}"#;
+        let answer = |body: &str| json_rpc_decode_batch(&label(), body, &[1, 2]).expect_err(body);
+        let refused = answer(&format!("[{REFUSAL}]"));
+        assert!(
+            matches!(refused, NetError::Rpc { code: -32005, ref message, .. }
+                if message == "method eth_getLogs in batch triggered rate limit"),
+            "{refused}"
+        );
+        for unreadable in [
+            format!(r#"[{REFUSAL},{{"jsonrpc":"2.0","id":2,"result":22}}]"#),
+            r#"[{"jsonrpc":"2.0","id":null,"result":11}]"#.to_owned(),
+            r#"[{"jsonrpc":"2.0","id":null,"error":"no batches"}]"#.to_owned(),
+        ] {
+            let error = answer(&unreadable);
+            assert!(matches!(error, NetError::Protocol { .. }), "{unreadable}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_params_error_says_why_when_only_its_data_does() {
+        for (error, expected) in [
+            (
+                r#"{"code":-32602,"message":"Invalid params","data":"narrow the block range"}"#,
+                "Invalid params: narrow the block range",
+            ),
+            (
+                r#"{"code":-32602,"message":"invalid params","data":{"field":"to"}}"#,
+                "invalid params",
+            ),
+            (r#"{"code":-32602,"message":"invalid params","data":null}"#, "invalid params"),
+            (
+                r#"{"code":3,"message":"execution reverted","data":"0x08c379a0"}"#,
+                "execution reverted",
+            ),
+        ] {
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"error":{error}}}"#);
+            let refused = json_rpc_decode::<u64>(&label(), &body).expect_err(error);
+            let NetError::Rpc { message, .. } = refused else { panic!("{refused}") };
+            assert_eq!(message, expected, "{error}");
+        }
     }
 
     #[test]

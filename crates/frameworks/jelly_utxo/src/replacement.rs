@@ -1,4 +1,6 @@
-use bitcoin::{TxOut, Weight};
+use std::collections::HashSet;
+
+use bitcoin::{OutPoint, TxOut, Weight};
 use jelly_core::{Amount, FeeRate};
 
 use crate::build::{BuiltTx, Source, assemble, participants};
@@ -7,7 +9,7 @@ use crate::original::Original;
 use crate::params::UtxoParams;
 use crate::payload::{Intent, PaymentReduction, Replaced, UtxoPayload};
 use crate::script::SpendableScript;
-use crate::select::{Eligible, LeftOut, ordered_candidates};
+use crate::select::{LeftOut, ordered_candidates};
 use crate::utxo::{Utxo, sum, tx_out, value_of};
 use crate::{fee, weight};
 
@@ -28,8 +30,8 @@ pub(crate) struct ReplacementRequest<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PlannedReplacement {
-    inputs: Vec<Utxo>,
+struct PlannedReplacement<'a> {
+    inputs: Vec<&'a Utxo>,
     outputs: Vec<TxOut>,
     priced: Priced,
 }
@@ -45,11 +47,11 @@ struct Priced {
     reduced_payment: Option<PaymentReduction>,
 }
 
-fn plan_replacement(
+fn plan_replacement<'a>(
     params: &UtxoParams,
-    original: &Original,
-    request: &ReplacementRequest<'_>,
-) -> Result<PlannedReplacement, UtxoError> {
+    original: &'a Original,
+    request: &ReplacementRequest<'a>,
+) -> Result<PlannedReplacement<'a>, UtxoError> {
     if !original.is_replaceable() {
         return Err(UtxoError::NotReplaceable { txid: original.txid() });
     }
@@ -62,19 +64,15 @@ fn plan_replacement(
     }
 
     let own = request.sources[0].script;
-    let already = original.spends();
-    let extras: Vec<Utxo> =
-        ordered_candidates(request.extras, request.fee_rate, Eligible::Confirmed)
-            .into_iter()
-            .filter(|coin| {
-                !already.contains(&coin.outpoint())
-                    && coin.is_selectable(params, request.tip_height)
-            })
-            .collect();
+    let already: HashSet<OutPoint> = original.spends().into_iter().collect();
+    let extras = request.extras.iter().filter(|coin| {
+        coin.is_confirmed()
+            && !already.contains(&coin.outpoint())
+            && coin.is_selectable(params, request.tip_height)
+    });
 
     let planner = Planner {
         request,
-        original,
         evicted_fee: original.evicted_fee(request.descendant_fee),
         payment: request.recipient.map(|recipient| &original.tx().output[recipient]),
         own,
@@ -82,7 +80,8 @@ fn plan_replacement(
         change_floor: fee::change_floor(params, params.long_term_fee_rate, own),
     };
 
-    planner.fund(extras)
+    let inputs = original.inputs().iter().collect();
+    planner.fund(inputs, ordered_candidates(extras, request.fee_rate))
 }
 
 pub(crate) fn build_replacement(
@@ -133,7 +132,6 @@ pub(crate) fn min_replacement_rate(
 
 struct Planner<'a> {
     request: &'a ReplacementRequest<'a>,
-    original: &'a Original,
     evicted_fee: Amount,
     payment: Option<&'a TxOut>,
     own: &'a SpendableScript,
@@ -142,13 +140,18 @@ struct Planner<'a> {
 }
 
 impl Planner<'_> {
-    fn fund(&self, extras: Vec<Utxo>) -> Result<PlannedReplacement, UtxoError> {
+    fn fund<'a>(
+        &self,
+        mut inputs: Vec<&'a Utxo>,
+        extras: Vec<&'a Utxo>,
+    ) -> Result<PlannedReplacement<'a>, UtxoError> {
         let payment_value = self.payment.map_or(Amount::ZERO, value_of);
-        let mut inputs = self.original.inputs().to_vec();
+        let mut available = Utxo::total(inputs.iter().copied());
+        let mut with_change = self.weight(&inputs, true);
         let mut extras = extras.into_iter();
         loop {
-            if let Some(spendable) = Utxo::total(&inputs).checked_sub(payment_value) {
-                let (weight, required) = self.requirement(&inputs, true);
+            if let Some(spendable) = available.checked_sub(payment_value) {
+                let required = self.required(with_change);
                 if let Some(change) = spendable.checked_sub(required)
                     && change >= self.change_floor
                 {
@@ -158,15 +161,15 @@ impl Planner<'_> {
                             payment: payment_value,
                             change: Some(change),
                             fee: required,
-                            weight,
+                            weight: with_change,
                             donated: Amount::ZERO,
                             reduced_payment: None,
                         },
                     );
                 }
 
-                let (weight, required) = self.requirement(&inputs, false);
-                if let Some(donated) = spendable.checked_sub(required)
+                let weight = self.weight(&inputs, false);
+                if let Some(donated) = spendable.checked_sub(self.required(weight))
                     && self.payment.is_some()
                 {
                     return self.finish(
@@ -186,9 +189,10 @@ impl Planner<'_> {
                 return self.reduce(inputs);
             };
             inputs.push(coin);
+            available = sum([available, coin.value()]);
             // With change, so the leftover never has to go to the miner for want of room.
-            let (weight, _) = self.requirement(&inputs, true);
-            if weight > weight::MAX_STANDARD_WEIGHT {
+            with_change = self.weight(&inputs, true);
+            if with_change > weight::MAX_STANDARD_WEIGHT {
                 inputs.pop();
                 return self.reduce(inputs);
             }
@@ -196,10 +200,11 @@ impl Planner<'_> {
     }
 
     /// The only way to unstick a send-max, which has no change and no coins left over.
-    fn reduce(&self, inputs: Vec<Utxo>) -> Result<PlannedReplacement, UtxoError> {
+    fn reduce<'a>(&self, inputs: Vec<&'a Utxo>) -> Result<PlannedReplacement<'a>, UtxoError> {
         let payment_value = self.payment.map_or(self.change_floor, value_of);
-        let available = Utxo::total(&inputs);
-        let (weight, required) = self.requirement(&inputs, self.payment.is_none());
+        let available = Utxo::total(inputs.iter().copied());
+        let weight = self.weight(&inputs, self.payment.is_none());
+        let required = self.required(weight);
         let reduced = available.saturating_sub(required);
         if self
             .payment
@@ -220,17 +225,24 @@ impl Planner<'_> {
         Err(UtxoError::InsufficientFunds { needed: sum([payment_value, required]), available })
     }
 
-    fn requirement(&self, inputs: &[Utxo], has_change: bool) -> (Weight, Amount) {
+    fn weight(&self, inputs: &[&Utxo], has_change: bool) -> Weight {
         let payment = self.payment.map(|payment| payment.script_pubkey.as_script());
         let scripts = payment.into_iter().chain(has_change.then(|| self.own.script_pubkey()));
-        let weight = weight::predict_weight(inputs.iter().map(Utxo::kind), scripts);
+        weight::predict_weight(inputs.iter().map(|coin| coin.kind()), scripts)
+    }
+
+    fn required(&self, weight: Weight) -> Amount {
         let by_rate = sum([fee::fee_for(self.request.fee_rate, weight), self.request.lift]);
         let by_rule_four =
             fee::replacement_floor(self.request.incremental_relay_fee, self.evicted_fee, weight);
-        (weight, by_rate.max(by_rule_four))
+        by_rate.max(by_rule_four)
     }
 
-    fn finish(&self, inputs: Vec<Utxo>, priced: Priced) -> Result<PlannedReplacement, UtxoError> {
+    fn finish<'a>(
+        &self,
+        inputs: Vec<&'a Utxo>,
+        priced: Priced,
+    ) -> Result<PlannedReplacement<'a>, UtxoError> {
         let payment = self.payment.map(|payment| (priced.payment, payment.script_pubkey.clone()));
         let change = priced.change.map(|value| (value, self.own.script_pubkey().to_owned()));
         let outputs = payment
@@ -287,7 +299,7 @@ mod tests {
             }
         }
 
-        fn plan(&self, rate: FeeRate) -> Result<PlannedReplacement, UtxoError> {
+        fn plan(&self, rate: FeeRate) -> Result<PlannedReplacement<'_>, UtxoError> {
             plan_replacement(&self.scene.params, &self.original, &self.request(rate, &[]))
         }
     }
@@ -371,7 +383,7 @@ mod tests {
             &story.request(TEN_PER_VB, &extras),
         )
         .unwrap();
-        let outpoints: Vec<_> = plan.inputs.iter().map(Utxo::outpoint).collect();
+        let outpoints: Vec<_> = plan.inputs.iter().map(|coin| coin.outpoint()).collect();
         let mut expected = story.original.spends();
         expected.extend([extras[1].outpoint(), extras[2].outpoint()]);
         assert_eq!(outpoints, expected);
@@ -395,9 +407,12 @@ mod tests {
         .unwrap();
         let mut expected = story.original.spends();
         expected.extend([extras[1].outpoint(), extras[2].outpoint(), extras[0].outpoint()]);
-        assert_eq!(plan.inputs.iter().map(Utxo::outpoint).collect::<Vec<_>>(), expected);
+        assert_eq!(plan.inputs.iter().map(|coin| coin.outpoint()).collect::<Vec<_>>(), expected);
         assert!(plan.priced.reduced_payment.is_some());
-        assert_eq!(Utxo::total(&plan.inputs), sum([plan.priced.payment, plan.priced.fee]));
+        assert_eq!(
+            Utxo::total(plan.inputs.iter().copied()),
+            sum([plan.priced.payment, plan.priced.fee])
+        );
     }
 
     #[test]

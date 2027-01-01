@@ -160,7 +160,7 @@ export function ConfirmationMark({ chain, confirmations }: ConfirmationMarkProps
             render={<span className="flex shrink-0 self-center" />}
         >
             {progress === "pending" ? (
-                <span className="size-icon-sm animate-pulse rounded-full border-2 border-warn motion-reduce:animate-none" />
+                <span className="size-icon-sm animate-pulse rounded-full border-2 border-warn motion-reduce:animate-none window-inactive:animate-none" />
             ) : (
                 <Donut
                     slices={progressSlices(confirmations, settled)}
@@ -213,13 +213,14 @@ function TxCopyFact({ label, values, name }: TxCopyFactProps) {
 
 interface TxCostProps {
     label: string
-    row: TxEntry
+    chain: ChainId
     amount: Amount
+    fiat: TxFiatValues
 }
 
-function TxCost({ label, row, amount }: TxCostProps) {
-    const { currency, historicalUnixSecs } = useTxFiat(row)
-    const native = nativeAsset(assetChain(row.asset))
+function TxCost({ label, chain, amount, fiat }: TxCostProps) {
+    const { currency, historicalUnixSecs } = fiat
+    const native = nativeAsset(chain)
     const historicalPrice = useHistoricalPrice(native, currency, historicalUnixSecs)
     const historicalValue = fiatValue(amount, assetDecimals(native), historicalPrice)
     return (
@@ -268,9 +269,9 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
     })
     const fiat = useTxFiat(row)
     const ownAddresses = useQuery(addressQueries.list(chain))
-    const ownRows = ownAddresses.data ?? []
+    const ownRowsById = new Map(ownAddresses.data?.map((entry) => [entry.id, entry]))
     function rowsOf(ids: readonly number[]): AddressRecord[] {
-        return ids.flatMap((id) => ownRows.filter((entry) => entry.id === id))
+        return ids.flatMap((id) => ownRowsById.get(id) ?? [])
     }
     const counterparties = row.counterparty === null ? [] : [row.counterparty]
     const name = partyName(row.party)
@@ -328,10 +329,10 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
                 <TxFact label="Block">{String(row.height)}</TxFact>
             )}
             {row.fee === null || row.outcome === "replaced" ? null : (
-                <TxCost label="Network fee" row={row} amount={row.fee} />
+                <TxCost label="Network fee" chain={chain} amount={row.fee} fiat={fiat} />
             )}
             {row.rent === null ? null : (
-                <TxCost label="Token account rent" row={row} amount={row.rent} />
+                <TxCost label="Token account rent" chain={chain} amount={row.rent} fiat={fiat} />
             )}
             {fiat.currentValue === null && fiat.historicalValue === null ? null : (
                 <>
@@ -544,6 +545,7 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
     const current = useQuery({
         ...txQueries.page(txPageQuery({ chain, asset, addressId, txid: opened.txid })),
         staleTime: 0,
+        gcTime: 0,
     })
     const row = current.data?.rows.at(0) ?? opened
     const [replacement, setReplacement] = useState<PendingChange | null>(null)

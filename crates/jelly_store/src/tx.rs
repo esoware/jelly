@@ -1,13 +1,39 @@
-use jelly_core::{Amount, AssetId, TxCall, TxDetection, TxId, TxOutcome, TxRecord, TxRetraction};
-use rusqlite::{params, types::Value};
+use jelly_core::{
+    Amount, AssetId, ChainId, TxCall, TxDetection, TxId, TxOutcome, TxRecord, TxRetraction,
+};
+use rusqlite::params;
 
-use crate::address::AddressOwner;
+use crate::address::ADDRESS;
 use crate::codec::{self, Column};
 use crate::error::StoreError;
 use crate::sql::{self, statements};
 use crate::store::Writer;
 
 pub(crate) const TX: &str = "transaction";
+
+/// Takes each column a stored row can change, with what it changes to. A record that changes none
+/// writes nothing, and the statement counts no row.
+macro_rules! upsert {
+    ($first:literal = $first_merged:literal $(, $column:literal = $merged:literal)* $(,)?) => {
+        concat!(
+            "INSERT INTO txs \
+               (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
+                fee, rent, counterparty, pays_for, height, timestamp, created_at, \
+                has_stand_in_height, replaced_txid, is_cancel, reference, call) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?21, \
+                ?23, ?24, ?25, ?26) \
+             ON CONFLICT (address_id, asset, txid) DO UPDATE SET ",
+            $first, " = ", $first_merged,
+            $(", ", $column, " = ", $merged,)*
+            " WHERE NOT (?22 AND detection = 'full' \
+                AND (outcome <> 'unknown' OR height IS NOT NULL)) \
+                AND (",
+            $first, " IS NOT (", $first_merged, ")",
+            $(" OR ", $column, " IS NOT (", $merged, ")",)*
+            ")"
+        )
+    };
+}
 
 statements! {
     /// `?17` marks a record read from the whole transaction, so one without a fee takes a stored
@@ -25,39 +51,34 @@ statements! {
     /// A failed or replaced transaction is read as moving nothing. The row says how much was meant
     /// to.
     UPSERT =
-        "INSERT INTO txs \
-           (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
-            fee, rent, counterparty, pays_for, height, timestamp, created_at, \
-            has_stand_in_height, replaced_txid, is_cancel, reference, call) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?21, ?23, \
-            ?24, ?25, ?26) \
-         ON CONFLICT (address_id, asset, txid) DO UPDATE SET \
-           direction = CASE WHEN detection = 'full' AND ?19 THEN direction \
-             ELSE excluded.direction END, \
-           outcome = CASE excluded.outcome WHEN 'unknown' THEN outcome \
-             ELSE excluded.outcome END, \
-           detection = CASE WHEN detection = 'full' THEN detection ELSE excluded.detection END, \
-           amount = CASE WHEN detection = 'full' AND (?19 \
-             OR excluded.outcome IN ('failed','replaced') AND excluded.amount = zeroblob(16)) \
-             THEN amount ELSE excluded.amount END, \
-           fee = CASE WHEN ?17 THEN excluded.fee ELSE COALESCE(excluded.fee, fee) END, \
-           rent = COALESCE(excluded.rent, rent), \
-           counterparty = CASE WHEN detection = 'full' AND ?19 THEN counterparty \
-             ELSE COALESCE(excluded.counterparty, counterparty) END, \
-           pays_for = CASE WHEN ?20 THEN COALESCE(excluded.pays_for, pays_for) END, \
-           height = CASE WHEN ?18 THEN excluded.height \
-             WHEN ?21 THEN COALESCE(height, excluded.height) \
-             ELSE COALESCE(excluded.height, height) END, \
-           timestamp = CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
-             ELSE COALESCE(excluded.timestamp, timestamp) END, \
-           has_stand_in_height = CASE \
-             WHEN excluded.height IS NULL OR ?21 AND height IS NOT NULL THEN has_stand_in_height \
-             ELSE ?21 END, \
-           replaced_txid = COALESCE(excluded.replaced_txid, replaced_txid), \
-           is_cancel = is_cancel OR excluded.is_cancel, \
-           reference = COALESCE(excluded.reference, reference), \
-           call = COALESCE(excluded.call, call) \
-         WHERE NOT (?22 AND detection = 'full' AND (outcome <> 'unknown' OR height IS NOT NULL))";
+        upsert!(
+            "direction" = "CASE WHEN detection = 'full' AND ?19 THEN direction \
+               ELSE excluded.direction END",
+            "outcome" = "CASE excluded.outcome WHEN 'unknown' THEN outcome \
+               ELSE excluded.outcome END",
+            "detection" = "CASE WHEN detection = 'full' THEN detection \
+               ELSE excluded.detection END",
+            "amount" = "CASE WHEN detection = 'full' AND (?19 \
+                 OR excluded.outcome IN ('failed','replaced') AND excluded.amount = zeroblob(16)) \
+               THEN amount ELSE excluded.amount END",
+            "fee" = "CASE WHEN ?17 THEN excluded.fee ELSE COALESCE(excluded.fee, fee) END",
+            "rent" = "COALESCE(excluded.rent, rent)",
+            "counterparty" = "CASE WHEN detection = 'full' AND ?19 THEN counterparty \
+               ELSE COALESCE(excluded.counterparty, counterparty) END",
+            "pays_for" = "CASE WHEN ?20 THEN COALESCE(excluded.pays_for, pays_for) END",
+            "height" = "CASE WHEN ?18 THEN excluded.height \
+               WHEN ?21 THEN COALESCE(height, excluded.height) \
+               ELSE COALESCE(excluded.height, height) END",
+            "timestamp" = "CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
+               ELSE COALESCE(excluded.timestamp, timestamp) END",
+            "has_stand_in_height" = "CASE \
+               WHEN excluded.height IS NULL OR ?21 AND height IS NOT NULL THEN has_stand_in_height \
+               ELSE ?21 END",
+            "replaced_txid" = "COALESCE(excluded.replaced_txid, replaced_txid)",
+            "is_cancel" = "is_cancel OR excluded.is_cancel",
+            "reference" = "COALESCE(excluded.reference, reference)",
+            "call" = "COALESCE(excluded.call, call)",
+        );
 
     /// EVM indexers list the owner's call to a token contract as its own native transaction,
     /// even when the call reverted. The token row already says all the native row does.
@@ -78,17 +99,19 @@ statements! {
          WHERE address_id = ?1 AND asset = ?2 AND txid = ?3 \
            AND detection = 'balance_delta' AND outcome = 'unknown'";
 
-    STORED = "SELECT * FROM txs WHERE address_id = ?1 AND asset = ?2 AND txid = ?3";
-
-    EXISTS =
-        "SELECT EXISTS (SELECT 1 FROM txs \
-           WHERE chain = ?1 AND txid = ?2 AND wallet_id = ?3 AND asset = ?4)";
+    /// Writes take the wallet and chain from the address row, never from the caller.
+    OWNER =
+        "SELECT a.wallet_id AS wallet_id, a.chain AS chain, \
+           EXISTS (SELECT 1 FROM txs t INDEXED BY idx_txs_chain_txid \
+             WHERE t.chain = a.chain AND t.txid = ?2 AND t.wallet_id = a.wallet_id \
+               AND t.asset = ?3) AS is_known \
+         FROM addresses a WHERE a.id = ?1";
 
     RETRACT = "DELETE FROM txs WHERE address_id = ?1 AND asset = ?2 AND txid = ?3";
 
     /// A revert goes with the block that ran it. A send that failed without a block stays failed.
     CLEAR_INCLUSION =
-        "UPDATE txs SET height = NULL, timestamp = NULL, \
+        "UPDATE txs INDEXED BY idx_txs_chain_txid SET height = NULL, timestamp = NULL, \
            outcome = CASE WHEN outcome = 'failed' AND height IS NOT NULL THEN 'unknown' \
              ELSE outcome END \
          WHERE chain = ?1 AND txid = ?2 AND wallet_id = ?3";
@@ -104,15 +127,35 @@ pub enum TxWrite {
     Unchanged,
 }
 
+struct Owner {
+    wallet_id: i64,
+    chain: ChainId,
+    /// Whether any address of the wallet has a row of the transaction and the asset.
+    is_known: bool,
+}
+
 pub(crate) const HEIGHT: Column = Column::new(TX, "height");
+const OWNER_CHAIN: Column = Column::new(ADDRESS, "chain");
 
 impl Writer<'_> {
-    pub(crate) fn put_tx(
-        &self,
-        record: &TxRecord,
-        owner: AddressOwner,
-    ) -> Result<TxWrite, StoreError> {
-        if record.asset.chain() != owner.chain {
+    /// Keyed, like every write of a sync result, so reading a range again after a lost one is safe.
+    pub fn put_tx(&self, record: &TxRecord) -> Result<TxWrite, StoreError> {
+        let asset = record.asset.key();
+        let txid = record.txid.value();
+        let Owner { wallet_id, chain, is_known } = sql::optional(
+            self.connection,
+            OWNER,
+            params![record.address_id, txid, asset],
+            |row| {
+                Ok(Owner {
+                    wallet_id: row.get("wallet_id")?,
+                    chain: codec::wire(row, OWNER_CHAIN, ChainId::parse)?,
+                    is_known: row.get("is_known")?,
+                })
+            },
+        )?
+        .ok_or_else(|| StoreError::not_found(ADDRESS, record.address_id))?;
+        if record.asset.chain() != chain {
             return Err(StoreError::Rejected {
                 entity: TX,
                 constraint: String::from("the asset and the address belong to different chains"),
@@ -121,36 +164,19 @@ impl Writer<'_> {
         let height = codec::optional_u64_to_db(record.height, HEIGHT)?;
         // On other chains, a record without a height is one whose block isn't known yet. It can't
         // undo a mined position.
-        let is_mempool_sighting =
-            record.is_whole && record.height.is_none() && owner.chain.is_utxo();
+        let is_mempool_sighting = record.is_whole && record.height.is_none() && chain.is_utxo();
         // A reverted call logged no transfer to yield to.
         let should_yield = record.detection == TxDetection::BalanceDelta
             || (record.is_from_call && record.outcome != TxOutcome::Failed);
-        let asset = record.asset.key();
-        let stored = || {
-            let key = params![record.address_id, asset, record.txid.value()];
-            sql::optional(self.connection, STORED, key, |row| {
-                let columns = 0..row.as_ref().column_count();
-                Ok(columns.map(|column| row.get(column)).collect::<Result<Vec<Value>, _>>()?)
-            })
-        };
-        let before = stored()?;
-        let is_known: bool = sql::required(
-            self.connection,
-            EXISTS,
-            params![owner.chain.as_str(), record.txid.value(), owner.wallet_id, asset],
-            |row| row.get(0).map_err(StoreError::from),
-            "an existence check returned no row",
-        )?;
-        sql::run(
+        let changed = sql::run(
             self.connection,
             UPSERT,
             params![
-                owner.wallet_id,
+                wallet_id,
                 record.address_id,
-                owner.chain.as_str(),
+                chain.as_str(),
                 asset,
-                record.txid.value(),
+                txid,
                 record.direction.as_str(),
                 record.outcome.as_str(),
                 record.detection.as_str(),
@@ -174,7 +200,6 @@ impl Writer<'_> {
                 record.call.map(TxCall::as_str),
             ],
         )?;
-        let is_unchanged = before == stored()?;
         let replaced = match &record.replaces {
             Some(placeholder) => sql::run(
                 self.connection,
@@ -189,7 +214,7 @@ impl Writer<'_> {
         };
         // A removed token's row is hidden, so the native row is all that shows.
         let carried = match contract {
-            Some(contract) => self.token_at(owner.wallet_id, owner.chain, contract)?,
+            Some(contract) => self.token_at(wallet_id, chain, contract)?,
             None => None,
         };
         let dropped = match carried {
@@ -197,9 +222,9 @@ impl Writer<'_> {
                 self.connection,
                 DROP_REDUNDANT_NATIVE,
                 params![
-                    record.txid.value(),
+                    txid,
                     record.address_id,
-                    AssetId::Native(owner.chain).key(),
+                    AssetId::Native(chain).key(),
                     codec::amount_to_blob(Amount::ZERO),
                     AssetId::Token(token).key(),
                     token.contract(),
@@ -210,7 +235,7 @@ impl Writer<'_> {
         let is_redundant = matches!(record.asset, AssetId::Native(_)) && dropped > 0;
         Ok(if !is_known && !is_redundant {
             TxWrite::Inserted
-        } else if is_unchanged && replaced + dropped == 0 {
+        } else if changed + replaced + dropped == 0 {
             TxWrite::Unchanged
         } else {
             TxWrite::Updated

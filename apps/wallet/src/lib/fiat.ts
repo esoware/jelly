@@ -91,8 +91,11 @@ function shownFractionDigits(
         return options.fractionDigits
     }
     const { fractionDigits } = CURRENCIES[currency]
+    if (options.isPrice !== true) {
+        return fractionDigits
+    }
     const wholeDigits = magnitude.toString().length - PRICE_DECIMALS
-    if (options.isPrice !== true || wholeDigits > 0) {
+    if (wholeDigits > 0) {
         return fractionDigits
     }
     return Math.min(

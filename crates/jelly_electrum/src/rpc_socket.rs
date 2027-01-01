@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::iter::repeat_with;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::EndpointLabel;
@@ -14,7 +15,7 @@ use tokio::io::{
     split,
 };
 use tokio::join;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -30,6 +31,9 @@ const QUEUE_DEPTH: usize = 32;
 const MAX_LINE_BYTES: u64 = 32 * 1024 * 1024;
 /// Blockstream's electrs closes the socket on a larger batch.
 pub const MAX_BATCH: usize = 20;
+/// At 50 outstanding requests for a transaction, Fulcrum by default stops reading the socket for
+/// 200 ms.
+const BATCH_SLOTS: u32 = 2;
 /// What `ElectrumX`, Blockstream's electrs, and Fulcrum answer to a batch that is too large.
 ///
 /// aiorpcx counts a whole batch against `ElectrumX`'s `MAX_SEND`, so every element past the
@@ -44,7 +48,9 @@ pub(crate) struct RpcSocket {
     inner: Arc<Inner>,
     outgoing: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU64,
-    batches_at_once: AtomicUsize,
+    /// Every call on the socket shares them, since a server counts what the whole socket asks.
+    batch_slots: Semaphore,
+    slots_per_batch: AtomicU32,
     _tasks: JoinSet<()>,
 }
 
@@ -56,14 +62,18 @@ impl RpcSocket {
         let mut tasks = JoinSet::new();
         tasks.spawn(read_loop(reader, Arc::clone(&inner)));
         tasks.spawn(write_loop(writer, queue, Arc::clone(&inner)));
-        // At 50 outstanding requests for a transaction, Fulcrum by default stops reading the socket
-        // for 200 ms.
-        let batches_at_once = AtomicUsize::new(2);
-        Self { inner, outgoing, next_id: AtomicU64::new(1), batches_at_once, _tasks: tasks }
+        Self {
+            inner,
+            outgoing,
+            next_id: AtomicU64::new(1),
+            batch_slots: Semaphore::new(BATCH_SLOTS as usize),
+            slots_per_batch: AtomicU32::new(1),
+            _tasks: tasks,
+        }
     }
 
     pub(crate) fn send_one_batch_at_a_time(&self) {
-        self.batches_at_once.store(1, Ordering::Relaxed);
+        self.slots_per_batch.store(BATCH_SLOTS, Ordering::Relaxed);
     }
 
     pub(crate) fn label(&self) -> &EndpointLabel {
@@ -84,28 +94,22 @@ impl RpcSocket {
         method: Method,
         params: &P,
     ) -> Result<T, ElectrumError> {
-        let id = self.next_id();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = JsonRpcRequest::new(id, method.as_str(), params)?;
-        let raws = self.dispatch(method, id, vec![id], encode_line(request.as_str())).await?;
+        let raws = self.dispatch(method, id, 1, encode_line(request.into_string())).await?;
         let raw = raws.into_iter().next().expect("a group of one id answers with one result")?;
         decode(self.label(), method, &raw)
     }
 
-    pub(crate) async fn call_many<P: Serialize + Sync, T: DeserializeOwned>(
-        &self,
-        method: Method,
-        params: &[P],
-    ) -> Result<Vec<T>, ElectrumError> {
-        self.call_each(method, params).await?.into_iter().collect()
-    }
-
+    /// Each item is the only parameter of its request.
     pub(crate) async fn call_each<P: Serialize + Sync, T: DeserializeOwned>(
         &self,
         method: Method,
-        params: &[P],
+        items: &[P],
     ) -> Result<Vec<Result<T, ElectrumError>>, ElectrumError> {
-        let mut results = Vec::with_capacity(params.len());
-        for pair in params.chunks(self.batches_at_once.load(Ordering::Relaxed) * MAX_BATCH) {
+        let mut results = Vec::with_capacity(items.len());
+        let batches_at_once = BATCH_SLOTS / self.slots_per_batch.load(Ordering::Relaxed);
+        for pair in items.chunks(batches_at_once as usize * MAX_BATCH) {
             let (first, second) = pair.split_at(pair.len().min(MAX_BATCH));
             let (first, second) = join!(self.answers(method, first), self.answers(method, second));
             for answer in first?.into_iter().chain(second?) {
@@ -121,12 +125,12 @@ impl RpcSocket {
     async fn answers<P: Serialize + Sync, T: DeserializeOwned>(
         &self,
         method: Method,
-        params: &[P],
+        items: &[P],
     ) -> Result<Vec<Result<T, ElectrumError>>, ElectrumError> {
         let mut answers: BTreeMap<usize, Result<T, ElectrumError>> = BTreeMap::new();
-        let mut batches: Vec<Vec<usize>> = vec![(0..params.len()).collect()];
+        let mut batches: Vec<Vec<usize>> = vec![(0..items.len()).collect()];
         while let Some(batch) = batches.pop() {
-            let asked: Vec<&P> = batch.iter().map(|&index| &params[index]).collect();
+            let asked: Vec<&P> = batch.iter().map(|&index| &items[index]).collect();
             let mut oversized = Vec::new();
             for (&index, answer) in batch.iter().zip(self.batch(method, &asked).await?) {
                 if batch.len() > 1 && answer.as_ref().is_err_and(is_oversized) {
@@ -142,21 +146,19 @@ impl RpcSocket {
         Ok(answers.into_values().collect())
     }
 
-    async fn batch<P: Serialize + Sync>(&self, method: Method, params: &[P]) -> Answers {
-        let mut ids = Vec::with_capacity(params.len());
-        let mut requests = Vec::with_capacity(params.len());
-        for entry in params {
-            let id = self.next_id();
-            requests.push(JsonRpcRequest::new(id, method.as_str(), entry)?);
-            ids.push(id);
+    async fn batch<P: Serialize + Sync>(&self, method: Method, items: &[P]) -> Answers {
+        if items.is_empty() {
+            return Ok(Vec::new());
         }
-        let Some(group_id) = ids.first().copied() else { return Ok(Vec::new()) };
-        let body = JsonRpcBatch::new(&requests);
-        self.dispatch(method, group_id, ids, encode_line(body.as_str())).await
-    }
-
-    fn next_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
+        let first_id = self.next_id.fetch_add(items.len() as u64, Ordering::Relaxed);
+        let requests = (first_id..)
+            .zip(items)
+            .map(|(id, item)| JsonRpcRequest::new(id, method.as_str(), &(item,)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let line = encode_line(JsonRpcBatch::new(&requests).into_string());
+        let slots = self.slots_per_batch.load(Ordering::Relaxed);
+        let _held = self.batch_slots.acquire_many(slots).await.expect("nothing closes the slots");
+        self.dispatch(method, first_id, items.len(), line).await
     }
 
     /// Registers before sending so no reply arrives with nowhere to go. A timeout retires
@@ -165,10 +167,10 @@ impl RpcSocket {
         &self,
         method: Method,
         group_id: u64,
-        ids: Vec<u64>,
+        id_count: usize,
         line: Vec<u8>,
     ) -> Answers {
-        let wait = self.inner.register(method, group_id, ids)?;
+        let wait = self.inner.register(method, group_id, id_count)?;
         if self.outgoing.send(line).await.is_err() {
             return Err(ElectrumError::closed(self.label()));
         }
@@ -228,7 +230,7 @@ impl Inner {
         &self,
         method: Method,
         group_id: u64,
-        ids: Vec<u64>,
+        id_count: usize,
     ) -> Result<oneshot::Receiver<Answers>, ElectrumError> {
         let mut pending = self.pending.lock();
         // `retire` clears the flag before taking the lock, so a group is either refused
@@ -237,12 +239,8 @@ impl Inner {
             return Err(ElectrumError::closed(&self.endpoint));
         }
         let (reply, wait) = oneshot::channel();
-        for (slot, id) in ids.iter().enumerate() {
-            pending.routes.insert(*id, Route { group_id, slot });
-        }
-        let remaining = ids.len();
-        let slots = ids.iter().map(|_| None).collect();
-        pending.groups.insert(group_id, Group { method, ids, slots, remaining, reply });
+        let slots = repeat_with(|| None).take(id_count).collect();
+        pending.groups.insert(group_id, Group { method, slots, remaining: id_count, reply });
         Ok(wait)
     }
 
@@ -251,7 +249,6 @@ impl Inner {
             return;
         }
         let mut pending = self.pending.lock();
-        pending.routes.clear();
         while let Some((_, group)) = pending.groups.pop_first() {
             let _ = group.reply.send(Err(reason.error(&self.endpoint, group.method)));
         }
@@ -278,7 +275,7 @@ impl Inner {
         };
         let mut pending = self.pending.lock();
         // A late answer whose caller gave up.
-        let Some(route) = pending.routes.get(&id).copied() else { return Ok(()) };
+        let Some(route) = pending.route(id) else { return Ok(()) };
         pending.apply(&self.endpoint, route, message)
     }
 
@@ -287,11 +284,9 @@ impl Inner {
             return Err(RetireReason::Malformed);
         };
         let mut pending = self.pending.lock();
-        let Some(route) = pending.routes.get(&first).copied() else {
-            return Err(RetireReason::Malformed);
-        };
+        let Some(route) = pending.route(first) else { return Err(RetireReason::Malformed) };
         let group = &pending.groups[&route.group_id];
-        let (method, requested) = (group.method, group.ids.len());
+        let (method, requested) = (group.method, group.slots.len());
         // Fail a short batch now rather than at the timeout.
         if messages.len() != requested {
             let failure = ElectrumError::BatchLength {
@@ -305,9 +300,7 @@ impl Inner {
         }
         for message in messages {
             let Some(id) = message.id else { return Err(RetireReason::Malformed) };
-            let Some(element) = pending.routes.get(&id).copied() else {
-                return Err(RetireReason::Malformed);
-            };
+            let Some(element) = pending.route(id) else { return Err(RetireReason::Malformed) };
             if element.group_id != route.group_id {
                 return Err(RetireReason::Malformed);
             }
@@ -322,11 +315,17 @@ impl Inner {
 
 #[derive(Default)]
 struct Pending {
+    /// Keyed by the first of their ids, which are consecutive.
     groups: BTreeMap<u64, Group>,
-    routes: HashMap<u64, Route>,
 }
 
 impl Pending {
+    fn route(&self, id: u64) -> Option<Route> {
+        let (&group_id, group) = self.groups.range(..=id).next_back()?;
+        let slot = usize::try_from(id - group_id).ok()?;
+        (slot < group.slots.len()).then_some(Route { group_id, slot })
+    }
+
     fn apply(
         &mut self,
         endpoint: &EndpointLabel,
@@ -340,7 +339,7 @@ impl Pending {
             (None, None) => return Err(RetireReason::Malformed),
         };
         if group.fill(route.slot, answer)
-            && let Some(group) = self.take(route.group_id)
+            && let Some(group) = self.groups.remove(&route.group_id)
         {
             let _ = group.reply.send(Ok(group.slots.into_iter().flatten().collect()));
         }
@@ -353,17 +352,17 @@ impl Pending {
         endpoint: &EndpointLabel,
         error: &JsonRpcError,
     ) -> Result<(), RetireReason> {
-        let has_batch = self.groups.values().any(|group| group.ids.len() > 1);
+        let has_batch = self.groups.values().any(|group| group.slots.len() > 1);
         let mut candidates = self
             .groups
             .iter()
-            .filter(|(_, group)| !has_batch || group.ids.len() > 1)
+            .filter(|(_, group)| !has_batch || group.slots.len() > 1)
             .map(|(group_id, _)| *group_id);
         match (candidates.next(), candidates.next()) {
             (None, _) => Ok(()),
             (Some(group_id), None) => {
-                let Group { method, ref ids, .. } = self.groups[&group_id];
-                let answers = ids.iter().map(|_| Err(refusal(endpoint, method, error))).collect();
+                let Group { method, ref slots, .. } = self.groups[&group_id];
+                let answers = slots.iter().map(|_| Err(refusal(endpoint, method, error))).collect();
                 self.finish(group_id, Ok(answers));
                 Ok(())
             }
@@ -372,23 +371,14 @@ impl Pending {
     }
 
     fn finish(&mut self, group_id: u64, outcome: Answers) {
-        if let Some(group) = self.take(group_id) {
+        if let Some(group) = self.groups.remove(&group_id) {
             let _ = group.reply.send(outcome);
         }
-    }
-
-    fn take(&mut self, group_id: u64) -> Option<Group> {
-        let group = self.groups.remove(&group_id)?;
-        for id in &group.ids {
-            self.routes.remove(id);
-        }
-        Some(group)
     }
 }
 
 struct Group {
     method: Method,
-    ids: Vec<u64>,
     slots: Vec<Option<Answer>>,
     remaining: usize,
     reply: oneshot::Sender<Answers>,
@@ -508,7 +498,7 @@ mod tests {
             r#"[{"id":3,"result":[]},{"id":4,"result":[]}]"#,
         ] {
             let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
-            let mut wait = inner.register(Method::ListUnspent, 1, vec![1, 2]).unwrap();
+            let mut wait = inner.register(Method::ListUnspent, 1, 2).unwrap();
 
             let reason = inner.deliver(line.as_bytes()).expect_err("the batch is malformed");
             inner.retire(reason);
@@ -526,8 +516,8 @@ mod tests {
         let line =
             r#"{"error":{"code":4,"message":"Batch limit exceeded"},"id":null,"jsonrpc":"2.0"}"#;
         let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
-        let mut broadcast = inner.register(Method::Broadcast, 1, vec![1]).unwrap();
-        let mut batch = inner.register(Method::GetTransaction, 2, vec![2, 3]).unwrap();
+        let mut broadcast = inner.register(Method::Broadcast, 1, 1).unwrap();
+        let mut batch = inner.register(Method::GetTransaction, 2, 2).unwrap();
         inner.deliver(line.as_bytes()).expect("only the batch can be meant");
         let answers = batch.try_recv().expect("the batch is refused at once").expect("answers");
         assert!(matches!(
@@ -536,8 +526,8 @@ mod tests {
         ));
         broadcast.try_recv().expect_err("the broadcast is still waiting");
 
-        let _first = inner.register(Method::GetHistory, 4, vec![4, 5]).unwrap();
-        let _second = inner.register(Method::ListUnspent, 6, vec![6, 7]).unwrap();
+        let _first = inner.register(Method::GetHistory, 4, 2).unwrap();
+        let _second = inner.register(Method::ListUnspent, 6, 2).unwrap();
         inner.deliver(line.as_bytes()).expect_err("either batch can be meant");
     }
 
@@ -546,7 +536,7 @@ mod tests {
         let request =
             |id: u64| format!(r#"{{"id":{id},"method":"blockchain.block.header","params":[999]}}"#);
         let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
-        let mut call = inner.register(Method::GetHistory, 1, vec![1]).unwrap();
+        let mut call = inner.register(Method::GetHistory, 1, 1).unwrap();
         inner.deliver(request(9).as_bytes()).expect("nobody waits for it");
         call.try_recv().expect_err("the call is still waiting");
         inner.deliver(request(1).as_bytes()).expect_err("it has neither a result nor an error");

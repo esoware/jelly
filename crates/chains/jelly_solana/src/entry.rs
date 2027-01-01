@@ -65,16 +65,12 @@ impl ChainEntry for SolanaEntry {
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {
-        let mint = address::validate(value)?.into_value();
         // Relay lists SOL at the system program. A native mint's accounts hold their balance as
         // lamports, which would read as rent.
-        if [SYSTEM_PROGRAM, NATIVE_MINT, NATIVE_MINT_2022]
-            .iter()
-            .any(|coin| coin.to_string() == mint)
-        {
+        if [SYSTEM_PROGRAM, NATIVE_MINT, NATIVE_MINT_2022].contains(&address::pubkey(value)?) {
             return Err(AddressError::Invalid { chain: CHAIN });
         }
-        Ok(mint)
+        Ok(value.trim().to_owned())
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {

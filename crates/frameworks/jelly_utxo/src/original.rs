@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::HashSet;
 
 use bitcoin::hashes::Hash as _;
@@ -14,7 +15,7 @@ use jelly_keypair::verification_context;
 use crate::error::UtxoError;
 use crate::fee;
 use crate::prevout::PrevoutMap;
-use crate::script::{SpendableScript, UtxoScript};
+use crate::script::{SpendableScript, UtxoScript, script_kind_of};
 use crate::utxo::{Origin, Utxo, sum, value_of};
 
 #[derive(Debug, Clone)]
@@ -34,7 +35,8 @@ impl Original {
     /// Inputs get no height, since BIP-125 rule 2 only constrains inputs a replacement
     /// adds, and `Origin::Ordinary`, since the mempool already accepted `tx` spending them.
     pub(crate) fn new(tx: Transaction, funding: &[Transaction]) -> Result<Self, UtxoError> {
-        let known = PrevoutMap::index(funding);
+        let txids: Vec<Txid> = funding.iter().map(Transaction::compute_txid).collect();
+        let known = PrevoutMap::index(txids.iter().zip(funding));
         let prevout = |(index, txin): (usize, &TxIn)| {
             known.get(txin.previous_output).cloned().ok_or(UtxoError::MissingPrevout { index })
         };
@@ -117,19 +119,19 @@ impl Original {
 /// By input, whether the key behind it signed, and if so, whether for all of `tx`.
 ///
 /// `prevouts` in input order. Bitcoin Cash's signatures don't count.
-pub(crate) fn signatures(tx: &Transaction, prevouts: &[TxOut]) -> Vec<Option<bool>> {
+pub(crate) fn signatures<T: Borrow<TxOut>>(tx: &Transaction, prevouts: &[T]) -> Vec<Option<bool>> {
     let mut cache = SighashCache::new(tx);
     (0..).zip(&tx.input).map(|(index, txin)| signature(&mut cache, index, txin, prevouts)).collect()
 }
 
-fn signature(
+fn signature<T: Borrow<TxOut>>(
     cache: &mut SighashCache<&Transaction>,
     index: usize,
     txin: &TxIn,
-    prevouts: &[TxOut],
+    prevouts: &[T],
 ) -> Option<bool> {
-    let TxOut { value, script_pubkey: ref script } = prevouts[index];
-    let kind = SpendableScript::new(script.clone()).ok()?.kind();
+    let TxOut { value, script_pubkey: ref script } = *prevouts[index].borrow();
+    let kind = script_kind_of(script)?;
     let pushes = txin.script_sig.instructions().map(|part| match part {
         Ok(Instruction::PushBytes(push)) => Some(push.as_bytes()),
         Ok(Instruction::Op(_)) | Err(_) => None,

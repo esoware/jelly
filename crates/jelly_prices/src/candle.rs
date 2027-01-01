@@ -73,11 +73,10 @@ impl Candle {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct CandleRequest {
     market: Market,
     interval: CandleInterval,
-    url: String,
     pair: Pair,
 }
 
@@ -85,22 +84,12 @@ impl CandleRequest {
     /// Kraken answers with up to 720 candles of about a hundred bytes each.
     pub(crate) const MAX_BYTES: usize = 262_144;
 
-    pub(crate) fn asset(ticker: Ticker, interval: CandleInterval) -> Self {
-        Self::new(Market::Asset(ticker), interval, Pair::asset(ticker))
+    pub(crate) const fn asset(ticker: Ticker, interval: CandleInterval) -> Self {
+        Self { market: Market::Asset(ticker), interval, pair: Pair::asset(ticker) }
     }
 
-    pub(crate) fn rate(rate: RatePair, interval: CandleInterval) -> Self {
-        Self::new(Market::Rate(rate.currency), interval, rate.pair)
-    }
-
-    fn new(market: Market, interval: CandleInterval, pair: Pair) -> Self {
-        let url = format!(
-            "https://{}/0/public/OHLC?pair={}&interval={}",
-            kraken::HOST,
-            pair.canonical,
-            interval.secs() / 60
-        );
-        Self { market, interval, url, pair }
+    pub(crate) const fn rate(rate: RatePair, interval: CandleInterval) -> Self {
+        Self { market: Market::Rate(rate.currency), interval, pair: rate.pair }
     }
 
     pub(crate) const fn market(&self) -> Market {
@@ -111,14 +100,30 @@ impl CandleRequest {
         self.interval
     }
 
-    pub(crate) fn url(&self) -> &str {
-        &self.url
+    pub(crate) const fn pair_name(&self) -> &'static str {
+        self.pair.canonical
+    }
+
+    pub(crate) fn url(&self) -> String {
+        format!(
+            "https://{}/0/public/OHLC?pair={}&interval={}",
+            kraken::HOST,
+            self.pair.canonical,
+            self.interval.secs() / 60
+        )
     }
 
     pub(crate) fn decode(&self, body: &str, now_unix_secs: i64) -> Result<Vec<Candle>, PriceError> {
-        // The result also holds Kraken's `last`, a number, so pairs stay raw until picked.
-        let result = kraken::result::<Box<RawValue>>(body)?;
-        let raw_rows = self.pair.find(&result).ok_or(PriceError::Absent)?;
+        self.candles_in(&kraken::result(body)?, now_unix_secs)
+    }
+
+    /// The result also holds Kraken's `last`, a number, so pairs stay raw until picked.
+    pub(crate) fn candles_in(
+        &self,
+        result: &BTreeMap<String, &RawValue>,
+        now_unix_secs: i64,
+    ) -> Result<Vec<Candle>, PriceError> {
+        let raw_rows = self.pair.find(result).ok_or(PriceError::Absent)?;
         let rows: Vec<Row> = serde_json::from_str(raw_rows.get())?;
         let mut candles = BTreeMap::new();
         for (open_unix_secs, open, high, low, close, _, _, _) in rows {

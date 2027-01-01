@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend,
-    SendStage, Token, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
+    Moment, SendStage, Token, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
 };
 
 use crate::client::{Account, AccountState, Position, TonClient};
@@ -8,6 +8,7 @@ use crate::config::CHAIN;
 use crate::cursor::{Cursor, Stream};
 use crate::error::TonError;
 use crate::history::{JettonWallet, Reader, Reading, Returns};
+use crate::recent::{Head, Holding};
 use crate::state::States;
 use crate::watched::Watched;
 
@@ -22,6 +23,10 @@ struct Pass<'a> {
     deadline: Deadline,
     events: &'a dyn EventSink,
     number: usize,
+    read_at: Moment,
+    /// A payment from the address was on its way when the pass got to it.
+    has_send: bool,
+    is_behind: bool,
 }
 
 pub(crate) async fn run(
@@ -35,10 +40,12 @@ pub(crate) async fn run(
     states.sends.ensure_readable()?;
     let half = clock.deadline_in(deadline.remaining(clock) / 2);
     let mut order: Vec<&Watched> = watched.iter().collect();
-    order.sort_by_key(|entry| {
+    order.sort_by_cached_key(|entry| {
         let turn = states.turns.lock().get(&entry.address_id).copied().unwrap_or(0);
-        (states.sends.at(entry.address_id).is_empty(), turn)
+        (!states.sends.has_any_at(entry.address_id), turn)
     });
+    let address_ids: Vec<i64> = watched.iter().map(|entry| entry.address_id).collect();
+    let mut stored = states.stored_cursors(&address_ids).await?;
     let mut tip = None;
     let mut failure = None;
     // Every balance comes before any history, which can take many passes.
@@ -47,49 +54,69 @@ pub(crate) async fn run(
         if half.is_expired(clock) {
             break;
         }
-        let cursor = states.cursor(entry.address_id).await?;
+        let cursor = states.cursor(entry.address_id, stored.remove(&entry.address_id));
         // Every address of a pass is read at one block.
-        let read = if let Some(height) = tip {
-            client.account(&entry.address, height).await.map(|account| (height, account))
+        let read = if let Some((height, read_at)) = tip {
+            let account = client.account(&entry.address, height).await;
+            account.map(|account| Head { tip: height, account, read_at })
         } else {
             let seen = cursor.seen();
             let is_usable = |tip: u64, account: &Account| seen.can_follow(tip, account, clock);
-            client.head(&entry.address, is_usable).await
+            let newest = client.head(&entry.address, is_usable).await;
+            newest.map(|(tip, account)| Head { tip, account, read_at: Moment::now(clock) })
         };
-        let (height, account) = match read {
-            Ok(read) => read,
+        let head = match read {
+            Ok(head) => head,
             Err(error) => {
                 let is_down = !is_answer(&error);
                 failure.get_or_insert(error);
                 // Another address can only take as long again, so the next pass begins with those. One
                 // with a payment on its way goes first in every pass, so it ends none.
-                if is_down && states.sends.at(entry.address_id).is_empty() {
+                if is_down && !states.sends.has_any_at(entry.address_id) {
                     states.next_turn(entry.address_id);
                     break;
                 }
                 continue;
             }
         };
-        tip = Some(height);
-        if cursor.is_ahead_of(height, &account) {
+        tip = Some((head.tip, head.read_at));
+        if cursor.is_ahead_of(head.tip, &head.account) {
+            let height = head.tip;
             tracing::debug!(target: TARGET, height, "a node answered from an older block");
             continue;
         }
+        // The event makes an open form quote again, and that quote takes this.
+        states.keep_head(entry.address_id, head.clone());
         events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
             entry.address_id,
             AssetId::Native(CHAIN),
-            Amount::from(account.balance_nanogram),
+            Amount::from(head.account.balance_nanogram),
         )));
-        accounts.push((entry, cursor, height, account));
+        accounts.push((entry, cursor, head));
     }
-    for (place, (entry, cursor, height, account)) in accounts.into_iter().enumerate() {
+    let mut is_behind = false;
+    for (place, (entry, cursor, head)) in accounts.into_iter().enumerate() {
         if deadline.is_expired(clock) {
             break;
         }
         let number = states.next_turn(entry.address_id);
-        let pass = Pass { client, states, entry, clock, deadline, events, number };
-        match pass.sync_address(cursor, height, &account).await {
+        let read_at = head.read_at;
+        let has_send = states.sends.has_any_at(entry.address_id);
+        let mut pass = Pass {
+            client,
+            states,
+            entry,
+            clock,
+            deadline,
+            events,
+            number,
+            read_at,
+            has_send,
+            is_behind: false,
+        };
+        match pass.sync_address(cursor, head.tip, &head.account).await {
             Ok(is_read) => {
+                is_behind |= pass.is_behind;
                 states.mark_read(entry.address_id, is_read);
                 // Paced requests can end every pass at the same address, so it begins the next one.
                 if !is_read && place > 0 && deadline.is_expired(clock) {
@@ -106,11 +133,11 @@ pub(crate) async fn run(
         return Err(error);
     }
     let tip = match tip {
-        Some(tip) => tip,
+        Some((tip, _)) => tip,
         None => client.tip().await?,
     };
     let is_complete = watched.iter().all(|entry| states.is_read(entry.address_id));
-    Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete))
+    Ok(ChainSyncProgress { is_behind, ..ChainSyncProgress::at_tip(CHAIN, tip, is_complete) })
 }
 
 /// The node answered, so it can still answer something else.
@@ -143,7 +170,7 @@ fn turns(count: usize, start: usize) -> impl Iterator<Item = usize> {
 
 impl Pass<'_> {
     async fn sync_address(
-        &self,
+        &mut self,
         mut cursor: Cursor,
         tip: u64,
         account: &Account,
@@ -151,11 +178,11 @@ impl Pass<'_> {
         let entry = self.entry;
         let head = &account.last_transaction_id;
         cursor.drop_false_head(Stream::Wallet, head.lt);
-        cursor.mark_seen(tip, head.lt, account.seen_utime(self.clock));
+        cursor.mark_seen(tip, account, self.clock);
         let is_resolved = self.find_jettons(&mut cursor, tip).await?;
         // Before any row goes out, so a pass cut short still says which tokens it read with.
         self.states.advance(entry.address_id, &cursor).await?;
-        let jetton_wallets = cursor.jetton_wallets()?;
+        let jetton_wallets = cursor.jetton_wallets();
         let reader = Reader {
             address_id: entry.address_id,
             owner: &entry.address,
@@ -253,12 +280,12 @@ impl Pass<'_> {
             }
         };
         self.states.ask_again(self.entry.address_id, token);
-        cursor.learn(token, &wallet, answered);
+        cursor.learn(token, wallet, answered);
         Ok(())
     }
 
     async fn sync_wallet(
-        &self,
+        &mut self,
         reader: &Reader<'_>,
         cursor: &mut Cursor,
         account: &Account,
@@ -279,9 +306,9 @@ impl Pass<'_> {
             let gap_utime = walk.gap_utime();
             let mut reading = reader.claim(&mut cursor.returns, unread_lt)?;
             if is_whole {
-                reading.records.extend(reader.settle(&mut cursor.returns)?);
+                reading.records.extend(reader.settle(&mut cursor.returns));
             } else if let Some(utime) = gap_utime {
-                reading.records.extend(reader.expire(utime, &mut cursor.returns)?);
+                reading.records.extend(reader.expire(utime, &mut cursor.returns));
             }
             self.report(reading).await;
             self.states.advance(address_id, cursor).await?;
@@ -369,29 +396,35 @@ impl Pass<'_> {
     ///
     /// `wallet_head_lt` is where the wallet walk ends, or `None` while a jetton is unresolved.
     async fn sync_jetton(
-        &self,
+        &mut self,
         reader: &Reader<'_>,
         cursor: &mut Cursor,
         index: usize,
         wallet_head_lt: Option<u64>,
     ) -> Result<bool, TonError> {
         let tip = reader.tip;
-        let jetton = &mut cursor.jettons[index];
+        let jetton = &cursor.jettons[index];
         let token = jetton.token;
-        let wallet = jetton.address()?;
+        let wallet = jetton.wallet.clone();
         let account = self.client.account(&wallet, tip).await?;
         let head = &account.last_transaction_id;
-        if jetton.seen().is_newer_than(tip, head.lt, account.sync_utime) {
+        let seen = jetton.seen();
+        if seen.is_newer_than(tip, head.lt, account.sync_utime) {
             return Ok(self.states.is_read(self.entry.address_id));
         }
         cursor.drop_false_head(Stream::Jetton(index), head.lt);
         let jetton = &mut cursor.jettons[index];
-        match account.state {
-            AccountState::Active if jetton.is_confirmed_at(head.lt) => {}
+        let has_new_balance = match account.state {
+            AccountState::Active if jetton.is_confirmed_at(head.lt) => false,
+            AccountState::Uninitialized if jetton.is_empty_at(head.lt) => false,
+            AccountState::Frozen => false,
             AccountState::Active => {
                 let owner = &self.entry.address;
                 match self.client.jetton_balance(&wallet, owner, token, tip).await {
-                    Ok(balance) => cursor.confirm(index, balance, head.lt),
+                    Ok(balance) => {
+                        cursor.confirm(index, balance, head.lt);
+                        true
+                    }
                     Err(error) => {
                         // The master may have named someone else's wallet.
                         self.states.ask_again(self.entry.address_id, token);
@@ -399,18 +432,35 @@ impl Pass<'_> {
                     }
                 }
             }
-            AccountState::Uninitialized => jetton.empty(head.lt),
-            AccountState::Frozen => {}
-        }
+            AccountState::Uninitialized => {
+                jetton.empty(head.lt);
+                true
+            }
+        };
         let jetton = &mut cursor.jettons[index];
-        jetton.mark_seen(tip, account.seen_utime(self.clock));
+        jetton.mark_seen(seen, tip, &account, self.clock);
         let is_recognized = jetton.is_recognized();
+        // The tokens of a payment leave this wallet some blocks after the payment leaves the owner.
+        if !self.has_send {
+            let is_active = account.state == AccountState::Active;
+            let holding = Holding {
+                wallet,
+                code: account.code.clone(),
+                lt: head.lt,
+                balance: if is_active { jetton.balance() } else { Amount::ZERO },
+                read_at: self.read_at,
+            };
+            self.states.keep_holding(self.entry.address_id, token, holding);
+        }
         self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
             self.entry.address_id,
             AssetId::Token(token),
             jetton.balance(),
         )));
-        self.states.advance(self.entry.address_id, cursor).await?;
+        // Otherwise at most the time it was seen has changed, which the end of the pass stores.
+        if has_new_balance {
+            self.states.advance(self.entry.address_id, cursor).await?;
+        }
         // Confirming a jetton can start the wallet walk over. A refused transfer belongs to the
         // nearest send before it, so the sends come first.
         let is_wallet_read = wallet_head_lt
@@ -422,7 +472,7 @@ impl Pass<'_> {
     }
 
     async fn walk(
-        &self,
+        &mut self,
         reader: &Reader<'_>,
         cursor: &mut Cursor,
         stream: Stream,
@@ -431,12 +481,18 @@ impl Pass<'_> {
     ) -> Result<bool, TonError> {
         let jetton_wallet = match stream {
             Stream::Wallet => None,
-            Stream::Jetton(index) => Some(cursor.jettons[index].jetton_wallet()?),
+            Stream::Jetton(index) => Some(cursor.jettons[index].jetton_wallet()),
+        };
+        // Only the end of a jetton send needs it, and it would change the cursor in every pass.
+        let head_utime = match &jetton_wallet {
+            Some(wallet) if cursor.returns.has_send_of(wallet.token) => reader.sync_utime,
+            Some(_) | None => 0,
         };
         let mut failure = None;
+        let mut has_read_page = false;
         cursor.walk_mut(stream).begin(head, floor);
         for _ in 0..PAGES_PER_PASS {
-            cursor.walk_mut(stream).mark_head(head.lt, reader.sync_utime);
+            cursor.walk_mut(stream).mark_head(head.lt, head_utime);
             if self.deadline.is_expired(self.clock) {
                 break;
             }
@@ -448,6 +504,7 @@ impl Pass<'_> {
             match self.read_page(reader, wallet, position, stop_lt, &mut cursor.returns).await {
                 Ok((previous, utime)) => {
                     cursor.walk_mut(stream).mark_read(previous, utime);
+                    has_read_page = true;
                     self.states.advance(self.entry.address_id, cursor).await?;
                 }
                 Err(error) => {
@@ -463,7 +520,14 @@ impl Pass<'_> {
                 }
             }
         }
-        failure.map_or_else(|| Ok(cursor.walk_mut(stream).is_at(head.lt)), Err)
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let walk = cursor.walk_mut(stream);
+        if has_read_page && walk.unread().is_some() {
+            self.is_behind = true;
+        }
+        Ok(walk.is_at(head.lt))
     }
 
     async fn read_page(
@@ -475,7 +539,7 @@ impl Pass<'_> {
         returns: &mut Returns,
     ) -> Result<(Position, u32), TonError> {
         let address = jetton_wallet.map_or(&self.entry.address, |wallet| &wallet.address);
-        let rows = self.client.transactions(address, &position).await?;
+        let rows = self.client.transactions(address, &position, stop_lt).await?;
         let mut expected = position;
         let mut last_utime = reader.sync_utime;
         for row in rows {
@@ -505,7 +569,11 @@ impl Pass<'_> {
                 records.push(record);
             }
             self.report(reading).await;
-            if landed.is_some() {
+            if let Some(HeldSend { payment, .. }) = landed {
+                // Before the send is let go, since a quote can read the jetton wallet right after.
+                if let AssetId::Token(token) = payment.asset() {
+                    self.states.mark_paid(self.entry.address_id, token, tx.lt);
+                }
                 self.states.sends.settle(&txid).await?;
             }
             expected = tx.previous;

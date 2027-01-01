@@ -12,7 +12,7 @@ export function trimmedOrNull(text: string): string | null {
 const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 
 export function firstGrapheme(text: string): string | undefined {
-    return [...GRAPHEMES.segment(text)].at(0)?.segment
+    return GRAPHEMES.segment(text).containing(0)?.segment
 }
 
 export const NAME_ORDER = new Intl.Collator(undefined, { sensitivity: "base", numeric: true })

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::iter::once;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -179,28 +180,24 @@ fn is_outdated(cursor: &ScanCursor, sheet: &Sheet, height: u64, reported: Option
         || cursor.native_nonce.zip(sheet.nonce).is_some_and(|(judged, now)| now < judged)
 }
 
-/// Receipts and balances may come from different nodes, so a send counts against the
-/// first balance whose nonce shows it mined, not the pass that first saw its receipt.
-///
-/// An outdated sheet isn't reported either, because it can show coin the address has since sent.
-pub(super) fn judge_balances(
+/// Returns the sheets to judge. An outdated one is neither judged nor reported, because it can show
+/// coin the address has since sent.
+pub(super) fn report_balances<'a>(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
-    sheets: &Sheets,
-    cursors: &mut BTreeMap<i64, ScanCursor>,
-    spends: &[Spend],
+    sheets: &'a Sheets,
+    cursors: &BTreeMap<i64, ScanCursor>,
     carried: &mut Carried,
-    indexed: &Indexed,
-) -> Vec<Unexplained> {
+) -> Vec<(Watched, &'a Sheet)> {
     let table = inputs.tokens.all();
-    let native_asset = inputs.params.native();
-    let Carried { expected, outdated_until, reported_since, .. } = carried;
-    let mut unexplained = Vec::new();
+    let native = inputs.params.native();
+    let Carried { outdated_until, reported_since, .. } = carried;
+    let ledger = inputs.ledger.lock();
+    let mut current = Vec::with_capacity(watched.len());
 
     for (entry, sheet) in watched.iter().zip(&sheets.rows) {
-        let cursor = cursors.entry(entry.address_id).or_default();
         let reported = reported_since.get(&entry.address_id).copied();
-        if is_outdated(cursor, sheet, sheets.height, reported) {
+        if is_outdated(&cursors[&entry.address_id], sheet, sheets.height, reported) {
             let until = outdated_until
                 .entry(entry.address_id)
                 .or_insert_with(|| inputs.clock.deadline_in(OUTDATED_WINDOW));
@@ -211,11 +208,15 @@ pub(super) fn judge_balances(
             outdated_until.remove(&entry.address_id);
         }
         reported_since.insert(entry.address_id, sheets.since);
-        let report = |asset: AssetId, balance: u128| {
+        current.push((*entry, sheet));
+
+        let tokens = table.iter().map(|token| token.asset()).zip(sheet.tokens.iter().copied());
+        for (asset, balance) in once((native, sheet.native)).chain(tokens) {
+            let Some(balance) = balance else { continue };
             // The nonce of the same sheet says which sends its balances count already.
-            let outgoing = sheet.nonce.and_then(|mined| {
-                inputs.ledger.lock().outgoing(entry.owner, asset, mined, mined, u64::MAX).ok()
-            });
+            let outgoing = sheet
+                .nonce
+                .and_then(|mined| ledger.outgoing(entry.owner, asset, mined, mined, u64::MAX).ok());
             let outgoing = outgoing.unwrap_or_default();
             let sending = match asset {
                 AssetId::Native(_) => outgoing.native_wei,
@@ -225,9 +226,28 @@ pub(super) fn judge_balances(
                 BalanceUpdate::new(entry.address_id, asset, Amount::from_base_units(balance))
                     .holding(HeldReason::Sending, Amount::from_base_units(sending)),
             ));
-        };
+        }
+    }
+    current
+}
+
+/// Receipts and balances may come from different nodes, so a send counts against the
+/// first balance whose nonce shows it mined, not the pass that first saw its receipt.
+pub(super) fn judge_balances(
+    clock: &dyn Clock,
+    current: &[(Watched, &Sheet)],
+    sheets: &Sheets,
+    cursors: &mut BTreeMap<i64, ScanCursor>,
+    spends: &[Spend],
+    expected: &mut HashMap<B256, Expected>,
+    indexed: Indexed,
+) -> Vec<Unexplained> {
+    let Indexed { explanations, mut new_txids, .. } = indexed;
+    let mut unexplained = Vec::new();
+
+    for (entry, sheet) in current {
+        let cursor = cursors.entry(entry.address_id).or_default();
         if let Some(balance) = sheet.native {
-            report(native_asset, balance);
             let nonce = sheet.nonce;
             let own = match (cursor.native_nonce, nonce) {
                 (_, None) => Explained::Deferred,
@@ -236,10 +256,8 @@ pub(super) fn judge_balances(
                 // A judged nonce above this one was wrong, and says nothing of the sends below it.
                 (Some(judged), Some(now)) => spent_between(spends, entry.address_id, judged..now),
             };
-            let mut explanation = indexed
-                .explanations
-                .get(&entry.address_id)
-                .map_or(own, |indexed| own.plus(*indexed));
+            let mut explanation =
+                explanations.get(&entry.address_id).map_or(own, |indexed| own.plus(*indexed));
             if let Some(previous) = cursor.native_balance
                 && let Explained::Spent(spent) = explanation
                 && let Some(unspent) = balance.checked_add(spent)
@@ -247,8 +265,7 @@ pub(super) fn judge_balances(
                 let credit = expected
                     .values()
                     .filter(|credit| {
-                        credit.address_id == entry.address_id
-                            && !credit.until.is_expired(inputs.clock)
+                        credit.address_id == entry.address_id && !credit.until.is_expired(clock)
                     })
                     .map(|credit| credit.wei)
                     .reduce(u128::saturating_add);
@@ -275,14 +292,10 @@ pub(super) fn judge_balances(
                 }
                 cursor.native_balance = Some(balance);
                 cursor.native_nonce = nonce;
-                if let Some(txids) = indexed.new_txids.get(&entry.address_id) {
-                    cursor.judged_txids.clone_from(txids);
+                if let Some(txids) = new_txids.remove(&entry.address_id) {
+                    cursor.judged_txids = txids;
                 }
             }
-        }
-        for (token, slot) in table.iter().zip(sheet.tokens.iter().copied()) {
-            let Some(balance) = slot else { continue };
-            report(token.asset(), balance);
         }
     }
     unexplained

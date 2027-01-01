@@ -93,12 +93,18 @@ function TokenName({ name, symbol, contract }: TokenNameProps) {
 
 interface EntryItemProps {
     entry: TokenEntry
-    onOpen: () => void
+    onOpen: (entry: TokenEntry) => void
 }
 
 function EntryItem({ entry, onOpen }: EntryItemProps) {
     return (
-        <MenuItem shouldStayOpen className="gap-3 py-1.5" onClick={onOpen}>
+        <MenuItem
+            shouldStayOpen
+            className="gap-3 py-1.5"
+            onClick={() => {
+                onOpen(entry)
+            }}
+        >
             <span
                 data-hidden={entry.isHidden}
                 className="flex min-w-0 flex-1 items-center gap-3 transition-opacity data-[hidden=true]:opacity-50"
@@ -121,20 +127,46 @@ function EntryItem({ entry, onOpen }: EntryItemProps) {
 interface HitItemProps {
     chain: ChainId
     hit: TokenHit
-    onOpen: () => void
+    onOpen: (hit: TokenHit) => void
 }
 
 function HitItem({ chain, hit, onOpen }: HitItemProps) {
-    const logo = useQuery(tokenQueries.logo(chain, hit.contract, hit.hasLogo))
+    const [isSeen, setIsSeen] = useState(false)
+    const logo = useQuery({
+        ...tokenQueries.logo(chain, hit.contract, hit.hasLogo),
+        enabled: isSeen,
+    })
     const symbol = hit.symbol ?? ""
+
+    function watchVisibility(node: HTMLSpanElement): () => void {
+        const observer = new IntersectionObserver((entries) => {
+            if (entries.some((entry) => entry.isIntersecting)) {
+                setIsSeen(true)
+                observer.disconnect()
+            }
+        })
+        observer.observe(node)
+        return () => {
+            observer.disconnect()
+        }
+    }
+
     return (
-        <MenuItem shouldStayOpen className="gap-3 py-1.5" onClick={onOpen}>
-            <TokenAvatar
-                symbol={symbol}
-                contract={hit.contract}
-                logo={logo.data ?? null}
-                className="size-7"
-            />
+        <MenuItem
+            shouldStayOpen
+            className="gap-3 py-1.5"
+            onClick={() => {
+                onOpen(hit)
+            }}
+        >
+            <span ref={watchVisibility} className="flex shrink-0">
+                <TokenAvatar
+                    symbol={symbol}
+                    contract={hit.contract}
+                    logo={logo.data ?? null}
+                    className="size-7"
+                />
+            </span>
             <TokenName name={hit.name ?? "Unnamed token"} symbol={symbol} contract={hit.contract} />
             <Icon name="add" />
         </MenuItem>
@@ -151,13 +183,7 @@ function EntryGroup({ label, entries, onOpen }: EntryGroupProps) {
     return entries.length === 0 ? null : (
         <MenuGroup label={label}>
             {entries.map((entry) => (
-                <EntryItem
-                    key={entry.key}
-                    entry={entry}
-                    onOpen={() => {
-                        onOpen(entry)
-                    }}
-                />
+                <EntryItem key={entry.key} entry={entry} onOpen={onOpen} />
             ))}
         </MenuGroup>
     )
@@ -240,9 +266,7 @@ function TokenList({
                                                 key={hit.contract}
                                                 chain={chain}
                                                 hit={hit}
-                                                onOpen={() => {
-                                                    onOpenHit(hit)
-                                                }}
+                                                onOpen={onOpenHit}
                                             />
                                         ))}
                                     </MenuGroup>

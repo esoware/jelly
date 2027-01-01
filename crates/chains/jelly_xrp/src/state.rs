@@ -41,8 +41,8 @@ impl BookedPayment for Payment {
     const SLOT: ReservationSlot = ReservationSlot::XrpSends;
 
     /// An account has one payment on its way at a time.
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let pending = sent.first().map(|(payment, signed)| StoredSend {
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let pending = sent.first().map(|&(payment, signed)| StoredSend {
             payment: payment.clone(),
             hash: signed.txid.value().to_owned(),
             blob: hex::encode_upper(signed.raw.as_bytes()),
@@ -77,6 +77,8 @@ pub(crate) struct States {
     balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
     /// How far this run read histories whose start no server keeps.
     pub(crate) recent: Mutex<BTreeMap<i64, Cursor>>,
+    /// The ledger that held no such account, once the history was read through it.
+    pub(crate) absent: Mutex<BTreeMap<i64, u32>>,
 }
 
 impl States {
@@ -87,6 +89,7 @@ impl States {
             passes: AtomicUsize::new(0),
             balance_ledgers: Mutex::default(),
             recent: Mutex::default(),
+            absent: Mutex::default(),
         }
     }
 
@@ -96,16 +99,27 @@ impl States {
         self.passes.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, XrpError> {
-        let stored = self
-            .cursors
-            .load_scan(CursorScope::Address(address_id), ScanStream::XrpTransactions)
-            .await?;
-        let Some(stored) = stored else { return Ok(Cursor::default()) };
-        Ok(stored.with_bytes(Cursor::decode).unwrap_or_else(|error| {
-            tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
-            Cursor::default()
-        }))
+    pub(crate) async fn cursors(
+        &self,
+        address_ids: &[i64],
+    ) -> Result<BTreeMap<i64, Cursor>, XrpError> {
+        let stored =
+            self.cursors.load_address_scans(address_ids, ScanStream::XrpTransactions).await?;
+        let mut cursors = BTreeMap::new();
+        for (address_id, cursor) in stored {
+            match cursor.with_bytes(Cursor::decode) {
+                Ok(cursor) => {
+                    cursors.insert(address_id, cursor);
+                }
+                Err(error) => tracing::warn!(
+                    target: TARGET,
+                    address_id,
+                    %error,
+                    "this address is walked again"
+                ),
+            }
+        }
+        Ok(cursors)
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), XrpError> {

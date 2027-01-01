@@ -45,6 +45,9 @@ pub const SPEC: ChainSpec = ChainSpec {
 
 pub const ENTRY: &dyn ChainEntry = &MoneroEntry;
 
+/// Two days, for a clock set wrong.
+const BIRTH_MARGIN_BLOCKS: u64 = 2 * 720;
+
 #[derive(Debug)]
 struct MoneroEntry;
 
@@ -88,13 +91,35 @@ impl ChainEntry for MoneroEntry {
         Ok(MoneroAccount::try_from(account)?.to_seed_words())
     }
 
-    /// wallet2's `get_approximate_blockchain_height`, with 90 days on each side for a clock set
-    /// wrong.
+    /// Leaves 90 days on each side for a clock set wrong.
     fn height_range_at(&self, unix_secs: i64) -> Option<RangeInclusive<u64>> {
         const MARGIN_BLOCKS: i64 = 90 * 720;
-        // Counts from the hard fork of August 2022, at block 2,689,608.
-        let likely = unix_secs.saturating_sub(1_656_629_118) / 120 + 2_689_608 - 33_600;
+        let likely = likely_height_at(unix_secs);
         let height = |blocks: i64| u64::try_from(blocks).unwrap_or_default();
         Some(height(likely - MARGIN_BLOCKS)..=height(likely + MARGIN_BLOCKS))
     }
+}
+
+/// wallet2's `get_approximate_blockchain_height`.
+const fn likely_height_at(unix_secs: i64) -> i64 {
+    // Counts from the hard fork of August 2022, at block 2,689,608.
+    unix_secs.saturating_sub(1_656_629_118) / 120 + 2_689_608 - 33_600
+}
+
+/// The newest block a scan may start at for a phrase generated then.
+pub(crate) fn newest_start(generated_at_unix_secs: i64) -> u64 {
+    let likely = u64::try_from(likely_height_at(generated_at_unix_secs)).unwrap_or_default();
+    likely.saturating_sub(BIRTH_MARGIN_BLOCKS)
+}
+
+/// Also counts back from the tip, since the estimate gains about 450 blocks a year on the chain.
+/// `None` if the clock was set back, which leaves the time of the phrase in doubt.
+pub(crate) fn start_height(
+    generated_at_unix_secs: i64,
+    now_unix_secs: i64,
+    tip: u64,
+) -> Option<u64> {
+    let age_secs = u64::try_from(now_unix_secs.saturating_sub(generated_at_unix_secs)).ok()?;
+    let born_at = tip.saturating_sub(age_secs / 120);
+    Some(born_at.saturating_sub(BIRTH_MARGIN_BLOCKS).min(newest_start(generated_at_unix_secs)))
 }

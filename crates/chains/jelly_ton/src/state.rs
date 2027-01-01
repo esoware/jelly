@@ -15,6 +15,7 @@ use crate::error::TonError;
 use crate::history::JettonWallet;
 use crate::jetton::LISTED;
 use crate::payload::Payment;
+use crate::recent::{Head, Holding, Recent};
 
 const TARGET: &str = "jelly::ton::state";
 const SENDS_VERSION: u8 = 1;
@@ -40,8 +41,8 @@ impl BookedPayment for Payment {
     const SLOT: ReservationSlot = ReservationSlot::TonSends;
 
     /// An address has one payment on its way at a time.
-    fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
-        let pending = sent.first().map(|(payment, signed)| StoredSend {
+    fn encode(sent: &[(&Self, &SignedTx)]) -> CursorBytes {
+        let pending = sent.first().map(|&(payment, signed)| StoredSend {
             payment: payment.clone(),
             hash: signed.txid.value().to_owned(),
             boc: STANDARD.encode(signed.raw.as_bytes()),
@@ -75,6 +76,10 @@ pub(crate) struct States {
     known: Mutex<BTreeMap<i64, (Seen, Vec<JettonWallet>)>>,
     /// The added jettons whose decimals a payment has compared.
     pub(crate) checked: Mutex<BTreeSet<Token>>,
+    pub(crate) recent: Mutex<Recent>,
+    /// The logical time each jetton was last paid at. The tokens leave their wallet some blocks
+    /// later, in a transaction with a higher one.
+    paid: Mutex<BTreeMap<(i64, Token), u64>>,
     /// How often each history was read, so those a pass left out go first in the next.
     pub(crate) turns: Mutex<BTreeMap<i64, usize>>,
     /// Whether the last pass to reach each address read all of it.
@@ -90,6 +95,8 @@ impl States {
             custom,
             known: Mutex::default(),
             checked: Mutex::default(),
+            recent: Mutex::default(),
+            paid: Mutex::default(),
             turns: Mutex::default(),
             read: Mutex::default(),
             asked: Mutex::default(),
@@ -119,6 +126,31 @@ impl States {
         self.asked.lock().remove(&(address_id, token));
     }
 
+    /// A payment on its way changes what its source holds, so nothing is kept of it meanwhile.
+    pub(crate) fn keep_head(&self, address_id: i64, head: Head) {
+        if !self.sends.has_any_at(address_id) {
+            self.recent.lock().heads.insert(address_id, head);
+        }
+    }
+
+    pub(crate) fn mark_paid(&self, address_id: i64, token: Token, lt: u64) {
+        self.paid.lock().insert((address_id, token), lt);
+    }
+
+    pub(crate) fn keep_holding(&self, address_id: i64, token: Token, holding: Holding) {
+        let key = (address_id, token);
+        let is_paid_out = self.paid.lock().get(&key).is_none_or(|paid_lt| holding.lt > *paid_lt);
+        if is_paid_out && !self.sends.has_any_at(address_id) {
+            self.recent.lock().holdings.insert(key, holding);
+        }
+    }
+
+    pub(crate) fn forget_sources(&self) {
+        let mut recent = self.recent.lock();
+        recent.heads.clear();
+        recent.holdings.clear();
+    }
+
     pub(crate) fn tokens(&self) -> impl Iterator<Item = Token> {
         let listed = LISTED.into_iter().map(Token::Listed);
         listed.chain(self.custom.iter().copied().map(Token::Custom))
@@ -141,16 +173,21 @@ impl States {
         address_id: i64,
     ) -> Result<(Seen, Vec<JettonWallet>), TonError> {
         if !self.known.lock().contains_key(&address_id) {
-            self.cursor(address_id).await?;
+            let scope = CursorScope::Address(address_id);
+            let stored = self.cursors.load_scan(scope, ScanStream::TonTransactions).await?;
+            self.cursor(address_id, stored);
         }
         Ok(self.known.lock().get(&address_id).cloned().unwrap_or_default())
     }
 
-    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, TonError> {
-        let stored = self
-            .cursors
-            .load_scan(CursorScope::Address(address_id), ScanStream::TonTransactions)
-            .await?;
+    pub(crate) async fn stored_cursors(
+        &self,
+        address_ids: &[i64],
+    ) -> Result<BTreeMap<i64, CursorBytes>, TonError> {
+        Ok(self.cursors.load_address_scans(address_ids, ScanStream::TonTransactions).await?)
+    }
+
+    pub(crate) fn cursor(&self, address_id: i64, stored: Option<CursorBytes>) -> Cursor {
         let mut cursor = match stored.map(|stored| stored.with_bytes(Cursor::decode)) {
             Some(Ok(cursor)) => cursor,
             Some(Err(error)) => {
@@ -160,13 +197,13 @@ impl States {
             None => Cursor::default(),
         };
         cursor.keep(&self.custom);
-        let known = (cursor.seen(), cursor.jetton_wallets()?);
+        let known = (cursor.seen(), cursor.jetton_wallets());
         self.known.lock().entry(address_id).or_insert(known);
-        Ok(cursor)
+        cursor
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), TonError> {
-        self.known.lock().insert(address_id, (cursor.seen(), cursor.jetton_wallets()?));
+        self.known.lock().insert(address_id, (cursor.seen(), cursor.jetton_wallets()));
         let scope = CursorScope::Address(address_id);
         self.cursors.advance(scope, ScanStream::TonTransactions, cursor.encode()).await?;
         Ok(())

@@ -381,17 +381,19 @@ impl WalletEngine {
         let Some(probe) = adapter.script_probe() else {
             return Ok(());
         };
-        let chain = added.chain;
-        let row = self.require_row(session.wallet_id(), added.id).await?;
-        if matches!(row.source, KeySource::Derived { .. }) && !probe.should_check_derived_keys() {
+        if matches!(added.source, KeySource::Derived { .. }) && !probe.should_check_derived_keys() {
             return Ok(());
         }
+        let AddressRecord { id, chain, .. } = *added;
         let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
-        let (source, derivation_index) = (row.source.clone(), row.derivation_index);
         let unheld = session
             .derive(move |session| {
                 let entry = session.entry(chain);
-                let key = derive::resolve_key(session, &row)?;
+                let row = rows
+                    .iter()
+                    .find(|row| row.id == id)
+                    .ok_or_else(|| CoreError::not_found("address", id.to_string()))?;
+                let key = derive::resolve_key(session, row)?;
                 let mut unheld = Vec::new();
                 for &script in entry.spec().script_kinds {
                     if row.script_kind == Some(script) {
@@ -420,9 +422,9 @@ impl WalletEngine {
                 wallet_id: session.wallet_id(),
                 chain,
                 address: address.into_value(),
-                source: source.clone(),
+                source: added.source.clone(),
                 script_kind: Some(script),
-                derivation_index,
+                derivation_index: added.derivation_index,
                 label: None,
             };
             let found = match self.insert_address(new).await {

@@ -50,6 +50,15 @@ fn decayed_score(health: &EndpointHealth, now_unix_secs: i64) -> u16 {
     clamp_permille(score)
 }
 
+/// `None` is an untried endpoint.
+const fn class_of(score_permille: Option<u16>) -> HealthClass {
+    match score_permille {
+        None => HealthClass::Unknown,
+        Some(score) if score >= HEALTHY_MIN_PERMILLE => HealthClass::Healthy,
+        Some(_) => HealthClass::Degraded,
+    }
+}
+
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthEntry {
@@ -104,17 +113,17 @@ impl HealthTracker {
             let mut records = self.records.lock();
             let urls = records.entry(endpoint.chain()).or_default();
             let known = urls.get(endpoint.url()).map(|record| &record.health);
-            let before = self.class_of(known);
-            let score =
-                known.map_or(BASELINE_PERMILLE, |known| decayed_score(known, now_unix_secs));
+            let score = known.map(|known| decayed_score(known, now_unix_secs));
+            let previous_permille = score.unwrap_or(BASELINE_PERMILLE);
+            let score_permille =
+                clamp_permille(ewma(previous_permille.into(), target_permille.into()));
             let health = EndpointHealth {
-                score_permille: clamp_permille(ewma(score.into(), target_permille.into())),
+                score_permille,
                 latency_ms: latency_ms(known.and_then(|known| known.latency_ms)),
                 last_seen_unix_secs: now_unix_secs,
             };
-            let after = self.class_of(Some(&health));
             urls.insert(endpoint.url().to_owned(), Record { health, is_touched: true });
-            (before, after)
+            (class_of(score), class_of(Some(score_permille)))
         };
         if before != after {
             tracing::debug!(
@@ -134,40 +143,22 @@ impl HealthTracker {
 
     pub fn touched(&self) -> Vec<EndpointHealthRecord> {
         let records = self.records.lock();
-        ChainId::ALL
-            .into_iter()
-            .flat_map(|chain| {
-                let mut rows: Vec<EndpointHealthRecord> = records
-                    .get(&chain)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(_, record)| record.is_touched)
-                    .map(|(url, record)| EndpointHealthRecord {
-                        chain,
-                        url: url.clone(),
-                        health: record.health.clone(),
-                    })
-                    .collect();
-                rows.sort_by(|a, b| a.url.cmp(&b.url));
-                rows
+        records
+            .iter()
+            .flat_map(|(&chain, urls)| {
+                urls.iter().filter(|(_, record)| record.is_touched).map(move |(url, record)| {
+                    EndpointHealthRecord { chain, url: url.clone(), health: record.health.clone() }
+                })
             })
             .collect()
     }
 
     pub(crate) fn rank(&self, chain: ChainId, url: &str) -> (HealthClass, u8) {
+        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let records = self.records.lock();
         let health = records.get(&chain).and_then(|urls| urls.get(url)).map(|known| &known.health);
-        (self.class_of(health), latency_tier(health.and_then(|health| health.latency_ms)))
-    }
-
-    fn class_of(&self, health: Option<&EndpointHealth>) -> HealthClass {
-        let Some(health) = health else { return HealthClass::Unknown };
-        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
-        if decayed_score(health, now_unix_secs) >= HEALTHY_MIN_PERMILLE {
-            HealthClass::Healthy
-        } else {
-            HealthClass::Degraded
-        }
+        let score = health.map(|health| decayed_score(health, now_unix_secs));
+        (class_of(score), latency_tier(health.and_then(|health| health.latency_ms)))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -175,10 +166,10 @@ impl HealthTracker {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let records = self.records.lock();
         let health = records.get(&chain).and_then(|urls| urls.get(url)).map(|known| &known.health);
+        let score = health.map(|health| decayed_score(health, now_unix_secs));
         HealthEntry {
-            class: self.class_of(health),
-            score_permille: health
-                .map_or(BASELINE_PERMILLE, |health| decayed_score(health, now_unix_secs)),
+            class: class_of(score),
+            score_permille: score.unwrap_or(BASELINE_PERMILLE),
             latency_ms: health.and_then(|health| health.latency_ms),
         }
     }

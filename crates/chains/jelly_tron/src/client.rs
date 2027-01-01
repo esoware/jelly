@@ -82,12 +82,8 @@ impl TronClient {
 
     async fn head(&self, request: &Request) -> Result<Head, TronError> {
         let answer = self.node.call(request).await?;
-        let block: NowBlock = answer.decode()?;
-        Ok(Head {
-            block: block.block_ref(&answer)?,
-            endpoint: answer.endpoint().clone(),
-            left_out: request.left_out().cloned(),
-        })
+        let block = answer.decode::<NowBlock>()?.block_ref(&answer)?;
+        Ok(Head { block, endpoint: answer.into_endpoint(), left_out: request.left_out().cloned() })
     }
 
     pub(crate) async fn chain_parameters(&self) -> Result<ChainParams, TronError> {
@@ -122,25 +118,25 @@ impl TronClient {
         &self,
         contract: &address::Body,
     ) -> Result<Option<TokenFacts>, TronError> {
+        let address = contract.to_string();
         // Price feeds answer `decimals` too, but only a token has balances.
-        let balance_of = Request::balance_of(contract, &contract.to_string());
+        let balance_of = Request::balance_of(contract, &address);
         if self.token_view(&balance_of, abi::decode_balance).await?.is_none() {
             return Ok(None);
         }
-        let decimals = Request::token_view(contract, abi::DECIMALS_SIGNATURE);
+        let decimals = Request::token_view(&address, abi::DECIMALS_SIGNATURE);
         let Some(decimals) = self.token_view(&decimals, abi::decode_decimals).await? else {
             return Ok(None);
         };
-        let name = Request::token_view(contract, abi::NAME_SIGNATURE);
+        let name = Request::token_view(&address, abi::NAME_SIGNATURE);
         let name = self.token_view(&name, abi::decode_label).await?;
-        let symbol = Request::token_view(contract, abi::SYMBOL_SIGNATURE);
+        let symbol = Request::token_view(&address, abi::SYMBOL_SIGNATURE);
         let symbol = self.token_view(&symbol, abi::decode_label).await?;
         Ok(Some(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref())))
     }
 
     pub(crate) async fn is_scaled_as_added(&self, token: CustomToken) -> Result<bool, TronError> {
-        let contract = address::Body::parse("token contract", token.contract())?;
-        let request = Request::token_view(&contract, abi::DECIMALS_SIGNATURE);
+        let request = Request::token_view(token.contract(), abi::DECIMALS_SIGNATURE);
         let decimals = self.token_view(&request, abi::decode_decimals).await?;
         Ok(decimals == Some(token.decimals()))
     }
@@ -193,13 +189,10 @@ impl TronClient {
     ) -> Result<OriginShare, TronError> {
         let contract = self.contract(token).await?;
         let percent = contract.origin_percent();
-        let caller = caller.to_string();
-        let Some(origin) = contract.origin().filter(|origin| *origin != caller) else {
+        let is_shared = |origin: &&str| percent > 0 && **origin != caller.to_string();
+        let Some(origin) = contract.origin().filter(is_shared) else {
             return Ok(OriginShare::NONE);
         };
-        if percent == 0 {
-            return Ok(OriginShare::NONE);
-        }
         Ok(OriginShare {
             percent,
             limit: contract.origin_energy_limit(),
@@ -276,9 +269,10 @@ impl TronClient {
         let wanted = if is_kept { Wanted::Anything } else { Wanted::Transaction };
         let request = request.wanting(wanted).but(head.left_out.as_ref());
         let answer = self.node.call(&request).await?;
-        let endpoint = answer.endpoint().clone();
+        let row = answer.decode()?;
+        let endpoint = answer.into_endpoint();
         let is_conclusive = !is_kept || endpoint == head.endpoint;
-        Ok(Lookup { row: answer.decode()?, endpoint, is_conclusive })
+        Ok(Lookup { row, endpoint, is_conclusive })
     }
 
     /// Whole blocks of rows.
@@ -306,7 +300,7 @@ impl TronClient {
                 }
                 answer => answer?,
             };
-            let page: Page = answer.decode()?;
+            let page: Page<'_> = answer.decode()?;
             // `TronGrid` gives a fingerprint only if more rows follow.
             if fingerprint.is_some() && page.data.is_empty() {
                 return Err(answer.unusable("history row"));

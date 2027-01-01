@@ -65,10 +65,6 @@ pub enum FeeSelection {
     Total { fee: Amount },
 }
 
-impl FeeSelection {
-    pub const NORMAL: Self = Self::Level { level: FeeLevel::Normal };
-}
-
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

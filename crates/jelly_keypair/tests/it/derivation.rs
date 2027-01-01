@@ -1,5 +1,8 @@
 use jelly_core::{AccountKeyFormat, KeyError, KeyKind};
-use jelly_keypair::{Seed, parse_path, test_util::test_seed};
+use jelly_keypair::{
+    Secp256k1Key, Seed, parse_path,
+    test_util::{key_at, test_seed},
+};
 use serde::Deserialize;
 
 const TEST_PHRASE_SEED: &str = "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4";
@@ -24,9 +27,9 @@ fn the_seed_derives_the_published_bip84_and_bip86_keys() {
         suite.account_xpub
     );
 
-    let bip84 = seed.secp256k1_at(&parse_path(&suite.bip84_pubkey_path).unwrap()).unwrap();
+    let bip84 = Secp256k1Key::try_from(&key_at(&suite.bip84_pubkey_path)).unwrap();
     assert_eq!(hex::encode(bip84.public_compressed()), suite.bip84_pubkey);
-    let bip86 = seed.secp256k1_at(&parse_path(&suite.bip86_x_only_path).unwrap()).unwrap();
+    let bip86 = Secp256k1Key::try_from(&key_at(&suite.bip86_x_only_path)).unwrap();
     assert_eq!(hex::encode(&bip86.public_compressed()[1..]), suite.bip86_x_only);
 }
 

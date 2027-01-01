@@ -19,7 +19,7 @@ import { createSignal } from "@/lib/signal.ts"
 import type { Signal } from "@/lib/signal.ts"
 
 function useSignal<T>(signal: Signal<T>): T {
-    return useSyncExternalStore(signal.subscribe, signal.get, signal.get)
+    return useSyncExternalStore(signal.subscribe, signal.get)
 }
 
 function useSignalSelector<T, S>(signal: Signal<T>, select: (value: T) => S): S {
@@ -80,7 +80,7 @@ export function setPrices(snapshot: PriceSnapshot): void {
 
 const PRICE_SCALE = pow10(PRICE_DECIMALS)
 
-type DailyPrices = ReadonlyMap<number, bigint>
+type DailyPrices = readonly DailyPrice[]
 
 interface PriceHistoryState {
     prices: Readonly<Record<string, DailyPrices>>
@@ -91,28 +91,36 @@ const NO_HISTORY: PriceHistoryState = { prices: {}, rates: {} }
 
 const historyState = createSignal<PriceHistoryState>(NO_HISTORY)
 
-function dailyPrices(days: readonly DailyPrice[]): DailyPrices {
-    return new Map(days.map((day) => [day.dayUnixSecs, BigInt(day.price)]))
-}
-
 export function setPriceHistory(history: PriceHistory): void {
     const prices: Record<string, DailyPrices> = {}
     const rates: Partial<Record<FiatCurrency, DailyPrices>> = {}
     for (const series of history.prices) {
-        const days = dailyPrices(series.prices)
         for (const asset of series.assets) {
-            prices[assetKey(asset)] = days
+            prices[assetKey(asset)] = series.prices
         }
     }
     for (const series of history.rates) {
-        rates[series.currency] = dailyPrices(series.prices)
+        rates[series.currency] = series.prices
     }
     historyState.set({ prices, rates })
 }
 
-export function resetPrices(): void {
+export function hasPriceHistory(): boolean {
+    return Object.keys(historyState.get().prices).length > 0
+}
+
+export function resetQuotes(): void {
     judge(priceState.get().currency, {})
+}
+
+export function resetPrices(): void {
+    resetQuotes()
     historyState.set(NO_HISTORY)
+}
+
+function priceOn(days: DailyPrices | undefined, dayUnixSecs: number): bigint | null {
+    const price = days?.findLast((day) => day.dayUnixSecs === dayUnixSecs)?.price
+    return price === undefined ? null : BigInt(price)
 }
 
 function historicalPrice(
@@ -125,12 +133,12 @@ function historicalPrice(
         return null
     }
     const dayUnixSecs = Math.floor(unixSeconds / SECONDS_PER_DAY) * SECONDS_PER_DAY
-    const usd = history.prices[assetKey(asset)]?.get(dayUnixSecs) ?? null
+    const usd = priceOn(history.prices[assetKey(asset)], dayUnixSecs)
     if (usd === null || currency === "usd") {
         return usd
     }
-    const rate = history.rates[currency]?.get(dayUnixSecs)
-    return rate === undefined ? null : (usd * rate) / PRICE_SCALE
+    const rate = priceOn(history.rates[currency], dayUnixSecs)
+    return rate === null ? null : (usd * rate) / PRICE_SCALE
 }
 
 export function usePrices(): Prices {

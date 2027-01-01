@@ -117,6 +117,8 @@ export const commands = {
 	 * it woke.
 	 */
 	syncNow: (chain: ChainId | null, options?: InvokeOptions) => __TAURI_INVOKE<ChainId[]>("sync_now", { chain }, options),
+	/** Wakes only the sync and price loops that wait out a failure. */
+	networkReturned: (options?: InvokeOptions) => __TAURI_INVOKE<null>("network_returned", undefined, options),
 	listEnabledChains: (options?: InvokeOptions) => __TAURI_INVOKE<ChainId[]>("list_enabled_chains", undefined, options),
 	/**
 	 * The chains whose history isn't all read yet, with the blocks a scan has left where they are
@@ -196,8 +198,8 @@ export const events = {
 	staleChainsChanged: makeEvent<StaleChainsChanged, StaleChainsChanged>("stale-chains-changed"),
 	startupChanged: makeEvent<StartupChanged, StartupChanged>("startup-changed"),
 	txConfirmed: makeEvent<TxConfirmed, TxConfirmed>("tx-confirmed"),
-	txDetected: makeEvent<TxDetected, TxDetected>("tx-detected"),
 	txUpdated: makeEvent<TxUpdated, TxUpdated>("tx-updated"),
+	txsDetected: makeEvent<TxsDetected, TxsDetected>("txs-detected"),
 };
 
 /** Built-in Tauri events */
@@ -428,6 +430,13 @@ export type DatabaseRebuilt = {
 /**  Unvalidated text such as `m/84'/0'/0'/0/0`. Parse with `jelly_keypair::parse_path` before use. */
 export type DerivationPath = string;
 
+export type DetectedTx = {
+	txid: TxId,
+	asset: AssetId,
+	timestampUnixSecs: number | null,
+	confirmations: number,
+};
+
 export type EndpointAttempt = {
 	endpoint: string,
 	kind: FailureKind,
@@ -614,7 +623,7 @@ export type PriceHistory = {
 	rates: RateHistory[],
 };
 
-export type PriceHistoryChanged = PriceHistory;
+export type PriceHistoryChanged = null;
 
 export type PriceRecord = {
 	asset: AssetId,
@@ -752,14 +761,6 @@ export type TxConfirmed = null;
 export type TxDetail = {
 	label: string,
 	value: string,
-};
-
-/**  The history already holds every row of its sync batch. */
-export type TxDetected = {
-	txid: TxId,
-	asset: AssetId,
-	timestampUnixSecs: number | null,
-	confirmations: number,
 };
 
 export type TxDetection = "full" | "balance_delta";
@@ -915,6 +916,9 @@ export type TxWarningKind =
 "lost_funds" | 
 /**  There is no comment or tag, which an exchange may need to credit the payment. */
 "missing_memo" | "dust_output" | "high_fee" | "dropped_change" | "ambiguous_address" | "account_activation" | "account_deletion" | "rent_exemption" | "replacement" | "child_pays" | "estimated" | "repeated_payment";
+
+/**  The history already holds every row of its sync batch. */
+export type TxsDetected = DetectedTx[];
 
 export type WalletColor = string;
 

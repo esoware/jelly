@@ -1,5 +1,6 @@
 use std::future::pending;
 use std::io::{self, ErrorKind};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
@@ -13,14 +14,14 @@ use jelly_core::{
 use jelly_net::{
     BestAnswer, Connect, Endpoint, EndpointOrigin, HealthClass, HttpEndpoint, HttpRequest,
     Identity, NetError, NetRuntime, Outcome, PacerPolicy, Pool, Standing, TimeoutPolicy,
-    test_util::{LoopbackHttp, ServedRequest, http_pool},
+    test_util::{LoopbackHttp, ServedRequest, http_pool, overlap_dials},
 };
 use tokio::sync::{Barrier, Notify};
 use tokio::time::{sleep, timeout};
 
 use crate::common::{
-    ENDPOINT_A, ENDPOINT_B, ENDPOINT_C, FakeConnection, Harness, ONE_ANSWER, ONE_FAILURE,
-    TWO_FAILURES, UNTRIED, endpoint, harness, harness_with, rotate,
+    ENDPOINT_A, ENDPOINT_B, ENDPOINT_C, FakeConnection, FakeConnector, Harness, ONE_ANSWER,
+    ONE_FAILURE, TWO_FAILURES, UNTRIED, endpoint, harness, harness_with, rotate,
 };
 
 const fn fail(_: &NetError) -> Outcome {
@@ -172,6 +173,8 @@ async fn the_walk_deadline_stops_the_rotation_early() {
     };
     assert_eq!(attempts.len(), 3);
     assert_eq!(harness.connector.connects.lock().len(), 3);
+    let first = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
+    assert_eq!(first.score_permille, ONE_FAILURE, "the one never asked may be up");
 }
 
 #[tokio::test(start_paused = true)]
@@ -297,6 +300,29 @@ async fn the_identity_check_runs_once_per_endpoint() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_shipped_endpoint_proves_its_network_once_and_any_other_in_every_pool() {
+    for (origin, transport, checks) in [
+        (EndpointOrigin::Default, Transport::HttpJsonrpc, 1),
+        (EndpointOrigin::User, Transport::HttpJsonrpc, 2),
+        (EndpointOrigin::Pinned, Transport::HttpJsonrpc, 2),
+        (EndpointOrigin::Default, Transport::ElectrumSsl, 2),
+    ] {
+        let harness = harness(&[]);
+        let parsed = Endpoint::parse(ChainId::Bitcoin, transport, "https://a.example:50002");
+        let endpoint = parsed.expect("a canonical url").with_origin(origin);
+        for _ in 0..2u8 {
+            let connector = Arc::<FakeConnector>::clone(&harness.connector);
+            let endpoints = vec![endpoint.clone()];
+            let pool = harness.runtime.pool(ChainId::Bitcoin, transport, connector, endpoints);
+            pool.call("head", rotate, echo).await.expect("a answers");
+        }
+        assert_eq!(harness.connector.connects.lock().len(), 2, "each pool dials for itself");
+        let checked = harness.connector.identity_checks.lock().len();
+        assert_eq!(checked, checks, "{origin:?} over {transport}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_empty_pool_reports_no_endpoints() {
     let harness = harness(&[]);
 
@@ -405,8 +431,7 @@ async fn broadcast_after(
 
 #[tokio::test(start_paused = true)]
 async fn a_broadcast_an_endpoint_turned_away_unread_goes_to_the_next() {
-    let (sent, sends) =
-        broadcast_after(|endpoint| NetError::RateLimited { endpoint, retry_after: None }).await;
+    let (sent, sends) = broadcast_after(|endpoint| NetError::rate_limited(&endpoint)).await;
     assert_eq!(sent.expect("the second endpoint takes it"), ENDPOINT_B);
     assert_eq!(sends, 2);
 }
@@ -461,6 +486,7 @@ async fn a_cooldown_longer_than_the_walk_is_not_waited_for() {
     let harness = harness_with(&[ENDPOINT_A], policy);
     harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
     let _ = harness.pool.call("head", rotate, echo).await;
+    let before = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
 
     let error = timeout(Duration::from_millis(1), harness.pool.call("head", rotate, echo))
         .await
@@ -470,8 +496,7 @@ async fn a_cooldown_longer_than_the_walk_is_not_waited_for() {
     assert!(matches!(error, NetError::NoneReady { .. }), "{error}");
     assert_eq!(harness.connector.connects.lock().len(), 1, "nothing was sent");
     assert!(error.is_unsent(), "{error}");
-    let refused = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
-    assert_eq!(refused.score_permille, ONE_FAILURE);
+    assert_eq!(harness.health().entry(harness.pool.chain(), ENDPOINT_A), before);
 }
 
 #[tokio::test(start_paused = true)]
@@ -614,15 +639,19 @@ impl Connect<FakeConnection> for SlowConfirmationThenMismatch {
 
 #[tokio::test(start_paused = true)]
 async fn a_late_confirmation_never_readmits_an_endpoint_disqualified_for_another_network() {
-    let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
+    let clock = Arc::new(FakeClock::default());
+    let runtime =
+        NetRuntime::with_pacing(Arc::<FakeClock>::clone(&clock), PacerPolicy::UNTHROTTLED);
     let connector = Arc::new(SlowConfirmationThenMismatch::default());
-    let pool: Arc<Pool<FakeConnection>> = Arc::new(runtime.pool(
-        ChainId::Ethereum,
-        Transport::HttpJsonrpc,
-        Arc::<SlowConfirmationThenMismatch>::clone(&connector),
-        vec![endpoint(ENDPOINT_A).expect("a canonical url")],
-    ));
+    let build = || -> Arc<Pool<FakeConnection>> {
+        Arc::new(runtime.pool(
+            ChainId::Ethereum,
+            Transport::HttpJsonrpc,
+            Arc::<SlowConfirmationThenMismatch>::clone(&connector),
+            vec![endpoint(ENDPOINT_A).expect("a canonical url")],
+        ))
+    };
+    let pool = build();
 
     let slow = tokio::spawn({
         let pool = Arc::clone(&pool);
@@ -645,6 +674,11 @@ async fn a_late_confirmation_never_readmits_an_endpoint_disqualified_for_another
         "an endpoint disqualified for serving another network should never be asked \
          again this session, but the next walk was answered by it: {after:?}"
     );
+
+    clock.advance(Duration::from_secs(1));
+    let rebuilt = build().call("head", rotate, echo).await;
+    assert!(rebuilt.is_err(), "the late confirmation left a proof behind: {rebuilt:?}");
+    assert_eq!(connector.checks.load(Ordering::SeqCst), 3, "a new pool asks for the network again");
 }
 
 #[test]
@@ -1030,6 +1064,58 @@ async fn bug_being_offline_does_not_cost_a_pin_its_place() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn bug_being_offline_does_not_cost_a_proven_endpoint_its_place() {
+    for is_other_known_to_fail in [true, false] {
+        let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
+        let [other, proven] = harness.pool.endpoints() else { panic!("a pool of two") };
+        for _ in 0..5u8 {
+            harness.health().record_success(proven, Duration::from_millis(800));
+            if is_other_known_to_fail {
+                harness.health().record_failure(other, &refused());
+            }
+        }
+        let entries = || {
+            [ENDPOINT_A, ENDPOINT_B].map(|url| harness.health().entry(harness.pool.chain(), url))
+        };
+        let before = entries();
+
+        let both = [ENDPOINT_A.to_owned(), ENDPOINT_B.to_owned()];
+        harness.connector.refused_urls.lock().extend(both);
+        for _ in 0..4u8 {
+            harness.pool.call("head", rotate, echo).await.expect_err("the machine is offline");
+            harness.connector.clock.advance(Duration::from_secs(30));
+        }
+        assert_eq!(entries(), before);
+
+        harness.connector.refused_urls.lock().clear();
+        harness.connector.connects.lock().clear();
+        let answered = harness.pool.call("head", rotate, echo).await.expect("both are back");
+        assert_eq!(answered, ENDPOINT_B);
+        assert_eq!(*harness.connector.connects.lock(), vec![ENDPOINT_B.to_owned()]);
+    }
+}
+
+const fn accept_an_answer(error: &NetError) -> Outcome {
+    if error.kind().is_unreachable() { Outcome::Rotate } else { Outcome::Accept }
+}
+
+const fn fail_on_an_answer(error: &NetError) -> Outcome {
+    if error.kind().is_unreachable() { Outcome::Rotate } else { Outcome::Fail }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_endpoint_no_walk_reached_is_blamed_once_another_one_answers() {
+    for classify in [accept_an_answer as fn(&NetError) -> Outcome, fail_on_an_answer, rotate] {
+        let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
+        harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
+        let answered = harness.pool.call("head", classify, async |_| Err::<(), _>(refused())).await;
+        answered.expect_err("the second endpoint answers with an error");
+        let unreached = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
+        assert_eq!(unreached.score_permille, ONE_FAILURE);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn bug_a_pin_goes_first_as_soon_as_the_computer_is_online_again() {
     let policy =
         PacerPolicy { burst: 9, backoff_ceiling: Duration::from_hours(1), ..ONE_AT_A_TIME };
@@ -1158,4 +1244,224 @@ async fn the_first_endpoint_goes_ahead_of_a_pin() {
     let pool = pinned_a_beside_b(&harness);
     let answered = pool.call_ranked("head", rotate, standing, echo).await.expect("b answers");
     assert_eq!(answered, ENDPOINT_B);
+}
+
+const NEXT_DIAL_DELAY: Duration = Duration::from_secs(2);
+
+/// Shorter than the ten seconds the pool gives a dial.
+const WHILE_THE_FIRST_IS_SILENT: Duration = Duration::from_secs(9);
+
+fn overlapping_with(urls: &[&str], pacing: PacerPolicy) -> Harness {
+    let mut harness = harness_with(urls, pacing);
+    overlap_dials(&mut harness.pool, NEXT_DIAL_DELAY);
+    harness
+}
+
+fn overlapping(urls: &[&str]) -> Harness {
+    overlapping_with(urls, PacerPolicy::UNTHROTTLED)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_shipped_server_holds_a_read_up_only_until_the_next_dial() {
+    for is_dial_silent in [true, false] {
+        let harness = overlapping(&[ENDPOINT_A, ENDPOINT_B]);
+        let connector = &harness.connector;
+        let silent = if is_dial_silent {
+            &connector.silent_connect_urls
+        } else {
+            &connector.silent_identity_urls
+        };
+        silent.lock().push(ENDPOINT_A.to_owned());
+
+        let asked = harness.pool.call("head", rotate, echo);
+        let answered = timeout(NEXT_DIAL_DELAY + Duration::from_millis(10), asked).await;
+        assert_eq!(answered.expect("b is dialed too").expect("b answers"), ENDPOINT_B);
+        let first = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
+        assert_eq!((first.class, first.score_permille), (HealthClass::Degraded, ONE_FAILURE));
+
+        connector.connects.lock().clear();
+        assert_eq!(harness.pool.call("head", rotate, echo).await.expect("b answers"), ENDPOINT_B);
+        assert_eq!(*connector.connects.lock(), Vec::<String>::new(), "b goes first now");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_server_is_blamed_only_after_its_whole_delay() {
+    for (last_connects_in, score) in
+        [(Duration::ZERO, UNTRIED), (NEXT_DIAL_DELAY + Duration::from_millis(100), ONE_FAILURE)]
+    {
+        let harness = overlapping(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
+        let connector = &harness.connector;
+        let first_fails_in = NEXT_DIAL_DELAY + Duration::from_millis(500);
+        connector.connect_delays.lock().extend([
+            (ENDPOINT_A.to_owned(), first_fails_in),
+            (ENDPOINT_C.to_owned(), last_connects_in),
+        ]);
+        connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
+        connector.silent_connect_urls.lock().push(ENDPOINT_B.to_owned());
+
+        let answered = harness.pool.call("head", rotate, echo).await;
+        assert_eq!(answered.expect("c answers"), ENDPOINT_C);
+        let silent = harness.health().entry(harness.pool.chain(), ENDPOINT_B);
+        assert_eq!(silent.score_permille, score, "{last_connects_in:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_dial_leaves_alone_a_server_that_another_read_has_connected_to() {
+    let harness = overlapping(&[ENDPOINT_A, ENDPOINT_B]);
+    let connector = &harness.connector;
+    connector.connect_delays.lock().insert(ENDPOINT_A.to_owned(), Duration::from_secs(1));
+    let second_read = async {
+        sleep(Duration::from_millis(500)).await;
+        connector.silent_connect_urls.lock().push(ENDPOINT_A.to_owned());
+        harness.pool.call("head", rotate, echo).await
+    };
+
+    let (first, second) = tokio::join!(harness.pool.call("head", rotate, echo), second_read);
+
+    assert_eq!(first.expect("a answers"), ENDPOINT_A);
+    assert_eq!(second.expect("b answers"), ENDPOINT_B);
+    assert_eq!(harness.health().entry(harness.pool.chain(), ENDPOINT_A).score_permille, ONE_ANSWER);
+    let again = harness.pool.call_at(ENDPOINT_A, "head", rotate, echo).await;
+    assert_eq!(again.expect("a is still connected"), ENDPOINT_A);
+    assert_eq!(*connector.connects.lock(), [ENDPOINT_A, ENDPOINT_A, ENDPOINT_B]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_connects_within_the_delay_is_the_only_one_dialed() {
+    let harness = overlapping(&[ENDPOINT_A, ENDPOINT_B]);
+    let delay = Duration::from_millis(1_900);
+    harness.connector.connect_delays.lock().insert(ENDPOINT_A.to_owned(), delay);
+
+    let answered = harness
+        .pool
+        .call("head", rotate, async |connection| {
+            sleep(NEXT_DIAL_DELAY * 2).await;
+            Ok(connection.url.clone())
+        })
+        .await;
+
+    assert_eq!(answered.expect("a answers"), ENDPOINT_A);
+    assert_eq!(*harness.connector.connects.lock(), [ENDPOINT_A]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_endpoint_the_user_set_up_is_waited_for_and_no_other_is_dialed() {
+    for origin in [EndpointOrigin::Pinned, EndpointOrigin::User] {
+        let harness = harness(&[]);
+        let own = endpoint(ENDPOINT_A).expect("a canonical url").with_origin(origin);
+        let shipped = endpoint(ENDPOINT_B).expect("a canonical url");
+        let mut pool = harness.pool_over(vec![own, shipped]);
+        overlap_dials(&mut pool, NEXT_DIAL_DELAY);
+        let delay = Duration::from_secs(3);
+        harness.connector.connect_delays.lock().insert(ENDPOINT_A.to_owned(), delay);
+
+        let answered = pool.call("head", rotate, echo).await;
+        assert_eq!(answered.expect("a answers"), ENDPOINT_A, "{origin:?}");
+        assert_eq!(*harness.connector.connects.lock(), [ENDPOINT_A], "{origin:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_fails_beside_an_open_one_brings_in_no_fallback_or_endpoint_of_the_user() {
+    for origin in [EndpointOrigin::Default, EndpointOrigin::User] {
+        let harness = harness(&[]);
+        let last = endpoint(ENDPOINT_C).expect("a canonical url").with_origin(origin);
+        harness.health().record_failure(&last, &refused());
+        let shipped = [ENDPOINT_A, ENDPOINT_B].map(|url| endpoint(url).expect("a canonical url"));
+        let mut pool = harness.pool_over(shipped.into_iter().chain([last]).collect());
+        overlap_dials(&mut pool, NEXT_DIAL_DELAY);
+        harness.connector.silent_connect_urls.lock().push(ENDPOINT_A.to_owned());
+        harness.connector.refused_urls.lock().push(ENDPOINT_B.to_owned());
+        let standing = |endpoint: &Endpoint| {
+            if endpoint.url() == ENDPOINT_C && origin == EndpointOrigin::Default {
+                Standing::Fallback
+            } else {
+                Standing::Preferred
+            }
+        };
+
+        let mut asked = pin!(pool.call_ranked("head", rotate, standing, echo));
+        let early = timeout(WHILE_THE_FIRST_IS_SILENT, &mut asked).await;
+        early.expect_err("a may still connect");
+        assert_eq!(*harness.connector.connects.lock(), [ENDPOINT_A, ENDPOINT_B], "{origin:?}");
+        assert_eq!(asked.await.expect("c answers"), ENDPOINT_C, "{origin:?}");
+    }
+}
+
+/// Moves the fake clock along with tokio's for 40 seconds.
+async fn keep_time(harness: &Harness) {
+    const TICK: Duration = Duration::from_millis(100);
+    for _ in 0..400u16 {
+        sleep(TICK).await;
+        harness.connector.clock.advance(TICK);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dial_dropped_for_a_request_that_fails_starts_over_with_a_full_turn() {
+    let policy = PacerPolicy { max_concurrent: 1, ..PacerPolicy::UNTHROTTLED };
+    let harness = overlapping_with(&[ENDPOINT_A, ENDPOINT_B], policy);
+    let slow = [ENDPOINT_A, ENDPOINT_B].map(|url| (url.to_owned(), Duration::from_secs(3)));
+    harness.connector.connect_delays.lock().extend(slow);
+
+    let asked = harness.pool.call("head", rotate, async |connection| {
+        if connection.url == ENDPOINT_A {
+            pending::<()>().await;
+        }
+        // With the three seconds of its dial, about all of a turn.
+        sleep(Duration::from_secs(11)).await;
+        Ok(connection.url.clone())
+    });
+    let (answered, ()) = tokio::join!(asked, keep_time(&harness));
+
+    assert_eq!(answered.expect("b answers"), ENDPOINT_B);
+    assert_eq!(*harness.connector.connects.lock(), [ENDPOINT_A, ENDPOINT_B, ENDPOINT_B]);
+    let score = |url| harness.health().entry(harness.pool.chain(), url).score_permille;
+    assert_eq!([score(ENDPOINT_A), score(ENDPOINT_B)], [ONE_FAILURE, ONE_ANSWER]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_never_has_two_dials_open() {
+    let harness = overlapping(&[ENDPOINT_A, ENDPOINT_B]);
+    harness.connector.silent_connect_urls.lock().push(ENDPOINT_A.to_owned());
+
+    let mut sent = pin!(harness.pool.broadcast_once("broadcast", rotate, echo));
+    let early = timeout(WHILE_THE_FIRST_IS_SILENT, &mut sent).await;
+    early.expect_err("a may still connect");
+    assert_eq!(*harness.connector.connects.lock(), [ENDPOINT_A]);
+    assert_eq!(sent.await.expect("b takes it"), ENDPOINT_B);
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_most_four_dials_are_open_and_servers_that_all_stay_silent_are_not_blamed() {
+    let urls = [ENDPOINT_A, ENDPOINT_B, ENDPOINT_C, "https://d.example", "https://e.example"];
+    let harness = overlapping(&urls);
+    harness.connector.silent_connect_urls.lock().extend(urls.map(ToOwned::to_owned));
+
+    let mut asked = pin!(harness.pool.call("head", rotate, echo));
+    let early = timeout(WHILE_THE_FIRST_IS_SILENT, &mut asked).await;
+    early.expect_err("a may still connect");
+    assert_eq!(*harness.connector.connects.lock(), urls[..4]);
+
+    asked.await.expect_err("the machine is offline");
+    assert_eq!(*harness.connector.connects.lock(), urls);
+    for url in urls {
+        let entry = harness.health().entry(harness.pool.chain(), url);
+        assert_eq!(entry.score_permille, UNTRIED, "{url}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_out_of_tokens_is_not_passed_over_while_another_is_dialed() {
+    let harness = overlapping_with(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C], ONE_AT_A_TIME);
+    harness.health().record_success(&harness.pool.endpoints()[0], Duration::ZERO);
+    harness.pool.call_at(ENDPOINT_B, "head", rotate, echo).await.expect("b spends its token");
+    harness.connector.silent_connect_urls.lock().push(ENDPOINT_A.to_owned());
+
+    let asked = harness.pool.call("head", rotate, echo);
+    let early = timeout(WHILE_THE_FIRST_IS_SILENT, asked).await;
+    early.expect_err("a may still connect");
+    assert_eq!(*harness.connector.connects.lock(), [ENDPOINT_B, ENDPOINT_A]);
 }

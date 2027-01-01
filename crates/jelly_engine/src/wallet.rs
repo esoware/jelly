@@ -8,7 +8,7 @@ use std::sync::Arc;
 use jelly_core::{
     ChainId, CoreError, KeySource, PassphrasePolicy, PhraseLength, SecretText, WalletColor,
 };
-use jelly_store::{ChainStatePatch, NewWallet, Patch, WalletRow};
+use jelly_store::{AddressRow, ChainStatePatch, NewWallet, Patch, WalletRow};
 use jelly_vault::{BlobKind, Vault, VaultPassword};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
@@ -185,11 +185,13 @@ impl WalletEngine {
             self.inner.clock.as_ref(),
             self.inner.table,
         ));
+        let addresses = self.inner.store.list_addresses(wallet_id, None).await?;
+        let has_addresses = !addresses.is_empty();
         // Checked before the session is installed, so a wrong passphrase never opens
         // anything.
-        self.verify_passphrase(&session).await?;
+        Self::verify_passphrase(&session, addresses).await?;
         // A scan in the vault would go on past the history that a lost database held.
-        if self.inner.store.list_addresses(wallet_id, None).await?.is_empty() {
+        if !has_addresses {
             session.vault_write(forget_scan).await?;
         }
 
@@ -355,14 +357,10 @@ impl WalletEngine {
         require_new_password(&password)?;
         let new =
             NewWallet { name: wallet_name(name)?, color, passphrase_policy: passphrase.policy() };
-        // Nobody was paid on a new seed before now.
-        let birthday_unix_secs = match source {
-            SeedSource::Generate(_) => self.inner.clock.now_secs().ok(),
-            SeedSource::Phrase(_) => None,
-        };
+        let is_generated = matches!(source, SeedSource::Generate(_));
         let (phrase, seed) = seed::derive_seed(source, passphrase, self.inner.table).await?;
         let password = VaultPassword::new(password);
-        let wallet = self.create_wallet(&new, password, seed, birthday_unix_secs).await?;
+        let wallet = self.create_wallet(&new, password, seed, is_generated).await?;
         Ok(CreatedWallet { wallet, phrase })
     }
 
@@ -371,15 +369,15 @@ impl WalletEngine {
         new: &NewWallet,
         password: VaultPassword,
         seed: NewSeed,
-        birthday_unix_secs: Option<i64>,
+        is_generated: bool,
     ) -> Result<WalletRecord, CoreError> {
         let _transition = self.begin_transition().await?;
         self.lock_inner(LockReason::Requested).await;
         let row = self.allocate_wallet(new).await?;
         let wallet_id = row.id;
         let handle = self.vault_handle(wallet_id);
-        let NewSeed { secrets, keys } = seed;
-        let vault = match seed::provision(handle.clone(), password, secrets).await {
+        let NewSeed { blobs, keys } = seed;
+        let vault = match seed::provision(handle.clone(), password, blobs).await {
             Ok(vault) => vault,
             Err(error) => {
                 self.roll_back(handle, wallet_id, &error).await;
@@ -387,7 +385,7 @@ impl WalletEngine {
             }
         };
 
-        let record = match self.first_record(row, birthday_unix_secs).await {
+        let record = match self.first_record(row, is_generated).await {
             Ok(record) => record,
             Err(error) => {
                 drop(vault);
@@ -403,17 +401,20 @@ impl WalletEngine {
         Ok(record)
     }
 
-    /// Has the chains that are scanned from a height start at the birthday.
+    /// Has the chains that are scanned from a height start a generated phrase at its creation,
+    /// since nobody was paid on it before.
     async fn first_record(
         &self,
         row: WalletRow,
-        birthday_unix_secs: Option<i64>,
+        is_generated: bool,
     ) -> Result<WalletRecord, CoreError> {
-        for entry in self.inner.table.entries() {
-            if let Some(heights) = birthday_unix_secs.and_then(|at| entry.height_range_at(at)) {
-                let restore_height = Patch::Set(*heights.start());
-                let patch = ChainStatePatch { restore_height, ..ChainStatePatch::default() };
-                self.inner.store.set_chain_state(row.id, entry.spec().chain, patch).await?;
+        if is_generated {
+            for entry in self.inner.table.entries() {
+                if let Some(heights) = entry.height_range_at(row.created_at_unix_secs) {
+                    let restore_height = Patch::Set(*heights.start());
+                    let patch = ChainStatePatch { restore_height, ..ChainStatePatch::default() };
+                    self.inner.store.set_chain_state(row.id, entry.spec().chain, patch).await?;
+                }
             }
         }
         self.wallet_record(row).await
@@ -433,8 +434,10 @@ impl WalletEngine {
 
     /// A wrong passphrase opens a different wallet, so the seed is checked against the
     /// first derived address, or against the verifier stored at creation if there's none.
-    async fn verify_passphrase(&self, session: &Arc<Session>) -> Result<(), CoreError> {
-        let rows = self.inner.store.list_addresses(session.wallet_id(), None).await?;
+    async fn verify_passphrase(
+        session: &Arc<Session>,
+        rows: Vec<AddressRow>,
+    ) -> Result<(), CoreError> {
         let derived = rows.iter().find(|row| matches!(row.source, KeySource::Derived { .. }));
         let is_match = if let Some(row) = derived.cloned() {
             session
@@ -442,10 +445,11 @@ impl WalletEngine {
                     Ok::<_, CoreError>(derive::expected_address(session, &row)? == row.address)
                 })
                 .await?
-        } else if let Some(stored) =
-            session.vault_read(|vault| Ok(vault.read_first(BlobKind::PassphraseVerifier)))?
-        {
-            stored.with_bytes(|tag| seed::is_verifier_match(session.seed(), tag))
+        } else if let Some(is_match) = session.vault_read(|vault| {
+            let is_match = |tag: &[u8]| seed::is_verifier_match(session.seed(), tag);
+            Ok(vault.read_first(BlobKind::PassphraseVerifier).map(|tag| tag.with_bytes(is_match)))
+        })? {
+            is_match
         } else {
             // Releases through 0.4.0 could die between saving the seed and its verifier, then
             // opened that wallet with any passphrase. Its subaddresses can come from several,
@@ -492,14 +496,7 @@ impl WalletEngine {
     async fn wallet_record(&self, row: WalletRow) -> Result<WalletRecord, CoreError> {
         let settings = self.inner.store.get_wallet_settings(row.id).await?;
         let states = self.inner.store.list_chain_states(row.id).await?;
-        let addresses = self.inner.store.list_addresses(row.id, None).await?;
-        let standalone_keys: BTreeSet<String> = addresses
-            .into_iter()
-            .filter_map(|address| match address.source {
-                KeySource::Imported { vault_entry } => Some(vault_entry),
-                KeySource::Derived { .. } | KeySource::Subaddress { .. } => None,
-            })
-            .collect();
+        let standalone_key_count = self.inner.store.count_standalone_keys(row.id).await?;
         Ok(WalletRecord {
             id: row.id,
             name: row.name,
@@ -509,7 +506,7 @@ impl WalletEngine {
             restore_heights: restore_heights(&states),
             poll_secs: poll_overrides(&states),
             enabled_chains: enabled_chains(&states),
-            standalone_key_count: u32::try_from(standalone_keys.len()).unwrap_or(u32::MAX),
+            standalone_key_count,
         })
     }
 }

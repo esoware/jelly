@@ -1,26 +1,24 @@
-use jelly_core::{Rejection, RejectionKind, RetryPolicy, wire_enum};
+use jelly_core::{Rejection, RejectionKind, RetryPolicy};
 
-wire_enum! {
-    /// No client gives these a stable JSON-RPC error code, so `classify` matches each
-    /// client's wording.
-    pub(crate) enum BroadcastRefusal {
-        AlreadyKnown => "already_known",
-        NonceTooLow => "nonce_too_low",
-        /// A node that queues a future nonce answers with its hash, so this refusal
-        /// means it holds nothing.
-        NonceGap => "nonce_gap",
-        /// An account delegated under EIP-7702 has one transaction pending at a time.
-        OnePending => "one_pending",
-        ReplacementUnderpriced => "replacement_underpriced",
-        InsufficientFunds => "insufficient_funds",
-        IntrinsicGasTooLow => "intrinsic_gas_too_low",
-        FeeTooLow => "fee_too_low",
-        Oversized => "oversized",
-        /// Each node sets this cap for itself.
-        OverNodeCap => "over_node_cap",
-        Reverted => "reverted",
-        Unclassified => "unclassified",
-    }
+/// No client gives these a stable JSON-RPC error code, so `classify` matches each client's wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BroadcastRefusal {
+    AlreadyKnown,
+    NonceTooLow,
+    /// A node that queues a future nonce answers with its hash, so this refusal means it holds
+    /// nothing.
+    NonceGap,
+    /// An account delegated under EIP-7702 has one transaction pending at a time.
+    OnePending,
+    ReplacementUnderpriced,
+    InsufficientFunds,
+    IntrinsicGasTooLow,
+    FeeTooLow,
+    Oversized,
+    /// Each node sets this cap for itself.
+    OverNodeCap,
+    Reverted,
+    Unclassified,
 }
 
 impl BroadcastRefusal {

@@ -40,7 +40,7 @@ pub struct HistogramBucket {
 
 impl<'de> Deserialize<'de> for HistogramBucket {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (rate, vsize) = <(Box<RawValue>, u64)>::deserialize(deserializer)?;
+        let (rate, vsize) = <(&RawValue, u64)>::deserialize(deserializer)?;
         let Some(fee_rate) = read_sat_per_vb(rate.get()) else {
             return Err(D::Error::custom("a histogram bucket has an unreadable fee rate"));
         };
@@ -70,17 +70,20 @@ impl<'de> Deserialize<'de> for MempoolInfo {
         // Fulcrum copies only the keys its daemon returned, and Litecoin Core has no
         // incrementalrelayfee.
         #[derive(Deserialize)]
-        struct Wire {
-            mempoolminfee: Option<Box<RawValue>>,
-            minrelaytxfee: Option<Box<RawValue>>,
-            incrementalrelayfee: Option<Box<RawValue>>,
+        struct Wire<'a> {
+            #[serde(borrow)]
+            mempoolminfee: Option<&'a RawValue>,
+            #[serde(borrow)]
+            minrelaytxfee: Option<&'a RawValue>,
+            #[serde(borrow)]
+            incrementalrelayfee: Option<&'a RawValue>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
         Ok(Self {
-            mempool_min_fee: read_relay_fee::<D>(wire.mempoolminfee.as_deref())?,
-            min_relay_tx_fee: read_relay_fee::<D>(wire.minrelaytxfee.as_deref())?,
-            incremental_relay_fee: read_relay_fee::<D>(wire.incrementalrelayfee.as_deref())?,
+            mempool_min_fee: read_relay_fee::<D>(wire.mempoolminfee)?,
+            min_relay_tx_fee: read_relay_fee::<D>(wire.minrelaytxfee)?,
+            incremental_relay_fee: read_relay_fee::<D>(wire.incrementalrelayfee)?,
         })
     }
 }

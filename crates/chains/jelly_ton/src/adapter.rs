@@ -1,3 +1,4 @@
+use std::iter::once;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -29,6 +30,9 @@ pub struct TonAdapter {
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
     gate: Mutex<()>,
+    /// Lets overlapping quotes reuse each other's reads. A build never takes it, since a quote can
+    /// hang.
+    quoting: Mutex<()>,
 }
 
 impl TonAdapter {
@@ -44,6 +48,7 @@ impl TonAdapter {
             clock,
             watch: RwLock::new(Arc::from([])),
             gate: Mutex::new(()),
+            quoting: Mutex::new(()),
         }
     }
 
@@ -93,6 +98,7 @@ impl ChainAdapter for TonAdapter {
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
+        let _quoting = self.quoting.lock().await;
         let (_, payment) = self.resolve(request).await?;
         Ok(FeeQuote {
             fee: Amount::from(payment.cost_nanogram()),
@@ -104,15 +110,14 @@ impl ChainAdapter for TonAdapter {
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let (source_id, payment) = self.resolve(request).await?;
-        let tx = UnsignedTx {
-            preview: preview::of(&payment),
-            payload: TxPayload::new(payment.clone()),
-            replaces: None,
-        };
-        if !self.states.sends.hold_alone(source_id, payment) {
+        if !self.states.sends.hold_alone(source_id, payment.clone()) {
             return Err(TonError::Busy.into());
         }
-        Ok(tx)
+        Ok(UnsignedTx {
+            preview: preview::of(&payment),
+            payload: TxPayload::new(payment),
+            replaces: None,
+        })
     }
 
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
@@ -126,6 +131,7 @@ impl ChainAdapter for TonAdapter {
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let attempt = async |payment: Payment| {
+            self.states.forget_sources();
             if let Err(error) = payment.ensure_unexpired(self.clock.as_ref()) {
                 return Err(Undelivered { error: error.into(), is_absent: true });
             }
@@ -177,12 +183,9 @@ impl ScriptProbe for TonAdapter {
         for address in addresses {
             let invalid = TonError::Invalid("The TON address is not valid.");
             let owner = TonDestination::parse(address.value()).map_err(|_| invalid)?.address;
-            let mut accounts = vec![owner.clone()];
-            for token in LISTED {
-                accounts.push(listed_wallet(token, &owner)?);
-            }
-            for account in accounts {
-                match self.client.is_used(&account).await {
+            let wallets = LISTED.into_iter().map(|token| listed_wallet(token, &owner));
+            for account in once(Ok(owner.clone())).chain(wallets) {
+                match self.client.is_used(&account?).await {
                     Ok(true) => {
                         used.push(address.clone());
                         break;

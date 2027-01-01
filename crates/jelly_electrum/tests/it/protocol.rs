@@ -1,9 +1,9 @@
 use bitcoin::consensus::deserialize;
 use bitcoin::hashes::{Hash as _, sha256};
-use bitcoin::{Transaction, Txid};
+use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use jelly_electrum::{
     ElectrumError, HistoryEntry, Method, Tip,
-    test_util::{Answer, FakeElectrum},
+    test_util::{Answer, Call, FakeElectrum, script_hash},
 };
 
 use crate::common::{
@@ -67,7 +67,7 @@ mod scripts {
         let fake = FakeElectrum::new();
         fake.always(Method::GetHistory, Answer::Result(raw(HISTORY, "/result")));
         let client = fake.client().await.expect("the fake negotiates");
-        let answered = client.histories(&[script()]).await.expect("a history");
+        let answered = client.histories(&[&script()]).await.expect("a history");
         let entries = answered[0].as_ref().expect("one script, one history");
         let want = vector(HISTORY);
 
@@ -94,7 +94,7 @@ mod scripts {
         let fake = FakeElectrum::new();
         fake.always(Method::GetHistory, Answer::Result(raw(HISTORY, "/result")));
         let client = fake.client().await.expect("the fake negotiates");
-        client.histories(&[script()]).await.expect("a history");
+        client.histories(&[&script()]).await.expect("a history");
 
         let published = text_at(&vector(HISTORY), "/scripthash");
         let asked = fake.calls_to(Method::GetHistory);
@@ -110,7 +110,7 @@ mod scripts {
         let entry = format!(r#"[{{"tx_hash":"{GENESIS_COINBASE_TXID}","height":0,"fee":-0.5}}]"#);
         fake.always(Method::GetHistory, Answer::Result(entry));
         let client = fake.client().await.expect("the fake negotiates");
-        let histories = client.histories(&[script()]).await.expect("a history");
+        let histories = client.histories(&[&script()]).await.expect("a history");
         assert_eq!(histories[0].as_ref().map(Vec::len).ok(), Some(1));
     }
 
@@ -128,7 +128,7 @@ mod scripts {
         ] {
             let listed = heights.map(|height| (GENESIS_COINBASE_TXID, height));
             fake.always(Method::GetHistory, listing(&listed));
-            let histories = client.histories(&[script()]).await.expect("a history");
+            let histories = client.histories(&[&script()]).await.expect("a history");
             let history = histories[0].as_ref().expect("one script, one history");
             assert_eq!(*history, [HistoryEntry { txid, height }], "{heights:?}");
         }
@@ -155,7 +155,7 @@ mod scripts {
             fake.always(Method::GetHistory, listing(entries));
             fake.always(Method::ScripthashSubscribe, Answer::Result(status.to_owned()));
             fake.forget_calls();
-            let histories = client.histories(&[script()]).await.expect("a history");
+            let histories = client.histories(&[&script()]).await.expect("a history");
             assert_eq!(histories[0].as_ref().map(Vec::len).ok(), Some(entries.len()));
             fake.calls_to(Method::GetHistory).len()
         };
@@ -184,12 +184,65 @@ mod scripts {
         assert_eq!(asked(&[mined], &one).await, 1, "a new socket can be another server");
     }
 
+    fn listening(entries: &[(&str, i32)], status: String) -> FakeElectrum {
+        let fake = FakeElectrum::new();
+        fake.always(Method::HeadersSubscribe, Answer::Result(raw(BLOCK_HEADER, "/tip")));
+        fake.always(Method::ScripthashSubscribe, Answer::Result(status));
+        fake.always(Method::GetHistory, listing(entries));
+        fake
+    }
+
+    #[tokio::test]
+    async fn the_first_histories_on_a_connection_are_read_without_their_statuses() {
+        let mined = [(GENESIS_COINBASE_TXID, 900_000)];
+        for is_watched in [false, true] {
+            let fake = listening(&mined, status_of(&mined));
+            let client = fake.client().await.expect("the fake negotiates");
+            if is_watched {
+                client.watch(&[&script()]).await.expect("a fresh registration resolves");
+            }
+            for (statuses, histories) in [(0, 1), (1, 0)] {
+                fake.forget_calls();
+                client.histories(&[&script()]).await.expect("a history");
+                assert_eq!(fake.calls_to(Method::ScripthashSubscribe).len(), statuses);
+                assert_eq!(fake.calls_to(Method::GetHistory).len(), histories);
+            }
+        }
+    }
+
+    /// A payment that came between the two would go unnoticed.
+    #[tokio::test]
+    async fn an_address_added_to_a_connection_is_subscribed_before_its_history_is_read() {
+        let (first, added) = (script(), ScriptBuf::from_bytes(vec![7; 22]));
+        let call = |method: Method, script: &Script| Call {
+            method,
+            params: format!("[\"{}\"]", script_hash(script)),
+        };
+        for is_first_known in [true, false] {
+            let fake = listening(&[], "null".to_owned());
+            let client = fake.client().await.expect("the fake negotiates");
+            if is_first_known {
+                client.histories(&[&first]).await.expect("a history");
+            } else {
+                client.watch(&[&first]).await.expect("a fresh registration resolves");
+            }
+            fake.forget_calls();
+            client.histories(&[&first, &added]).await.expect("two histories");
+
+            let subscribed =
+                [&first, &added].map(|script| call(Method::ScripthashSubscribe, script));
+            let unread = if is_first_known { vec![&added] } else { vec![&first, &added] };
+            let read = unread.into_iter().map(|script| call(Method::GetHistory, script));
+            assert_eq!(fake.calls(), subscribed.into_iter().chain(read).collect::<Vec<Call>>());
+        }
+    }
+
     #[tokio::test]
     async fn unspent_outputs_decode_into_outpoints_values_and_heights() {
         let fake = FakeElectrum::new();
         fake.always(Method::ListUnspent, Answer::Result(raw(LISTUNSPENT, "/result")));
         let client = fake.client().await.expect("the fake negotiates");
-        let answered = client.unspents(&[script()]).await.expect("unspents");
+        let answered = client.unspents(&[&script()]).await.expect("unspents");
         let unspents = answered[0].as_ref().expect("one script, one list");
         let want = vector(LISTUNSPENT);
 

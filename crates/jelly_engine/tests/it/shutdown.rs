@@ -115,7 +115,7 @@ async fn bug_rows_still_queued_at_shutdown_are_stored() {
     let progress = ChainSyncProgress::at_tip(ChainId::Bitcoin, 1, false);
     sink.emit(WalletEvent::TxDetected(record(id, "refused-at-first"))).await;
     sink.emit(WalletEvent::SyncProgress(progress)).await;
-    while !matches!(events.recv().await.unwrap(), WalletEvent::SyncProgress(_)) {}
+    while !matches!(*events.recv().await.unwrap(), WalletEvent::SyncProgress(_)) {}
     sink.emit(WalletEvent::TxDetected(record(id, "queued"))).await;
     harness.clock.set_broken(false);
 

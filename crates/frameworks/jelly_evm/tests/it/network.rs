@@ -230,12 +230,8 @@ async fn bug_an_endpoint_still_on_its_first_sync_is_passed_over_for_the_next() {
     .await;
     let current = rpc_service(|method, params| synced(ETHEREUM, TIP, method, params)).await;
     let adapter = following(ETHEREUM, &[&syncing, &current]).await;
-    let native = balances(&pass(&adapter).await.drain())
-        .into_iter()
-        .rfind(|(_, asset, _)| *asset == ETHEREUM.native())
-        .map(|(_, _, balance)| balance.base_units());
     assert_eq!(
-        native,
+        native_of(&pass(&adapter).await),
         Some(5 * ETH),
         "a node on block zero has none of the chain, and the next endpoint has all of it"
     );

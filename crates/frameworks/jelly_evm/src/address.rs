@@ -12,10 +12,7 @@ pub(crate) fn parse(chain: ChainId, value: &str) -> Result<EvmAddress, AddressEr
     if body.len() != 40 {
         return Err(AddressError::WrongLength { chain });
     }
-    if !body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(AddressError::Malformed { chain });
-    }
-    let address: EvmAddress = body.parse().expect("forty hex digits are an address");
+    let address: EvmAddress = body.parse().map_err(|_| AddressError::Malformed { chain })?;
     let is_mixed_case = body.bytes().any(|byte| byte.is_ascii_uppercase())
         && body.bytes().any(|byte| byte.is_ascii_lowercase());
     if is_mixed_case && &address.to_checksum_buffer(None).as_str()[2..] != body {

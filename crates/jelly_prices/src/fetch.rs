@@ -33,7 +33,7 @@ impl Fetch for Network {
     }
 
     async fn fetch_candles(&self, request: &CandleRequest) -> Result<String, PriceError> {
-        get(self, &kraken::label(), request.url(), CandleRequest::MAX_BYTES).await
+        get(self, &kraken::label(), &request.url(), CandleRequest::MAX_BYTES).await
     }
 
     async fn fetch_tokens(&self, request: &TokenQuoteRequest) -> Result<String, PriceError> {
@@ -76,13 +76,14 @@ impl RestingFetch {
     async fn send(
         &self,
         rest: &Mutex<Deadline>,
-        endpoint: EndpointLabel,
+        label: fn() -> EndpointLabel,
         request: impl Future<Output = Result<String, PriceError>> + Send,
     ) -> Result<String, PriceError> {
         let remaining = rest.lock().remaining(self.clock.as_ref());
         if !remaining.is_zero() {
             let retry_after = Some(RetryAfter::After(remaining));
-            return Err(NetError::RateLimited { endpoint, retry_after }.into());
+            let resting = NetError::RateLimited { endpoint: label(), retry_after, message: None };
+            return Err(resting.into());
         }
         let answer = request.await;
         if let Err(error) = &answer
@@ -100,15 +101,15 @@ impl RestingFetch {
 #[async_trait]
 impl Fetch for RestingFetch {
     async fn fetch_quotes(&self, request: &QuoteRequest) -> Result<String, PriceError> {
-        self.send(&self.kraken_rest, kraken::label(), self.fetch.fetch_quotes(request)).await
+        self.send(&self.kraken_rest, kraken::label, self.fetch.fetch_quotes(request)).await
     }
 
     async fn fetch_candles(&self, request: &CandleRequest) -> Result<String, PriceError> {
-        self.send(&self.kraken_rest, kraken::label(), self.fetch.fetch_candles(request)).await
+        self.send(&self.kraken_rest, kraken::label, self.fetch.fetch_candles(request)).await
     }
 
     async fn fetch_tokens(&self, request: &TokenQuoteRequest) -> Result<String, PriceError> {
-        self.send(&self.llama_rest, llama::label(), self.fetch.fetch_tokens(request)).await
+        self.send(&self.llama_rest, llama::label, self.fetch.fetch_tokens(request)).await
     }
 }
 

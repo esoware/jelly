@@ -260,9 +260,6 @@ impl ChainAdapter for EvmAdapter {
     }
 
     async fn wait_activity(&self) {
-        if self.pass.lock().await.is_behind {
-            return;
-        }
         if Duration::from_millis(self.params.block_millis) < self.params.watch_floor
             && self.clock.now_secs().is_ok_and(|now| self.ledger.lock().has_fresh_send(now))
         {
@@ -336,11 +333,8 @@ impl ChainAdapter for EvmAdapter {
             Err(refused) => {
                 let is_absent = matches!(&refused, EvmError::Net(error) if error.is_unsent())
                     || matches!(&refused, EvmError::Rejected(rejection) if rejection.retry.proves_absent());
-                let released = {
-                    let mut ledger = self.ledger.lock();
-                    let entry = ledger.entry(txid).cloned();
-                    entry.filter(|_| is_absent && ledger.release_only_attempt(txid))
-                };
+                let released =
+                    if is_absent { self.ledger.lock().release_only_attempt(txid) } else { None };
                 let Some(released) = released else {
                     return Err(ChainError::unresolved(refused));
                 };

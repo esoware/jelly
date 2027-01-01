@@ -40,6 +40,7 @@ import type {
     AssetId,
     ChainId,
     Coin,
+    CustomToken,
     FiatCurrency,
     LogoRecord,
     WalletRecord,
@@ -207,6 +208,25 @@ export function TokenAvatar({ symbol, contract, logo, className }: TokenAvatarPr
     )
 }
 
+interface CustomTokenLogoProps {
+    asset: AssetId
+    token: CustomToken
+    className?: string | undefined
+}
+
+function CustomTokenLogo({ asset, token, className }: CustomTokenLogoProps) {
+    const symbol = useAssetSymbol(asset)
+    const record = useCustomRecord(asset)
+    return (
+        <TokenAvatar
+            symbol={symbol}
+            contract={token.contract}
+            logo={record?.logo ?? null}
+            className={className}
+        />
+    )
+}
+
 interface AssetLogoProps {
     asset: AssetId
     shouldShowChain?: boolean | undefined
@@ -214,8 +234,6 @@ interface AssetLogoProps {
 }
 
 export function AssetLogo({ asset, shouldShowChain = false, className }: AssetLogoProps) {
-    const symbol = useAssetSymbol(asset)
-    const record = useCustomRecord(asset)
     const token = customToken(asset)
     const chain = assetChain(asset)
     const isOwnChain =
@@ -226,12 +244,7 @@ export function AssetLogo({ asset, shouldShowChain = false, className }: AssetLo
         token === null ? (
             <BrandLogo brand={COIN_BRANDS[assetCoin(asset)]} className={logoClassName} />
         ) : (
-            <TokenAvatar
-                symbol={symbol}
-                contract={token.contract}
-                logo={record?.logo ?? null}
-                className={logoClassName}
-            />
+            <CustomTokenLogo asset={asset} token={token} className={logoClassName} />
         )
 
     return isBadged ? (
