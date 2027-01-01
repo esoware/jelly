@@ -1,4 +1,3 @@
-import { Popover } from "@base-ui/react/popover"
 import { useState } from "react"
 import type { ReactNode } from "react"
 import { ColorArea, ColorThumb } from "react-aria-components/ColorArea"
@@ -7,8 +6,7 @@ import { ColorPicker as AriaColorPicker, parseColor } from "react-aria-component
 import { ColorSlider, SliderTrack } from "react-aria-components/ColorSlider"
 
 import { FIELD_LABEL_CLASSES } from "@/ui/field.tsx"
-import { frost } from "@/ui/frost.ts"
-import { POPUP_SIDE_OFFSET_PX, POPUP_SURFACE_CLASSES } from "@/ui/popup.tsx"
+import { Popover, PopoverPopup, PopoverTrigger } from "@/ui/popover.tsx"
 import { TEXT_CONTROL_CLASSES } from "@/ui/textarea.tsx"
 
 const THUMB_CLASSES =
@@ -37,44 +35,31 @@ export function ColorPopover({
                 onValueChange(next.toString("hex").toLowerCase())
             }}
         >
-            <Popover.Root>
-                <Popover.Trigger className={triggerClassName}>{children}</Popover.Trigger>
-                <Popover.Portal>
-                    <Popover.Positioner
-                        className="outline-none"
-                        sideOffset={POPUP_SIDE_OFFSET_PX}
-                        align="end"
+            <Popover>
+                <PopoverTrigger className={triggerClassName}>{children}</PopoverTrigger>
+                <PopoverPopup align="end" className="w-60">
+                    <ColorArea
+                        className="aspect-square w-full shrink-0 rounded-md"
+                        colorSpace="hsb"
+                        xChannel="saturation"
+                        yChannel="brightness"
                     >
-                        <Popover.Popup
-                            ref={frost}
-                            className={`${POPUP_SURFACE_CLASSES} max-h-(--available-height) w-60 min-w-0`}
-                        >
-                            <div className="flex min-h-0 flex-col gap-3 overflow-x-hidden overflow-y-auto p-3">
-                                <ColorArea
-                                    className="aspect-square w-full shrink-0 rounded-md"
-                                    colorSpace="hsb"
-                                    xChannel="saturation"
-                                    yChannel="brightness"
-                                >
-                                    <ColorThumb className={THUMB_CLASSES} />
-                                </ColorArea>
-                                <ColorSlider colorSpace="hsb" channel="hue" aria-label="Hue">
-                                    <SliderTrack className="h-3 w-full rounded-full">
-                                        <ColorThumb className={THUMB_CLASSES} />
-                                    </SliderTrack>
-                                </ColorSlider>
-                                <ColorField className="flex items-center gap-3">
-                                    <Label className={FIELD_LABEL_CLASSES}>Hex</Label>
-                                    <Input
-                                        className={`${TEXT_CONTROL_CLASSES} h-control-sm px-2`}
-                                        spellCheck={false}
-                                    />
-                                </ColorField>
-                            </div>
-                        </Popover.Popup>
-                    </Popover.Positioner>
-                </Popover.Portal>
-            </Popover.Root>
+                        <ColorThumb className={THUMB_CLASSES} />
+                    </ColorArea>
+                    <ColorSlider colorSpace="hsb" channel="hue" aria-label="Hue">
+                        <SliderTrack className="h-3 w-full rounded-full">
+                            <ColorThumb className={THUMB_CLASSES} />
+                        </SliderTrack>
+                    </ColorSlider>
+                    <ColorField className="flex items-center gap-3">
+                        <Label className={FIELD_LABEL_CLASSES}>Hex</Label>
+                        <Input
+                            className={`${TEXT_CONTROL_CLASSES} h-control-sm px-2`}
+                            spellCheck={false}
+                        />
+                    </ColorField>
+                </PopoverPopup>
+            </Popover>
         </AriaColorPicker>
     )
 }

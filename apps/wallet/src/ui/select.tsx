@@ -1,6 +1,6 @@
 import { Select as BaseSelect } from "@base-ui/react/select"
 import { createContext, use } from "react"
-import type { ReactNode } from "react"
+import type { ComponentProps, ReactNode } from "react"
 
 import { appendClassName } from "@/lib/class-name.ts"
 import { frost } from "@/ui/frost.ts"
@@ -85,21 +85,32 @@ export function SelectTrigger({ size = "md", className, children }: SelectTrigge
 }
 
 interface SelectPopupProps {
+    align?: ComponentProps<typeof BaseSelect.Positioner>["align"]
     shouldMatchAnchor?: boolean | undefined
+    className?: string | undefined
     children: ReactNode
 }
 
-export function SelectPopup({ shouldMatchAnchor = false, children }: SelectPopupProps) {
+export function SelectPopup({
+    align,
+    shouldMatchAnchor = false,
+    className,
+    children,
+}: SelectPopupProps) {
     return (
         <BaseSelect.Portal>
             <BaseSelect.Positioner
                 className="outline-none"
+                align={align}
                 sideOffset={POPUP_SIDE_OFFSET_PX}
                 alignItemWithTrigger={false}
             >
                 <BaseSelect.Popup
                     ref={frost}
-                    className={`${POPUP_CLASSES} ${shouldMatchAnchor ? "w-(--anchor-width)" : ""}`}
+                    className={appendClassName(
+                        `${POPUP_CLASSES} ${shouldMatchAnchor ? "w-(--anchor-width)" : ""}`,
+                        className,
+                    )}
                 >
                     <BaseSelect.List className={POPUP_LIST_CLASSES}>{children}</BaseSelect.List>
                 </BaseSelect.Popup>

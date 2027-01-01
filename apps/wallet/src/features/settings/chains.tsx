@@ -4,7 +4,7 @@ import { useState } from "react"
 import type { ChainId, WalletRecord } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { allChains, assetSymbol, chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
-import { MAX_U32, MS_PER_SECOND, parseOptionalWhole } from "@/lib/format.ts"
+import { MAX_U32, parseOptionalWhole, unixSecondsOf } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { chainKeys } from "@/query/chain.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -12,6 +12,7 @@ import { txKeys } from "@/query/tx.ts"
 import { patchWallet, useActiveWallet, walletKeys, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
+import { DatePicker } from "@/ui/date-picker.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
@@ -145,7 +146,7 @@ const RESTORE_HEIGHT_CHAIN: ChainId = "monero"
 
 interface SaveRestoreHeight {
     draft: string
-    date: string
+    date: Date | null
     height: number | null
 }
 
@@ -155,19 +156,16 @@ interface RestoreHeightFormProps {
 
 function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
     const [draft, setDraft] = useState<string | null>(null)
-    const [date, setDate] = useState("")
+    const [date, setDate] = useState<Date | null>(null)
     const storedHeight = wallet.restoreHeights[RESTORE_HEIGHT_CHAIN] ?? null
     const value = draft ?? (storedHeight === null ? "" : String(storedHeight))
     const parsed = parseOptionalWhole(value, Number.MAX_SAFE_INTEGER, "Enter a whole block height.")
 
     const save = useIpcMutation<null, SaveRestoreHeight>({
         mutationFn: (variables) =>
-            variables.date === ""
+            variables.date === null
                 ? ipc.setRestoreHeight(RESTORE_HEIGHT_CHAIN, variables.height)
-                : ipc.setRestoreDate(
-                      RESTORE_HEIGHT_CHAIN,
-                      Date.parse(variables.date) / MS_PER_SECOND,
-                  ),
+                : ipc.setRestoreDate(RESTORE_HEIGHT_CHAIN, unixSecondsOf(variables.date.getTime())),
         invalidates: [walletKeys.root],
         optimistic: (client, variables) => {
             patchWallet(client, wallet.id, (row) => {
@@ -185,7 +183,7 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
         errorTitle: "Could not save the restore height",
         onDone: (_data, variables) => {
             setDraft((current) => (current === variables.draft ? null : current))
-            setDate("")
+            setDate(null)
         },
     })
 
@@ -198,7 +196,7 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
                     save.mutate({
                         draft: value,
                         date,
-                        height: date === "" ? parsed.value : storedHeight,
+                        height: date === null ? parsed.value : storedHeight,
                     })
                 }
             }}
@@ -229,15 +227,7 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
                         }}
                     />
                     <span className="text-caption text-fg-muted">or first payment on</span>
-                    <Input
-                        size="sm"
-                        type="date"
-                        className="w-36"
-                        value={date}
-                        onChange={(e) => {
-                            setDate(e.target.value)
-                        }}
-                    />
+                    <DatePicker size="sm" className="w-36" value={date} onValueChange={setDate} />
                     <Button
                         type="submit"
                         variant="secondary"

@@ -4,6 +4,7 @@ import {
     IconArrowRotateLeftRight,
     IconArrowUpRight,
     IconArrowsRepeatRightLeft,
+    IconCalendar,
     IconCheckmark2Medium,
     IconChevronDownMedium,
     IconChevronGrabberVertical,
@@ -44,6 +45,7 @@ import type { ComponentProps } from "react"
 const GLYPHS = {
     add: IconPlusMedium,
     back: IconArrowLeft,
+    calendar: IconCalendar,
     caret: IconChevronDownMedium,
     check: IconCheckmark2Medium,
     close: IconCrossMedium,
