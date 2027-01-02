@@ -11,6 +11,16 @@ import { assetChain, assetDecimals, isSameAsset, nativeAsset } from "@/lib/chain
 import { fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 
+export const HELD_TITLES: Record<HeldReason, string> = {
+    confirming: "Confirming",
+    maturing: "Locked",
+    with_tokens: "Unavailable",
+    sending: "Sending",
+    reserve: "Reserved",
+    staked: "Staked",
+    other_account: "Unavailable",
+}
+
 export const HELD_LABELS: Record<HeldReason, string> = {
     confirming: "waiting for confirmations",
     maturing: "locked by the network for some blocks",
