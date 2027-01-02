@@ -19,8 +19,8 @@ import { PricePanel } from "@/features/wallet/price.tsx"
 import { ReceiveDialog } from "@/features/wallet/receive.tsx"
 import { SendDialog } from "@/features/wallet/send.tsx"
 import { TokenMenu } from "@/features/wallet/token-menu.tsx"
-import type { AssetId } from "@/ipc/bindings.gen.ts"
-import { formatAmount } from "@/lib/amount.ts"
+import type { AssetId, HeldAmount } from "@/ipc/bindings.gen.ts"
+import { ZERO_AMOUNT, formatAmount, formatAmountCompact } from "@/lib/amount.ts"
 import {
     assetDecimals,
     assetName,
@@ -30,7 +30,7 @@ import {
     customToken,
     shownAsset,
 } from "@/lib/chain.ts"
-import { HELD_LABELS, positionOf } from "@/lib/portfolio.ts"
+import { HELD_LABELS, HELD_TITLES, positionOf } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
 import { useHasUnreadBalances, useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
@@ -38,11 +38,44 @@ import { useVisibleAssets } from "@/query/token.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
+import { Spinner } from "@/ui/spinner.tsx"
+import { TooltipText } from "@/ui/tooltip.tsx"
 import { CryptoAmount, FiatAmount } from "@/widgets/amounts.tsx"
 import { AssetMenu } from "@/widgets/asset-menu.tsx"
 import { AssetLogo, ChainLogo, assetColors } from "@/widgets/logos.tsx"
 
 const LONG_FIGURE_CHARS = 11
+
+interface HeldMarkProps {
+    held: readonly HeldAmount[]
+    asset: AssetId
+}
+
+function HeldMark({ held, asset }: HeldMarkProps) {
+    const [first, second] = held
+    if (first === undefined) {
+        return null
+    }
+    const title = second === undefined ? HELD_TITLES[first.reason] : "On hold"
+    const total = held.reduce((sum, entry) => sum + BigInt(entry.amount), ZERO_AMOUNT)
+
+    return (
+        <TooltipText
+            side="right"
+            content={held.map((entry) => (
+                <p key={entry.reason}>
+                    <CryptoAmount amount={entry.amount} asset={asset} />
+                    {` ${HELD_LABELS[entry.reason]}`}
+                </p>
+            ))}
+            render={
+                <span className="min-w-0 animate-fade-in truncate rounded-full bg-surface px-2 text-caption text-fg-muted tabular-nums" />
+            }
+        >
+            {`${title} ${formatAmountCompact(total, assetDecimals(asset))} ${assetSymbol(asset)}`}
+        </TooltipText>
+    )
+}
 
 interface BalancePanelProps {
     holdings: Holdings
@@ -107,23 +140,23 @@ function BalancePanel({
                     <HeroFigure isLong={text.length > LONG_FIGURE_CHARS}>{text}</HeroFigure>
                     <span className="text-body text-fg-muted">{assetSymbol(asset)}</span>
                     <StaleMark chain={chain} />
+                    {hasUnread ? (
+                        <TooltipText
+                            content="Some balances have not loaded yet."
+                            render={<span className="flex shrink-0 self-center text-fg-faint" />}
+                        >
+                            <Spinner size="sm" />
+                        </TooltipText>
+                    ) : null}
                 </p>
-                <FiatAmount
-                    amount={amount}
-                    asset={asset}
-                    className="text-body not-data-[stale=true]:text-fg-muted"
-                />
-                {position.held.map((entry) => (
-                    <span key={entry.reason} className="text-caption text-fg-muted">
-                        <CryptoAmount amount={entry.amount} asset={asset} />
-                        {` ${HELD_LABELS[entry.reason]}`}
-                    </span>
-                ))}
-                {hasUnread ? (
-                    <span className="text-caption text-fg-faint">
-                        Some balances have not loaded yet.
-                    </span>
-                ) : null}
+                <div className="flex h-4 items-center justify-between gap-2">
+                    <FiatAmount
+                        amount={amount}
+                        asset={asset}
+                        className="text-body not-data-[stale=true]:text-fg-muted"
+                    />
+                    <HeldMark held={position.held} asset={asset} />
+                </div>
             </HeroPanelFigures>
 
             <div className="flex gap-2">
